@@ -25,6 +25,7 @@
 @import foriter
 @import resolve
 @import tcrun
+@import tckinds
 @import sumfix
 @import tcstate
 @import monoemit
@@ -78,7 +79,21 @@ func diag_dedup_key(lo: int64, hi: int64, msg: string) -> string {
 // the JSON face consume this one collection, so their ground streams cannot drift.
 func collect_ground_pass(m: *Mono, mono_errs: *Vector<SpanDiagnostic>) -> *Vector<SpanDiagnostic> {
     ground: *Ast = mono_ground(m)
-    gdiags: *Vector<SpanDiagnostic> = typeck_check_ground(ground, m_future_table(m))
+    return new_ground_diags(typeck_check_ground(ground, m_future_table(m)), mono_errs)
+}
+
+// The ground double pass over the module codegen will lower. With kinds asked for,
+// which --layout-check does, the pass also hands back the layout kind of every
+// expression it typed; otherwise the table is empty and costs nothing. The
+// diagnostics are the same either way.
+func run_ground_pass(ground: *Ast, m: *Mono, kinds: bool) -> GroundCheck {
+    if kinds { return typeck_check_ground_kinds(ground, m_future_table(m)) }
+    none: *Vector<int64> = alloc(vec_new())
+    return GroundCheck { errors: typeck_check_ground(ground, m_future_table(m)), kinds: none, typed: 0 }
+}
+
+// The ground diagnostics the mono pass did not already produce, in emit order
+func new_ground_diags(gdiags: *Vector<SpanDiagnostic>, mono_errs: *Vector<SpanDiagnostic>) -> *Vector<SpanDiagnostic> {
     seen: *Map<string, int64> = alloc(map_new())
     out: *Vector<SpanDiagnostic> = alloc(vec_new())
     for e in mono_errs {
@@ -95,8 +110,9 @@ func collect_ground_pass(m: *Mono, mono_errs: *Vector<SpanDiagnostic>) -> *Vecto
 }
 
 // Prints the newly-collected ground diagnostics and returns their count, the exit
-// gate for cmd_mono and the IR path. render_diag renders each in order, byte for byte
-// what the pre-1.7.1 inline ground pass emitted.
+// gate for cmd_mono; the IR path prints the same collection itself, beside the kind
+// table it may ask for. render_diag renders each in order, byte for byte what the
+// pre-1.7.1 inline ground pass emitted.
 func emit_ground_pass(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<SpanDiagnostic>) -> int64 {
     news: *Vector<SpanDiagnostic> = collect_ground_pass(m, mono_errs)
     emit_span_errors(files, news)
@@ -454,7 +470,9 @@ export func cmd_mono(path: string, prog: string) -> int32 {
 
 /** Checks a source file through the same gated spine as mono, then lowers the
  *  ground module to LLVM IR. The build commands share this path so every front-end
- *  gate observes the same diagnostics before codegen runs. */
+ *  gate observes the same diagnostics before codegen runs. Under --layout-check the
+ *  ground pass hands codegen the layout kind of every expression of the module it
+ *  lowers, and without it no table is built. */
 export func compile_ir_text(path: string, prog: string, target: string, from_manifest: bool, opts: GenOpts) -> CliIrResult {
     no_exp: *Vector<string> = alloc(vec_new())
     p: Program = load_project(path, prog, from_manifest)
@@ -483,15 +501,17 @@ export func compile_ir_text(path: string, prog: string, target: string, from_man
     m: *Mono = mono_expand(p.module, (*tc).ty, (*tc).mut_tuple_types)
     mono_errs: *Vector<SpanDiagnostic> = (*m).diags
     emit_span_errors(p.files, mono_errs)
-    ground_new: int64 = emit_ground_pass(p.files, m, mono_errs)
+    ground: *Ast = mono_ground(m)
+    gc: GroundCheck = run_ground_pass(ground, m, opts.layout.check)
+    ground_news: *Vector<SpanDiagnostic> = new_ground_diags(gc.errors, mono_errs)
+    emit_span_errors(p.files, ground_news)
     if vec_len(mono_errs) > 0 {
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
-    if ground_new > 0 {
+    if vec_len(ground_news) > 0 {
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
-    ground: *Ast = mono_ground(m)
-    res: GenResult = gen_compile(ground, p.files, target, opts)
+    res: GenResult = gen_compile_with(ground, p.files, target, opts, gc.kinds)
     if !res.ok {
         return CliIrResult { ok: false, text: res.text, links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }

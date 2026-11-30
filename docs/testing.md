@@ -36,7 +36,7 @@ DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/golde
 The command line is:
 
 ```
-testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n]
+testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n] [--flags words]
 ```
 
 - `--filter substr` runs only the records whose name contains `substr`.
@@ -46,6 +46,10 @@ testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n
 - `--limit-kb n` caps the child's virtual memory with `ulimit -v` in kilobytes, a
   guard against a runaway compile. It is off by default; set it deliberately,
   since a real compile and link can want a lot of memory.
+- `--flags words` places build flags before every `run`, `run_raw`, and
+  `build_fail` record's own `flags`, one argument split on spaces, so a whole
+  manifest runs under a gate tool, `--flags "--layout-probe --layout-check"` among
+  them. Check, tool, and special records take nothing from it.
 
 Every record that builds a program links against the dusk runtime, and since
 1.15.1 those runtime objects are cached under the build's output directory
@@ -368,6 +372,95 @@ rule, alias resolution, and refusal lives here and costs one process to check. A
 `dawn_*` special proves what the tool does, builds real git repositories at run time,
 and covers fetching, locking, updating, and stamping, which a static tree cannot
 show.
+
+## The layout tools
+
+Three build flags, read by `build`, `run`, and `ir` alike, prove that a change to
+how a string or an error is laid out reached every site that lowers one. Each is off in a plain build, and a
+build with all three off emits the same bytes as one that never heard of them.
+
+- `--layout-probe` lowers a string and an error to one member identified structs,
+  `%dusk.string = type { ptr }` and `%dusk.error = type { ptr }`. They are the size
+  of the word a string and an error lower to otherwise, so every size, frame, and
+  runtime record stays as it is, but each is its own LLVM type, so a site that
+  spells either by hand, or passes one where the other or a raw pointer belongs,
+  is a clang type error on the path that runs.
+- `--layout-check` asks the type pass for the kind of every expression of the
+  module codegen lowers, a string, an error, a `*raw char`, another type, or none,
+  and holds what codegen lowers each to against it, at every expression, place,
+  and static type walk, and holds every load and store through a recorded slot to
+  the slot's own type. A mismatch stops the build by name, `layout check: this
+  expression is a string but lowered as a raw char pointer at path:line`. `build`
+  and `ir` then print the counts on stderr, so a class the check skipped is seen
+  beside the ones it held:
+
+  ```
+  layout check: 2245 kinds asserted, 89 unrecorded or untyped, 2150 recorded by the type pass, 1413 slot accesses asserted, 0 through a noted address, 193 through an unrecorded address
+  ```
+
+  `run` prints no counts, so a program's own stderr stays its own and a record
+  compared by `err_eq` passes under the flag. Without the flag the type pass builds
+  no table.
+- `--layout-check=plant` is the check's planted self test: the first expression
+  the check asserts to be a string is held to a raw char pointer instead, so a
+  check that works stops the build there. `layout_check_plant` in
+  `tests/gauge.manifest` runs it.
+- `--layout-marks` writes `; dusk.layout plain` on the line before every `define`
+  whose lowering touched no type, size, value, or call whose layout holds a string
+  or an error. A function marked plain before and after a layout change must emit
+  the same text, which is how the change is shown to have moved only what it
+  touched.
+
+Any other word that opens with `--layout-` is refused by name, `dusk: unknown
+layout flag '--layout-prob'; the layout tools are --layout-probe, --layout-check,
+and --layout-marks`, so a gate script with a typo never passes as a plain build,
+and `build --lib` takes none of them. A gate runs a manifest under the probe and
+the check through the runner's `--flags`, and checks a module's IR directly:
+
+```sh
+DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest --flags "--layout-probe --layout-check"
+DUSK_HOME=$PWD target/dusk-out/dusk ir --layout-probe --layout-check compiler/dusk.dusk > /dev/null
+DUSK_HOME=$PWD target/dusk-out/dusk ir --target=wasm32 --layout-probe examples/hello.dusk | clang -x ir -c --target=wasm32-wasi -o /dev/null -
+```
+
+## The signature lints
+
+clang checks a module's types, but not two agreements a layout change leans on.
+Under opaque pointers a direct call carries its own function type, so a call that
+spells a return or an argument differently from its callee's `define` compiles and
+runs; and nothing holds a module's `declare` of a runtime function to the C
+definition the runtime really has. `tools/irlint/irlint.dusk`, built like the
+runner, checks both:
+
+```sh
+./target/dusk-out/dusk build tools/irlint/irlint.dusk
+target/dusk-out/irlint callsig target/dusk-out/dusk.ll
+target/dusk-out/irlint declsig runtime compiler/rtdecl.dusk target/dusk-out/dusk.ll
+```
+
+- `callsig [--allow-empty] [--at-least N] <file.ll>...` holds every direct call,
+  a tail call and a call that spells a function type included, to the `define` or
+  `declare` of its callee in the same module: the return and argument types, and
+  the attributes that change how a value is passed, `byval`, `sret`, and the
+  extensions. A call through a register, a closure, an interface slot, a function
+  value, or a callback, is outside it.
+- `declsig [--allow-empty] [--at-least N] <runtime dir> <declaration source .dusk>... [<file.ll>...]`
+  compiles each runtime source `runtime/SOURCES` names with `clang -S -emit-llvm
+  -O0`, once plain and once as the heap sites build compiles it, and holds every
+  `declare` of a runtime function to that definition with its attributes dropped:
+  each `declare` of a module, and each declaration a `.dusk` source spells as a
+  literal, pushed onto one of `compiler/rtdecl.dusk`'s lists or handed straight to
+  `emit_declare`, so a declaration no example exercises is checked too. A `cool_`
+  name the runtime does not define is reported as well.
+
+Each mode runs a planted self test first, a file of known mismatches written and
+read back through the same path as a real module, and stops with exit 2 when the
+self test does not find them. A run exits 0 when nothing disagrees and 1 when
+something does or when it checked nothing; `--allow-empty` passes an empty run, and
+`--at-least N` fails a run that checked fewer than `N`, the floor a record pins so
+a source that stops being read is seen. The goldens `irlint_callsig_planted`,
+`irlint_declsig_runtime`, and their neighbors run both modes over planted files and
+over the compiler's own declaration lists.
 
 ## The selftest
 
