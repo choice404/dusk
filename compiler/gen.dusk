@@ -48,6 +48,28 @@ func c_header_type(c: *CTyArena, id: int64) -> string {
     return "void"
 }
 
+// Refuses a string or an error in an `export "C"` signature by name. The checker
+// refuses both first; this is the backstop, since neither has a C spelling the
+// header could give a caller
+func export_c_backstop(m: *EmitModule, c: *CTyArena, a: *Ast, f: FuncNode) -> void {
+    export_c_refuse(m, c, cty_lower_ast(c, a, f.ret), ast_name(a, f.name))
+    for i in 0..f.params_len {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, f.params_off + i))
+        export_c_refuse(m, c, cty_lower_ast(c, a, p.ty), ast_name(a, f.name))
+    }
+}
+
+// The build error for one string or error type in an exported signature
+func export_c_refuse(m: *EmitModule, c: *CTyArena, ty: int64, name: string) -> void {
+    mut what: string = ""
+    if cty_is_string(c, ty) { what = "a string" }
+    if cty_is_error(c, ty) { what = "an error" }
+    if str_len(what) == 0 { return }
+    msg: string = what + " cannot cross export \"C\" by value, in '" + name + "'"
+    emit_error(m, msg)
+    free(msg)
+}
+
 // Builds one C prototype for an `export "C"` function, e.g.
 // `int64_t mylib_add(int64_t a0, int64_t a1);`. A zero-parameter export prints
 // `(void)` so the header declares a genuine no-argument function.
@@ -207,10 +229,12 @@ func emit_iface_vtables(m: *EmitModule, ctx: *GenCtx) -> void {
                         if mi > 0 { sb_push(slots, ", ") }
                         sb_push(slots, "ptr @")
                         emit_push_fn_ref(slots, m, thunk)
+                        // The mark starts before the thunk's types are spelled
+                        tmark: int64 = emit_mark_now(m)
                         ret_ty: int64 = cty_lower_ast(c, a, ms.ret)
                         retll: string = cty_ll(c, ret_ty)
                         tparams: string = iface_thunk_params(c, a, ms)
-                        thead: string = emit_fn_head(m, false, retll, thunk, tparams)
+                        thead: string = emit_fn_head_since(m, false, retll, thunk, tparams, tmark)
                         fb: *StringBuilder = alloc(sb_new())
                         sb_push(fb, thead)
                         sb_push(fb, "\nentry:\n")
@@ -412,14 +436,57 @@ func register_c_names(m: *EmitModule, ctx: *GenCtx, target: string) -> *Vector<s
     return internal
 }
 
+// Prints the counts of --layout-check on stderr, so a class of expression or access
+// the check skipped is seen beside the ones it held
+func report_layout_check(t: *LayoutTally) -> void {
+    kinds: int64 = (*t).kind_checked
+    unknown: int64 = (*t).kind_unknown
+    slots: int64 = (*t).slot_checked
+    noted: int64 = (*t).slot_noted
+    skipped: int64 = (*t).slot_skipped
+    printerr(f"layout check: {kinds} kinds asserted, {unknown} unrecorded or untyped, {slots} slot accesses asserted, {noted} through a noted address, {skipped} through an unrecorded address")
+}
+
 // Lowers a ground, monomorphized AST to textual LLVM IR. Unsupported Phase A
 // constructs record faults so callers never observe a malformed partial module.
+// The layout tools come from DUSK_LAYOUT until the command line carries them, and
+// with no kind table every kind assertion is counted as unrecorded.
 export func gen_compile(a: *Ast, files: *Vector<FileSrc>, target: string, opts: GenOpts) -> GenResult {
+    // A word the variable does not know stops the build, so a misspelled tool
+    // never runs as a plain build
+    bad, word := layout_env_unknown()
+    if bad {
+        errs: *Vector<string> = alloc(vec_new())
+        vec_push(errs, "DUSK_LAYOUT names '" + word + "', which is no layout tool; it takes a comma list of probe, check, and marks")
+        none_exported: *Vector<string> = alloc(vec_new())
+        none_named: *Vector<string> = alloc(vec_new())
+        return GenResult { ok: false, text: joined_faults(errs), exports: none_exported, fn_names: none_named }
+    }
+    kinds: *Vector<int64> = alloc(vec_new())
+    return gen_compile_with(a, files, target, opts, layoutopts_from_env(), kinds)
+}
+
+/** Lowers a ground, monomorphized AST to textual LLVM IR under the layout tools
+ *  the build asked for. With every tool off the IR is gen_compile's.
+ *  @param a the ground module
+ *  @param files the loaded sources, for fault locations
+ *  @param target the LLVM target triple
+ *  @param opts the build options
+ *  @param layout the layout tools, see LayoutOpts
+ *  @param kinds the per expression kind table --layout-check reads, see
+ *  genctx_set_kinds; empty when the build asks no check
+ *  @return the module text or the joined build errors */
+export func gen_compile_with(a: *Ast, files: *Vector<FileSrc>, target: string, opts: GenOpts, layout: LayoutOpts, kinds: *Vector<int64>) -> GenResult {
     ctx: *GenCtx = genctx_new(a, files)
+    genctx_set_kinds(ctx, kinds)
     m: *EmitModule = emit_module_new("dusk", target)
     emit_set_opts(m, opts)
+    tally: *LayoutTally = layout_tally_new()
+    cty_set_layout(genctx_ctys(ctx), layout.probe, layout.marks, tally)
+    emit_set_layout(m, layout, tally)
     fn_names: *Vector<string> = register_c_names(m, ctx, target)
     declare_prelude(m)
+    emit_layout_types(m)
     emit_ground_types(m, ctx)
     exports: *Vector<string> = alloc(vec_new())
     items: *Vector<ItemNode> = (*a).items
@@ -435,6 +502,7 @@ export func gen_compile(a: *Ast, files: *Vector<FileSrc>, target: string, opts: 
                 gen_main(m, ctx, f, target)
             } else {
                 if f.abi_export {
+                    export_c_backstop(m, genctx_ctys(ctx), a, f)
                     vec_push(exports, export_prototype(genctx_ctys(ctx), a, f))
                 }
                 body3: string = gen_func(m, ctx, f, name, f.abi_export)
@@ -471,6 +539,7 @@ export func gen_compile(a: *Ast, files: *Vector<FileSrc>, target: string, opts: 
     // A field sized or typed above with no resolved layout stops the build here
     // rather than lowering as an i64
     for lf in cty_layout_faults(genctx_ctys(ctx)) { emit_error(m, lf) }
+    if layout.check { report_layout_check(tally) }
     errs: *Vector<string> = emit_errors(m)
     if vec_len(errs) > 0 {
         return GenResult { ok: false, text: joined_faults(errs), exports: exports, fn_names: fn_names }

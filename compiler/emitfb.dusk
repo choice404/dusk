@@ -7,6 +7,8 @@
 @paradigm procedural
 
 @import std.string
+@import std.map
+@import std.functional.maybe
 
 export struct FuncBuilder {
     header: string,
@@ -23,6 +25,12 @@ export struct FuncBuilder {
     // ng.fault.K and ng.ok.K, a family apart from the %tN temps and LN labels, so
     // a guard consumes neither counter and every later name keeps its number
     guard: int64,
+    // Under --layout-check, the type id of every slot the function reserved through
+    // the typed funnel, keyed by the slot's operand; empty otherwise
+    slot_tys: *Map<string, int64>,
+    // Under --layout-check, the addresses among slot_tys a lowering noted beside its
+    // own access rather than reserved; empty otherwise
+    slot_noted: *Map<string, int64>,
 }
 
 func fb_built_string(b: *StringBuilder) -> string {
@@ -41,6 +49,8 @@ export func func_new_head(head: string) -> *FuncBuilder {
     body: *StringBuilder = alloc(sb_new())
     sb_push(body, "entry:\n")
     allocas: *StringBuilder = alloc(sb_new())
+    slot_tys: *Map<string, int64> = alloc(map_new())
+    noted: *Map<string, int64> = alloc(map_new())
     return alloc(FuncBuilder {
         header: head,
         body: body,
@@ -49,13 +59,146 @@ export func func_new_head(head: string) -> *FuncBuilder {
         label: 0,
         site: "",
         guard: 0,
+        slot_tys: slot_tys,
+        slot_noted: noted,
     })
 }
 
 export func func_async_new() -> *FuncBuilder {
     body: *StringBuilder = alloc(sb_new())
     allocas: *StringBuilder = alloc(sb_new())
-    return alloc(FuncBuilder { header: fb_copy_string(""), body: body, entry_allocas: allocas, tmp: 0, label: 0, site: "", guard: 0 })
+    slot_tys: *Map<string, int64> = alloc(map_new())
+    noted: *Map<string, int64> = alloc(map_new())
+    return alloc(FuncBuilder { header: fb_copy_string(""), body: body, entry_allocas: allocas, tmp: 0, label: 0, site: "", guard: 0, slot_tys: slot_tys, slot_noted: noted })
+}
+
+/** Records the type id of a slot the function reserved, for --layout-check.
+ *  @param f the builder
+ *  @param slot the slot's operand
+ *  @param ty the type id the slot was reserved for */
+export func fb_record_slot(f: *FuncBuilder, slot: string, ty: int64) -> void {
+    map_put((*f).slot_tys, fb_copy_string(slot), ty)
+}
+
+/** Records the type id an address holds when the lowering that computed the address
+ *  notes it beside its own access, for --layout-check, which holds the access to the
+ *  type and counts it apart from a reserved slot's.
+ *  @param f the builder
+ *  @param addr the address operand
+ *  @param ty the type id laid out there */
+export func fb_note_slot(f: *FuncBuilder, addr: string, ty: int64) -> void {
+    map_put((*f).slot_tys, fb_copy_string(addr), ty)
+    map_put((*f).slot_noted, fb_copy_string(addr), 1)
+}
+
+/** Whether an address was noted by fb_note_slot rather than reserved as a slot.
+ *  @param f the builder
+ *  @param addr the address operand
+ *  @return true for a noted address */
+export func fb_slot_noted(f: *FuncBuilder, addr: string) -> bool {
+    return map_has((*f).slot_noted, addr)
+}
+
+/** The type id a slot was recorded with, or -1 for an operand that is no recorded
+ *  slot: a field or element address, a pointer read from memory, a frame block.
+ *  @param f the builder
+ *  @param slot the operand
+ *  @return the type id, or -1 */
+export func fb_slot_ty(f: *FuncBuilder, slot: string) -> int64 {
+    return unwrap_or(map_get((*f).slot_tys, slot), -1)
+}
+
+/** Writes `<dest> = extractvalue <aggll> <agg>, <index>`, the one spelling of a
+ *  member read out of a first class aggregate.
+ *  @param f the builder
+ *  @param dest the result name
+ *  @param aggll the aggregate's LLVM type
+ *  @param agg the aggregate operand
+ *  @param index the member index */
+export func fb_extractvalue(f: *FuncBuilder, dest: string, aggll: string, agg: string, index: int64) -> void {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, dest)
+    sb_push(b, " = extractvalue ")
+    sb_push(b, aggll)
+    sb_push_char(b, 32)
+    sb_push(b, agg)
+    sb_push(b, ", ")
+    sb_push_int(b, index)
+    text: string = fb_built_string(b)
+    sb_free(b)
+    free(b)
+    line(f, text)
+    free(text)
+}
+
+/** Writes `<dest> = insertvalue <aggll> <agg>, <elemll> <elem>, <index>`, the one
+ *  spelling of a member written into a first class aggregate.
+ *  @param f the builder
+ *  @param dest the result name
+ *  @param aggll the aggregate's LLVM type
+ *  @param agg the aggregate operand, undef for a fresh one
+ *  @param elemll the member's LLVM type
+ *  @param elem the member operand
+ *  @param index the member index */
+export func fb_insertvalue(f: *FuncBuilder, dest: string, aggll: string, agg: string, elemll: string, elem: string, index: int64) -> void {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, dest)
+    sb_push(b, " = insertvalue ")
+    sb_push(b, aggll)
+    sb_push_char(b, 32)
+    sb_push(b, agg)
+    sb_push(b, ", ")
+    sb_push(b, elemll)
+    sb_push_char(b, 32)
+    sb_push(b, elem)
+    sb_push(b, ", ")
+    sb_push_int(b, index)
+    text: string = fb_built_string(b)
+    sb_free(b)
+    free(b)
+    line(f, text)
+    free(text)
+}
+
+/** Writes `<dest> = select i1 <cond>, <ll> <yes>, <ll> <no>`, a choice between two
+ *  values of one type with no branch.
+ *  @param f the builder
+ *  @param dest the result name
+ *  @param cond the i1 condition
+ *  @param ll the LLVM type of both values
+ *  @param yes the value when cond holds
+ *  @param no the value otherwise */
+export func fb_select(f: *FuncBuilder, dest: string, cond: string, ll: string, yes: string, no: string) -> void {
+    text: string = fb_select_text(dest, cond, ll, yes, no)
+    line(f, text)
+    free(text)
+}
+
+/** The text fb_select writes, returned rather than written, for a lowering that
+ *  reserves a select's name before the line takes its place in the body.
+ *  @param dest the result name
+ *  @param cond the i1 condition
+ *  @param ll the LLVM type of both values
+ *  @param yes the value when cond holds
+ *  @param no the value otherwise
+ *  @return the instruction text, without indent or newline */
+export func fb_select_text(dest: string, cond: string, ll: string, yes: string, no: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, dest)
+    sb_push(b, " = select i1 ")
+    sb_push(b, cond)
+    sb_push(b, ", ")
+    sb_push(b, ll)
+    sb_push_char(b, 32)
+    sb_push(b, yes)
+    sb_push(b, ", ")
+    sb_push(b, ll)
+    sb_push_char(b, 32)
+    sb_push(b, no)
+    text: string = fb_built_string(b)
+    sb_free(b)
+    free(b)
+    return text
 }
 
 export func next_tmp(f: *FuncBuilder) -> string {

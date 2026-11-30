@@ -1,0 +1,111 @@
+// irio: how irlint reads its inputs. A module, a declaration source, and each
+// planted self test module are all read through grep, which hands back only the
+// lines a lint looks at, numbered, so a large module is never split in memory and a
+// self test crosses the same path a real file does.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.os
+@import std.process
+
+/** One line a lint reads and its line number in the file it came from. */
+export struct Line {
+    no: int64,
+    text: string,
+}
+
+/** An empty list of lines.
+ *  @return a fresh list */
+export func empty_lines() -> *Vector<Line> {
+    v: *Vector<Line> = alloc(vec_new())
+    return v
+}
+
+// One grep -n output line split back into its number and its text
+func split_numbered(raw: string) -> Line {
+    colon: int64 = str_find(raw, ":")
+    if colon <= 0 { return Line { no: 0, text: raw } }
+    no, e := parse_int(substring(raw, 0, colon))
+    if e.exists() { return Line { no: 0, text: raw } }
+    return Line { no: no, text: substring(raw, colon + 1, str_len(raw)) }
+}
+
+/** The numbered lines a shell command writes, each `N:text` as grep -n prints it;
+ *  ok false when the command could not start or exited above 1, grep's code for a
+ *  file it could not read.
+ *  @param cmd the command line
+ *  @return the lines and whether the command ran */
+export func command_lines(cmd: string) -> (*Vector<Line>, bool) {
+    pv, e := proc_open(cmd)
+    if e.exists() { return (empty_lines(), false) }
+    p: *Proc = alloc(pv)
+    out: *Vector<Line> = empty_lines()
+    mut more: bool = true
+    while more {
+        raw, found := proc_read_line(p)
+        if found { vec_push(out, split_numbered(raw)) } else { more = false }
+    }
+    code, ce := proc_close(p)
+    free(p)
+    if ce.exists() || code > 1 { return (out, false) }
+    return (out, true)
+}
+
+/** The lines of one file that match an extended regular expression, numbered; ok
+ *  false, with the file named on stderr, when grep cannot read it.
+ *  @param path the file
+ *  @param pattern the expression
+ *  @return the lines and whether the file was read */
+export func file_lines(path: string, pattern: string) -> (*Vector<Line>, bool) {
+    cmd: string = "grep -n -E " + quote(pattern) + " " + quote(path) + " 2>/dev/null"
+    lines, ok := command_lines(cmd)
+    if !ok { printerr(f"irlint: cannot read '{path}'") }
+    return (lines, ok)
+}
+
+/** Whether a command is found on PATH.
+ *  @param name the command
+ *  @return true when the shell finds it */
+export func tool_on_path(name: string) -> bool {
+    lines, ok := command_lines("command -v " + quote(name) + " >/dev/null 2>&1 && echo 1:found")
+    return ok && vec_len(lines) > 0
+}
+
+// A fresh temporary file's path, from mktemp
+func temp_path() -> (string, bool) {
+    pv, e := proc_open("mktemp 2>/dev/null")
+    if e.exists() { return ("", false) }
+    p: *Proc = alloc(pv)
+    path, found := proc_read_line(p)
+    code, ce := proc_close(p)
+    free(p)
+    if ce.exists() || code != 0 || !found || str_len(path) == 0 { return ("", false) }
+    return (path, true)
+}
+
+/** Writes planted lines to a fresh temporary file, reads back the ones that match a
+ *  pattern through grep the way a real file is read, then removes the file; ok
+ *  false, named on stderr, when the file cannot be made, written, or read.
+ *  @param lines the planted lines
+ *  @param pattern the expression a real file of the same kind is read with
+ *  @return the lines and whether the round trip worked */
+export func plant_lines(lines: *Vector<string>, pattern: string) -> (*Vector<Line>, bool) {
+    path, made := temp_path()
+    if !made {
+        printerr("irlint: mktemp could not make a file for the self test")
+        return (empty_lines(), false)
+    }
+    we := write_file(path, str_join(lines, "\n") + "\n")
+    if we.exists() {
+        printerr(f"irlint: cannot write the self test file '{path}'")
+        gone: int64 = run("rm -f " + quote(path))
+        if gone != 0 { printerr(f"irlint: cannot remove '{path}'") }
+        return (empty_lines(), false)
+    }
+    got, ok := file_lines(path, pattern)
+    removed: int64 = run("rm -f " + quote(path))
+    if removed != 0 { printerr(f"irlint: cannot remove '{path}'") }
+    return (got, ok)
+}

@@ -1,0 +1,340 @@
+// irsig: reads function signatures out of textual LLVM IR, the define, declare, and
+// call lines a dusk module or clang's output of the runtime writes. A signature is
+// its return type and its parameter types, each spelled with every space removed so
+// two spellings of one type compare equal, and a variadic parameter list ends in the
+// word "...". Linkage and parameter names are dropped. The attributes that change
+// how a value is passed, byval, sret, byref, inalloca, and preallocated with their
+// types, and signext, zeroext, and inreg, are kept beside the types, one entry per
+// parameter and one for the return, for the call lint to compare.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+
+// One signature, of a define or a declare, or as a call spells it. ok is false when
+// the line holds no direct call or no function; fnty is true when a call spells its
+// function type, `call i32 (ptr, ...) @f(...)`, and tys then holds that type's
+// parameters while args holds the operands' types. attrs holds the passing
+// attributes of each parameter of a define or declare, or of each operand of a
+// call, and ret_attr those of the return
+export struct Sig {
+    ok: bool,
+    name: string,
+    ret: string,
+    tys: *Vector<string>,
+    fnty: bool,
+    args: *Vector<string>,
+    attrs: *Vector<string>,
+    ret_attr: string,
+}
+
+// One token of a signature head: a bracket group, a word with any parenthesized
+// group glued to it, or a function name directly followed by its parameter list
+struct Tok {
+    text: string,
+    next: int64,
+    callee: bool,
+}
+
+/** An empty type list.
+ *  @return a fresh list */
+export func empty_tys() -> *Vector<string> {
+    v: *Vector<string> = alloc(vec_new())
+    return v
+}
+
+/** A signature that holds nothing, for a line that has none.
+ *  @return the empty signature */
+export func sig_none() -> Sig {
+    return Sig { ok: false, name: "", ret: "", tys: empty_tys(), fnty: false, args: empty_tys(), attrs: empty_tys(), ret_attr: "" }
+}
+
+func is_open(c: char) -> bool {
+    return c == '(' || c == '{' || c == '[' || c == '<'
+}
+
+func is_close(c: char) -> bool {
+    return c == ')' || c == '}' || c == ']' || c == '>'
+}
+
+func is_blank(c: char) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+// The index just past the bracket group that opens at i, skipping quoted text, or
+// the end of s when the group never closes
+func group_end(s: string, i: int64) -> int64 {
+    n: int64 = str_len(s)
+    mut depth: int64 = 0
+    mut quoted: bool = false
+    mut j: int64 = i
+    while j < n {
+        c: char = s[j]
+        if c == '"' {
+            quoted = !quoted
+        } else if !quoted && is_open(c) {
+            depth++
+        } else if !quoted && is_close(c) {
+            depth--
+            if depth == 0 { return j + 1 }
+        }
+        j++
+    }
+    return n
+}
+
+// The index just past a word that starts at i: a quoted name runs to its closing
+// quote, anything else to a blank, a comma, or a parenthesis
+func word_end(s: string, i: int64) -> int64 {
+    n: int64 = str_len(s)
+    if i + 1 < n && (s[i] == '@' || s[i] == '%') && s[i + 1] == '"' {
+        mut j: int64 = i + 2
+        while j < n && s[j] != '"' { j++ }
+        if j < n { return j + 1 }
+        return n
+    }
+    mut k: int64 = i
+    while k < n && !is_blank(s[k]) && s[k] != ',' && s[k] != '(' && s[k] != ')' { k++ }
+    return k
+}
+
+// The next token of s at or after i; an empty text means the line ran out
+func next_tok(s: string, i: int64) -> Tok {
+    n: int64 = str_len(s)
+    mut p: int64 = i
+    while p < n && is_blank(s[p]) { p++ }
+    if p >= n { return Tok { text: "", next: n, callee: false } }
+    if is_open(s[p]) {
+        e: int64 = group_end(s, p)
+        return Tok { text: substring(s, p, e), next: e, callee: false }
+    }
+    w: int64 = word_end(s, p)
+    if w == p { return Tok { text: substring(s, p, p + 1), next: p + 1, callee: false } }
+    if w < n && s[w] == '(' {
+        // A name followed by its list is a callee; an attribute such as range(i32 0, 2)
+        // keeps its group as one token
+        if s[p] == '@' || s[p] == '%' { return Tok { text: substring(s, p, w), next: w, callee: true } }
+        e2: int64 = group_end(s, w)
+        return Tok { text: substring(s, p, e2), next: e2, callee: false }
+    }
+    return Tok { text: substring(s, p, w), next: w, callee: false }
+}
+
+/** A type spelled with every blank removed, the form two spellings compare in.
+ *  @param t the type text
+ *  @return the squeezed text */
+export func squeeze(t: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    n: int64 = str_len(t)
+    for i in 0..n {
+        if !is_blank(t[i]) { sb_push_char(b, t[i]) }
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// Whether a head token is a type rather than an attribute, a linkage word, or a
+// calling convention
+func is_type_tok(t: string) -> bool {
+    n: int64 = str_len(t)
+    if n == 0 { return false }
+    c: char = t[0]
+    if c == '{' || c == '[' || c == '<' || c == '%' { return true }
+    if str_eq(t, "void") || str_eq(t, "ptr") || str_eq(t, "double") || str_eq(t, "float") || str_eq(t, "half") { return true }
+    if c != 'i' || n < 2 { return false }
+    for k in 1..n {
+        if t[k] < '0' || t[k] > '9' { return false }
+    }
+    return true
+}
+
+// The parts of a bracket group's inside split at its top level commas, each trimmed
+func split_top(inner: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    n: int64 = str_len(inner)
+    mut depth: int64 = 0
+    mut quoted: bool = false
+    mut start: int64 = 0
+    for i in 0..n {
+        c: char = inner[i]
+        if c == '"' { quoted = !quoted }
+        else if !quoted && is_open(c) { depth++ }
+        else if !quoted && is_close(c) { depth-- }
+        else if !quoted && depth == 0 && c == ',' {
+            vec_push(out, trim(substring(inner, start, i)))
+            start = i + 1
+        }
+    }
+    last: string = trim(substring(inner, start, n))
+    if str_len(last) > 0 { vec_push(out, last) }
+    return out
+}
+
+// Whether a token is an attribute that changes how a value is passed: one of the
+// typed pointer attributes with its type, or an extension or register word
+func is_pass_attr(t: string) -> bool {
+    if str_eq(t, "signext") || str_eq(t, "zeroext") || str_eq(t, "inreg") { return true }
+    return starts_with(t, "byval(") || starts_with(t, "sret(") || starts_with(t, "byref(") || starts_with(t, "inalloca(") || starts_with(t, "preallocated(")
+}
+
+// The passing attributes among the tokens of s from i on, squeezed and joined by a
+// space, empty when there are none
+func pass_attrs_from(s: string, i: int64) -> string {
+    found: *Vector<string> = alloc(vec_new())
+    mut tok: Tok = next_tok(s, i)
+    while str_len(tok.text) > 0 {
+        if is_pass_attr(tok.text) { vec_push(found, squeeze(tok.text)) }
+        tok = next_tok(s, tok.next)
+    }
+    return str_join(found, " ")
+}
+
+// The passing attributes of a parenthesized list, one entry per operand or
+// parameter, read from the tokens after each part's type
+func list_attrs(group: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    n: int64 = str_len(group)
+    if n < 2 { return out }
+    parts: *Vector<string> = split_top(substring(group, 1, n - 1))
+    for part in parts {
+        first: Tok = next_tok(part, 0)
+        vec_push(out, pass_attrs_from(part, first.next))
+    }
+    return out
+}
+
+// The types of a parenthesized list, one per operand or parameter: each part's
+// first token, which in LLVM's syntax is always the type
+func list_types(group: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    n: int64 = str_len(group)
+    if n < 2 { return out }
+    parts: *Vector<string> = split_top(substring(group, 1, n - 1))
+    for part in parts {
+        t: Tok = next_tok(part, 0)
+        vec_push(out, squeeze(t.text))
+    }
+    return out
+}
+
+/** The signature a define or a declare line spells, ok false for any other line.
+ *  @param line one line of IR
+ *  @param keyword "define" or "declare"
+ *  @return the signature, its types in tys */
+export func parse_fn_line(line: string, keyword: string) -> Sig {
+    head: string = keyword + " "
+    if !starts_with(line, head) { return sig_none() }
+    return sig_from(line, str_len(head), false)
+}
+
+/** The direct call one line holds, ok false when it holds none: a call through a
+ *  register, a line that is not an instruction, and a line with no call are all
+ *  skipped.
+ *  @param line one line of IR
+ *  @return the call's spelled signature, operand types in args */
+export func parse_call_line(line: string) -> Sig {
+    t: string = trim(line)
+    if str_len(t) == 0 || t[0] == ';' || t[0] == '@' || starts_with(t, "define ") || starts_with(t, "declare ") { return sig_none() }
+    at: int64 = str_find(t, "call ")
+    if at < 0 { return sig_none() }
+    if at > 0 && !is_blank(t[at - 1]) { return sig_none() }
+    return sig_from(t, at + 5, true)
+}
+
+// The signature whose head starts at i: the type tokens before the function name,
+// the name, and the list after it. A call's head may end in a spelled function type
+func sig_from(s: string, i: int64, is_call: bool) -> Sig {
+    heads: *Vector<string> = alloc(vec_new())
+    mut p: int64 = i
+    mut tok: Tok = next_tok(s, p)
+    while str_len(tok.text) > 0 && !tok.callee {
+        vec_push(heads, tok.text)
+        p = tok.next
+        tok = next_tok(s, p)
+    }
+    if !tok.callee || tok.text[0] != '@' { return sig_none() }
+    group: string = substring(s, tok.next, group_end(s, tok.next))
+    mut ret: string = ""
+    mut fnty: bool = false
+    mut fnty_text: string = "()"
+    ret_attrs: *Vector<string> = alloc(vec_new())
+    for h in heads {
+        if is_call && h[0] == '(' {
+            fnty = true
+            fnty_text = h
+        } else if is_type_tok(h) && !fnty {
+            ret = squeeze(h)
+        } else if is_pass_attr(h) && !fnty {
+            vec_push(ret_attrs, squeeze(h))
+        }
+    }
+    fntys: *Vector<string> = list_types(fnty_text)
+    name: string = substring(tok.text, 1, str_len(tok.text))
+    ret_attr: string = str_join(ret_attrs, " ")
+    if !is_call { return Sig { ok: true, name: name, ret: ret, tys: list_types(group), fnty: false, args: empty_tys(), attrs: list_attrs(group), ret_attr: ret_attr } }
+    return Sig { ok: true, name: name, ret: ret, tys: fntys, fnty: fnty, args: list_types(group), attrs: list_attrs(group), ret_attr: ret_attr }
+}
+
+/** Two type lists equal element by element.
+ *  @param a one list
+ *  @param b the other
+ *  @return whether they agree */
+export func tys_eq(a: *Vector<string>, b: *Vector<string>) -> bool {
+    if vec_len(a) != vec_len(b) { return false }
+    n: int64 = vec_len(a)
+    for i in 0..n {
+        if !str_eq(vec_get(a, i), vec_get(b, i)) { return false }
+    }
+    return true
+}
+
+/** Whether a call agrees with its callee's signature: the same return and return
+ *  attributes, a spelled function type equal to the callee's when the call writes
+ *  one, and operands that match the parameters one for one in type and in passing
+ *  attributes, or the fixed ones of a variadic callee.
+ *  @param call the call as spelled
+ *  @param callee the define or declare
+ *  @return whether they agree */
+export func call_agrees(call: Sig, callee: Sig) -> bool {
+    if !str_eq(call.ret, callee.ret) || !str_eq(call.ret_attr, callee.ret_attr) { return false }
+    params: *Vector<string> = callee.tys
+    np: int64 = vec_len(params)
+    variadic: bool = np > 0 && str_eq(vec_get(params, np - 1), "...")
+    if call.fnty && !tys_eq(call.tys, params) { return false }
+    if !variadic { return tys_eq(call.args, params) && tys_eq(call.attrs, callee.attrs) }
+    // LLVM refuses a variadic call that spells no function type; count it too
+    if !call.fnty { return false }
+    fixed: int64 = np - 1
+    if vec_len(call.args) < fixed { return false }
+    for i in 0..fixed {
+        if !str_eq(vec_get(call.args, i), vec_get(params, i)) { return false }
+        if !str_eq(vec_get(call.attrs, i), vec_get(callee.attrs, i)) { return false }
+    }
+    return true
+}
+
+/** One operand or parameter list as a report shows it, each type followed by its
+ *  passing attributes when it has any.
+ *  @param tys the types
+ *  @param attrs the attributes, one entry per type
+ *  @return the text */
+export func tys_attrs_text(tys: *Vector<string>, attrs: *Vector<string>) -> string {
+    parts: *Vector<string> = alloc(vec_new())
+    n: int64 = vec_len(tys)
+    for i in 0..n {
+        mut a: string = ""
+        if i < vec_len(attrs) { a = vec_get(attrs, i) }
+        if str_len(a) > 0 { vec_push(parts, vec_get(tys, i) + " " + a) } else { vec_push(parts, vec_get(tys, i)) }
+    }
+    return str_join(parts, ", ")
+}
+
+/** A type list as one comma separated line, for a report.
+ *  @param tys the list
+ *  @return the text */
+export func tys_text(tys: *Vector<string>) -> string {
+    return str_join(tys, ", ")
+}

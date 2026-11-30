@@ -15,7 +15,16 @@
 @import genstate
 @import genexpr
 
+// A text sink hands the runtime bytes a string's representation decides, a format
+// piece, the text of a bool, a newline, so under --layout-marks it marks its function
+// as one that lowers a string
+func gp_touch_text(s: *GenFuncState) -> void {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    cty_touch(c, cty_string(c))
+}
+
 func gp_call_cstr(s: *GenFuncState, fn: string, ptr: string) -> void {
+    gp_touch_text(s)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "call void @")
     sb_push(b, fn)
@@ -46,6 +55,7 @@ func gp_call_num(s: *GenFuncState, fn: string, ty: string, op: string) -> void {
 }
 
 func gp_call_bytes(s: *GenFuncState, fn: string, ptr: string, count: string) -> void {
+    gp_touch_text(s)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "call void @")
     sb_push(b, fn)
@@ -121,6 +131,20 @@ func gp_print_char_text(s: *GenFuncState, v: Val, newline: bool, errout: bool) -
     return false
 }
 
+// Whether a value prints through the C string sinks: a string, an error's message,
+// or a raw pointer, each one word holding the address of NUL terminated text
+func gp_is_cstr_like(c: *CTyArena, ty: int64) -> bool {
+    k: int64 = vec_get(cty_nodes(c), ty).kind
+    return k == ctyk_string() || k == ctyk_error() || k == ctyk_rawptr()
+}
+
+// The text pointer of a value gp_is_cstr_like admits: a string's data, an error's
+// message, a raw pointer itself
+func gp_cstr_word(s: *GenFuncState, v: Val) -> string {
+    if cty_is_error(genctx_ctys((*s).ctx), v.ty) { return err_data(s, v) }
+    return str_data(s, v)
+}
+
 func gp_newline(s: *GenFuncState, errout: bool) -> void {
     nl: string = emit_cstring((*s).module, "\n")
     if errout {
@@ -130,7 +154,11 @@ func gp_newline(s: *GenFuncState, errout: bool) -> void {
     gp_call_cstr(s, "cool_print_cstr", nl)
 }
 
-func gp_display_string(s: *GenFuncState, v: Val) -> string {
+// The Display text of a struct value: a call of its toString method on a slot
+// holding the value, the call's return spelled from the method's own lowered
+// signature, so the result is typed as toString declares it. ok is false, and
+// nothing is emitted, when the struct has no toString
+func gp_display_string(s: *GenFuncState, v: Val) -> (bool, Val) {
     c: *CTyArena = genctx_ctys((*s).ctx)
     n: CTyNode = vec_get(cty_nodes(c), v.ty)
     keyb: *StringBuilder = alloc(sb_new())
@@ -139,13 +167,17 @@ func gp_display_string(s: *GenFuncState, v: Val) -> string {
     key: string = gs_built(keyb)
     sb_free(keyb)
     free(keyb)
-    if !genctx_has_method((*s).ctx, key) { return gs_copy("") }
+    if !genctx_has_method((*s).ctx, key) { return (false, Val { ty: cty_void(c), op: gs_copy("") }) }
+    sig: GenFnSig = genctx_method((*s).ctx, key)
     slot: string = gen_alloca(s, v.ty)
     gen_store_slot(s, v.ty, v.op, slot)
+    retll: string = cty_ll(c, sig.ret)
     out: string = next_tmp((*s).fb)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, out)
-    sb_push(b, " = call ptr @")
+    sb_push(b, " = call ")
+    sb_push(b, retll)
+    sb_push(b, " @")
     emit_push_fn_ref(b, (*s).module, key)
     sb_push(b, "(ptr ")
     sb_push(b, slot)
@@ -155,7 +187,8 @@ func gp_display_string(s: *GenFuncState, v: Val) -> string {
     free(b)
     line((*s).fb, text)
     free(text)
-    return out
+    free(retll)
+    return (true, Val { ty: sig.ret, op: out })
 }
 
 // A bool prints as one of its two spellings, never as 1 and 0, and the choice is a
@@ -221,13 +254,13 @@ func gp_print_value(s: *GenFuncState, v: Val, newline: bool, errout: bool) -> vo
         return
     }
     if errout {
-        if n.kind == ctyk_rawptr() || n.kind == ctyk_error() { gp_call_cstr(s, "cool_eprint_cstr", v.op) }
+        if gp_is_cstr_like(c, v.ty) { gp_call_cstr(s, "cool_eprint_cstr", gp_cstr_word(s, v)) }
         else if cty_is_float(c, v.ty) {
             d: string = coerce(s, v.ty, v.op, cty_f64(c))
             gp_call_num(s, "cool_eprint_f64", "double", d)
         } else if n.kind == ctyk_struct() {
-            text0: string = gp_display_string(s, v)
-            if str_len(text0) > 0 { gp_call_cstr(s, "cool_eprint_cstr", text0) }
+            shown0, text0 := gp_display_string(s, v)
+            if shown0 { gp_print_value(s, text0, false, true) }
         } else if gp_is_unsigned(s, v) {
             // Declared on demand, not in the prelude, so a program that spells no
             // unsigned value emits the same declare block it did before unsigned.
@@ -243,17 +276,15 @@ func gp_print_value(s: *GenFuncState, v: Val, newline: bool, errout: bool) -> vo
     }
     mut suffix: string = ""
     if newline { suffix = "ln" }
-    if n.kind == ctyk_rawptr() || n.kind == ctyk_error() {
-        if newline { gp_call_cstr(s, "cool_println_cstr", v.op) } else { gp_call_cstr(s, "cool_print_cstr", v.op) }
+    if gp_is_cstr_like(c, v.ty) {
+        w: string = gp_cstr_word(s, v)
+        if newline { gp_call_cstr(s, "cool_println_cstr", w) } else { gp_call_cstr(s, "cool_print_cstr", w) }
     } else if cty_is_float(c, v.ty) {
         d3: string = coerce(s, v.ty, v.op, cty_f64(c))
         if newline { gp_call_num(s, "cool_println_f64", "double", d3) } else { gp_call_num(s, "cool_print_f64", "double", d3) }
     } else if n.kind == ctyk_struct() {
-        text1: string = gp_display_string(s, v)
-        if str_len(text1) > 0 {
-            if newline { gp_call_cstr(s, "cool_println_cstr", text1) }
-            else { gp_call_cstr(s, "cool_print_cstr", text1) }
-        }
+        shown1, text1 := gp_display_string(s, v)
+        if shown1 { gp_print_value(s, text1, newline, false) }
     } else if gp_is_unsigned(s, v) {
         // The unsigned decimal pair, declared on demand so a signed-only program's
         // declare block is byte identical to what it was before unsigned existed.
@@ -369,6 +400,7 @@ func gp_format_print(s: *GenFuncState, args_off: int64, args_len: int64, newline
 // argument, so the accumulated string is byte identical to what println("{}", v)
 // would write. The builder threads by pointer; nothing here reads its state.
 func gp_fsb_cstr(s: *GenFuncState, bh: string, ptr: string) -> void {
+    gp_touch_text(s)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "call void @cool_fsb_cstr(ptr ")
     sb_push(b, bh)
@@ -383,6 +415,7 @@ func gp_fsb_cstr(s: *GenFuncState, bh: string, ptr: string) -> void {
 }
 
 func gp_fsb_bytes(s: *GenFuncState, bh: string, ptr: string, count: string) -> void {
+    gp_touch_text(s)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "call void @cool_fsb_bytes(ptr ")
     sb_push(b, bh)
@@ -467,14 +500,14 @@ func gp_fstr_value(s: *GenFuncState, bh: string, v: Val) -> void {
         gp_fsb_cstr(s, bh, gp_bool_text(s, v))
         return
     }
-    if n.kind == ctyk_rawptr() || n.kind == ctyk_error() {
-        gp_fsb_cstr(s, bh, v.op)
+    if gp_is_cstr_like(c, v.ty) {
+        gp_fsb_cstr(s, bh, gp_cstr_word(s, v))
     } else if cty_is_float(c, v.ty) {
         d: string = coerce(s, v.ty, v.op, cty_f64(c))
         gp_fsb_num(s, "cool_fsb_f64", bh, "double", d)
     } else if n.kind == ctyk_struct() {
-        text0: string = gp_display_string(s, v)
-        if str_len(text0) > 0 { gp_fsb_cstr(s, bh, text0) }
+        shown0, text0 := gp_display_string(s, v)
+        if shown0 { gp_fstr_value(s, bh, text0) }
     } else if gp_is_unsigned(s, v) {
         // The unsigned twin of the i64 sink, so f"{v}" and println("{}", v) write
         // the same bytes for an unsigned value the way they already do for a signed
@@ -506,7 +539,7 @@ func gp_fsb_chunk(s: *GenFuncState, bh: string, fmt: string) -> void {
 // chunk (even) and hole (odd): 2n+1 kids, chunks possibly empty. Open a builder,
 // append each chunk constant and each hole value in source order, then finish
 // into one generational heap string, the same allocation class the + concat and
-// substring return. The result Val is a string (rawptr to char).
+// substring return. The result Val is a string.
 export func gen_fstr(s: *GenFuncState, e: ExprNode) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
     a: *Ast = (*(*s).ctx).ast
@@ -555,7 +588,7 @@ export func gen_fstr(s: *GenFuncState, e: ExprNode) -> Val {
     line((*s).fb, ftext)
     free(ftext)
     free(bh)
-    return Val { ty: cty_rawptr(c, cty_char(c)), op: rt }
+    return Val { ty: cty_string(c), op: str_make(s, rt, "") }
 }
 
 // Lowers the print family; the first string literal selects format expansion.

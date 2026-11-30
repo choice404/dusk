@@ -82,11 +82,32 @@ func gt_task_env(s: *GenFuncState, e: ExprNode) -> (string, string) {
             free(gb)
             line((*s).fb, gt)
             free(gt)
+            gs_note_slot(s, slot, cap.ty)
             gen_store_slot(s, cap.ty, v, slot)
         }
     }
     clos_emit_lambda(s, e, name, env_ty, caps)
     return (name, env)
+}
+
+// A runtime failure's error value: the text as a string constant, made an error
+func gt_error_text(s: *GenFuncState, text: string) -> string {
+    return err_make(s, str_lit_val(s, emit_string_text((*s).module, text)))
+}
+
+// The error a runtime status test answers: the text when bad holds, no error
+// otherwise, chosen by a select over the two whole errors
+func gt_error_if(s: *GenFuncState, bad: string, text: string) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    msg: string = gt_error_text(s, text)
+    no_err: string = err_none(s)
+    err: string = next_tmp((*s).fb)
+    ll: string = cty_ll(c, cty_error(c))
+    fb_select((*s).fb, err, bad, ll, msg, no_err)
+    free(ll)
+    free(no_err)
+    free(msg)
+    return Val { ty: cty_error(c), op: err }
 }
 
 export func gen_spawn(s: *GenFuncState, off: int64, len: int64) -> Val {
@@ -154,45 +175,25 @@ export func gen_spawn(s: *GenFuncState, off: int64, len: int64) -> Val {
     line((*s).fb, t2)
     free(t2)
     gen_store_slot(s, gt_thread_ty(c), fat(s, rec, gen), hslot)
-    gen_store_slot(s, cty_error(c), "null", eslot)
+    gen_store_slot(s, cty_error(c), err_none(s), eslot)
     br((*s).fb, dl)
     place_label((*s).fb, bad)
     gen_store_slot(s, gt_thread_ty(c), fat(s, "null", "0"), hslot)
-    msg: string = emit_cstring((*s).module, "cannot spawn thread")
+    msg: string = gt_error_text(s, "cannot spawn thread")
     gen_store_slot(s, cty_error(c), msg, eslot)
     br((*s).fb, dl)
     place_label((*s).fb, done)
     h: string = gen_load_slot(s, gt_thread_ty(c), hslot)
     er: string = gen_load_slot(s, cty_error(c), eslot)
     ll: string = cty_ll(c, tty)
+    hll: string = cty_ll(c, gt_thread_ty(c))
+    ell: string = cty_ll(c, cty_error(c))
     first: string = next_tmp((*s).fb)
-    b3: *StringBuilder = alloc(sb_new())
-    sb_push(b3, first)
-    sb_push(b3, " = insertvalue ")
-    sb_push(b3, ll)
-    sb_push(b3, " undef, { ptr, i64 } ")
-    sb_push(b3, h)
-    sb_push(b3, ", 0")
-    t3: string = gs_built(b3)
-    sb_free(b3)
-    free(b3)
-    line((*s).fb, t3)
-    free(t3)
+    fb_insertvalue((*s).fb, first, ll, "undef", hll, h, 0)
     out: string = next_tmp((*s).fb)
-    b4: *StringBuilder = alloc(sb_new())
-    sb_push(b4, out)
-    sb_push(b4, " = insertvalue ")
-    sb_push(b4, ll)
-    sb_push_char(b4, 32)
-    sb_push(b4, first)
-    sb_push(b4, ", ptr ")
-    sb_push(b4, er)
-    sb_push(b4, ", 1")
-    t4: string = gs_built(b4)
-    sb_free(b4)
-    free(b4)
-    line((*s).fb, t4)
-    free(t4)
+    fb_insertvalue((*s).fb, out, ll, first, ell, er, 1)
+    free(ell)
+    free(hll)
     free(ll)
     return Val { ty: tty, op: out }
 }
@@ -200,13 +201,13 @@ export func gen_spawn(s: *GenFuncState, off: int64, len: int64) -> Val {
 export func gen_submit(s: *GenFuncState, off: int64, len: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
-    if len <= 0 { return Val { ty: cty_error(c), op: gs_copy("null") } }
+    if len <= 0 { return Val { ty: cty_error(c), op: err_none(s) } }
     e: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, off))
     if e.kind != xk_lambda() {
         for i in 0..len {
             gen_expr(s, vec_get((*a).kids, off + i))
         }
-        return Val { ty: cty_error(c), op: gs_copy("null") }
+        return Val { ty: cty_error(c), op: err_none(s) }
     }
     fname, env := gt_task_env(s, e)
     rc: string = next_tmp((*s).fb)
@@ -224,32 +225,18 @@ export func gen_submit(s: *GenFuncState, off: int64, len: int64) -> Val {
     free(text)
     bad: string = next_tmp((*s).fb)
     op2((*s).fb, bad, "icmp ne", "i64", rc, "0")
-    msg: string = emit_cstring((*s).module, "the thread pool is not running")
-    err: string = next_tmp((*s).fb)
-    b1: *StringBuilder = alloc(sb_new())
-    sb_push(b1, err)
-    sb_push(b1, " = select i1 ")
-    sb_push(b1, bad)
-    sb_push(b1, ", ptr ")
-    sb_push(b1, msg)
-    sb_push(b1, ", ptr null")
-    t1: string = gs_built(b1)
-    sb_free(b1)
-    free(b1)
-    line((*s).fb, t1)
-    free(t1)
-    return Val { ty: cty_error(c), op: err }
+    return gt_error_if(s, bad, "the thread pool is not running")
 }
 
 export func gen_join(s: *GenFuncState, off: int64, len: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
-    if len <= 0 { return Val { ty: cty_error(c), op: gs_copy("null") } }
+    if len <= 0 { return Val { ty: cty_error(c), op: err_none(s) } }
     v: Val = gen_expr(s, vec_get((*a).kids, off))
     n: CTyNode = vec_get(cty_nodes(c), v.ty)
     if n.kind != ctyk_thread() {
         emit_error((*s).module, "unsupported join expression")
-        return Val { ty: cty_error(c), op: gs_copy("null") }
+        return Val { ty: cty_error(c), op: err_none(s) }
     }
     data: string = fat_data(s, v.op)
     gen: string = next_tmp((*s).fb)
@@ -278,19 +265,5 @@ export func gen_join(s: *GenFuncState, off: int64, len: int64) -> Val {
     free(t1)
     bad: string = next_tmp((*s).fb)
     op2((*s).fb, bad, "icmp ne", "i64", rc, "0")
-    msg: string = emit_cstring((*s).module, "cannot join thread")
-    err: string = next_tmp((*s).fb)
-    b2: *StringBuilder = alloc(sb_new())
-    sb_push(b2, err)
-    sb_push(b2, " = select i1 ")
-    sb_push(b2, bad)
-    sb_push(b2, ", ptr ")
-    sb_push(b2, msg)
-    sb_push(b2, ", ptr null")
-    t2: string = gs_built(b2)
-    sb_free(b2)
-    free(b2)
-    line((*s).fb, t2)
-    free(t2)
-    return Val { ty: cty_error(c), op: err }
+    return gt_error_if(s, bad, "cannot join thread")
 }

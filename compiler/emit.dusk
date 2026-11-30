@@ -17,6 +17,14 @@ struct EncodedCString {
     len: int64,
 }
 
+/** A string literal interned as a constant: label is its @.str.N, owned by the
+ *  module, and n the count of bytes the literal decodes to, an embedded NUL counted
+ *  and the terminating NUL the constant carries after them not. */
+export struct StrLit {
+    label: string,
+    n: int64,
+}
+
 export struct EmitModule {
     name: string,
     triple: string,
@@ -35,6 +43,12 @@ export struct EmitModule {
     declared: *Map<string, string>,
     locs: *Map<string, string>,
     loc_lines: *Vector<string>,
+    layout: LayoutOpts,
+    tally: *LayoutTally,
+    // Under --layout-marks, the touch count each open define started from, pushed
+    // by emit_fn_head and popped by emit_push_function; a body lowered inside
+    // another, a lambda or a thunk, opens and closes before its host does
+    mark_starts: *Vector<int64>,
 }
 
 func copy_string(s: string) -> string {
@@ -58,6 +72,7 @@ export func emit_module_new(name: string, triple: string) -> *EmitModule {
     declared: *Map<string, string> = alloc(map_new())
     locs: *Map<string, string> = alloc(map_new())
     loc_lines: *Vector<string> = alloc(vec_new())
+    mark_starts: *Vector<int64> = alloc(vec_new())
     return alloc(EmitModule {
         name: copy_string(name),
         triple: copy_string(triple),
@@ -76,6 +91,9 @@ export func emit_module_new(name: string, triple: string) -> *EmitModule {
         declared: declared,
         locs: locs,
         loc_lines: loc_lines,
+        layout: layoutopts_none(),
+        tally: layout_tally_new(),
+        mark_starts: mark_starts,
     })
 }
 
@@ -84,6 +102,35 @@ export func emit_module_new(name: string, triple: string) -> *EmitModule {
  *  @param opts the options the build asked for */
 export func emit_set_opts(m: *EmitModule, opts: GenOpts) -> void {
     (*m).opts = opts
+}
+
+/** Sets the layout tools the module emits under and the tally it shares with the
+ *  type arena.
+ *  @param m the module under construction
+ *  @param layout the layout tools the build asked for
+ *  @param tally the counts the module and the arena share */
+export func emit_set_layout(m: *EmitModule, layout: LayoutOpts, tally: *LayoutTally) -> void {
+    (*m).layout = layout
+    (*m).tally = tally
+}
+
+/** The layout tools the module emits under.
+ *  @param m the module
+ *  @return the options */
+export func emit_layout(m: *EmitModule) -> LayoutOpts { return (*m).layout }
+
+/** The counts the module shares with the type arena.
+ *  @param m the module
+ *  @return the tally */
+export func emit_tally(m: *EmitModule) -> *LayoutTally { return (*m).tally }
+
+/** Defines the two probe types at the head of the module's type list, used or not,
+ *  so the text is a function of the flag alone. A plain build defines neither.
+ *  @param m the module under construction */
+export func emit_layout_types(m: *EmitModule) -> void {
+    if !(*m).layout.probe { return }
+    emit_define_type(m, "dusk.string", "{ ptr }")
+    emit_define_type(m, "dusk.error", "{ ptr }")
 }
 
 // The symbol of a function with internal linkage: its dusk name and the suffix
@@ -169,6 +216,30 @@ func global_symbol(g: string) -> string {
  *  @param params the LLVM parameter list, without the parentheses
  *  @return the head line, ending in the opening brace */
 export func emit_fn_head(m: *EmitModule, external: bool, ret: string, sym: string, params: string) -> string {
+    return emit_fn_head_since(m, external, ret, sym, params, emit_mark_now(m))
+}
+
+/** The touch count a function's mark starts from, read before its signature is
+ *  spelled so a string or an error in the signature alone still marks the function;
+ *  0 with marks off.
+ *  @param m the module
+ *  @return the count */
+export func emit_mark_now(m: *EmitModule) -> int64 {
+    if !(*m).layout.marks { return 0 }
+    return (*(*m).tally).strlike_touch
+}
+
+/** emit_fn_head with the mark started at a count read earlier by emit_mark_now: the
+ *  top of the lowering, before its signature types are spelled, or for a body
+ *  lowered ahead of its head, an async poll, before the body.
+ *  @param m the module the function belongs to
+ *  @param external true for a C entry point
+ *  @param ret the LLVM return type
+ *  @param sym the function's dusk name
+ *  @param params the LLVM parameter list
+ *  @param start the count the function's mark starts from
+ *  @return the head line */
+export func emit_fn_head_since(m: *EmitModule, external: bool, ret: string, sym: string, params: string, start: int64) -> string {
     mut full: string = ""
     if external {
         full = copy_string(sym)
@@ -198,6 +269,9 @@ export func emit_fn_head(m: *EmitModule, external: bool, ret: string, sym: strin
     sb_free(b)
     free(b)
     free(full)
+    if (*m).layout.marks {
+        vec_push((*m).mark_starts, start)
+    }
     return head
 }
 
@@ -507,6 +581,17 @@ func emit_hex_val(c: int64) -> int64 {
 // straight into the encoded constant, so an embedded NUL neither truncates
 // the constant nor its length.
 export func emit_cstring_body(m: *EmitModule, body: string) -> string {
+    return emit_string_lit(m, body).label
+}
+
+/** Interns a dusk string literal from its body in the internal escaped form, as
+ *  emit_cstring_body does, and answers the decoded byte count beside the label. The
+ *  constant and its @.str.N number are the ones emit_cstring_body gives the same
+ *  body, so a literal lowered either way shares one global.
+ *  @param m the module under construction
+ *  @param body the literal body, escapes in the internal form
+ *  @return the label, owned by the module, and the decoded byte count */
+export func emit_string_lit(m: *EmitModule, body: string) -> StrLit {
     b: *StringBuilder = alloc(sb_new())
     mut count: int64 = 0
     mut i: int64 = 0
@@ -542,11 +627,40 @@ export func emit_cstring_body(m: *EmitModule, body: string) -> string {
     free(b)
     label: string = emit_intern_cstr(m, enc_text, count + 1)
     free(enc_text)
-    return label
+    return StrLit { label: label, n: count }
+}
+
+/** Interns a dusk string value whose bytes are the raw text itself, no escape
+ *  decoded, the string twin of emit_cstring: an error message or other text the
+ *  compiler mints. Its constant and @.str.N number are the ones emit_cstring gives
+ *  the same text.
+ *  @param m the module under construction
+ *  @param text the raw bytes
+ *  @return the label, owned by the module, and the byte count */
+export func emit_string_text(m: *EmitModule, text: string) -> StrLit {
+    return StrLit { label: emit_cstring(m, text), n: str_len(text) }
 }
 
 export func emit_push_function(m: *EmitModule, f: string) -> void {
+    if emit_mark_plain(m) {
+        vec_push((*m).funcs, "; dusk.layout plain\n" + f)
+        return
+    }
     vec_push((*m).funcs, copy_string(f))
+}
+
+// Under --layout-marks, closes the define the function text belongs to and answers
+// whether its lowering left the touch count where its head found it: a function
+// that lowered no value, slot, size, or call whose layout holds a string or an
+// error. Always false with marks off, or for a text with no open head
+func emit_mark_plain(m: *EmitModule) -> bool {
+    if !(*m).layout.marks { return false }
+    starts: *Vector<int64> = (*m).mark_starts
+    n: int64 = vec_len(starts)
+    if n == 0 { return false }
+    start: int64 = vec_get(starts, n - 1)
+    vec_pop(starts)
+    return start == (*(*m).tally).strlike_touch
 }
 
 /** Adds one global definition line, `@name = ...`, recording its symbol beside the

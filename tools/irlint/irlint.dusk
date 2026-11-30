@@ -1,0 +1,491 @@
+// irlint: two signature lints over textual LLVM IR, for the agreements clang does not
+// check. Under opaque pointers a direct call carries its own function type, so a call
+// that spells a return or an operand differently from its callee's define compiles
+// and runs; and nothing holds a module's declare of a runtime function to the C
+// definition the runtime really has. Each mode first runs its planted self test,
+// written to a file and read back through grep like any module, so a lint that
+// parses nothing fails rather than reporting a clean zero.
+//
+// usage:
+//   irlint callsig [--allow-empty] [--at-least N] <file.ll>...
+//   irlint declsig [--allow-empty] [--at-least N] <runtime dir> <declaration source .dusk>... [<file.ll>...]
+//
+// callsig checks every direct call, tail calls and calls that spell a function type
+// included, against the define or declare of its callee in the same module: the
+// types, and the attributes that change how a value is passed, byval, sret, and the
+// rest irsig keeps. A call through a register is not checked, so a closure invoke,
+// an interface slot call, a function value, and a callback are outside it.
+//
+// declsig compiles each runtime source runtime/SOURCES names with clang -S
+// -emit-llvm -O0, once plain and once as the heap sites build compiles it, and
+// checks every declare of a function the runtime defines against that definition,
+// with attributes dropped: each declare of a module, and each declaration a .dusk
+// source spells as a literal, pushed onto one of rtdecl's lists or handed straight
+// to emit_declare. A declare of a cool_ name the runtime does not define is
+// reported as well.
+//
+// Exit 0 when nothing disagrees, 1 when something does or the run checks nothing,
+// and 2 for a usage error, an unreadable input, a missing tool, or a failed self
+// test. A run checks nothing when a module holds no function, or when it checked no
+// call or declare at all; --allow-empty passes both. --at-least N fails a run that
+// checked fewer than N, the floor a gate pins so a source that stops being read is
+// seen.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.os
+@import std.functional.maybe
+@import irsig
+@import irplant
+@import irio
+
+// The tally of one lint run: what it checked, what disagreed, the cool_ declares
+// the runtime does not define, and how many reports it printed, since a large
+// disagreement prints only its first lines
+struct Tally {
+    checked: int64,
+    bad: int64,
+    undefined: int64,
+    shown: int64,
+    quiet: bool,
+}
+
+// The words after the mode: the two flags and the paths
+struct Opts {
+    ok: bool,
+    allow_empty: bool,
+    at_least: int64,
+    args: *Vector<string>,
+}
+
+func max_shown() -> int64 { return 40 }
+
+func clang_failed() -> string { return "dusk-irlint-clang-failed" }
+
+// The lines a module is read with by callsig
+func callsig_pattern() -> string { return "^(define|declare) |call " }
+
+// The lines a declaration source is read with by declsig
+func decl_source_pattern() -> string { return "vec_push\\(v, \"|emit_declare\\(" }
+
+func usage() -> void {
+    printerr("usage: irlint callsig [--allow-empty] [--at-least N] <file.ll>...")
+    printerr("       irlint declsig [--allow-empty] [--at-least N] <runtime dir> <declaration source .dusk>... [<file.ll>...]")
+    printerr("callsig checks direct calls only; a call through a register, as a closure, an interface slot, a function value, or a callback is made, is not covered")
+}
+
+func new_tally(quiet: bool) -> *Tally {
+    t: *Tally = alloc(Tally { checked: 0, bad: 0, undefined: 0, shown: 0, quiet: quiet })
+    return t
+}
+
+func bad_opts() -> Opts {
+    args: *Vector<string> = alloc(vec_new())
+    return Opts { ok: false, allow_empty: false, at_least: 0, args: args }
+}
+
+// The flags and paths after the mode word; ok false for an unknown flag or a floor
+// that is not a count
+func parse_opts(argv: string[]) -> Opts {
+    args: *Vector<string> = alloc(vec_new())
+    mut allow_empty: bool = false
+    mut at_least: int64 = 0
+    mut i: int64 = 2
+    while i < argv.len {
+        w: string = argv[i]
+        if str_eq(w, "--allow-empty") {
+            allow_empty = true
+        } else if str_eq(w, "--at-least") && i + 1 < argv.len {
+            n, e := parse_int(argv[i + 1])
+            if e.exists() || n < 0 { return bad_opts() }
+            at_least = n
+            i++
+        } else if starts_with(w, "--") {
+            return bad_opts()
+        } else {
+            vec_push(args, w)
+        }
+        i++
+    }
+    return Opts { ok: true, allow_empty: allow_empty, at_least: at_least, args: args }
+}
+
+// Whether the tools a mode runs are on PATH, each missing one named
+func tools_present(need_clang: bool) -> bool {
+    if !tool_on_path("grep") {
+        printerr("irlint: grep is not on PATH; irlint reads every module, and its own self test, through grep")
+        return false
+    }
+    if !tool_on_path("mktemp") {
+        printerr("irlint: mktemp is not on PATH; irlint writes its self test modules to a temporary file")
+        return false
+    }
+    if need_clang && !tool_on_path("clang") {
+        printerr("irlint: clang is not on PATH; declsig compiles the runtime sources with clang to read their definitions")
+        return false
+    }
+    return true
+}
+
+// One report, printed unless the run is a self test or has printed enough
+func show(t: *Tally, text: string) -> void {
+    if (*t).quiet || (*t).shown >= max_shown() { return }
+    (*t).shown++
+    printerr(text)
+}
+
+// One disagreement
+func report(t: *Tally, text: string) -> void {
+    (*t).bad++
+    show(t, text)
+}
+
+// The exit code of a run: 1 for a disagreement, a module that holds nothing, a run
+// that checked nothing, or one under its floor, the last three named here
+func run_verdict(mode: string, what: string, o: Opts, checked: int64, bad: int64, empty: int64) -> int32 {
+    mut code: int32 = 0
+    if bad > 0 { code = 1 }
+    if empty > 0 && !o.allow_empty { code = 1 }
+    if checked == 0 && !o.allow_empty {
+        printerr(f"irlint: {mode} checked no {what}, so the run proves nothing; --allow-empty passes it")
+        code = 1
+    }
+    floor: int64 = o.at_least
+    if checked < floor {
+        printerr(f"irlint: {mode} checked {checked} {what}, fewer than the floor of {floor} that --at-least sets")
+        code = 1
+    }
+    return code
+}
+
+// Whether a module's lines hold a define or a declare
+func holds_fn(lines: *Vector<Line>) -> bool {
+    for ln in lines {
+        if starts_with(ln.text, "define ") || starts_with(ln.text, "declare ") { return true }
+    }
+    return false
+}
+
+// Every define and declare of a module, by name, into sigs and its index
+func collect_fns(lines: *Vector<Line>, sigs: *Vector<Sig>, index: *Map<string, int64>) -> void {
+    for ln in lines {
+        mut s: Sig = parse_fn_line(ln.text, "define")
+        if !s.ok { s = parse_fn_line(ln.text, "declare") }
+        if s.ok {
+            map_put(index, s.name, vec_len(sigs))
+            vec_push(sigs, s)
+        }
+    }
+}
+
+// A return as a report shows it, its passing attributes first
+func ret_text(s: Sig) -> string {
+    if str_len(s.ret_attr) == 0 { return s.ret }
+    return s.ret_attr + " " + s.ret
+}
+
+// The call lint over one module's define, declare, and call lines
+func callsig_lines(path: string, lines: *Vector<Line>, t: *Tally) -> void {
+    sigs: *Vector<Sig> = alloc(vec_new())
+    index: *Map<string, int64> = alloc(map_new())
+    collect_fns(lines, sigs, index)
+    for ln in lines {
+        call: Sig = parse_call_line(ln.text)
+        if call.ok {
+            k: int64 = unwrap_or(map_get(index, call.name), -1)
+            if k >= 0 {
+                (*t).checked++
+                callee: Sig = vec_get(sigs, k)
+                if !call_agrees(call, callee) {
+                    line_no: int64 = ln.no
+                    got: string = tys_attrs_text(call.args, call.attrs)
+                    want: string = tys_attrs_text(callee.tys, callee.attrs)
+                    got_ret: string = ret_text(call)
+                    want_ret: string = ret_text(callee)
+                    report(t, f"callsig: {path}:{line_no}: call {got_ret} @{call.name}({got}) against {want_ret} @{callee.name}({want})")
+                }
+            }
+        }
+    }
+}
+
+// The call lint's self test over its planted module, read back from a file
+func callsig_selftest() -> bool {
+    lines, ok := plant_lines(callsig_plant(), callsig_pattern())
+    if !ok {
+        printerr("irlint: callsig self test failed: its planted module could not be read back")
+        return false
+    }
+    t: *Tally = new_tally(true)
+    callsig_lines("plant", lines, t)
+    want_checked, want_bad := callsig_plant_counts()
+    if (*t).checked == want_checked && (*t).bad == want_bad {
+        printerr(f"callsig: self test ok, {want_checked} planted calls, {want_bad} planted mismatches found")
+        return true
+    }
+    got_checked: int64 = (*t).checked
+    got_bad: int64 = (*t).bad
+    printerr(f"irlint: callsig self test failed: {got_checked} calls checked and {got_bad} mismatches, want {want_checked} and {want_bad}")
+    return false
+}
+
+func callsig_main(o: Opts) -> int32 {
+    if vec_len(o.args) == 0 {
+        usage()
+        return 2
+    }
+    if !tools_present(false) { return 2 }
+    if !callsig_selftest() { return 2 }
+    t: *Tally = new_tally(false)
+    files: int64 = vec_len(o.args)
+    mut empty: int64 = 0
+    for path in o.args {
+        lines, ok := file_lines(path, callsig_pattern())
+        if !ok { return 2 }
+        if !holds_fn(lines) {
+            empty++
+            if !o.allow_empty { printerr(f"irlint: '{path}' holds no define or declare, so it checks nothing") }
+        }
+        callsig_lines(path, lines, t)
+    }
+    checked: int64 = (*t).checked
+    bad: int64 = (*t).bad
+    printerr(f"callsig: {files} files, {checked} direct calls checked, {bad} mismatches")
+    return run_verdict("callsig", "direct calls", o, checked, bad, empty)
+}
+
+// The C definitions among some lines, by name
+func collect_defs(lines: *Vector<Line>, defs: *Vector<Sig>, index: *Map<string, int64>) -> void {
+    for ln in lines {
+        s: Sig = parse_fn_line(ln.text, "define")
+        if s.ok {
+            map_put(index, s.name, vec_len(defs))
+            vec_push(defs, s)
+        }
+    }
+}
+
+// The declare lint over one source's lines, each a declare line or not
+func declsig_lines(path: string, lines: *Vector<Line>, defs: *Vector<Sig>, index: *Map<string, int64>, t: *Tally) -> void {
+    for ln in lines {
+        d: Sig = parse_fn_line(ln.text, "declare")
+        if d.ok {
+            k: int64 = unwrap_or(map_get(index, d.name), -1)
+            line_no: int64 = ln.no
+            if k >= 0 {
+                (*t).checked++
+                c: Sig = vec_get(defs, k)
+                if !str_eq(d.ret, c.ret) || !tys_eq(d.tys, c.tys) {
+                    got: string = tys_text(d.tys)
+                    want: string = tys_text(c.tys)
+                    report(t, f"declsig: {path}:{line_no}: declare {d.ret} @{d.name}({got}) against C {c.ret} @{c.name}({want})")
+                }
+            } else if starts_with(d.name, "cool_") {
+                (*t).undefined++
+                show(t, f"declsig: {path}:{line_no}: declare @{d.name} names a cool_ function the runtime does not define")
+            }
+        }
+    }
+}
+
+// The declaration literal one source line hands to a list push or to emit_declare:
+// the whole quoted argument, when it names a function; a built declaration, whose
+// literal is joined to more text, is not one
+func decl_literal(t: string) -> (string, bool) {
+    mut open: int64 = -1
+    push: int64 = str_find(t, "vec_push(v, \"")
+    if push >= 0 { open = push + str_len("vec_push(v, ") }
+    call: int64 = str_find(t, "emit_declare(")
+    if open < 0 && call >= 0 {
+        q: int64 = str_find(substring(t, call, str_len(t)), "\"")
+        if q >= 0 { open = call + q }
+    }
+    if open < 0 { return ("", false) }
+    rest: string = substring(t, open + 1, str_len(t))
+    q2: int64 = str_find(rest, "\"")
+    if q2 < 0 { return ("", false) }
+    after: int64 = open + 1 + q2 + 1
+    if after >= str_len(t) || t[after] != ')' { return ("", false) }
+    inner: string = substring(rest, 0, q2)
+    if str_find(inner, "@") < 0 { return ("", false) }
+    return (inner, true)
+}
+
+/** The declare lines a declaration source spells: each literal pushed onto a list
+ *  or handed to emit_declare that names a function, as `declare <literal>`, with a
+ *  comment line skipped and each line's number kept.
+ *  @param lines the source's lines
+ *  @return the declare lines */
+func decl_source_lines(lines: *Vector<Line>) -> *Vector<Line> {
+    out: *Vector<Line> = empty_lines()
+    for ln in lines {
+        t: string = trim(ln.text)
+        if !starts_with(t, "//") {
+            inner, found := decl_literal(t)
+            if found { vec_push(out, Line { no: ln.no, text: "declare " + inner }) }
+        }
+    }
+    return out
+}
+
+// The declare lint's self test over its planted C side, dusk side, and declaration
+// source, each read back from a file
+func declsig_selftest() -> bool {
+    c_lines, ok1 := plant_lines(declsig_plant_c(), "^define ")
+    dusk_lines, ok2 := plant_lines(declsig_plant_dusk(), "^declare ")
+    src_lines, ok3 := plant_lines(decl_list_plant(), decl_source_pattern())
+    if !ok1 || !ok2 || !ok3 {
+        printerr("irlint: declsig self test failed: a planted file could not be read back")
+        return false
+    }
+    defs: *Vector<Sig> = alloc(vec_new())
+    index: *Map<string, int64> = alloc(map_new())
+    collect_defs(c_lines, defs, index)
+    t: *Tally = new_tally(true)
+    declsig_lines("plant", dusk_lines, defs, index, t)
+    lt: *Tally = new_tally(true)
+    declsig_lines("plant source", decl_source_lines(src_lines), defs, index, lt)
+    want_checked, want_bad := declsig_plant_counts()
+    want_undefined: int64 = declsig_plant_undefined()
+    want_entries: int64 = decl_list_plant_entries()
+    plant_ok: bool = (*t).checked == want_checked && (*t).bad == want_bad && (*t).undefined == want_undefined
+    source_ok: bool = (*lt).checked == want_entries && (*lt).bad == 0 && (*lt).undefined == 0
+    if plant_ok && source_ok {
+        printerr(f"declsig: self test ok, {want_checked} planted declares, {want_bad} planted mismatches and {want_undefined} undefined names found, {want_entries} source entries read")
+        return true
+    }
+    got_checked: int64 = (*t).checked
+    got_bad: int64 = (*t).bad
+    got_undefined: int64 = (*t).undefined
+    got_entries: int64 = (*lt).checked
+    printerr(f"irlint: declsig self test failed: {got_checked} declares checked, {got_bad} mismatches, {got_undefined} undefined, {got_entries} source entries, want {want_checked}, {want_bad}, {want_undefined}, {want_entries}")
+    return false
+}
+
+// The C definitions of one runtime source, compiled to IR the way the driver
+// compiles it, at -O0 with the extra defines given; ok false when clang refuses the
+// source
+func source_defs(path: string, defines: string, defs: *Vector<Sig>, index: *Map<string, int64>) -> bool {
+    fail: string = clang_failed()
+    compile: string = "clang -S -emit-llvm -O0 -pthread " + defines + "-o - " + quote(path) + " 2>/dev/null || echo " + fail
+    cmd: string = "{ " + compile + "; } | grep -n -E " + quote("^define |^" + fail)
+    lines, ok := command_lines(cmd)
+    for ln in lines {
+        if str_eq(ln.text, fail) {
+            printerr(f"irlint: clang could not compile '{path}' to IR")
+            return false
+        }
+    }
+    if !ok { return false }
+    collect_defs(lines, defs, index)
+    return true
+}
+
+// The runtime sources runtime/SOURCES names, each a path under dir
+func runtime_sources(dir: string) -> (*Vector<string>, bool) {
+    paths: *Vector<string> = alloc(vec_new())
+    text, e := read_file(dir + "/SOURCES")
+    if e.exists() {
+        printerr(f"irlint: cannot read '{dir}/SOURCES'")
+        return (paths, false)
+    }
+    for ln in str_split(text, "\n") {
+        name: string = trim(ln)
+        if str_len(name) > 0 && !starts_with(name, "#") { vec_push(paths, dir + "/" + name) }
+    }
+    return (paths, true)
+}
+
+// The runtime's C definitions, every source runtime/SOURCES names, then the ones
+// only the heap sites build compiles, added under names the plain build lacks
+func runtime_defs(dir: string, defs: *Vector<Sig>, index: *Map<string, int64>) -> bool {
+    paths, ok := runtime_sources(dir)
+    if !ok { return false }
+    for path in paths {
+        if !source_defs(path, "", defs, index) { return false }
+    }
+    plain: int64 = vec_len(defs)
+    sites: *Vector<Sig> = alloc(vec_new())
+    sites_index: *Map<string, int64> = alloc(map_new())
+    for path2 in paths {
+        if !source_defs(path2, "-DCOOL_HEAP_SITES ", sites, sites_index) { return false }
+    }
+    for s in sites {
+        if !map_has(index, s.name) {
+            map_put(index, s.name, vec_len(defs))
+            vec_push(defs, s)
+        }
+    }
+    sources: int64 = vec_len(paths)
+    extra: int64 = vec_len(defs) - plain
+    printerr(f"declsig: {sources} runtime sources, {plain} C definitions and {extra} more in the heap sites build")
+    return true
+}
+
+func declsig_main(o: Opts) -> int32 {
+    if vec_len(o.args) < 2 {
+        usage()
+        return 2
+    }
+    if !tools_present(true) { return 2 }
+    if !declsig_selftest() { return 2 }
+    defs: *Vector<Sig> = alloc(vec_new())
+    index: *Map<string, int64> = alloc(map_new())
+    if !runtime_defs(vec_get(o.args, 0), defs, index) { return 2 }
+    t: *Tally = new_tally(false)
+    mut sources: int64 = 0
+    for ai in 1..vec_len(o.args) {
+        src: string = vec_get(o.args, ai)
+        if ends_with(src, ".dusk") {
+            lines, ok := file_lines(src, decl_source_pattern())
+            if !ok { return 2 }
+            declsig_lines(src, decl_source_lines(lines), defs, index, t)
+            sources++
+        }
+    }
+    if sources == 0 {
+        usage()
+        return 2
+    }
+    from_sources: int64 = (*t).checked
+    mut files: int64 = 0
+    mut empty: int64 = 0
+    for bi in 1..vec_len(o.args) {
+        path: string = vec_get(o.args, bi)
+        if !ends_with(path, ".dusk") {
+            lines2, ok2 := file_lines(path, "^declare ")
+            if !ok2 { return 2 }
+            if vec_len(lines2) == 0 {
+                empty++
+                if !o.allow_empty { printerr(f"irlint: '{path}' holds no declare, so it checks nothing") }
+            }
+            declsig_lines(path, lines2, defs, index, t)
+            files++
+        }
+    }
+    checked: int64 = (*t).checked
+    bad: int64 = (*t).bad
+    undefined: int64 = (*t).undefined
+    printerr(f"declsig: {from_sources} entries from {sources} sources and {files} files, {checked} declares checked, {bad} mismatches, {undefined} undefined")
+    return run_verdict("declsig", "declares", o, checked, bad + undefined, empty)
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 3 {
+        usage()
+        return 2
+    }
+    o: Opts = parse_opts(argv)
+    if !o.ok {
+        usage()
+        return 2
+    }
+    mode: string = argv[1]
+    if str_eq(mode, "callsig") { return callsig_main(o) }
+    if str_eq(mode, "declsig") { return declsig_main(o) }
+    usage()
+    return 2
+}

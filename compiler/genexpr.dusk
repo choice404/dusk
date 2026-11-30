@@ -243,6 +243,63 @@ func gx_lift_to_unsigned(s: *GenFuncState, av: Val, bty: int64) -> Val {
     return Val { ty: bty, op: coerce(s, av.ty, av.op, bty) }
 }
 
+// `a + b` over two strings, a fresh heap string the runtime mints from both data
+// pointers
+func gx_str_concat(s: *GenFuncState, av: Val, bv: Val) -> Val {
+    pa: string = str_data(s, av)
+    pb: string = str_data(s, bv)
+    d0: string = next_tmp((*s).fb)
+    cb0: *StringBuilder = alloc(sb_new())
+    sb_push(cb0, d0)
+    sb_push(cb0, " = call ptr @cool_str_concat(ptr ")
+    sb_push(cb0, pa)
+    sb_push(cb0, ", ptr ")
+    sb_push(cb0, pb)
+    sb_push_char(cb0, 41)
+    ct0: string = gs_built(cb0)
+    sb_free(cb0)
+    free(cb0)
+    line((*s).fb, ct0)
+    free(ct0)
+    return Val { ty: av.ty, op: str_make(s, d0, "") }
+}
+
+// `a == b` or `a != b` over two strings, a content compare in the runtime
+func gx_str_eq(s: *GenFuncState, op: int64, av: Val, bv: Val) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    pa: string = str_data(s, av)
+    pb: string = str_data(s, bv)
+    d1: string = next_tmp((*s).fb)
+    cb1: *StringBuilder = alloc(sb_new())
+    sb_push(cb1, d1)
+    sb_push(cb1, " = call i64 @cool_str_eq(ptr ")
+    sb_push(cb1, pa)
+    sb_push(cb1, ", ptr ")
+    sb_push(cb1, pb)
+    sb_push_char(cb1, 41)
+    ct1: string = gs_built(cb1)
+    sb_free(cb1)
+    free(cb1)
+    line((*s).fb, ct1)
+    free(ct1)
+    mut cond0: string = "ne"
+    if op == bop_ne() { cond0 = "eq" }
+    r0: string = next_tmp((*s).fb)
+    cb2: *StringBuilder = alloc(sb_new())
+    sb_push(cb2, r0)
+    sb_push(cb2, " = icmp ")
+    sb_push(cb2, cond0)
+    sb_push(cb2, " i64 ")
+    sb_push(cb2, d1)
+    sb_push(cb2, ", 0")
+    ct2: string = gs_built(cb2)
+    sb_free(cb2)
+    free(cb2)
+    line((*s).fb, ct2)
+    free(ct2)
+    return Val { ty: cty_bool(c), op: r0 }
+}
+
 func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, rhs: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     bv: Val = gen_expr(s, rhs)
@@ -280,58 +337,9 @@ func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, rhs: int64) -> Val {
     // string and `==`/`!=` compare content. Sema rejects every other operator
     // on strings and every comparison on bare pointers, so a char pointer
     // reaching these arms is always a string.
-    tn0: CTyNode = vec_get(cty_nodes(c), ty)
-    if tn0.kind == ctyk_rawptr() {
-        en0: CTyNode = vec_get(cty_nodes(c), tn0.a)
-        if en0.kind == ctyk_char() {
-            if op == bop_add() {
-                d0: string = next_tmp((*s).fb)
-                cb0: *StringBuilder = alloc(sb_new())
-                sb_push(cb0, d0)
-                sb_push(cb0, " = call ptr @cool_str_concat(ptr ")
-                sb_push(cb0, av.op)
-                sb_push(cb0, ", ptr ")
-                sb_push(cb0, bo)
-                sb_push_char(cb0, 41)
-                ct0: string = gs_built(cb0)
-                sb_free(cb0)
-                free(cb0)
-                line((*s).fb, ct0)
-                free(ct0)
-                return Val { ty: ty, op: d0 }
-            }
-            if op == bop_eq() || op == bop_ne() {
-                d1: string = next_tmp((*s).fb)
-                cb1: *StringBuilder = alloc(sb_new())
-                sb_push(cb1, d1)
-                sb_push(cb1, " = call i64 @cool_str_eq(ptr ")
-                sb_push(cb1, av.op)
-                sb_push(cb1, ", ptr ")
-                sb_push(cb1, bo)
-                sb_push_char(cb1, 41)
-                ct1: string = gs_built(cb1)
-                sb_free(cb1)
-                free(cb1)
-                line((*s).fb, ct1)
-                free(ct1)
-                mut cond0: string = "ne"
-                if op == bop_ne() { cond0 = "eq" }
-                r0: string = next_tmp((*s).fb)
-                cb2: *StringBuilder = alloc(sb_new())
-                sb_push(cb2, r0)
-                sb_push(cb2, " = icmp ")
-                sb_push(cb2, cond0)
-                sb_push(cb2, " i64 ")
-                sb_push(cb2, d1)
-                sb_push(cb2, ", 0")
-                ct2: string = gs_built(cb2)
-                sb_free(cb2)
-                free(cb2)
-                line((*s).fb, ct2)
-                free(ct2)
-                return Val { ty: cty_bool(c), op: r0 }
-            }
-        }
+    if cty_is_string(c, ty) {
+        if op == bop_add() { return gx_str_concat(s, av, Val { ty: ty, op: bo }) }
+        if op == bop_eq() || op == bop_ne() { return gx_str_eq(s, op, av, Val { ty: ty, op: bo }) }
     }
     is_float: bool = cty_is_float(c, ty)
     // The operand type carries the signedness the checker proved, and the right
@@ -476,7 +484,21 @@ func gx_len_of_value(s: *GenFuncState, v: Val) -> Val {
     return Val { ty: cty_int(c, 64), op: ld }
 }
 
+/** Lowers one expression to a value, held under --layout-check to the kind the type
+ *  pass recorded for it.
+ *  @param s the function state
+ *  @param id the expression id
+ *  @return the value */
 export func gen_expr(s: *GenFuncState, id: int64) -> Val {
+    v: Val = gx_expr(s, id)
+    gs_check_kind(s, id, v.ty)
+    // A value whose layout holds a string or an error marks the function as one
+    // that lowers them, whether or not its type is spelled on the way
+    cty_touch(genctx_ctys((*s).ctx), v.ty)
+    return v
+}
+
+func gx_expr(s: *GenFuncState, id: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     e: ExprNode = vec_get((*a).exprs, id)
@@ -498,10 +520,7 @@ export func gen_expr(s: *GenFuncState, id: int64) -> Val {
         if e.kind == xk_char() { return Val { ty: cty_char(c), op: text2 } }
         return Val { ty: cty_int(c, 32), op: text2 }
     }
-    if e.kind == xk_str() {
-        label: string = emit_cstring_body((*s).module, ast_name(a, e.a))
-        return Val { ty: cty_rawptr(c, cty_char(c)), op: label }
-    }
+    if e.kind == xk_str() { return str_lit_val(s, emit_string_lit((*s).module, ast_name(a, e.a))) }
     if e.kind == xk_ident() {
         name: string = ast_name(a, e.a)
         ok, lv := gs_lookup(s, name)

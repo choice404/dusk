@@ -101,7 +101,7 @@ func gp_async_run_ret(s: *GenFuncState, id: int64) -> int64 {
 func gp_builtin_ret(s: *GenFuncState, name: string, off: int64, len: int64) -> int64 {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
-    if str_eq(name, "cstr") && len > 0 { return cty_rawptr(c, cty_char(c)) }
+    if str_eq(name, "cstr") && len > 0 { return cty_string(c) }
     if str_eq(name, "alloc_bytes") || str_eq(name, "debug_alloc") { return cty_rawptr(c, cty_int(c, 8)) }
     if str_eq(name, "write_file") || str_eq(name, "join") || str_eq(name, "submit") { return cty_error(c) }
     if str_eq(name, "async_run") && len > 0 { return gp_async_run_ret(s, vec_get((*a).kids, off)) }
@@ -111,6 +111,8 @@ func gp_builtin_ret(s: *GenFuncState, name: string, off: int64, len: int64) -> i
     if str_eq(name, "ptr_add") {
         pn: CTyNode = vec_get(cty_nodes(c), static_expr_ty(s, first))
         if pn.kind == ctyk_ptr() || pn.kind == ctyk_rawptr() { return cty_rawptr(c, pn.a) }
+        // A string operand steps its data and stays a string, as gen_ptr_add lowers it
+        if pn.kind == ctyk_string() { return cty_string(c) }
         return cty_void(c)
     }
     if str_eq(name, "reduce") {
@@ -152,6 +154,12 @@ func gp_mkey(t: string, m: string) -> string {
 // element's type to size its aggregate the same way gen_tuple/gen_array_lit do, so
 // this backfills the scalar literal kinds exactly as ge_tail_ty's hand list does.
 export func gp_lit_ty(s: *GenFuncState, id: int64) -> int64 {
+    t: int64 = gp_lit_ty_of(s, id)
+    gs_check_kind(s, id, t)
+    return t
+}
+
+func gp_lit_ty_of(s: *GenFuncState, id: int64) -> int64 {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     t: int64 = static_expr_ty(s, id)
@@ -178,15 +186,48 @@ export func gp_lit_ty(s: *GenFuncState, id: int64) -> int64 {
     if e.kind == xk_bool() { return cty_bool(c) }
     if e.kind == xk_char() { return cty_char(c) }
     if e.kind == xk_rune() { return cty_int(c, 32) }
-    if e.kind == xk_str() { return cty_rawptr(c, cty_char(c)) }
-    if e.kind == xk_fstr() { return cty_rawptr(c, cty_char(c)) }
+    if e.kind == xk_str() { return cty_string(c) }
+    if e.kind == xk_fstr() { return cty_string(c) }
     // A negated or otherwise unary literal takes its operand's type, so `(-1, 2)` sizes
     // both members as int64 rather than leaving the negated one void.
     if e.kind == xk_unary() { return gp_lit_ty(s, e.b) }
     return t
 }
 
+// The static type of an index expression's base. A string literal and a
+// concatenation of literals have no place and the walk leaves them untyped, so they
+// answer string here, the base gen_slice and elem_addr lower them as; a range of
+// one is then a slice of char and an element of one a char, as for any string base
+func gp_index_base_ty(s: *GenFuncState, id: int64) -> int64 {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    t: int64 = static_expr_ty(s, id)
+    if vec_get(cty_nodes(c), t).kind != ctyk_void() { return t }
+    if gp_is_literal_text(s, id) { return cty_string(c) }
+    return t
+}
+
+// Whether an expression is a string literal or a concatenation with one among its
+// operands, the string values the static walk does not type
+func gp_is_literal_text(s: *GenFuncState, id: int64) -> bool {
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_str() { return true }
+    if e.kind != xk_binary() || e.a != bop_add() { return false }
+    return gp_is_literal_text(s, e.b) || gp_is_literal_text(s, e.c)
+}
+
+/** The type an expression has without lowering it, void when the walk cannot say,
+ *  held under --layout-check to the kind the type pass recorded.
+ *  @param s the function state
+ *  @param id the expression id
+ *  @return the type id */
 export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
+    t: int64 = gp_static_ty(s, id)
+    gs_check_kind(s, id, t)
+    return t
+}
+
+func gp_static_ty(s: *GenFuncState, id: int64) -> int64 {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     e: ExprNode = vec_get((*a).exprs, id)
@@ -231,9 +272,9 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
         if idx >= 0 { return cty_struct_field_ty(c, bt, idx) }
     }
     if e.kind == xk_index() {
-        bt2: int64 = static_expr_ty(s, e.a)
+        bt2: int64 = gp_index_base_ty(s, e.a)
         bn: CTyNode = vec_get(cty_nodes(c), bt2)
-        if bn.kind == ctyk_array() || bn.kind == ctyk_slice() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() {
+        if bn.kind == ctyk_array() || bn.kind == ctyk_slice() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() || bn.kind == ctyk_string() {
             // A range index is not an element read, it is the slice rvalue gen_slice
             // builds, and gen_slice always answers a slice of the base's element for
             // every base it accepts, a string base included. Answering the element here
@@ -336,10 +377,10 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
             }
         }
     }
-    // An interpolated string is a string value, the concat class, so its static type
-    // is a rawptr to char, the same as a plain string literal's runtime value.
+    // An interpolated string is a string value, the concat class, typed as a plain
+    // string literal is.
     if e.kind == xk_fstr() {
-        return cty_rawptr(c, cty_char(c))
+        return cty_string(c)
     }
     // An increment yields its place's type, whichever end of the operator it sits on.
     if e.kind == xk_incdec() {
@@ -455,6 +496,11 @@ func elem_addr_at(s: *GenFuncState, bp: Place, index: string, cls: int64) -> Pla
     } else if n.kind == ctyk_rawptr() {
         data = gen_load_slot(s, bp.ty, bp.ptr)
         if vec_get(cty_nodes(c), elem).kind == ctyk_char() { guard_char_index(s, cls, data, index) }
+    } else if n.kind == ctyk_string() {
+        // TODO: the type says string, so this arm should stop reading the ground
+        // pass's index class; drop guard_char_index here when strings carry a length
+        data = str_data(s, Val { ty: bp.ty, op: gen_load_slot(s, bp.ty, bp.ptr) })
+        guard_char_index(s, cls, data, index)
     } else {
         return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
     }
@@ -536,7 +582,7 @@ export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int6
     // evaluated once, spilled to an entry block slot, and indexed through the
     // slot exactly as a place is, so its bound check or string guard is the one a
     // local of the same type takes
-    if bn.kind == ctyk_array() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() {
+    if bn.kind == ctyk_array() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() || bn.kind == ctyk_string() {
         slot: string = gen_alloca(s, bv.ty)
         gen_store_slot(s, bv.ty, bv.op, slot)
         return elem_addr_at(s, Place { ok: true, ty: bv.ty, ptr: slot, temp: bn.kind == ctyk_array() }, index, cls)
@@ -544,7 +590,18 @@ export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int6
     return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
 }
 
+/** The place an expression names, held under --layout-check, when it has one, to the
+ *  kind the type pass recorded for it.
+ *  @param s the function state
+ *  @param id the expression id
+ *  @return the place, or ok false */
 export func gen_place(s: *GenFuncState, id: int64) -> Place {
+    p: Place = gp_place(s, id)
+    if p.ok { gs_check_kind(s, id, p.ty) }
+    return p
+}
+
+func gp_place(s: *GenFuncState, id: int64) -> Place {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     e: ExprNode = vec_get((*a).exprs, id)

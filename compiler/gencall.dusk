@@ -28,6 +28,8 @@
 
 func gc_funcval_thunk(s: *GenFuncState, name: string, sig: GenFnSig) -> void {
     if !emit_need_funcval_thunk((*s).module, name) { return }
+    // The mark starts before the thunk's types are spelled
+    mark: int64 = emit_mark_now((*s).module)
     c: *CTyArena = genctx_ctys((*s).ctx)
     b: *StringBuilder = alloc(sb_new())
     retll: string = cty_ll(c, sig.ret)
@@ -46,7 +48,7 @@ func gc_funcval_thunk(s: *GenFuncState, name: string, sig: GenFnSig) -> void {
     sb_free(pb)
     free(pb)
     sym: string = name + ".funcval"
-    head: string = emit_fn_head((*s).module, false, retll, sym, plist)
+    head: string = emit_fn_head_since((*s).module, false, retll, sym, plist, mark)
     sb_push(b, head)
     sb_push(b, "\nentry:\n  ")
     free(head)
@@ -175,22 +177,22 @@ func gen_hash(s: *GenFuncState, args_off: int64, args_len: int64) -> Val {
     mut v: Val = Val { ty: cty_int(c, 64), op: gs_copy("0") }
     if args_len > 0 { v = gen_expr(s, vec_get((*a).kids, args_off)) }
     vn: CTyNode = vec_get(cty_nodes(c), v.ty)
-    if vn.kind == ctyk_rawptr() {
-        // The checker admits only a string among pointer-shaped operands, and a
-        // string's ctype is a raw pointer to char; any other pointee reaching here
-        // means the gate above codegen has a hole, so refuse loudly rather than
-        // walk arbitrary memory as a NUL terminated string.
-        inner: CTyNode = vec_get(cty_nodes(c), vn.a)
-        if inner.kind != ctyk_char() {
+    if vn.kind == ctyk_rawptr() || vn.kind == ctyk_string() {
+        // The checker admits only a string among pointer-shaped operands; any
+        // other pointee reaching here means the gate above codegen has a hole, so
+        // refuse loudly rather than walk arbitrary memory as a NUL terminated
+        // string.
+        if !cty_is_string(c, v.ty) {
             emit_error((*s).module, "unsupported hash operand type")
             return Val { ty: cty_int(c, 64), op: gs_copy("0") }
         }
         emit_declare((*s).module, "i64 @cool_hash_str(ptr)")
+        data: string = str_data(s, v)
         dest: string = next_tmp((*s).fb)
         b: *StringBuilder = alloc(sb_new())
         sb_push(b, dest)
         sb_push(b, " = call i64 @cool_hash_str(ptr ")
-        sb_push(b, v.op)
+        sb_push(b, data)
         sb_push_char(b, 41)
         text: string = gs_built(b)
         sb_free(b)
@@ -294,8 +296,11 @@ export func gen_call(s: *GenFuncState, callee_id: int64, args_off: int64, args_l
     if str_eq(name, "debug_double_frees") { return gen_debug_double_frees(s) }
     if str_eq(name, "async_run") { return gen_async_run(s, args_off, args_len) }
     if str_eq(name, "cstr") && args_len > 0 {
+        // A string over the C buffer's bytes; the length is the buffer's own NUL
+        // while a string carries none. A string is already one and passes as it is
         v0: Val = gen_expr(s, vec_get((*a).kids, args_off))
-        return Val { ty: cty_rawptr(c, cty_char(c)), op: v0.op }
+        if cty_is_string(c, v0.ty) { return v0 }
+        return Val { ty: cty_string(c), op: str_make(s, v0.op, "") }
     }
     if str_eq(name, "move") {
         if args_len > 0 { return gen_expr(s, vec_get((*a).kids, args_off)) }
