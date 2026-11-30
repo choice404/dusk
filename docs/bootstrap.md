@@ -10,7 +10,8 @@ Through 1.x the rule was one sentence: the previous release builds this source. 
 
 ```text
 v1.17.3 | - | - | root: the last 1.x release | 71396325730bd3e738e3b3352c014455a548cff4 | 2a7e1bc05bf623e9b549cfe32a975a2ad68eaaee04d9bce6cad26e7e07e38878 | 81e49fa4891a0ce409b9fe109b436d7781036f6a59d8dc58f0ffe6403f73ff1e
-tree | v1.17.3 | - | this checkout | - | - | -
+v2.0.0-alpha.1 | v1.17.3 | - | planned: sizeof over every type, zero(), generic instances as fields and payloads, runtime/SOURCES, the chain tools | dee7da5e938879d7ae3d470f8caaa7f285b09e18 | 87aa2022800fabb05cc2ebd3af9c1dd1fb2c1c374fc659073f8b576b78ad2478 | d76c9b4be65922fd3451088d62cc91071b023b3d168ec31afdf05488c2ea899c
+tree | v2.0.0-alpha.1 | - | this checkout | - | - | -
 ```
 
 Each line is `tag | built by | flags | reason | commit | binary sha256 | dusk.ll sha256`. The first line is the root, built by nothing. A hop is a gated `2.0.0-alpha.N` tag whose source the line before it builds with the flags given, `-` for none, and from the hop on its binary is the seed of the tree. The last three fields pin the hop: the commit its tag names, and the sha256 of the `dusk` binary and of the `dusk.ll` attached to its release, the same sums the release's `sha256sums` file lists. A walk compares the artifact it starts from against the two sums and every tag it reads against the commit. A binary the walk builds itself depends on the checkout path, so the walk proves its fixpoint rather than comparing its sum. The tree line is last, pins nothing, and says which seed builds this checkout and with what flags.
@@ -79,10 +80,10 @@ An alpha is tagged on the commit that names it, so the hop's binary calls itself
 
 ```sh
 tools/set-version.sh 2.0.0-alpha.2     # sets the version and the records that pin it
-git commit                             # the tag commit, with the hop's chain line added
+git commit                             # the tag commit
 git tag v2.0.0-alpha.2
 tools/set-version.sh 2.0.0-dev
-git commit                             # back to the development version
+git commit                             # back to the development version, the hop's line appended
 ```
 
 Once the tag and its release artifacts exist, a commit appends the hop's line to `tools/seed-chain`, with the commit `git rev-parse v2.0.0-alpha.2^{commit}` prints and the two sums from the release's `sha256sums`, and moves the tree line's builder to the new tag. A walk that meets a hop whose binary names another version stops, since every reader of the seed cache checks that name.
