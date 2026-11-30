@@ -7,6 +7,7 @@
 @import emit
 @import emitfb
 @import drivercs
+@import driverinputs
 
 // The directory the scaffold writes its artifacts to, parallel to the stage0
 // compiler's target/dusk-out. Returned as a literal, never freed.
@@ -115,12 +116,34 @@ export func link_is_file(v: string) -> bool {
     return false
 }
 
-// Appends one @link value: a file value is passed verbatim as a quoted path, a
-// bare library name is passed as a quoted -lNAME flag. Both survive the shell as
+/** The spelling a path a directive names takes on a tool's command line: an
+ *  absolute path, or a relative one that already begins with a dot, as it stands,
+ *  and any other relative path behind ./, so a file whose name begins with '@' or
+ *  '-' reaches clang or llvm-nm as that file and never as a response file or an
+ *  option. The path a diagnostic shows is the one the program wrote; only the
+ *  command line takes this spelling.
+ *  @param path a @link file value or a resolved @csource path
+ *  @return the spelling, a fresh string the caller frees */
+export func tool_path(path: string) -> string {
+    if str_len(path) > 0 && (path[0] == 47 || path[0] == 46) {
+        return substring(path, 0, str_len(path))
+    }
+    return "./" + path
+}
+
+// Appends one path a directive named, spelled by tool_path and quoted as one word.
+export func push_path(cmd: *StringBuilder, path: string) -> void {
+    safe: string = tool_path(path)
+    push_arg(cmd, safe)
+    free(safe)
+}
+
+// Appends one @link value: a file value is passed as a quoted path spelled by
+// tool_path, a bare library name as a quoted -lNAME flag. Both survive the shell as
 // one word, matching the runtime source quoting convention.
 export func push_link(cmd: *StringBuilder, val: string) -> void {
     if link_is_file(val) {
-        push_arg(cmd, val)
+        push_path(cmd, val)
         return
     }
     b: *StringBuilder = alloc(sb_new())
@@ -133,21 +156,6 @@ export func push_link(cmd: *StringBuilder, val: string) -> void {
     free(flag)
 }
 
-// The runtime source basenames the compiler links into every binary. The
-// executable link and the library archive bundle the identical set from this one
-// place, so a library carries exactly the runtime a binary does.
-export func runtime_sources() -> *Vector<string> {
-    v: *Vector<string> = alloc(vec_new())
-    vec_push(v, "runtime.c")
-    vec_push(v, "collect.c")
-    vec_push(v, "thread.c")
-    vec_push(v, "async.c")
-    vec_push(v, "reactor.c")
-    vec_push(v, "reactor_epoll.c")
-    vec_push(v, "reactor_kqueue.c")
-    return v
-}
-
 // Links the IR at ll against the C runtime, writing the executable to bin. The clang
 // line mirrors the stage0 linker: every runtime input, -pthread for toolchains where
 // pthreads is not yet in libc, and -lm for the math intrinsics. rt_inputs is what
@@ -156,11 +164,17 @@ export func runtime_sources() -> *Vector<string> {
 // optimization flag, empty for the default build, and it applies to the module and
 // every @csource on the line; cached runtime objects were already compiled at
 // runtime_opt_flag, and only a fallback runtime source on this line takes opt.
-// clang's stderr is read back after the link. A link that fails only because a C
-// source calls a dusk function by its bare name, which nothing else defines, is
-// reported by name at the C source, see drivercs; any other failure prints what
-// clang said and a diagnostic. Returns 0 or clang's code.
+// clang's stderr is read back after the link and printed as the bytes it wrote. A
+// link that fails only because a C source calls a dusk function by its bare name,
+// which nothing else defines, is reported by name at the C source, see drivercs; any
+// other failure, one beside it included, prints what clang said and a diagnostic.
+// Returns 0 or clang's code.
 export func link_only(ll: string, bin: string, rt_inputs: *Vector<string>, links: *Vector<string>, csources: *Vector<string>, fn_names: *Vector<string>, opt: string) -> int64 {
+    // No runtime inputs means runtime/SOURCES could not be read, already named by
+    // runtime_inputs, and a missing @csource is named here; neither reaches clang
+    if vec_len(rt_inputs) == 0 || !csources_present(csources) {
+        return 1
+    }
     cmd: *StringBuilder = alloc(sb_new())
     sb_push(cmd, "clang")
     if str_len(opt) > 0 {
@@ -175,7 +189,7 @@ export func link_only(ll: string, bin: string, rt_inputs: *Vector<string>, links
     // against its declaring file; a @link value follows as either a file or a
     // -l flag, all before the fixed -pthread -lm and the output binary.
     for ci in 0..vec_len(csources) {
-        push_arg(cmd, vec_get(csources, ci))
+        push_path(cmd, vec_get(csources, ci))
     }
     for li in 0..vec_len(links) {
         push_link(cmd, vec_get(links, li))
@@ -200,9 +214,12 @@ export func link_only(ll: string, bin: string, rt_inputs: *Vector<string>, links
         free(report)
         return 0
     }
-    reported: int64 = report_dusk_undefined(report, csources, fn_names)
+    reported, located := report_dusk_undefined(report, csources, fn_names, "an object the link reads")
     names: *Vector<string> = undefined_refs(report)
-    if reported == 0 || reported < vec_len(names) {
+    // The linker's own lines are left out only when they say nothing the refusals do
+    // not: every name left undefined is a dusk function's, each refused at a C source
+    // that spells it, and no line is about anything else
+    if reported == 0 || reported < vec_len(names) || located < reported || !report_names_only(report) {
         if str_len(report) > 0 {
             printerr(report)
         }
@@ -214,11 +231,13 @@ export func link_only(ll: string, bin: string, rt_inputs: *Vector<string>, links
 }
 
 /** Reads what a tool wrote to a report file and removes the file, the text without
- *  its last newline, or an empty string when the file is missing or empty.
+ *  its last newline, or an empty string when the file is missing or empty. The text
+ *  is the bytes as written, so a localized linker's Latin-1, or a symbol or a path
+ *  that is not UTF-8, prints whole and is read for names byte by byte.
  *  @param path the report file
  *  @return the text, a fresh string the caller frees */
 export func take_report(path: string) -> string {
-    src, e := source_load(path)
+    raw, e := read_file(path)
     q: string = quote(path)
     rm: string = "rm -f " + q
     run(rm)
@@ -227,12 +246,12 @@ export func take_report(path: string) -> string {
     if e.exists() {
         return substring("", 0, 0)
     }
-    mut n: int64 = src.len
-    if n > 0 && src.text[n - 1] == 10 {
+    mut n: int64 = str_len(raw)
+    if n > 0 && raw[n - 1] == 10 {
         n--
     }
-    text: string = substring(src.text, 0, n)
-    source_free(src)
+    text: string = substring(raw, 0, n)
+    free(raw)
     return text
 }
 

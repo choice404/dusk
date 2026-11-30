@@ -1,13 +1,14 @@
-/** drivercs: what a failed link says about a C source that called a dusk function
- *  by its bare name. A dusk function's symbol is internal and carries a suffix no C
- *  identifier can spell, so a C call by the name it has in dusk reaches C: the C
+/** drivercs: what a failed link says about a call of a dusk function's name that
+ *  nothing in C answers. A dusk function's symbol is internal and carries a suffix no
+ *  C identifier can spell, so a C call by the name it has in dusk reaches C: the C
  *  library, the runtime, or another C source, whichever defines it. Only when nothing
  *  does is the call unresolved, and then the linker's undefined reference to a name a
- *  dusk function takes is turned into a named build error at the first place a C
- *  source spells it. An executable reads its own link's report; a library build,
- *  whose `ld -r` never complains, reads the report of a trial link of its object
- *  against the runtime and the C library. An `export "C"` function keeps its C name
- *  and is the way a C file calls dusk by name. */
+ *  dusk function of the program's own files takes is turned into a named build error
+ *  at the first place a C source spells it, or, when no C source does, into a
+ *  sentence naming an object the link reads as the caller, beside the linker's own
+ *  lines. A report is read as the bytes the tools wrote, so text that is not UTF-8
+ *  prints whole. An `export "C"` function keeps its C name and is the way a C file
+ *  calls dusk by name. */
 
 @paradigm procedural
 
@@ -16,13 +17,13 @@
 @import std.map
 @import std.os
 @import diag
-@import source
 
-// The name a linker line reports undefined, from ld's "undefined reference to `X'"
-// or lld's and mold's "undefined symbol: X", or an empty string for any other line.
+// The name a linker line reports undefined, from ld's "undefined reference to `X'",
+// gold's "undefined reference to 'X'", or lld's and mold's "undefined symbol: X", or
+// an empty string for any other line.
 func undefined_name(line: string) -> string {
-    bfd: int64 = str_find(line, "undefined reference to `")
-    if bfd >= 0 {
+    bfd: int64 = str_find(line, "undefined reference to ")
+    if bfd >= 0 && bfd + 23 < str_len(line) && (line[bfd + 23] == 96 || line[bfd + 23] == 39) {
         lo: int64 = bfd + 24
         mut hi: int64 = lo
         while hi < str_len(line) && line[hi] != 39 {
@@ -61,6 +62,37 @@ export func undefined_refs(report: string) -> *Vector<string> {
     return names
 }
 
+// Whether one line of a linker's report belongs to an undefined reference: the
+// reference itself, ld's "more undefined references" and "in function" lines, lld's
+// and mold's ">>>" lines under it, clang's closing line, or a blank one
+func undefined_part(line: string) -> bool {
+    if str_len(line) == 0 { return true }
+    name: string = undefined_name(line)
+    named: bool = str_len(name) > 0
+    free(name)
+    if named { return true }
+    if str_find(line, "more undefined references to ") >= 0 { return true }
+    if str_find(line, ": in function `") >= 0 { return true }
+    if starts_with(line, ">>> ") { return true }
+    return str_find(line, "linker command failed with exit code") >= 0
+}
+
+/** Whether every line of a linker's report belongs to an undefined reference, so a
+ *  refusal that names each undefined name says all the report does. A line about
+ *  anything else, a second definition, a missing library, a warning, or a cut off
+ *  list, answers false.
+ *  @param report the linker's stderr
+ *  @return true when the report holds undefined references and nothing else */
+export func report_names_only(report: string) -> bool {
+    lines: *Vector<string> = str_split(report, "\n")
+    for one in lines {
+        if !undefined_part(one) {
+            return false
+        }
+    }
+    return true
+}
+
 // Whether the byte is one a C identifier may hold.
 func is_ident_byte(c: int64) -> bool {
     if c >= 97 && c <= 122 { return true }
@@ -72,23 +104,25 @@ func is_ident_byte(c: int64) -> bool {
 // The line and column of the first place the C source spells the name as a whole
 // identifier outside a comment, a string, and a character constant, or 0 and 0
 // when it cannot be read or found. A best effort pointer at the call or the
-// declaration, for the refusal's location.
+// declaration, for the refusal's location. The source is read as bytes, so a
+// comment in another encoding does not hide the call.
 func first_mention(path: string, name: string) -> (int64, int64) {
-    src, e := source_load(path)
+    text, e := read_file(path)
     if e.exists() {
         return (0, 0)
     }
+    len: int64 = str_len(text)
     n: int64 = str_len(name)
     mut line: int64 = 1
     mut col: int64 = 1
     mut i: int64 = 0
-    while i < src.len {
-        c: int64 = src.text[i]
-        skip: int64 = c_skip_len(src.text, src.len, i)
+    while i < len {
+        c: int64 = text[i]
+        skip: int64 = c_skip_len(text, len, i)
         if skip > 0 {
             // A comment or a literal is stepped over whole, its newlines counted
             for k in i..i + skip {
-                if src.text[k] == 10 {
+                if text[k] == 10 {
                     line++
                     col = 1
                 } else {
@@ -101,15 +135,15 @@ func first_mention(path: string, name: string) -> (int64, int64) {
             col = 1
             i++
         } else {
-            if word_at(src.text, src.len, i, name, n) {
-                source_free(src)
+            if word_at(text, len, i, name, n) {
+                free(text)
                 return (line, col)
             }
             col++
             i++
         }
     }
-    source_free(src)
+    free(text)
     return (0, 0)
 }
 
@@ -166,41 +200,53 @@ func word_at(text: string, len: int64, i: int64, name: string, n: int64) -> bool
     return i + n == len || !is_ident_byte(text[i + n])
 }
 
-/** Reports every name a linker left undefined that a dusk function of the module
- *  takes, each at the first place a C source spells it, or, when none does, as a
- *  library call the compiler made for a C source.
+/** Reports every name a linker left undefined that a dusk function of the program's
+ *  own files takes, each at the first place a C source spells it, or, when none does,
+ *  as a call from an object the link reads.
  *  @param report the linker's stderr
  *  @param csources the @csource paths
- *  @param fn_names the module's internal top level functions, by their dusk names
- *  @return how many names were reported */
-export func report_dusk_undefined(report: string, csources: *Vector<string>, fn_names: *Vector<string>) -> int64 {
+ *  @param fn_names the internal top level functions of the program's own files, by
+ *  their dusk names
+ *  @param whence what the object sentence calls the caller, "an object the link reads"
+ *  @return how many names were reported, and how many of them a C source spells */
+export func report_dusk_undefined(report: string, csources: *Vector<string>, fn_names: *Vector<string>, whence: string) -> (int64, int64) {
     dusk_fns: *Map<string, int64> = alloc(map_new())
     for fname in fn_names {
         map_put(dusk_fns, fname, 1)
     }
     names: *Vector<string> = undefined_refs(report)
     mut reported: int64 = 0
+    mut located: int64 = 0
     for sym in names {
         if map_has(dusk_fns, sym) {
-            report_one(sym, csources)
+            if report_one(sym, csources, whence) {
+                located++
+            }
             reported++
         }
     }
-    return reported
+    return (reported, located)
 }
 
-// One unresolved call of a dusk function's name, at the first C source that spells it
-func report_one(sym: string, csources: *Vector<string>) -> void {
+/** One unresolved call of a dusk function's name, at the first C source that spells
+ *  it, or, when none does, as a call an object makes: a prebuilt object, an archive,
+ *  or a C source whose text does not spell the name.
+ *  @param sym the name
+ *  @param csources the @csource paths
+ *  @param whence what the object sentence calls the caller
+ *  @return true when a C source spells the name and the refusal points there */
+export func report_one(sym: string, csources: *Vector<string>, whence: string) -> bool {
     for src in csources {
         line, col := first_mention(src, sym)
         if line > 0 {
             msg: string = "C source calls dusk function '" + sym + "' by name; declare it export \"C\""
             diag_emit(diag_new(src, line, col, msg))
             free(msg)
-            return
+            return true
         }
     }
-    msg2: string = "dusk: nothing the link reads defines '" + sym + "', a library call clang made for a C source; the dusk function of that name is internal and cannot answer it"
+    msg2: string = "dusk: " + whence + " calls '" + sym + "', and nothing in C defines it; declare the dusk function export \"C\" if the call means it"
     printerr(msg2)
     free(msg2)
+    return false
 }

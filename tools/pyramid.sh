@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage() {
     echo "usage: tools/pyramid.sh <stage0-binary> <compiler-root>" >&2
+    echo "       tools/pyramid.sh --chain <compiler-root>" >&2
 }
 
 fail() {
@@ -26,12 +27,26 @@ abs_path() {
     esac
 }
 
-stage0=$(abs_path "$1")
-compiler_root=$(abs_path "$2")
-
-if [[ ! -x "$stage0" ]]; then
-    fail "stage0-binary is not executable: $stage0"
+# With --chain the ladder starts where the ratchet does: the seed tools/seed-chain
+# names for this tree, out of the seed cache and checked against the sha256 its
+# origin recorded and the version it names itself by, builds stage 0 from the
+# compiler root.
+chain_mode=no
+if [[ "$1" == "--chain" ]]; then
+    chain_mode=yes
+    # shellcheck source=tools/seed-chain-lib.sh
+    source "$script_dir/seed-chain-lib.sh"
+    CHAIN_CALLER_PWD=$original_pwd
+    chain_load "$repo_root/tools/seed-chain" || { echo "pyramid: tools/seed-chain does not read; fix the lines above" >&2; exit 2; }
+    chain_seed=$(seed_cache_take pyramid "$TREE_BUILDER") || exit 2
+    stage0=""
+else
+    stage0=$(abs_path "$1")
+    if [[ ! -x "$stage0" ]]; then
+        fail "stage0-binary is not executable: $stage0"
+    fi
 fi
+compiler_root=$(abs_path "$2")
 
 if [[ ! -f "$compiler_root" ]]; then
     fail "stage ladder cannot run yet because the compiler root does not exist: $compiler_root"
@@ -41,6 +56,23 @@ cd "$repo_root"
 
 work="$repo_root/target/bootstrap-pyramid"
 mkdir -p "$work/bin" "$work/ll" "$work/logs" "$work/examples/stage1" "$work/examples/stage2"
+
+# Stage 0 in chain mode is the ratchet's first build, caged the same way: the
+# cached seed builds the compiler root plainly, with the tree line's flags.
+if [[ "$chain_mode" == "yes" ]]; then
+    tree_flags=$(chain_flag_words "$TREE_FLAGS")
+    echo "stage 0: $TREE_BUILDER from the seed cache builds the dusk compiler source"
+    # shellcheck disable=SC2086
+    if ! DUSK_HOME="$repo_root" timeout 600 bash -c '
+        ulimit -v 25165824
+        ulimit -t 900
+        exec nice -n 19 "$0" build "$@"
+    ' "$chain_seed" $tree_flags "$compiler_root"; then
+        fail "the seed $TREE_BUILDER failed while building $compiler_root"
+    fi
+    stage0="$repo_root/target/dusk-out/$(basename "$compiler_root" .dusk)"
+    [[ -x "$stage0" ]] || fail "the seed $TREE_BUILDER did not produce executable $stage0"
+fi
 
 # The seed is copied aside before anything builds. The compiler's own output
 # path is target/dusk-out/dusk, so a seed handed in at that path would be
@@ -271,18 +303,20 @@ if ! stage_supports_build "$stage1"; then
 fi
 
 # The golden suite must pass when the compiler under test is stage1. The
-# runner is built once by the seed binary the script received, before stage1
-# is trusted, and honors DUSK_BIN like the old harness did. Sequential by
-# design: the self build class inside the suite peaks around eleven
-# gigabytes, and running several at once can exhaust the machine.
-echo "build the test runner with the seed compiler"
+# runner is built once by stage0, before stage1 is trusted, and honors DUSK_BIN
+# like the old harness did. stage0 is the binary the script received, or with
+# --chain the tree compiler the cached seed built, so there the runner comes
+# from that compiler rather than the seed, and the fixpoint below compares the
+# third and fourth builds from the seed instead of the second and third.
+# Sequential by design, so the suite's own builds never run beside a stage.
+echo "build the test runner with the stage0 compiler"
 runner_release_flag=""
 if supports_release "$stage0"; then
     runner_release_flag="--release"
 fi
 # shellcheck disable=SC2086
 if ! DUSK_HOME="$repo_root" "$stage0" build $runner_release_flag tests/runner/testrun.dusk; then
-    fail "seed compiler failed to build the test runner"
+    fail "the stage0 compiler failed to build the test runner"
 fi
 testrun="$repo_root/target/dusk-out/testrun"
 # The dawn records in the suite drive the package tool, so each stage under

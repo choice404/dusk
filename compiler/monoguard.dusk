@@ -377,7 +377,9 @@ export func check_chan_element(m: *Mono, name: string, targs: *Vector<int64>, lo
 }
 
 // Rejects a spawn or submit lambda capture whose type views the spawning frame,
-// seeing through generic type arguments the checker's erased walk misses.
+// seeing through generic type arguments the checker's erased walk misses. The walk
+// decides at each use whether the name is the lambda's own, so the captures are
+// exactly the ones the closure's environment holds.
 export func check_task_captures(m: *Mono, name: string, lam_exprid: int64, env: *Map<string, int64>, lo: int64, hi: int64) -> void {
     a: *Ast = (*m).ast
     lam: ExprNode = vec_get((*a).exprs, lam_exprid)
@@ -392,12 +394,14 @@ export func check_task_captures(m: *Mono, name: string, lam_exprid: int64, env: 
     mut i: int64 = 0
     while i < vec_len(used) {
         c: string = vec_get(used, i)
-        if map_has(bound, c) || map_has(done, c) {
+        if map_has(done, c) {
             i++
         } else {
             map_put(done, c, 1)
-            if map_has(env, c) {
-                check_one_capture(m, name, c, unwrap_or(map_get(env, c), -1), lo, hi)
+            // A capture the walk holds no type for has no shape to judge here
+            captured: int64 = unwrap_or(map_get(env, c), -1)
+            if captured >= 0 {
+                check_one_capture(m, name, c, captured, lo, hi)
             }
             i++
         }
@@ -459,7 +463,34 @@ func capture_view_msg(name: string, c: string) -> string {
     return out
 }
 
-// ---- free-variable collector, a port of stage0 ast::collect_block ----
+// ---- free-variable collector, scoped as the checker and codegen scope ----
+
+// A binding is visible only in its own block and the blocks nested under it, so
+// descending into a nested block, a branch, an arm, a loop body, or a lambda clones
+// the bound set, and a use is a capture when no binder of the lambda's own is
+// visible at it. A name bound only in a nested block, a for binder, or an inner
+// lambda's parameter therefore never masks the spawning frame's local of that name
+// at a use outside it, and a read that comes before the lambda binds the name is a
+// read of the enclosing one. The clone borrows the AST-owned key strings, so freeing
+// it drops only the table.
+func bound_clone(m: *Map<string, int64>) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    keys: *Vector<string> = map_keys(m)
+    for key in keys {
+        map_put(out, key, 1)
+    }
+    vec_free(keys)
+    free(keys)
+    return out
+}
+
+// Walks a block under its own scope, a clone of the bound set the block opens in
+func collect_scoped(m: *Mono, bid: int64, used: *Vector<string>, bound: *Map<string, int64>) -> void {
+    inner: *Map<string, int64> = bound_clone(bound)
+    collect_block(m, bid, used, inner)
+    map_free(inner)
+    free(inner)
+}
 
 func collect_block(m: *Mono, bid: int64, used: *Vector<string>, bound: *Map<string, int64>) -> void {
     a: *Ast = (*m).ast
@@ -500,19 +531,22 @@ func collect_stmt(m: *Mono, sid: int64, used: *Vector<string>, bound: *Map<strin
     }
     if s.kind == sk_if() {
         collect_expr(m, s.a, used, bound)
-        collect_block(m, s.b, used, bound)
-        if s.c >= 0 { collect_block(m, s.c, used, bound) }
+        collect_scoped(m, s.b, used, bound)
+        if s.c >= 0 { collect_scoped(m, s.c, used, bound) }
         return
     }
     if s.kind == sk_while() {
         collect_expr(m, s.a, used, bound)
-        collect_block(m, s.b, used, bound)
+        collect_scoped(m, s.b, used, bound)
         return
     }
     if s.kind == sk_for() {
         collect_expr(m, s.b, used, bound)
-        map_put(bound, ast_name(a, s.a), 1)
-        collect_block(m, s.c, used, bound)
+        for_bound: *Map<string, int64> = bound_clone(bound)
+        map_put(for_bound, ast_name(a, s.a), 1)
+        collect_block(m, s.c, used, for_bound)
+        map_free(for_bound)
+        free(for_bound)
         return
     }
     if s.kind == sk_match() {
@@ -523,28 +557,48 @@ func collect_stmt(m: *Mono, sid: int64, used: *Vector<string>, bound: *Map<strin
     collect_expr(m, s.a, used, bound)
 }
 
+// Each arm binds its pattern's names in a scope of its own
 func collect_match(m: *Mono, scrut: int64, off: int64, len: int64, used: *Vector<string>, bound: *Map<string, int64>) -> void {
     a: *Ast = (*m).ast
     collect_expr(m, scrut, used, bound)
     for i in 0..len {
         arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
         pat: PatternNode = vec_get((*a).patterns, arm.pat)
+        arm_bound: *Map<string, int64> = bound_clone(bound)
         if pat.kind == pk_variant() {
             for j in 0..pat.c {
-                map_put(bound, ast_name(a, vec_get((*a).kids, pat.b + j)), 1)
+                map_put(arm_bound, ast_name(a, vec_get((*a).kids, pat.b + j)), 1)
             }
         } else if pat.kind == pk_ident() {
-            map_put(bound, ast_name(a, pat.a), 1)
+            map_put(arm_bound, ast_name(a, pat.a), 1)
         }
-        collect_block(m, arm.body, used, bound)
+        collect_block(m, arm.body, used, arm_bound)
+        map_free(arm_bound)
+        free(arm_bound)
     }
+}
+
+// A nested lambda's parameters bind only within its own body
+func collect_lambda(m: *Mono, e: ExprNode, used: *Vector<string>, bound: *Map<string, int64>) -> void {
+    a: *Ast = (*m).ast
+    lam_bound: *Map<string, int64> = bound_clone(bound)
+    for p in 0..e.b {
+        lp: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + p))
+        map_put(lam_bound, ast_name(a, lp.name), 1)
+    }
+    collect_block(m, e.d, used, lam_bound)
+    map_free(lam_bound)
+    free(lam_bound)
 }
 
 func collect_expr(m: *Mono, eid: int64, used: *Vector<string>, bound: *Map<string, int64>) -> void {
     a: *Ast = (*m).ast
     e: ExprNode = vec_get((*a).exprs, eid)
     if e.kind == xk_ident() {
-        vec_push(used, ast_name(a, e.a))
+        name: string = ast_name(a, e.a)
+        if !map_has(bound, name) {
+            vec_push(used, name)
+        }
         return
     }
     if e.kind == xk_unary() {
@@ -585,11 +639,7 @@ func collect_expr(m: *Mono, eid: int64, used: *Vector<string>, bound: *Map<strin
         return
     }
     if e.kind == xk_lambda() {
-        for p in 0..e.b {
-            lp: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + p))
-            map_put(bound, ast_name(a, lp.name), 1)
-        }
-        collect_block(m, e.d, used, bound)
+        collect_lambda(m, e, used, bound)
         return
     }
     if e.kind == xk_match() {
@@ -598,8 +648,8 @@ func collect_expr(m: *Mono, eid: int64, used: *Vector<string>, bound: *Map<strin
     }
     if e.kind == xk_ifexpr() {
         collect_expr(m, e.a, used, bound)
-        collect_block(m, e.b, used, bound)
-        collect_block(m, e.c, used, bound)
+        collect_scoped(m, e.b, used, bound)
+        collect_scoped(m, e.c, used, bound)
         return
     }
     if e.kind == xk_incdec() {

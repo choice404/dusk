@@ -1,0 +1,243 @@
+// testrun chainspecial: the gate checks of the seed chain tools, run from
+// tests/chain.manifest rather than the golden suite, since a walk links and builds
+// compilers. Each one drives tools/bootstrap.sh or tools/ratchet.sh with its own
+// empty seed cache under target/testrun/chain_<name>, and none builds the tree, so
+// the compiler under test is never replaced while the suite runs; the tree build
+// the walk ends in is the ratchet's own first build. The release artifacts a walk
+// starts from come from DUSK_CHAIN_ARTIFACTS, a directory holding <tag>/dusk and
+// <tag>/dusk.ll.xz, the layout the release assets are kept in.
+
+@paradigm procedural
+
+@import std.string
+@import std.os
+@import exec
+
+// The artifact of a tag, or the empty string when DUSK_CHAIN_ARTIFACTS is unset.
+func artifact(tag: string, name: string) -> string {
+    dir: string = env("DUSK_CHAIN_ARTIFACTS")
+    if str_len(dir) == 0 {
+        return dir
+    }
+    return dir + "/" + tag + "/" + name
+}
+
+// Runs a chain tool with a fresh seed cache at target/testrun/chain_<tag>/seeds,
+// capturing its combined output and exit code there, and answers the exit code,
+// or -1 when the harness could not run it.
+func chain_tool(tag: string, line: string) -> int64 {
+    dir: string = "target/testrun/chain_" + tag
+    setup: int64 = run("rm -rf " + dir + " && mkdir -p " + dir)
+    if setup != 0 {
+        return -1
+    }
+    cmd: string = "DUSK_SEED_DIR=" + dir + "/seeds " + line + " > " + dir + "/out.txt 2>&1 < /dev/null; echo $? > " + dir + "/code.txt"
+    rc: int64 = run(cmd)
+    free(cmd)
+    if rc != 0 {
+        return -1
+    }
+    return slurp_int(dir + "/code.txt")
+}
+
+// The captured output of a chain tool run.
+func chain_out(tag: string) -> string {
+    return slurp("target/testrun/chain_" + tag + "/out.txt")
+}
+
+// The version line of the binary a walk cached for a tag.
+func cached_version(tag: string, seed_tag: string) -> string {
+    qbin: string = quote("target/testrun/chain_" + tag + "/seeds/" + seed_tag + "/dusk")
+    rc: int64 = run(qbin + " version > target/testrun/chain_" + tag + "/version.txt 2>&1")
+    free(qbin)
+    if rc != 0 {
+        return ""
+    }
+    return slurp("target/testrun/chain_" + tag + "/version.txt")
+}
+
+/** The walk from the root's IR: the IR links against the seven runtime sources of
+ *  the root's own git archive, the seed reports the root's version, and the walk
+ *  caches it.
+ *  @return the empty string on success, else the reason */
+func chain_walk_root_ll() -> string {
+    ll: string = artifact("v1.17.3", "dusk.ll.xz")
+    if str_len(ll) == 0 {
+        return "chain_walk_root_ll needs DUSK_CHAIN_ARTIFACTS"
+    }
+    code: int64 = chain_tool("root_ll", "tools/bootstrap.sh --no-tree --from v1.17.3 " + quote(ll))
+    out: string = chain_out("root_ll")
+    if code != 0 {
+        return f"the walk from the root IR exited {code}: {out}"
+    }
+    linked: string = "bootstrap: linking the compiler IR against the v1.17.3 runtime:\n"
+    if !str_contains(out, linked) || !str_contains(out, "target/bootstrap-chain/v1.17.3/runtime/reactor_kqueue.c\n") {
+        return f"the walk did not link the v1.17.3 archive runtime: {out}"
+    }
+    if str_contains(out, "wasm_shim.c") {
+        return f"the walk linked wasm_shim.c, which no native runtime list holds: {out}"
+    }
+    ver: string = cached_version("root_ll", "v1.17.3")
+    if !str_eq(ver, "dusk 1.17.3\n") {
+        return f"the cached seed reports '{ver}', want 'dusk 1.17.3'"
+    }
+    return ""
+}
+
+/** The walk from the root's binary caches it as given and names it by its version.
+ *  @return the empty string on success, else the reason */
+func chain_walk_root_bin() -> string {
+    bin: string = artifact("v1.17.3", "dusk")
+    if str_len(bin) == 0 {
+        return "chain_walk_root_bin needs DUSK_CHAIN_ARTIFACTS"
+    }
+    code: int64 = chain_tool("root_bin", "tools/bootstrap.sh --no-tree " + quote(bin))
+    out: string = chain_out("root_bin")
+    if code != 0 {
+        return f"the walk from the root binary exited {code}: {out}"
+    }
+    ver: string = cached_version("root_bin", "v1.17.3")
+    if !str_eq(ver, "dusk 1.17.3\n") {
+        return f"the cached seed reports '{ver}', want 'dusk 1.17.3'"
+    }
+    return ""
+}
+
+/** With an empty seed cache the ratchet stops with exit 2 and the command that fills
+ *  the cache, before it builds anything.
+ *  @return the empty string on success, else the reason */
+func ratchet_no_cache() -> string {
+    code: int64 = chain_tool("no_cache", "tools/ratchet.sh")
+    out: string = chain_out("no_cache")
+    if code != 2 || !str_contains(out, "is not in the seed cache") || !str_contains(out, "tools/bootstrap.sh --no-tree") {
+        return f"the ratchet with an empty cache exited {code}: {out}"
+    }
+    return ""
+}
+
+/** A tag the chain does not hold stops the walk with exit 2 and the list of hops.
+ *  @return the empty string on success, else the reason */
+func bootstrap_unknown_tag() -> string {
+    code: int64 = chain_tool("unknown_tag", "tools/bootstrap.sh --no-tree --from v0.0.1 tools/bootstrap.sh")
+    out: string = chain_out("unknown_tag")
+    if code != 2 || !str_contains(out, "v0.0.1 is not a hop of tools/seed-chain; the hops are: v1.17.3") {
+        return f"an unknown tag exited {code}: {out}"
+    }
+    return ""
+}
+
+/** IR of another release handed in as the root's stops with exit 2 at its sha256,
+ *  before anything is linked, and caches nothing.
+ *  @return the empty string on success, else the reason */
+func bootstrap_ll_version_mismatch() -> string {
+    ll: string = artifact("v1.17.2", "dusk.ll.xz")
+    if str_len(ll) == 0 {
+        return "bootstrap_ll_version_mismatch needs DUSK_CHAIN_ARTIFACTS"
+    }
+    code: int64 = chain_tool("mismatch", "tools/bootstrap.sh --no-tree " + quote(ll))
+    out: string = chain_out("mismatch")
+    if code != 2 || !str_contains(out, "is not the v1.17.3 release dusk.ll: its sha256 is") || str_contains(out, "linking the compiler IR") {
+        return f"a mismatched IR exited {code}: {out}"
+    }
+    cached: int64 = run("test -e target/testrun/chain_mismatch/seeds/v1.17.3/dusk")
+    if cached == 0 {
+        return "a mismatched IR was cached as the v1.17.3 seed"
+    }
+    return ""
+}
+
+// Copies a release artifact under the check's own directory, decompressing it
+// when the name ends in .xz, and changes the byte at offset 4096 to another
+// value, answering the copy's path or the empty string when that failed.
+func tampered_copy(tag: string, src: string, name: string) -> string {
+    dir: string = "target/testrun/chain_" + tag
+    dest: string = dir + "/" + name
+    mut get: string = "cp " + quote(src) + " " + dest
+    if ends_with(src, ".xz") {
+        get = "xz -dc " + quote(src) + " > " + dest
+    }
+    mut s: string = "rm -rf " + dir + " && mkdir -p " + dir + " && " + get
+    s += " && b=$(od -An -tu1 -j4096 -N1 " + dest + " | tr -d ' ') && n=$(( (b + 1) % 256 ))"
+    s += " && printf \"\\\\$(printf %03o \"$n\")\" | dd of=" + dest + " bs=1 seek=4096 conv=notrunc 2>/dev/null"
+    rc: int64 = run(s)
+    if rc != 0 {
+        return ""
+    }
+    return dest
+}
+
+// Runs a walk from a tampered artifact, which must stop with exit 2 at its sum and
+// cache nothing.
+func expect_tamper_refused(tag: string, dest: string, what: string) -> string {
+    line: string = "tools/bootstrap.sh --no-tree " + dest
+    dir: string = "target/testrun/chain_" + tag
+    rc: int64 = run("DUSK_SEED_DIR=" + dir + "/seeds " + line + " > " + dir + "/out.txt 2>&1 < /dev/null; echo $? > " + dir + "/code.txt")
+    if rc != 0 {
+        return "the harness could not run the walk"
+    }
+    code: int64 = slurp_int(dir + "/code.txt")
+    out: string = chain_out(tag)
+    if code != 2 || !str_contains(out, f"is not the v1.17.3 {what}: its sha256 is") {
+        return f"a tampered {what} exited {code}: {out}"
+    }
+    cached: int64 = run("test -e " + dir + "/seeds/v1.17.3/dusk")
+    if cached == 0 {
+        return f"a tampered {what} was cached as the v1.17.3 seed"
+    }
+    return ""
+}
+
+/** A copy of the v1.17.3 release binary with one byte changed still prints
+ *  dusk 1.17.3, and the walk refuses it at its sha256 and caches nothing.
+ *  @return the empty string on success, else the reason */
+func bootstrap_tampered_bin() -> string {
+    bin: string = artifact("v1.17.3", "dusk")
+    if str_len(bin) == 0 {
+        return "bootstrap_tampered_bin needs DUSK_CHAIN_ARTIFACTS"
+    }
+    dest: string = tampered_copy("tampered_bin", bin, "dusk")
+    if str_len(dest) == 0 {
+        return "could not make the tampered copy"
+    }
+    ver: int64 = run(dest + " version > target/testrun/chain_tampered_bin/version.txt 2>&1")
+    if ver != 0 || !str_eq(slurp("target/testrun/chain_tampered_bin/version.txt"), "dusk 1.17.3\n") {
+        return "the tampered copy no longer prints dusk 1.17.3, so it proves nothing; move the changed byte"
+    }
+    return expect_tamper_refused("tampered_bin", dest, "release binary")
+}
+
+/** The v1.17.3 release IR with one byte changed is refused at its sha256 before it
+ *  is linked, and nothing is cached.
+ *  @return the empty string on success, else the reason */
+func bootstrap_tampered_ll() -> string {
+    ll: string = artifact("v1.17.3", "dusk.ll.xz")
+    if str_len(ll) == 0 {
+        return "bootstrap_tampered_ll needs DUSK_CHAIN_ARTIFACTS"
+    }
+    dest: string = tampered_copy("tampered_ll", ll, "dusk.ll")
+    if str_len(dest) == 0 {
+        return "could not make the tampered copy"
+    }
+    return expect_tamper_refused("tampered_ll", dest, "release dusk.ll")
+}
+
+/** Whether a special name belongs to this family.
+ *  @param name the record's special
+ *  @return whether run_chain_special takes it */
+export func is_chain_special(name: string) -> bool {
+    return starts_with(name, "chain_walk_") || str_eq(name, "ratchet_no_cache") || starts_with(name, "bootstrap_")
+}
+
+/** Dispatches one special of this family.
+ *  @param name the record's special
+ *  @return the empty string on success, else the reason */
+export func run_chain_special(name: string) -> string {
+    if str_eq(name, "chain_walk_root_ll") { return chain_walk_root_ll() }
+    if str_eq(name, "chain_walk_root_bin") { return chain_walk_root_bin() }
+    if str_eq(name, "ratchet_no_cache") { return ratchet_no_cache() }
+    if str_eq(name, "bootstrap_unknown_tag") { return bootstrap_unknown_tag() }
+    if str_eq(name, "bootstrap_ll_version_mismatch") { return bootstrap_ll_version_mismatch() }
+    if str_eq(name, "bootstrap_tampered_bin") { return bootstrap_tampered_bin() }
+    if str_eq(name, "bootstrap_tampered_ll") { return bootstrap_tampered_ll() }
+    return f"unknown special '{name}'"
+}

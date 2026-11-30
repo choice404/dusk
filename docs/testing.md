@@ -174,7 +174,10 @@ sanitizer and still hand the program the words after the file.
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags` field and the `release_out` and `symbols_internal` specials. Run it
+the `flags` field and the specials newer than 1.17.3, `release_out`,
+`symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
+`seed_chain_*` families, `link_lib_prebuilt`, and `directive_paths_at_cwd`
+among them. Run it
 the same way:
 
 ```sh
@@ -188,6 +191,24 @@ CPU limit and a timeout only:
 
 ```sh
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/sanitize.manifest
+```
+
+`tests/chain.manifest` holds the gate checks of the seed chain tools,
+`chain_walk_root_ll`, `chain_walk_root_bin`, `ratchet_no_cache`,
+`bootstrap_unknown_tag`, `bootstrap_ll_version_mismatch`, `bootstrap_tampered_bin`,
+and `bootstrap_tampered_ll`. The two tampered checks copy the v1.17.3 binary and
+its decompressed IR, change the byte at offset 4096, and pass when the walk refuses
+each copy at its sha256 with exit 2 and caches nothing; the binary check first
+requires the copy to still print `dusk 1.17.3`, so it proves the sum is what
+refuses it. A walk links and
+builds compilers, so these run once per gate and never in the golden suite, each
+with an empty seed cache of its own under `target/testrun/chain_<name>/`, and none
+of them builds the tree, so the compiler under test stays in place.
+`DUSK_CHAIN_ARTIFACTS` names the directory of release artifacts the walks start
+from, holding `<tag>/dusk` and `<tag>/dusk.ll.xz` for v1.17.3 and v1.17.2:
+
+```sh
+DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk DUSK_CHAIN_ARTIFACTS=~/dusk-artifacts target/dusk-out/testrun tests/chain.manifest
 ```
 
 ## Specials
@@ -228,6 +249,49 @@ single run line. The special's name selects its handler.
   with the `.d` suffix, so a record pins the symbol form as well. Every dusk
   function but the C entry and an `export "C"` function has internal linkage and
   that suffix.
+- `heap_sites_brackets` prints the record's `file`, and every further file its
+  `args` names, with `dusk ir --heap-sites` and reads the IR text. Every push of a
+  call site must be followed by exactly one call and then the pop, and every pop
+  must close such a push and call, so a bracket is one call wide. The guard that
+  faults on an empty function value or interface value sits before the push, so
+  each file must hold at least one bracket and one guard for the check to mean
+  anything.
+- `runtime_sources_extra`, `runtime_sources_missing`, `runtime_sources_malformed`,
+  and `runtime_sources_lib` each build against a toolchain home of their own, a
+  copy of `lib/` and `runtime/` under `target/testrun/rtsrc_<name>/`, so the
+  runtime the suite itself links is never edited. `runtime_sources_extra` adds a C
+  source defining one function to that home's `runtime/SOURCES` and runs a program
+  that calls it through `foreign`, then removes the line and requires the same
+  program to fail its link, so the list is shown to be what the link reads.
+  `runtime_sources_missing` removes the file, and `runtime_sources_malformed`
+  writes a path, a source listed twice, a source the directory lacks, and a list
+  with no source in it; each build must fail with its own sentence.
+  `runtime_sources_lib` builds a library against the extended home and requires
+  the archive's runtime members to follow the list, the seven sources and then the
+  added one.
+- `seed_chain_lint` runs `tools/seed-chain-lib.sh lint` over `tools/seed-chain`,
+  which must pass, and over a chain whose hop is built by the wrong line, which
+  must be refused by line.
+- `seed_chain_selftest` runs `tools/seed-chain-selftest.sh`, which copies the
+  chain tools into a throwaway git repository under `target/seed-chain-selftest`,
+  writes chain files of its own, and drives the tools against stub binaries that
+  answer `version` alone. Each of its checks names the exit code and a fragment of
+  the output it requires: malformed pins refused by the lint, an artifact whose sum
+  is not the release's, a moved tag, a replaced or renamed cache entry, and a seed
+  on the ratchet's command line that is not the release binary among them, and a
+  refused walk must leave its seed cache empty. It builds nothing and reads no
+  release artifact.
+- `link_lib_prebuilt` compiles `examples/link_lib_prebuilt_obj.c`, an object that
+  calls a dusk function by name, into `target/testrun/`, and builds three libraries
+  over it with `--lib`: with a C source beside it and without one, each of which
+  must be refused with the sentence for an object in the library, and with the
+  dusk function declared `export "C"`, which must build.
+- `directive_paths_at_cwd` copies `examples/csource_at_name_ok.dusk` and its C
+  source, `@csource_at_name.c`, into `target/testrun/at_cwd/`, beside a file named
+  `csource_at_name.c` that holds `--ld-path=` and a marker script. It runs and then
+  library builds the example from that directory, where an `@csource_at_name.c`
+  argument without `./` would be read as a response file, and passes when the
+  program prints `47`, the library build exits 0, and the marker script never ran.
 - The `dawn_*` family drives the dawn package tool against a project, a directory
   holding a `package.dawn` manifest. Each of these builds its own git fixture
   repositories and its own consuming project under `target/testrun/dawn_<name>/`,

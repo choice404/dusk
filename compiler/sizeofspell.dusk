@@ -1,0 +1,84 @@
+// sizeofspell: the one structural reading of a `sizeof` argument. The parser already
+// builds a SizeofType node for a spelling that only a type can have; what reaches the
+// checker as an expression is a bare name, a deref, an index by a literal, or a tuple
+// of those, and each of those shapes reads either way. Whether it spells a type turns
+// on what its names are, and that is the one thing each pass answers for itself from
+// its own scope: a type parameter in scope is a type, a local binding in scope is a
+// value, and a declared or builtin type name is a type. This file holds the shape, the
+// passes hold the names, so resolve and the type pass cannot read one argument two ways.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+
+/** Whether a builtin word names a type for `sizeof`: the annotation words plus `error`,
+ *  which no other bare name position reads as a type.
+ *  @params name - The bare name
+ *  @returns {bool} - Whether `sizeof(name)` can mean the builtin type */
+export func sizeof_type_word(name: string) -> bool {
+    if str_eq(name, "error") { return true }
+    if str_eq(name, "int8") || str_eq(name, "int16") || str_eq(name, "int32") || str_eq(name, "int64") { return true }
+    if str_eq(name, "uint8") || str_eq(name, "uint16") || str_eq(name, "uint32") || str_eq(name, "uint64") { return true }
+    if str_eq(name, "float32") || str_eq(name, "float64") || str_eq(name, "bool") { return true }
+    if str_eq(name, "char") || str_eq(name, "rune") || str_eq(name, "string") { return true }
+    return str_eq(name, "void") || str_eq(name, "thread")
+}
+
+/** Collects the name leaves of an argument shaped like a type spelling: a name, a deref
+ *  of a spelling (a managed pointer type), a spelling indexed by an integer literal (an
+ *  array type), or a tuple of two or more spellings. Any other shape is a value.
+ *  @params a - The module
+ *  @params id - The argument expression
+ *  @params out - Receives the expression id of every name leaf, left to right
+ *  @returns {bool} - Whether the shape can spell a type at all */
+export func sizeof_spell_leaves(a: *Ast, id: int64, out: *Vector<int64>) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() {
+        vec_push(out, id)
+        return true
+    }
+    if e.kind == xk_unary() && e.a == uop_deref() {
+        return sizeof_spell_leaves(a, e.b, out)
+    }
+    if e.kind == xk_index() {
+        len: ExprNode = vec_get((*a).exprs, e.b)
+        if len.kind != xk_int() || len.a < 0 { return false }
+        return sizeof_spell_leaves(a, e.a, out)
+    }
+    if e.kind != xk_tuple() || e.b < 2 { return false }
+    for i in 0..e.b {
+        if !sizeof_spell_leaves(a, vec_get((*a).kids, e.a + i), out) { return false }
+    }
+    return true
+}
+
+/** Builds the type node an argument spells, for an argument whose every leaf its pass
+ *  has read as a type. The nodes are appended to the type arena and the expression is
+ *  left untouched, so a pass that builds one changes nothing another pass reads.
+ *  @params a - The module
+ *  @params id - The argument expression, a spelling by sizeof_spell_leaves
+ *  @returns {int64} - The type node id */
+export func sizeof_spelling_type(a: *Ast, id: int64) -> int64 {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() {
+        if str_eq(ast_name(a, e.a), "void") { return ast_type(a, tk_unit(), 0, 0, 0) }
+        none: *Vector<int64> = alloc(vec_new())
+        off, len := ast_kids(a, none)
+        return ast_type(a, tk_named(), e.a, off, len)
+    }
+    if e.kind == xk_unary() {
+        return ast_type(a, tk_ptr(), sizeof_spelling_type(a, e.b), 0, 0)
+    }
+    if e.kind == xk_index() {
+        len_e: ExprNode = vec_get((*a).exprs, e.b)
+        return ast_type(a, tk_array(), sizeof_spelling_type(a, e.a), len_e.a, 0)
+    }
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.b {
+        vec_push(members, sizeof_spelling_type(a, vec_get((*a).kids, e.a + i)))
+    }
+    moff, mlen := ast_kids(a, members)
+    return ast_type(a, tk_tuple(), moff, mlen, 0)
+}

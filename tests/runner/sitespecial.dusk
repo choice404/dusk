@@ -1,0 +1,104 @@
+// sitespecial: the heap sites bracket check. A --heap-sites build brackets every call
+// in the program's own files with a push of the call's line and a pop, and a bracket
+// is one call wide, so the push, exactly one call, and the pop sit on three lines in
+// a row. The guard that faults on an empty function value or an empty interface
+// value sits before the push, so a guarded indirect call must keep that same shape.
+// The check reads the IR text `dusk ir --heap-sites` prints for each file and proves
+// every push and every pop belongs to one such bracket.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.os
+@import manifest
+@import exec
+
+// Whether an IR line is the push that opens a bracket
+func is_site_push(line: string) -> bool {
+    return starts_with(line, "  call void @cool_site_push(ptr @.loc.") && ends_with(line, ")")
+}
+
+// Whether an IR line is the pop that closes a bracket
+func is_site_pop(line: string) -> bool {
+    return str_eq(line, "  call void @cool_site_pop()")
+}
+
+// Whether an IR line is a call other than a bracket's own push or pop, with or
+// without a result
+func is_bracketed_call(line: string) -> bool {
+    if str_contains(line, "@cool_site_") { return false }
+    if starts_with(line, "  call ") { return true }
+    return starts_with(line, "  %") && str_contains(line, " = call ")
+}
+
+// The first bracket in the IR that is not a push, one call, and a pop in a row, or
+// the empty string when every bracket holds. A file with no bracket or no guard
+// fails too, since the record exists to read guarded calls under --heap-sites
+func bracket_fault(text: string) -> string {
+    lines: *Vector<string> = str_split(text, "\n")
+    n: int64 = vec_len(lines)
+    mut pushes: int64 = 0
+    mut pops: int64 = 0
+    mut guards: int64 = 0
+    for i in 0..n {
+        line: string = vec_get(lines, i)
+        if starts_with(line, "  br i1 %ng.") { guards++ }
+        if is_site_push(line) {
+            pushes++
+            if i + 2 >= n || !is_bracketed_call(vec_get(lines, i + 1)) || !is_site_pop(vec_get(lines, i + 2)) {
+                return f"the push on IR line {i + 1} is not followed by one call and a pop"
+            }
+        }
+        if is_site_pop(line) {
+            pops++
+            if i < 2 || !is_site_push(vec_get(lines, i - 2)) || !is_bracketed_call(vec_get(lines, i - 1)) {
+                return f"the pop on IR line {i + 1} closes no push and call"
+            }
+        }
+    }
+    if pushes != pops { return f"{pushes} pushes against {pops} pops" }
+    if pushes == 0 { return "the IR holds no bracket" }
+    if guards == 0 { return "the IR holds no guard" }
+    return ""
+}
+
+// Prints one file's IR under --heap-sites and checks its brackets
+func check_file_brackets(bin: string, file: string) -> string {
+    qbin: string = quote(bin)
+    qfile: string = quote(file)
+    cmd: string = qbin + " ir --heap-sites " + qfile + " > target/testrun/sites_ir.ll 2> target/testrun/sites_ir_err.txt"
+    rc: int64 = run(cmd)
+    free(cmd)
+    free(qbin)
+    free(qfile)
+    if rc != 0 {
+        return f"dusk ir --heap-sites {file} failed: " + slurp("target/testrun/sites_ir_err.txt")
+    }
+    fault: string = bracket_fault(slurp("target/testrun/sites_ir.ll"))
+    if str_len(fault) > 0 { return file + ": " + fault }
+    return ""
+}
+
+/** Checks the brackets of the record's file and of every further file its args
+ *  name, each printed with `dusk ir --heap-sites`.
+ *  @param rec the record, which needs a file and may list more files in args
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the first file and bracket that fails */
+export func heap_sites_brackets(rec: Record, bin: string) -> string {
+    if str_eq(rec.file, "") {
+        return "heap_sites_brackets needs a 'file'"
+    }
+    md: int64 = run("mkdir -p target/testrun")
+    if md != 0 {
+        return "could not make target/testrun"
+    }
+    first: string = check_file_brackets(bin, rec.file)
+    if str_len(first) > 0 { return first }
+    files: *Vector<string> = split_ws(rec.args)
+    for file in files {
+        fault: string = check_file_brackets(bin, file)
+        if str_len(fault) > 0 { return fault }
+    }
+    return ""
+}

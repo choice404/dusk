@@ -1,0 +1,263 @@
+// testrun rtspecial: the specials that hand the compiler a toolchain home of their
+// own, to prove the runtime it links is the list in runtime/SOURCES and nothing
+// else, and the two that hold tools/seed-chain to its format and the chain tools to
+// their refusals. Each home is a copy
+// of the repository's lib and runtime under target/testrun/rtsrc_<name>, emptied
+// before the check runs, so a check never edits the runtime the suite itself links.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.os
+@import manifest
+@import exec
+
+// The C source the extra checks add to a home's runtime, and the name it defines.
+func extra_source() -> string {
+    return "long long rtsrc_extra_answer(void) { return 42; }\n"
+}
+
+// A program that calls the extra runtime function through foreign "C".
+func extra_program() -> string {
+    mut s: string = "@paradigm procedural\n"
+    s += "foreign \"C\" {\n    func rtsrc_extra_answer() -> int64\n}\n"
+    s += "func main() -> int32 {\n    println(rtsrc_extra_answer())\n    return 0\n}\n"
+    return s
+}
+
+// The same call as an export, for a library build.
+func extra_library() -> string {
+    mut s: string = "@paradigm procedural\n"
+    s += "foreign \"C\" {\n    func rtsrc_extra_answer() -> int64\n}\n"
+    s += "export \"C\" func rtsrc_lib_answer() -> int64 {\n    return rtsrc_extra_answer()\n}\n"
+    return s
+}
+
+// Makes a fresh home at target/testrun/rtsrc_<name> holding copies of lib and
+// runtime, and answers its path, or the empty string when the copy failed.
+func make_home(name: string) -> string {
+    home: string = "target/testrun/rtsrc_" + name
+    q: string = quote(home)
+    line: string = "rm -rf " + q + " && mkdir -p " + q + " && cp -r lib runtime " + q + "/"
+    rc: int64 = run(line)
+    free(line)
+    free(q)
+    if rc != 0 {
+        return ""
+    }
+    return home
+}
+
+// Writes text to a file inside a home, answering whether it was written.
+func put(home: string, rel: string, text: string) -> bool {
+    e: error = write_file(home + "/" + rel, text)
+    if e.exists() {
+        return false
+    }
+    return true
+}
+
+// Runs the compiler with DUSK_HOME at home and the words given, capturing stdout,
+// stderr, and the exit code under the home, and answers the exit code, or -1 when
+// the harness could not run the command at all.
+func dusk_in(home: string, bin: string, words: string) -> int64 {
+    qh: string = quote(home)
+    qbin: string = quote(bin)
+    line: string = "DUSK_HOME=" + qh + " " + qbin + " " + words + " > " + qh + "/out.txt 2> " + qh + "/err.txt < /dev/null; echo $? > " + qh + "/code.txt"
+    rc: int64 = run(line)
+    free(line)
+    free(qbin)
+    free(qh)
+    if rc != 0 {
+        return -1
+    }
+    return slurp_int(home + "/code.txt")
+}
+
+/** Builds and runs a program that calls a function only an extra runtime source
+ *  defines, first with the source listed in runtime/SOURCES, where it must print
+ *  42, then with the source on disk but unlisted, where the link must fail. The
+ *  pair shows the list is what the link reads, not the directory.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func runtime_sources_extra(bin: string) -> string {
+    home: string = make_home("extra")
+    if str_len(home) == 0 {
+        return "could not make the toolchain home"
+    }
+    if !put(home, "runtime/rtsrc_extra.c", extra_source()) || !put(home, "rtsrc_extra.dusk", extra_program()) {
+        return "could not write the extra source or the program"
+    }
+    rc0: int64 = run("echo rtsrc_extra.c >> " + home + "/runtime/SOURCES")
+    if rc0 != 0 {
+        return "could not list the extra source"
+    }
+    code: int64 = dusk_in(home, bin, "run " + home + "/rtsrc_extra.dusk")
+    out: string = slurp(home + "/out.txt")
+    if code != 0 || !str_eq(out, "42\n") {
+        return f"with the extra source listed the program exited {code} printing '{out}': " + slurp(home + "/err.txt")
+    }
+    rc1: int64 = run("sed -i '/^rtsrc_extra.c$/d' " + home + "/runtime/SOURCES")
+    if rc1 != 0 {
+        return "could not unlist the extra source"
+    }
+    code2: int64 = dusk_in(home, bin, "build " + home + "/rtsrc_extra.dusk")
+    if code2 == 0 {
+        return "with the extra source unlisted the program still linked, so the list was not what the link read"
+    }
+    return ""
+}
+
+/** A home with no runtime/SOURCES fails the build with the sentence that names it.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func runtime_sources_missing(bin: string) -> string {
+    home: string = make_home("missing")
+    if str_len(home) == 0 {
+        return "could not make the toolchain home"
+    }
+    rc: int64 = run("rm -f " + home + "/runtime/SOURCES")
+    if rc != 0 || !put(home, "hello.dusk", "@paradigm procedural\nfunc main() -> int32 {\n    return 0\n}\n") {
+        return "could not set up the home"
+    }
+    code: int64 = dusk_in(home, bin, "build " + home + "/hello.dusk")
+    err: string = slurp(home + "/err.txt")
+    want: string = f"runtime/SOURCES is missing from {home}; the toolchain install is incomplete"
+    if code == 0 || !str_contains(err, want) {
+        return f"a home with no runtime/SOURCES exited {code} with '{err}', want '{want}'"
+    }
+    return ""
+}
+
+// Builds hello in the home with the list given and answers the empty string when
+// the build failed naming want, else the reason.
+func expect_list_refused(home: string, bin: string, list: string, want: string) -> string {
+    if !put(home, "runtime/SOURCES", list) {
+        return "could not write runtime/SOURCES"
+    }
+    code: int64 = dusk_in(home, bin, "build " + home + "/hello.dusk")
+    err: string = slurp(home + "/err.txt")
+    if code == 0 || !str_contains(err, want) {
+        return f"the list '{list}' exited {code} with '{err}', want '{want}'"
+    }
+    return ""
+}
+
+/** Four malformed lists, each refused with its own sentence: a path where a
+ *  basename belongs, a source listed twice, a source the directory does not hold,
+ *  and a list with no source in it.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the first reason */
+func runtime_sources_malformed(bin: string) -> string {
+    home: string = make_home("malformed")
+    if str_len(home) == 0 || !put(home, "hello.dusk", "@paradigm procedural\nfunc main() -> int32 {\n    return 0\n}\n") {
+        return "could not make the toolchain home"
+    }
+    r1: string = expect_list_refused(home, bin, "runtime.c\nsub/x.c\n", "runtime/SOURCES line 2 names 'sub/x.c', which is not a C source basename")
+    if str_len(r1) > 0 { return r1 }
+    r2: string = expect_list_refused(home, bin, "# core\nruntime.c\n\nruntime.c\n", "runtime/SOURCES line 4 names 'runtime.c' a second time")
+    if str_len(r2) > 0 { return r2 }
+    r3: string = expect_list_refused(home, bin, "runtime.c\nnothere.c\n", "runtime/SOURCES line 2 names 'nothere.c', which is not in " + home + "/runtime")
+    if str_len(r3) > 0 { return r3 }
+    return expect_list_refused(home, bin, "# nothing listed\n\n", f"runtime/SOURCES in {home} lists no C source; the toolchain install is incomplete")
+}
+
+/** A library build bundles the listed runtime in list order: with an extra source
+ *  appended, the archive's runtime members are the seven sources and then the
+ *  extra one, numbered in that order.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func runtime_sources_lib(bin: string) -> string {
+    home: string = make_home("lib")
+    if str_len(home) == 0 {
+        return "could not make the toolchain home"
+    }
+    if !put(home, "runtime/rtsrc_extra.c", extra_source()) || !put(home, "rtsrc_lib.dusk", extra_library()) {
+        return "could not write the extra source or the library"
+    }
+    rc0: int64 = run("echo rtsrc_extra.c >> " + home + "/runtime/SOURCES")
+    if rc0 != 0 {
+        return "could not list the extra source"
+    }
+    code: int64 = dusk_in(home, bin, "build --lib " + home + "/rtsrc_lib.dusk")
+    if code != 0 {
+        return f"build --lib exited {code}: " + slurp(home + "/err.txt")
+    }
+    rc: int64 = run("llvm-ar t target/dusk-out/librtsrc_lib.a | grep '^duskrt_' > " + home + "/members.txt")
+    if rc != 0 {
+        return "llvm-ar could not list the archive"
+    }
+    got: string = slurp(home + "/members.txt")
+    want: string = "duskrt_0_runtime.o\nduskrt_1_collect.o\nduskrt_2_thread.o\nduskrt_3_async.o\nduskrt_4_reactor.o\nduskrt_5_reactor_epoll.o\nduskrt_6_reactor_kqueue.o\nduskrt_7_rtsrc_extra.o\n"
+    if !str_eq(got, want) {
+        return f"the archive's runtime members are '{got}', want '{want}'"
+    }
+    return ""
+}
+
+/** tools/seed-chain passes its lint, and a chain whose hop names the wrong builder
+ *  is refused by line, so the lint is shown to read the file it passes.
+ *  @return the empty string on success, else the reason */
+func seed_chain_lint() -> string {
+    md: int64 = run("mkdir -p target/testrun")
+    if md != 0 {
+        return "could not make target/testrun"
+    }
+    rc: int64 = run("bash tools/seed-chain-lib.sh lint > target/testrun/chain_lint.txt 2>&1")
+    if rc != 0 {
+        return "tools/seed-chain does not lint: " + slurp("target/testrun/chain_lint.txt")
+    }
+    commit: string = "71396325730bd3e738e3b3352c014455a548cff4"
+    sum: string = "81e49fa4891a0ce409b9fe109b436d7781036f6a59d8dc58f0ffe6403f73ff1e"
+    pins: string = " | " + commit + " | " + sum + " | " + sum
+    bad: string = "v1.17.3 | - | - | root" + pins + "\nv2.0.0-alpha.9 | v1.17.2 | - | wrong builder" + pins + "\ntree | v2.0.0-alpha.9 | - | this checkout | - | - | -\n"
+    we: error = write_file("target/testrun/chain_bad", bad)
+    if we.exists() {
+        return "could not write the bad chain"
+    }
+    rc2: int64 = run("bash tools/seed-chain-lib.sh lint target/testrun/chain_bad > target/testrun/chain_bad.txt 2>&1")
+    out: string = slurp("target/testrun/chain_bad.txt")
+    want: string = "target/testrun/chain_bad:2: 'v2.0.0-alpha.9' is built by 'v1.17.2', but the line before it is 'v1.17.3'"
+    if rc2 == 0 || !str_contains(out, want) {
+        return f"the bad chain linted with '{out}', want '{want}'"
+    }
+    return ""
+}
+
+/** tools/seed-chain-selftest.sh passes: every chain tool refuses an impostor seed,
+ *  a changed IR, a moved tag, a replaced cache entry, and an off chain argument,
+ *  against a throwaway repository and stub binaries, with nothing built.
+ *  @return the empty string on success, else the reason */
+func seed_chain_selftest() -> string {
+    md: int64 = run("mkdir -p target/testrun")
+    if md != 0 {
+        return "could not make target/testrun"
+    }
+    rc: int64 = run("bash tools/seed-chain-selftest.sh > target/testrun/chain_selftest.txt 2>&1 < /dev/null")
+    if rc != 0 {
+        return "tools/seed-chain-selftest.sh failed: " + slurp("target/testrun/chain_selftest.txt")
+    }
+    return ""
+}
+
+/** Whether a special name belongs to this family.
+ *  @param name the record's special
+ *  @return whether run_rt_special takes it */
+export func is_rt_special(name: string) -> bool {
+    return starts_with(name, "runtime_sources_") || starts_with(name, "seed_chain_")
+}
+
+/** Dispatches one special of this family.
+ *  @param name the record's special
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+export func run_rt_special(name: string, bin: string) -> string {
+    if str_eq(name, "runtime_sources_extra") { return runtime_sources_extra(bin) }
+    if str_eq(name, "runtime_sources_missing") { return runtime_sources_missing(bin) }
+    if str_eq(name, "runtime_sources_malformed") { return runtime_sources_malformed(bin) }
+    if str_eq(name, "runtime_sources_lib") { return runtime_sources_lib(bin) }
+    if str_eq(name, "seed_chain_lint") { return seed_chain_lint() }
+    if str_eq(name, "seed_chain_selftest") { return seed_chain_selftest() }
+    return f"unknown special '{name}'"
+}

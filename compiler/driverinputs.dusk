@@ -1,0 +1,221 @@
+/** driverinputs: the C files a link names, checked before clang runs.
+ *
+ *  The runtime a binary links is the list in the toolchain home's runtime/SOURCES,
+ *  one basename per line in link order, so a toolchain can add a runtime source
+ *  without a compiler that knows its name. A list that is missing, empty, or names
+ *  something other than a C source in the runtime directory is a build error that
+ *  names the file and the line, never a link that fails for a reason clang states
+ *  about a path the person running the build did not write.
+ *
+ *  A @csource file is held to the same rule: one that is not on disk is named, with
+ *  the absolute path it was looked for at, before the link is attempted. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import home
+@import source
+@import diag
+
+// The runtime/SOURCES file under a toolchain home, a fresh string the caller frees
+func sources_path(home: string) -> string {
+    rt: string = path_join(home, "runtime")
+    p: string = path_join(rt, "SOURCES")
+    free(rt)
+    return p
+}
+
+// Whether a byte may stand in a runtime source basename: a letter, a digit, '_',
+// '.', or '-'
+func is_source_name_byte(c: int64) -> bool {
+    if c >= 97 && c <= 122 { return true }
+    if c >= 65 && c <= 90 { return true }
+    if c >= 48 && c <= 57 { return true }
+    return c == 95 || c == 46 || c == 45
+}
+
+/** Whether a runtime/SOURCES entry is a C source basename clang takes as one input:
+ *  no directory part, a name ending in .c with something before it, and a first
+ *  byte that cannot read as a flag or a hidden file.
+ *  @param name the trimmed entry
+ *  @return whether the entry is a basename the runtime directory can hold */
+func is_source_basename(name: string) -> bool {
+    n: int64 = str_len(name)
+    if n < 3 || !ends_with(name, ".c") {
+        return false
+    }
+    first: int64 = name[0]
+    if first == 46 || first == 45 {
+        return false
+    }
+    for i in 0..n {
+        if !is_source_name_byte(name[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether a trimmed line of runtime/SOURCES names a source rather than being blank
+// or a comment
+func is_listed_line(entry: string) -> bool {
+    return str_len(entry) > 0 && !starts_with(entry, "#")
+}
+
+// Whether names already holds the entry
+func has_name(names: *Vector<string>, entry: string) -> bool {
+    for one in names {
+        if str_eq(one, entry) {
+            return true
+        }
+    }
+    return false
+}
+
+/** Why one trimmed line of runtime/SOURCES cannot join the list, or the empty string
+ *  when it can. A comment or a blank line always can, and adds nothing.
+ *  @param entry the trimmed line, borrowed
+ *  @param line its line number, from 1
+ *  @param rt the runtime directory the sources sit in
+ *  @param names the list so far
+ *  @return the fault as a fresh string the caller frees, empty for none */
+func line_fault(entry: string, line: int64, rt: string, names: *Vector<string>) -> string {
+    if !is_listed_line(entry) {
+        return substring(entry, 0, 0)
+    }
+    if !is_source_basename(entry) {
+        return f"runtime/SOURCES line {line} names '{entry}', which is not a C source basename"
+    }
+    if has_name(names, entry) {
+        return f"runtime/SOURCES line {line} names '{entry}' a second time"
+    }
+    p: string = path_join(rt, entry)
+    found: bool = source_is_file(p)
+    free(p)
+    if !found {
+        return f"runtime/SOURCES line {line} names '{entry}', which is not in {rt}"
+    }
+    return substring(entry, 0, 0)
+}
+
+/** Fills names from the lines of runtime/SOURCES in file order, stopping at the
+ *  first line that cannot join.
+ *  @param text the file's text
+ *  @param rt the runtime directory
+ *  @param names the list to fill, the caller's
+ *  @return the first fault as a fresh string the caller frees, empty for none */
+func fill_sources(text: string, rt: string, names: *Vector<string>) -> string {
+    lines: *Vector<string> = str_split(text, "\n")
+    mut fault: string = substring(text, 0, 0)
+    for i in 0..vec_len(lines) {
+        if str_len(fault) == 0 {
+            entry: string = trim(vec_get(lines, i))
+            free(fault)
+            fault = line_fault(entry, i + 1, rt, names)
+            if str_len(fault) == 0 && is_listed_line(entry) {
+                vec_push(names, entry)
+            } else {
+                free(entry)
+            }
+        }
+    }
+    while vec_len(lines) > 0 {
+        one: string = vec_take(lines, vec_len(lines) - 1)
+        free(one)
+    }
+    vec_free(lines)
+    free(lines)
+    return fault
+}
+
+/** The runtime source basenames the compiler links into every binary and bundles
+ *  into every library archive, read from the home's runtime/SOURCES in the order the
+ *  file lists them. The executable link and the library archive both read this one
+ *  list, so a library carries exactly the runtime a binary does.
+ *  @param home the toolchain home
+ *  @return the names, a fresh vector of fresh strings, paired with an error whose
+ *  message is the build error to print; on an error the vector is empty, and either
+ *  way it is the caller's */
+export func runtime_sources(home: string) -> (*Vector<string>, error) {
+    names: *Vector<string> = alloc(vec_new())
+    path: string = sources_path(home)
+    if !source_is_file(path) {
+        free(path)
+        missing: string = f"runtime/SOURCES is missing from {home}; the toolchain install is incomplete"
+        return (names, error { message: missing })
+    }
+    src, e := source_load(path)
+    if e.exists() {
+        free(path)
+        unread: string = f"runtime/SOURCES in {home} could not be read: {e.message}"
+        return (names, error { message: unread })
+    }
+    text: string = substring(src.text, 0, src.len)
+    source_free(src)
+    free(path)
+    rt: string = path_join(home, "runtime")
+    fault: string = fill_sources(text, rt, names)
+    free(rt)
+    free(text)
+    if str_len(fault) > 0 {
+        while vec_len(names) > 0 {
+            one: string = vec_take(names, vec_len(names) - 1)
+            free(one)
+        }
+        return (names, error { message: fault })
+    }
+    free(fault)
+    if vec_len(names) == 0 {
+        empty: string = f"runtime/SOURCES in {home} lists no C source; the toolchain install is incomplete"
+        return (names, error { message: empty })
+    }
+    return (names, error {})
+}
+
+/** Prints a runtime/SOURCES fault as a build error at the file, the one way the
+ *  executable link and the library archive both report it.
+ *  @param home the toolchain home
+ *  @param message the message of the error runtime_sources answered */
+export func report_runtime_sources(home: string, message: string) -> void {
+    path: string = sources_path(home)
+    diag_emit(diag_new(path, 0, 0, message))
+    free(path)
+}
+
+// The absolute spelling of a path relative to the working directory, for a message
+// that says where a file was looked for. A path already absolute stands as it is.
+func absolute_spelling(path: string) -> string {
+    if str_len(path) > 0 && path[0] == 47 {
+        return substring(path, 0, str_len(path))
+    }
+    here: string = source_realpath(".")
+    if str_len(here) == 0 {
+        free(here)
+        return substring(path, 0, str_len(path))
+    }
+    out: string = path_join(here, path)
+    free(here)
+    return out
+}
+
+/** Whether every @csource file the link names is on disk. Each one that is not is
+ *  named as a build error with the absolute path it was looked for at, since clang
+ *  handed a missing input fails the whole link and the build would report only that.
+ *  @param csources the resolved @csource paths, relative to the working directory
+ *  or absolute
+ *  @return whether every one was found */
+export func csources_present(csources: *Vector<string>) -> bool {
+    mut ok: bool = true
+    for src in csources {
+        if !source_is_file(src) {
+            looked: string = absolute_spelling(src)
+            msg: string = f"@csource '{src}' was not found (looked for {looked})"
+            diag_emit(diag_new(src, 0, 0, msg))
+            free(msg)
+            free(looked)
+            ok = false
+        }
+    }
+    return ok
+}

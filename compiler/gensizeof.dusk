@@ -1,0 +1,89 @@
+/** gensizeof: the type `sizeof` measures a value expression by. A value is measured,
+ *  never evaluated, so its type is read off the expression's shape: a comparison, a
+ *  logical operator, and `!` are a bool, an arithmetic or bitwise operator keeps its
+ *  operands' type, a tuple or array literal is built member by member, and a call, a
+ *  branch, or a match takes the type it is declared or lowered to yield. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import cty
+@import emitfb
+@import genctx
+@import genstate
+@import genplace
+@import genexpr
+@import genenum
+
+/** The type a `sizeof` operand measures, with no code emitted
+ *  @params s - The function state holding the AST, the ctype arena, and the locals
+ *  @params id - The operand expression
+ *  @returns {int64} - The operand's cty, or void when its shape gives none */
+export func sizeof_value_ty(s: *GenFuncState, id: int64) -> int64 {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_binary() {
+        if e.a >= bop_eq() && e.a <= bop_or() { return cty_bool(c) }
+        left: int64 = sizeof_value_ty(s, e.b)
+        if left != cty_void(c) { return left }
+        return sizeof_value_ty(s, e.c)
+    }
+    if e.kind == xk_unary() {
+        if e.a == uop_not() { return cty_bool(c) }
+        if e.a == uop_neg() || e.a == uop_bitnot() { return sizeof_value_ty(s, e.b) }
+    }
+    if e.kind == xk_tuple() {
+        members: *Vector<int64> = alloc(vec_new())
+        for i in 0..e.b { vec_push(members, sizeof_value_ty(s, vec_get((*a).kids, e.a + i))) }
+        return cty_tuple_make(c, members)
+    }
+    if e.kind == xk_array() {
+        mut element: int64 = cty_int(c, 64)
+        if e.b > 0 { element = sizeof_value_ty(s, vec_get((*a).kids, e.a)) }
+        return cty_intern(c, ctyk_array(), element, e.b, "")
+    }
+    if e.kind == xk_match() {
+        arm: int64 = gen_match_value_ty(s, e)
+        if arm >= 0 { return arm }
+    }
+    return gp_lit_ty(s, id)
+}
+
+/** Whether a measured type leaves some member with no type, at any depth of a tuple
+ *  or an array, so it is no layout clang can read
+ *  @params c - The ctype arena
+ *  @params ty - The measured type
+ *  @returns {bool} - True when a member is void */
+export func cty_holds_void(c: *CTyArena, ty: int64) -> bool {
+    if ty == cty_void(c) { return true }
+    n: CTyNode = vec_get(cty_nodes(c), ty)
+    if n.kind == ctyk_array() { return cty_holds_void(c, n.a) }
+    if n.kind != ctyk_tuple() { return false }
+    for i in 0..n.b {
+        if cty_holds_void(c, cty_tuple_elem(c, ty, i)) { return true }
+    }
+    return false
+}
+
+/** The type of an operand its shape does not give, read off the lowered value in a
+ *  block nothing branches into, so the operand's calls, steps, and faults never run
+ *  @params s - The function state the dead block is written into
+ *  @params id - The operand expression
+ *  @returns {int64} - The cty the lowering gives the value */
+export func sizeof_unevaluated_ty(s: *GenFuncState, id: int64) -> int64 {
+    fb: *FuncBuilder = (*s).fb
+    after: int64 = fresh_label(fb)
+    dead: int64 = fresh_label(fb)
+    after_label: string = branch_label(after)
+    br(fb, after_label)
+    place_label(fb, dead)
+    was_terminated: bool = (*s).terminated
+    value: Val = gen_expr(s, id)
+    if !(*s).terminated { br(fb, after_label) }
+    (*s).terminated = was_terminated
+    place_label(fb, after)
+    return value.ty
+}

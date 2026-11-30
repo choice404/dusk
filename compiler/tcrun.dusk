@@ -15,6 +15,7 @@
 @import tciface
 @import tcifaceforeign
 @import tcown
+@import tcbyvalue
 @import summary
 
 func frame_store_msg(j: int64) -> string {
@@ -40,19 +41,28 @@ func capture_store_msg(name: string) -> string {
     return out
 }
 
-func unknown_type_msg(name: string) -> string {
+export func unknown_type_msg(name: string) -> string {
+    return unknown_type_at_msg(name, "")
+}
+
+// The refusal for an unknown type name, with place naming the declaration it was
+// written in, as in " in the field 'pr' of 'Holder'", or empty for a parameter
+func unknown_type_at_msg(name: string, place: string) -> string {
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "unknown type '")
     sb_push(b, name)
-    sb_push(b, "'; no type of that name is declared or imported")
+    sb_push_char(b, 39)
+    sb_push(b, place)
+    sb_push(b, "; no type of that name is declared or imported")
     out: string = substring(sb_cstr(b), 0, sb_size(b))
     sb_free(b)
     free(b)
     return out
 }
 
-func is_known_type_name(tc: *TypeChecker, name: string) -> bool {
-    if str_eq(name, "Future") { return true }
+// Future is a struct std.async.future declares, so like any struct it is a known name
+// only in a module that imports it; without the import no value of it can exist
+export func is_known_type_name(tc: *TypeChecker, name: string) -> bool {
     if str_eq(name, "int8") || str_eq(name, "uint8") { return true }
     if str_eq(name, "int16") || str_eq(name, "uint16") { return true }
     if str_eq(name, "int32") || str_eq(name, "uint32") { return true }
@@ -72,6 +82,10 @@ func is_known_type_name(tc: *TypeChecker, name: string) -> bool {
 }
 
 func reject_unknown_param_type(tc: *TypeChecker, tyid: int64, lo: int64, hi: int64) -> void {
+    reject_unknown_type_at(tc, tyid, lo, hi, "")
+}
+
+func reject_unknown_type_at(tc: *TypeChecker, tyid: int64, lo: int64, hi: int64, place: string) -> void {
     if (*tc).types_only { return }
     if tyid < 0 { return }
     a: *Ast = (*tc).ast
@@ -79,23 +93,95 @@ func reject_unknown_param_type(tc: *TypeChecker, tyid: int64, lo: int64, hi: int
     if n.kind == tk_named() {
         name: string = ast_name(a, n.a)
         if !is_known_type_name(tc, name) {
-            tc_emit(tc, unknown_type_msg(name), lo, hi)
+            tc_emit(tc, unknown_type_at_msg(name, place), lo, hi)
         }
         for i in 0..n.c {
-            reject_unknown_param_type(tc, vec_get((*a).kids, n.b + i), lo, hi)
+            reject_unknown_type_at(tc, vec_get((*a).kids, n.b + i), lo, hi, place)
         }
     } else if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
-        reject_unknown_param_type(tc, n.a, lo, hi)
+        reject_unknown_type_at(tc, n.a, lo, hi, place)
     } else if n.kind == tk_tuple() {
         for j in 0..n.b {
-            reject_unknown_param_type(tc, vec_get((*a).kids, n.a + j), lo, hi)
+            reject_unknown_type_at(tc, vec_get((*a).kids, n.a + j), lo, hi, place)
         }
     } else if n.kind == tk_func() {
         for k in 0..n.b {
-            reject_unknown_param_type(tc, vec_get((*a).kids, n.a + k), lo, hi)
+            reject_unknown_type_at(tc, vec_get((*a).kids, n.a + k), lo, hi, place)
         }
-        reject_unknown_param_type(tc, n.c, lo, hi)
+        reject_unknown_type_at(tc, n.c, lo, hi, place)
     }
+}
+
+// The place a declared field sits, " in the field 'pr' of 'Holder'" or, for an enum
+// payload, " in the payload 'b' of 'Sig.On'"
+func field_place(word: string, field: string, owner: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, " in the ")
+    sb_push(b, word)
+    sb_push(b, " '")
+    sb_push(b, field)
+    sb_push(b, "' of '")
+    sb_push(b, owner)
+    sb_push_char(b, 39)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// Refuses each field of a slice declared with a type name nothing declares, read
+// under the declaration's own type parameters, which the caller has made current
+func reject_unknown_field_types(tc: *TypeChecker, off: int64, len: int64, word: string, owner: string, lo: int64, hi: int64) -> void {
+    a: *Ast = (*tc).ast
+    for i in 0..len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, off + i))
+        reject_unknown_type_at(tc, fld.ty, lo, hi, field_place(word, ast_name(a, fld.name), owner))
+    }
+}
+
+// Refuses a struct that declares one field name twice. Every read, store, and
+// literal names a field by its name, so the second could never be reached, and its
+// slot would sit in the layout holding nothing
+func reject_duplicate_fields(tc: *TypeChecker, sd: StructNode) -> void {
+    a: *Ast = (*tc).ast
+    seen: *Map<string, int64> = alloc(map_new())
+    for i in 0..sd.fields_len {
+        fname: string = ast_name(a, vec_get((*a).fields, vec_get((*a).kids, sd.fields_off + i)).name)
+        if map_has(seen, fname) {
+            tc_emit(tc, "struct '" + ast_name(a, sd.name) + "' declares field '" + fname + "' twice; give each field its own name", sd.lo, sd.hi)
+        }
+        map_put(seen, fname, i)
+    }
+}
+
+// Refuses a struct field or an enum payload declared with an unknown type name. No
+// value of such a struct can be built, but its size and every place that names it
+// would read a layout nothing defines
+func check_decl_field_types(tc: *TypeChecker, it: ItemNode) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    saved: *Map<string, int64> = (*tc).cur_generics
+    if it.kind == ik_struct() {
+        sd: StructNode = vec_get((*a).structs, it.id)
+        reject_duplicate_fields(tc, sd)
+        set_cur_generics(tc, sd.generics_off, sd.generics_len)
+        reject_unknown_field_types(tc, sd.fields_off, sd.fields_len, "field", ast_name(a, sd.name), sd.lo, sd.hi)
+    } else if it.kind == ik_enum() {
+        ed: EnumNode = vec_get((*a).enums, it.id)
+        set_cur_generics(tc, ed.generics_off, ed.generics_len)
+        for v in 0..ed.variants_len {
+            va: VariantNode = vec_get((*a).variants, vec_get((*a).kids, ed.variants_off + v))
+            b: *StringBuilder = alloc(sb_new())
+            sb_push(b, ast_name(a, ed.name))
+            sb_push_char(b, 46)
+            sb_push(b, ast_name(a, va.name))
+            owner: string = substring(sb_cstr(b), 0, sb_size(b))
+            sb_free(b)
+            free(b)
+            reject_unknown_field_types(tc, va.fields_off, va.fields_len, "payload", owner, ed.lo, ed.hi)
+        }
+    }
+    (*tc).cur_generics = saved
 }
 
 func check_main_sig(tc: *TypeChecker, f: FuncNode) -> void {
@@ -362,6 +448,8 @@ func tc_run(tc: *TypeChecker) -> void {
     for it in items {
         if it.kind == ik_func() {
             check_func(tc, vec_get((*a).funcs, it.id), "")
+        } else if it.kind == ik_struct() || it.kind == ik_enum() {
+            check_decl_field_types(tc, it)
         } else if it.kind == ik_impl() {
             im: ImplNode = vec_get((*a).impls, it.id)
             enums: *Map<string, EnumSig> = (*tc).enums
@@ -424,6 +512,7 @@ export func typeck_run_with_info(a: *Ast, info: EscapeInfo) -> *TypeChecker {
 // empty summaries), since the surface pass already ran them at full fidelity.
 export func typeck_check_ground(a: *Ast, future_table: *Map<string, int64>) -> *Vector<SpanDiagnostic> {
     tc: *TypeChecker = tc_new(a, true, future_table)
+    check_by_value_cycles(tc)
     tc_run(tc)
     return (*tc).errors
 }

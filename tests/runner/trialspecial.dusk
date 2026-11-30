@@ -1,0 +1,153 @@
+// testrun trialspecial: the specials around the C a build hands clang that a single
+// record cannot set up. link_lib_prebuilt compiles a C file to an object first and
+// builds libraries that @link it, since a prebuilt object is what the check reads
+// and a record names only sources. directive_paths_at_cwd builds from inside a
+// directory of its own, where a resolved @csource path starts with the file's own
+// name, beside a decoy that would run a script as the linker if clang ever read
+// that path as a response file.
+
+@paradigm procedural
+
+@import std.string
+@import std.os
+@import exec
+
+// Runs one compiler command with the words given from the repository root,
+// capturing stdout, stderr, and the exit code under target/testrun/<tag>, and
+// answers the exit code, or -1 when the harness could not run it.
+func dusk_words(bin: string, tag: string, words: string) -> int64 {
+    dir: string = "target/testrun/" + tag
+    qbin: string = quote(bin)
+    line: string = "mkdir -p " + dir + " && " + qbin + " " + words + " > " + dir + "/out.txt 2> " + dir + "/err.txt < /dev/null; echo $? > " + dir + "/code.txt"
+    rc: int64 = run(line)
+    free(line)
+    free(qbin)
+    if rc != 0 {
+        return -1
+    }
+    return slurp_int(dir + "/code.txt")
+}
+
+// The stderr a dusk_words run captured.
+func words_err(tag: string) -> string {
+    return slurp("target/testrun/" + tag + "/err.txt")
+}
+
+// One library build that must be refused with the object sentence for on_event.
+func expect_object_refusal(bin: string, tag: string, file: string) -> string {
+    code: int64 = dusk_words(bin, tag, "build --lib " + file)
+    err: string = words_err(tag)
+    want: string = "dusk: an object in the library calls 'on_event', and nothing in C defines it; declare the dusk function export \"C\" if the call means it"
+    if code == 0 || !str_contains(err, want) {
+        return f"{file} exited {code} with '{err}', want a refusal holding '{want}'"
+    }
+    return ""
+}
+
+/** Compiles examples/link_lib_prebuilt_obj.c to the object the three library
+ *  examples @link, then builds each: the object's call of an internal on_event is
+ *  refused beside a @csource and with none, and the same call of an export "C"
+ *  on_event builds.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func link_lib_prebuilt(bin: string) -> string {
+    cc: int64 = run("mkdir -p target/testrun && clang -c examples/link_lib_prebuilt_obj.c -o target/testrun/link_lib_prebuilt_obj.o > target/testrun/prebuilt_cc.txt 2>&1")
+    if cc != 0 {
+        return "clang could not compile the prebuilt object: " + slurp("target/testrun/prebuilt_cc.txt")
+    }
+    r1: string = expect_object_refusal(bin, "prebuilt_fail", "examples/link_lib_prebuilt_fail.dusk")
+    if str_len(r1) > 0 {
+        return r1
+    }
+    r2: string = expect_object_refusal(bin, "prebuilt_nocs", "examples/link_lib_prebuilt_nocs_fail.dusk")
+    if str_len(r2) > 0 {
+        return r2
+    }
+    code: int64 = dusk_words(bin, "prebuilt_ok", "build --lib examples/link_lib_prebuilt_ok.dusk")
+    if code != 0 {
+        return f"examples/link_lib_prebuilt_ok.dusk exited {code}: " + words_err("prebuilt_ok")
+    }
+    return ""
+}
+
+// The shell line that makes the directory the cwd checks run in: the at-name
+// example and its C source, and a decoy beside them. clang reads an argument
+// @NAME as the response file NAME, so the decoy is csource_at_name.c without the
+// '@', holding an option that runs a marker script as the linker, and the script.
+func at_cwd_setup() -> string {
+    mut s: string = "rm -rf target/testrun/at_cwd && mkdir -p target/testrun/at_cwd"
+    s += " && cp examples/csource_at_name_ok.dusk examples/@csource_at_name.c target/testrun/at_cwd/"
+    s += " && cd target/testrun/at_cwd"
+    s += " && printf '#!/bin/sh\\ntouch \"$(dirname \"$0\")/RAN\"\\nexit 1\\n' > marker.sh && chmod +x marker.sh"
+    s += " && printf '%s\\n' \"--ld-path=$PWD/marker.sh\" > csource_at_name.c"
+    return s
+}
+
+// Runs the compiler from inside target/testrun/at_cwd, with the binary and the
+// toolchain home made absolute first, and answers the exit code, or -1.
+func dusk_at_cwd(bin: string, tag: string, words: string) -> int64 {
+    qbin: string = quote(bin)
+    mut s: string = "root=$PWD; b=" + qbin + "; case \"$b\" in /*) ;; *) b=\"$root/$b\" ;; esac"
+    s += "; home=\"${DUSK_HOME:-$root}\"; cd target/testrun/at_cwd"
+    s += " && DUSK_HOME=\"$home\" \"$b\" " + words + " > " + tag + "_out.txt 2> " + tag + "_err.txt < /dev/null; echo $? > " + tag + "_code.txt"
+    rc: int64 = run(s)
+    free(qbin)
+    if rc != 0 {
+        return -1
+    }
+    return slurp_int("target/testrun/at_cwd/" + tag + "_code.txt")
+}
+
+// Whether the decoy's marker script ran.
+func marker_ran() -> bool {
+    return run("test -e target/testrun/at_cwd/RAN") == 0
+}
+
+/** From inside a directory of its own, where the C source named ./@csource_at_name.c
+ *  resolves to a path that starts with '@', the program runs and its library
+ *  builds: the path reaches clang behind ./, so clang compiles the file rather than
+ *  reading the decoy beside it as a response file, and the decoy's marker script
+ *  never runs.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func directive_paths_at_cwd(bin: string) -> string {
+    setup: int64 = run(at_cwd_setup())
+    if setup != 0 {
+        return "could not make target/testrun/at_cwd"
+    }
+    code: int64 = dusk_at_cwd(bin, "run", "run csource_at_name_ok.dusk")
+    if marker_ran() {
+        return "the run read csource_at_name.c as a response file and ran its linker"
+    }
+    out: string = slurp("target/testrun/at_cwd/run_out.txt")
+    if code != 0 || !str_eq(out, "47\n") {
+        err: string = slurp("target/testrun/at_cwd/run_err.txt")
+        return f"csource_at_name_ok.dusk run from its own directory exited {code} with '{out}' and '{err}', want 47"
+    }
+    code2: int64 = dusk_at_cwd(bin, "lib", "build --lib csource_at_name_ok.dusk")
+    if marker_ran() {
+        return "the library build read csource_at_name.c as a response file and ran its linker"
+    }
+    if code2 != 0 {
+        err2: string = slurp("target/testrun/at_cwd/lib_err.txt")
+        return f"build --lib csource_at_name_ok.dusk from its own directory exited {code2}: {err2}"
+    }
+    return ""
+}
+
+/** Whether a special name belongs to this family.
+ *  @param name the record's special
+ *  @return whether run_trial_special takes it */
+export func is_trial_special(name: string) -> bool {
+    return str_eq(name, "link_lib_prebuilt") || str_eq(name, "directive_paths_at_cwd")
+}
+
+/** Dispatches one special of this family.
+ *  @param name the record's special
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+export func run_trial_special(name: string, bin: string) -> string {
+    if str_eq(name, "link_lib_prebuilt") { return link_lib_prebuilt(bin) }
+    if str_eq(name, "directive_paths_at_cwd") { return directive_paths_at_cwd(bin) }
+    return f"unknown special '{name}'"
+}

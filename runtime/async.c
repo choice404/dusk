@@ -547,6 +547,11 @@ _Static_assert(sizeof(cool_task) == 48, "the task header must be exactly 48 byte
    fills the parameter slots, then cool_task_start schedules it. Owner only. */
 void *cool_task_new(void *poll, int64_t frame_size, int64_t result_size) {
     cool_loop_assert_owner();
+    // Codegen passes the task's own poll symbol; a null one would be called from
+    // the loop with no dusk location to name, so it faults by name here
+    if (!poll) {
+        cool_async_fatal("fatal: call of an empty function value\n");
+    }
     int64_t elem_size = result_size < 1 ? 1 : result_size;
     cool_future *fut = (cool_future *)cool_handle_alloc((int64_t)sizeof(cool_future) + elem_size);
     if (!fut) {

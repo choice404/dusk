@@ -21,6 +21,9 @@ export struct TyArena {
     kids: *Vector<int64>,
     interner: *Interner,
     ids: *Map<string, int64>,
+    // The id of each form ty_shape_key packs into an int, filled the first time the
+    // form interns through its canonical code
+    shapes: *Map<int64, int64>,
 }
 
 export func tyk_int() -> int64 { return 0 }
@@ -47,11 +50,13 @@ export func ty_arena_new() -> *TyArena {
     nodes: *Vector<TyNode> = alloc(vec_new())
     kids: *Vector<int64> = alloc(vec_new())
     ids: *Map<string, int64> = alloc(map_new())
+    shapes: *Map<int64, int64> = alloc(map_new())
     return alloc(TyArena {
         nodes: nodes,
         kids: kids,
         interner: intern_new(),
         ids: ids,
+        shapes: shapes,
     })
 }
 
@@ -223,7 +228,44 @@ func ty_canon(t: *TyArena, n: TyNode) -> string {
     return out
 }
 
+// A type whose canonical code is a function of its kind and at most two ints answers
+// from the shape map once interned. Two nodes with one key share one canonical code,
+// so the id the map hands back is the id the code would find, and interning a code a
+// second time changes nothing, so skipping it is unobservable
 func ty_intern(t: *TyArena, n: TyNode) -> int64 {
+    shape: int64 = ty_shape_key(n)
+    shapes: *Map<int64, int64> = (*t).shapes
+    if shape >= 0 {
+        known: int64 = unwrap_or(map_get(shapes, shape), -1)
+        if known >= 0 { return known }
+    }
+    id: int64 = ty_intern_canon(t, n)
+    if shape >= 0 { map_put(shapes, shape, id) }
+    return id
+}
+
+// The int key of a form whose canonical code its kind and the ints the code reads fix
+// alone, the kind in the low five bits and those ints above it, or -1 for a tuple, a
+// function, an unlisted kind, and any int too wide for its slot. Only the ints ty_canon
+// reads go in: the sign flag of an integer as a bit, a width, a name id, a child id
+func ty_shape_key(n: TyNode) -> int64 {
+    k: int64 = n.kind
+    if ty_kind_is_leaf(k) { return k }
+    if k == tyk_int() || k == tyk_float() {
+        if n.w < 0 || n.w >= 1048576 { return -1 }
+        mut sign_bit: int64 = 0
+        if k == tyk_int() && n.a == 1 { sign_bit = 1 }
+        return k + 32 * (sign_bit + 2 * n.w)
+    }
+    if n.a < 0 || n.a >= 2147483648 { return -1 }
+    if k == tyk_named() || k == tyk_ptr() || k == tyk_rawptr() || k == tyk_slice() || k == tyk_collector() || k == tyk_future() {
+        return k + 32 * n.a
+    }
+    if k == tyk_array() && n.w >= 0 && n.w < 16777216 { return k + 32 * (n.a + 2147483648 * n.w) }
+    return -1
+}
+
+func ty_intern_canon(t: *TyArena, n: TyNode) -> int64 {
     c: string = ty_canon(t, n)
     kid: int64 = intern_owned((*t).interner, c)
     key: string = intern_get((*t).interner, kid)
@@ -281,23 +323,25 @@ export func ty_func(t: *TyArena, ps: *Vector<int64>, ret: int64) -> int64 {
 }
 
 export func named_ty(t: *TyArena, name: string) -> int64 {
-    if str_eq(name, "int8") { return ty_int(t, 8) }
-    if str_eq(name, "uint8") { return ty_uint(t, 8) }
-    if str_eq(name, "int16") { return ty_int(t, 16) }
-    if str_eq(name, "uint16") { return ty_uint(t, 16) }
-    if str_eq(name, "int32") { return ty_int(t, 32) }
-    if str_eq(name, "uint32") { return ty_uint(t, 32) }
-    if str_eq(name, "int64") { return ty_int(t, 64) }
-    if str_eq(name, "uint64") { return ty_uint(t, 64) }
-    if str_eq(name, "float32") { return ty_float(t, 32) }
-    if str_eq(name, "float64") { return ty_float(t, 64) }
-    if str_eq(name, "bool") { return ty_bool(t) }
-    if str_eq(name, "char") { return ty_char(t) }
-    if str_eq(name, "rune") { return ty_rune(t) }
-    if str_eq(name, "string") { return ty_str(t) }
-    if str_eq(name, "error") { return ty_error(t) }
-    if str_eq(name, "thread") { return ty_thread(t) }
-    if str_eq(name, "void") { return ty_unit(t) }
+    // One read of the first byte skips every compare that cannot match
+    c: char = name[0]
+    if c == 'i' && str_eq(name, "int8") { return ty_int(t, 8) }
+    if c == 'u' && str_eq(name, "uint8") { return ty_uint(t, 8) }
+    if c == 'i' && str_eq(name, "int16") { return ty_int(t, 16) }
+    if c == 'u' && str_eq(name, "uint16") { return ty_uint(t, 16) }
+    if c == 'i' && str_eq(name, "int32") { return ty_int(t, 32) }
+    if c == 'u' && str_eq(name, "uint32") { return ty_uint(t, 32) }
+    if c == 'i' && str_eq(name, "int64") { return ty_int(t, 64) }
+    if c == 'u' && str_eq(name, "uint64") { return ty_uint(t, 64) }
+    if c == 'f' && str_eq(name, "float32") { return ty_float(t, 32) }
+    if c == 'f' && str_eq(name, "float64") { return ty_float(t, 64) }
+    if c == 'b' && str_eq(name, "bool") { return ty_bool(t) }
+    if c == 'c' && str_eq(name, "char") { return ty_char(t) }
+    if c == 'r' && str_eq(name, "rune") { return ty_rune(t) }
+    if c == 's' && str_eq(name, "string") { return ty_str(t) }
+    if c == 'e' && str_eq(name, "error") { return ty_error(t) }
+    if c == 't' && str_eq(name, "thread") { return ty_thread(t) }
+    if c == 'v' && str_eq(name, "void") { return ty_unit(t) }
     return ty_named(t, name)
 }
 
@@ -306,7 +350,7 @@ export func lower(t: *TyArena, a: *Ast, id: int64, gens: *Map<string, int64>) ->
     n: TypeNode = vec_get((*a).types, id)
     if n.kind == tk_named() {
         name: string = ast_name(a, n.a)
-        if str_eq(name, "Future") && n.c == 1 {
+        if name[0] == 'F' && str_eq(name, "Future") && n.c == 1 {
             inner_id: int64 = vec_get((*a).kids, n.b)
             return ty_future(t, lower(t, a, inner_id, gens))
         }
@@ -337,6 +381,24 @@ export func lower(t: *TyArena, a: *Ast, id: int64, gens: *Map<string, int64>) ->
 }
 
 export func compat(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true)
+}
+
+// A char or a rune converts to an integer, and an integer to either, only as a value:
+// the conversion widens or narrows the one value as it moves, a tuple's members one
+// by one. A slice, an array, a pointer, a collector, or a future of chars is read in
+// place at a char's width, and a function value is called with the arguments and
+// returns the result at the widths its own body declares, so an element, a pointee,
+// a parameter, or a result holds to its own kind. Only an unsuffixed literal, which
+// is converted at the site that writes it, still adapts. is_value is false once the
+// walk is inside one of those, and every member below it holds to that
+func scalar_char_compat(na: TyNode, nb: TyNode, is_value: bool) -> bool {
+    if is_value { return true }
+    if na.kind == tyk_int() { return na.w == 0 }
+    return nb.w == 0
+}
+
+func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool) -> bool {
     if a == b { return true }
     na: TyNode = ty_get(t, a)
     nb: TyNode = ty_get(t, b)
@@ -351,21 +413,21 @@ export func compat(t: *TyArena, a: int64, b: int64) -> bool {
         return na.w == nb.w && na.a == nb.a
     }
     if na.kind == tyk_float() && nb.kind == tyk_float() { return na.w == 0 || nb.w == 0 || na.w == nb.w }
-    if na.kind == tyk_char() && nb.kind == tyk_int() { return true }
-    if na.kind == tyk_int() && nb.kind == tyk_char() { return true }
-    if na.kind == tyk_rune() && nb.kind == tyk_int() { return true }
-    if na.kind == tyk_int() && nb.kind == tyk_rune() { return true }
-    if na.kind == tyk_slice() && nb.kind == tyk_array() { return compat(t, na.a, nb.a) }
-    if na.kind == tyk_array() && nb.kind == tyk_slice() { return compat(t, na.a, nb.a) }
-    if na.kind == tyk_slice() && nb.kind == tyk_slice() { return compat(t, na.a, nb.a) }
-    if na.kind == tyk_array() && nb.kind == tyk_array() && na.w == nb.w { return compat(t, na.a, nb.a) }
+    if na.kind == tyk_char() && nb.kind == tyk_int() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_int() && nb.kind == tyk_char() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_rune() && nb.kind == tyk_int() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_int() && nb.kind == tyk_rune() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_slice() && nb.kind == tyk_array() { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_array() && nb.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_slice() && nb.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_array() && nb.kind == tyk_array() && na.w == nb.w { return compat_in(t, na.a, nb.a, false) }
     if na.kind == tyk_ptr() && nb.kind == tyk_ptr() {
         ia: TyNode = ty_get(t, na.a)
         ib: TyNode = ty_get(t, nb.a)
         if ia.kind == tyk_unit() || ib.kind == tyk_unit() { return true }
-        return compat(t, na.a, nb.a)
+        return compat_in(t, na.a, nb.a, false)
     }
-    if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat(t, na.a, nb.a) }
+    if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat_in(t, na.a, nb.a, false) }
     if na.kind == tyk_ptr() && nb.kind == tyk_rawptr() {
         ia2: TyNode = ty_get(t, na.a)
         return ia2.kind == tyk_unit()
@@ -374,24 +436,24 @@ export func compat(t: *TyArena, a: int64, b: int64) -> bool {
         ia3: TyNode = ty_get(t, na.a)
         ib3: TyNode = ty_get(t, nb.a)
         if ia3.kind == tyk_unknown() || ib3.kind == tyk_unknown() { return true }
-        return compat(t, na.a, nb.a)
+        return compat_in(t, na.a, nb.a, false)
     }
-    if na.kind == tyk_collector() && nb.kind == tyk_collector() { return compat(t, na.a, nb.a) }
+    if na.kind == tyk_collector() && nb.kind == tyk_collector() { return compat_in(t, na.a, nb.a, false) }
     if (na.kind == tyk_func() || na.kind == tyk_slice()) && nb.kind == tyk_collector() {
         inner: TyNode = ty_get(t, nb.a)
-        if inner.kind == tyk_func() || inner.kind == tyk_slice() { return compat(t, a, nb.a) }
+        if inner.kind == tyk_func() || inner.kind == tyk_slice() { return compat_in(t, a, nb.a, is_value) }
     }
     if na.kind == tyk_tuple() && nb.kind == tyk_tuple() && na.len == nb.len {
         for i in 0..na.len {
-            if !compat(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i)) { return false }
+            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value) { return false }
         }
         return true
     }
     if na.kind == tyk_func() && nb.kind == tyk_func() && na.len == nb.len {
         for j in 0..na.len {
-            if !compat(t, vec_get((*t).kids, na.off + j), vec_get((*t).kids, nb.off + j)) { return false }
+            if !compat_in(t, vec_get((*t).kids, na.off + j), vec_get((*t).kids, nb.off + j), false) { return false }
         }
-        return compat(t, na.a, nb.a)
+        return compat_in(t, na.a, nb.a, false)
     }
     return false
 }
@@ -582,6 +644,10 @@ export func harden(t: *TyArena, id: int64) -> int64 {
     n: TyNode = ty_get(t, id)
     if n.kind == tyk_int() && n.w == 0 { return ty_int(t, 64) }
     if n.kind == tyk_float() && n.w == 0 { return ty_float(t, 64) }
+    // An element is stored at the width the binding fixes, so a literal's elements
+    // default the way a lone literal does
+    if n.kind == tyk_array() { return ty_array(t, harden(t, n.a), n.w) }
+    if n.kind == tyk_slice() { return ty_slice(t, harden(t, n.a)) }
     if n.kind == tyk_tuple() {
         xs: *Vector<int64> = alloc(vec_new())
         for i in 0..n.len {

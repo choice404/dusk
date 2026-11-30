@@ -1,0 +1,217 @@
+// tczerocall: the call sites that license a `zero()` argument on the surface pass. A
+// call through a function type, a top level, foreign, or function value callee, licenses
+// each argument against its parameter; a call written on a field licenses an enum
+// constructor's payload, a method's or an interface method's parameters, or a function
+// typed field's. Wherever the written parameter names a type parameter of the callee,
+// the argument is marked instead, since the callee's instance is inferred from the
+// arguments themselves and so cannot also supply a `zero()` its type.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tciface
+@import tczero
+
+func find_func(a: *Ast, name: string) -> int64 {
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_func() {
+            f: FuncNode = vec_get((*a).funcs, it.id)
+            if str_eq(ast_name(a, f.name), name) { return it.id }
+        }
+    }
+    return -1
+}
+
+/** Licenses the arguments of a call through a function type, a top level function, a
+ *  foreign function, or a function value, against the parameter types. A variadic foreign
+ *  call declares no type for what it passes beyond its fixed parameters, so its arguments
+ *  stay unlicensed.
+ *  @params tc - The checker
+ *  @params f - The callee expression
+ *  @params cn - The callee's function type
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count */
+export func license_call_args(tc: *TypeChecker, f: ExprNode, cn: TyNode, arg_off: int64, arg_len: int64) -> void {
+    if cn.kind != tyk_func() || cn.len != arg_len { return }
+    if !slice_holds_zero(tc, arg_off, arg_len, 0, 1) { return }
+    a: *Ast = (*tc).ast
+    mut fid: int64 = -1
+    mut owner: string = ""
+    if f.kind == xk_ident() {
+        owner = ast_name(a, f.a)
+        if sig_is_variadic_foreign((*tc).sigtab, owner) && !is_local(tc, owner) { return }
+        if sig_has_fn((*tc).sigtab, owner) && !is_local(tc, owner) { fid = find_func(a, owner) }
+    }
+    for i in 0..arg_len {
+        arg_id: int64 = vec_get((*a).kids, arg_off + i)
+        p: int64 = vec_get((*(*tc).ty).kids, cn.off + i)
+        if fid < 0 {
+            license_zero(tc, arg_id, p)
+        } else {
+            fn: FuncNode = vec_get((*a).funcs, fid)
+            gens: *Map<string, int64> = names_set(a, fn.generics_off, fn.generics_len)
+            pn: ParamNode = vec_get((*a).params, vec_get((*a).kids, fn.params_off + i))
+            license_or_generic(tc, arg_id, p, pn.ty, gens, owner)
+        }
+    }
+}
+
+// The declared method an impl of the named type carries, or -1.
+func find_impl_method(a: *Ast, recv: string, mname: string) -> int64 {
+    impls: *Vector<ImplNode> = (*a).impls
+    for im in impls {
+        if str_eq(ast_name(a, im.ty), recv) {
+            for i in 0..im.methods_len {
+                fid: int64 = vec_get((*a).kids, im.methods_off + i)
+                f: FuncNode = vec_get((*a).funcs, fid)
+                if str_eq(ast_name(a, f.name), mname) { return fid }
+            }
+        }
+    }
+    return -1
+}
+
+func find_enum(a: *Ast, name: string) -> int64 {
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_enum() {
+            ed: EnumNode = vec_get((*a).enums, it.id)
+            if str_eq(ast_name(a, ed.name), name) { return it.id }
+        }
+    }
+    return -1
+}
+
+func find_variant(a: *Ast, ed: EnumNode, v: string) -> int64 {
+    for vi in 0..ed.variants_len {
+        vid: int64 = vec_get((*a).kids, ed.variants_off + vi)
+        va: VariantNode = vec_get((*a).variants, vid)
+        if str_eq(ast_name(a, va.name), v) { return vid }
+    }
+    return -1
+}
+
+// Whether the i-th parameter an interface method declares names a type parameter of
+// the interface, which only the value behind the interface could settle.
+func iface_param_generic(a: *Ast, recv: string, mname: string, i: int64) -> bool {
+    ifaces: *Vector<InterfaceNode> = (*a).interfaces
+    for iface in ifaces {
+        if iface.generics_len > 0 && str_eq(ast_name(a, iface.name), recv) {
+            gens: *Map<string, int64> = names_set(a, iface.generics_off, iface.generics_len)
+            for j in 0..iface.methods_len {
+                ms: MethodSigNode = vec_get((*a).method_sigs, vec_get((*a).kids, iface.methods_off + j))
+                if str_eq(ast_name(a, ms.name), mname) && i < ms.params_len {
+                    pn: ParamNode = vec_get((*a).params, vec_get((*a).kids, ms.params_off + i))
+                    return type_mentions(a, pn.ty, gens)
+                }
+            }
+        }
+    }
+    return false
+}
+
+func license_ctor_args(tc: *TypeChecker, en: string, v: string, arg_off: int64, arg_len: int64) -> void {
+    a: *Ast = (*tc).ast
+    eid: int64 = find_enum(a, en)
+    if eid < 0 { return }
+    ed: EnumNode = vec_get((*a).enums, eid)
+    vid: int64 = find_variant(a, ed, v)
+    if vid < 0 { return }
+    va: VariantNode = vec_get((*a).variants, vid)
+    gens: *Map<string, int64> = names_set(a, ed.generics_off, ed.generics_len)
+    payloads: VariantSig = sig_variant_for_enum((*tc).sigtab, en, v)
+    mut i: int64 = 0
+    while i < va.fields_len && i < arg_len && i < payloads.len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, va.fields_off + i))
+        pty: int64 = sig_ty_at((*tc).sigtab, TyList { off: payloads.off, len: payloads.len }, i)
+        license_or_generic(tc, vec_get((*a).kids, arg_off + i), pty, fld.ty, gens, en)
+        i++
+    }
+}
+
+// The type name a receiver's inferred type names through any pointer, or "".
+func named_receiver(tc: *TypeChecker, ty: int64) -> string {
+    mut t: int64 = ty
+    mut n: TyNode = ty_get((*tc).ty, t)
+    while n.kind == tyk_ptr() || n.kind == tyk_rawptr() {
+        t = n.a
+        n = ty_get((*tc).ty, t)
+    }
+    if n.kind != tyk_named() { return "" }
+    return ty_name((*tc).ty, t)
+}
+
+// Licenses the arguments of a call through a function typed field, `h.cb(zero())`,
+// against the field's parameter types.
+func license_field_fn_args(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64) -> void {
+    a: *Ast = (*tc).ast
+    n: TyNode = ty_get((*tc).ty, chain_ty(tc, callee_id))
+    if n.kind != tyk_func() || n.len != arg_len { return }
+    for i in 0..arg_len {
+        license_zero(tc, vec_get((*a).kids, arg_off + i), vec_get((*(*tc).ty).kids, n.off + i))
+    }
+}
+
+/** Licenses the arguments of a call written on a field: an enum constructor's payload
+ *  against the variant's declared payload types, a method call's arguments against the
+ *  method's parameters, an impl method or an interface method, and a call through a
+ *  function typed field against the field's parameters. Runs after the receiver is
+ *  inferred and before the arguments are.
+ *  @params tc - The checker
+ *  @params callee_id - The callee, a field expression
+ *  @params base_ty - The receiver's inferred type
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count */
+export func license_field_call_args(tc: *TypeChecker, callee_id: int64, base_ty: int64, arg_off: int64, arg_len: int64) -> void {
+    if !slice_holds_zero(tc, arg_off, arg_len, 0, 1) { return }
+    a: *Ast = (*tc).ast
+    f: ExprNode = vec_get((*a).exprs, callee_id)
+    mname: string = ast_name(a, f.b)
+    base: ExprNode = vec_get((*a).exprs, f.a)
+    enums: *Map<string, EnumSig> = (*tc).enums
+    if base.kind == xk_ident() && map_has(enums, ast_name(a, base.a)) {
+        license_ctor_args(tc, ast_name(a, base.a), mname, arg_off, arg_len)
+        return
+    }
+    mut recv: string = receiver_type_name(tc, f.a)
+    if str_len(recv) == 0 && base.kind == xk_ident() { recv = iface_bind_name(tc, ast_name(a, base.a)) }
+    if str_len(recv) == 0 { recv = named_receiver(tc, base_ty) }
+    if str_len(recv) == 0 { return }
+    key: string = sig_pair_key(recv, mname)
+    method_params: *Map<string, TyList> = (*tc).method_params
+    iface_params: *Map<string, TyList> = (*tc).iface_method_params
+    mut params: TyList = TyList { off: 0, len: 0 }
+    if map_has(method_params, key) {
+        params = unwrap_or(map_get(method_params, key), params)
+    } else if map_has(iface_params, key) {
+        params = unwrap_or(map_get(iface_params, key), params)
+    } else {
+        license_field_fn_args(tc, callee_id, arg_off, arg_len)
+        return
+    }
+    if params.len != arg_len { return }
+    mid: int64 = find_impl_method(a, recv, mname)
+    for i in 0..arg_len {
+        arg_id: int64 = vec_get((*a).kids, arg_off + i)
+        p: int64 = sig_ty_at((*tc).sigtab, params, i)
+        if mid < 0 && iface_param_generic(a, recv, mname, i) {
+            refuse_generic_zero(tc, arg_id, mname)
+        } else if mid < 0 {
+            license_zero(tc, arg_id, p)
+        } else {
+            mf: FuncNode = vec_get((*a).funcs, mid)
+            gens: *Map<string, int64> = names_set(a, mf.generics_off, mf.generics_len)
+            pn: ParamNode = vec_get((*a).params, vec_get((*a).kids, mf.params_off + i))
+            license_or_generic(tc, arg_id, p, pn.ty, gens, mname)
+        }
+    }
+}

@@ -12,19 +12,11 @@
 @import genptr
 @import genenum
 
-export struct Place { ok: bool, ty: int64, ptr: string }
-
-// The enum index for a top-level name, or -1. A tuple/struct/array literal or an
-// enum constructor has no place, so static_expr_ty types it directly rather than
-// through gs_lookup; the enum constructor cases route through this.
-func gp_enum_id(a: *Ast, name: string) -> int64 {
-    enums: *Vector<EnumNode> = (*a).enums
-    for i in 0..vec_len(enums) {
-        e: EnumNode = vec_get(enums, i)
-        if str_eq(ast_name(a, e.name), name) { return i }
-    }
-    return -1
-}
+// A place's address. temp marks storage the lowering minted for a value with no place
+// of its own, the slot an array valued call result is spilled to, and every element or
+// member inside it: a read through it is sound, a store would land in a copy the
+// statement throws away, so the three store lowerings refuse it.
+export struct Place { ok: bool, ty: int64, ptr: string, temp: bool }
 
 // The return cty of an interface method, read from the interface declaration in the AST so
 // a match arm or bind of s.method() over an interface value sizes its result slot. All
@@ -65,6 +57,81 @@ func gp_cast_ret(c: *CTyArena, name: string) -> int64 {
     if str_eq(name, "uint64") { return cty_uint(c, 64) }
     if str_eq(name, "char") { return cty_char(c) }
     if str_eq(name, "rune") { return cty_int(c, 32) }
+    return cty_void(c)
+}
+
+// The element cty of a collection a higher order builtin walks, a slice or an
+// array, or void for anything else
+func gp_elem_ty(s: *GenFuncState, id: int64) -> int64 {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), static_expr_ty(s, id))
+    if n.kind == ctyk_slice() || n.kind == ctyk_array() { return n.a }
+    return cty_void(c)
+}
+
+// The return cty of a function value argument, or void when it does not type
+func gp_fn_ret(s: *GenFuncState, id: int64) -> int64 {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ft: int64 = static_expr_ty(s, id)
+    if vec_get(cty_nodes(c), ft).kind != ctyk_closure() { return cty_void(c) }
+    return cty_closure_ret(c, ft)
+}
+
+// The cty async_run yields for its argument, read the way gen_async_run reads it:
+// the declared return of the async function the argument calls, else int32
+func gp_async_run_ret(s: *GenFuncState, id: int64) -> int64 {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind != xk_call() { return cty_int(c, 32) }
+    ce: ExprNode = vec_get((*a).exprs, e.a)
+    if ce.kind != xk_ident() { return cty_int(c, 32) }
+    name: string = ast_name(a, ce.a)
+    if !genctx_has_fn((*s).ctx, name) { return cty_int(c, 32) }
+    sig: GenFnSig = genctx_fn((*s).ctx, name)
+    if sig.is_async { return sig.ret }
+    return cty_int(c, 32)
+}
+
+// The cty a builtin call yields, the type gen_call's lowering of that builtin
+// gives its value, for every builtin whose result is neither an int64 nor void;
+// void for any other name, or when an argument the answer rests on does not type.
+// The if expression, match arm, ternary, and aggregate member walks all size a
+// builtin's result through here, so none of them falls back to an i64 slot
+func gp_builtin_ret(s: *GenFuncState, name: string, off: int64, len: int64) -> int64 {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    if str_eq(name, "cstr") && len > 0 { return cty_rawptr(c, cty_char(c)) }
+    if str_eq(name, "alloc_bytes") || str_eq(name, "debug_alloc") { return cty_rawptr(c, cty_int(c, 8)) }
+    if str_eq(name, "write_file") || str_eq(name, "join") || str_eq(name, "submit") { return cty_error(c) }
+    if str_eq(name, "async_run") && len > 0 { return gp_async_run_ret(s, vec_get((*a).kids, off)) }
+    if len < 2 { return cty_void(c) }
+    first: int64 = vec_get((*a).kids, off)
+    second: int64 = vec_get((*a).kids, off + 1)
+    if str_eq(name, "ptr_add") {
+        pn: CTyNode = vec_get(cty_nodes(c), static_expr_ty(s, first))
+        if pn.kind == ctyk_ptr() || pn.kind == ctyk_rawptr() { return cty_rawptr(c, pn.a) }
+        return cty_void(c)
+    }
+    if str_eq(name, "reduce") {
+        relem: int64 = gp_elem_ty(s, first)
+        if vec_get(cty_nodes(c), relem).kind == ctyk_void() { return relem }
+        pair: *Vector<int64> = alloc(vec_new())
+        vec_push(pair, relem)
+        vec_push(pair, cty_error(c))
+        return cty_tuple_make(c, pair)
+    }
+    if str_eq(name, "filter") || str_eq(name, "map") {
+        mut elem: int64 = gp_elem_ty(s, first)
+        if str_eq(name, "map") { elem = gp_fn_ret(s, second) }
+        if vec_get(cty_nodes(c), elem).kind == ctyk_void() { return elem }
+        return cty_intern(c, ctyk_slice(), elem, 0, "")
+    }
+    if str_eq(name, "fold") && len > 2 {
+        acc: int64 = gp_fn_ret(s, vec_get((*a).kids, off + 2))
+        if vec_get(cty_nodes(c), acc).kind != ctyk_void() { return acc }
+        return gp_lit_ty(s, second)
+    }
     return cty_void(c)
 }
 
@@ -129,6 +196,11 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
         if ok { return lv.ty }
     }
     if e.kind == xk_float() { return cty_f64(c) }
+    // A zero() mono resolved carries its ground type, the type its value has
+    if e.kind == xk_zero_type() { return cty_lower_ast(c, a, e.a) }
+    // A lambda literal is the closure gen_lambda builds from its own signature, so
+    // a higher order builtin over one types its result
+    if e.kind == xk_lambda() { return cty_intern_full(c, ctyk_closure(), e.a, e.b, e.c, "lambda") }
     if e.kind == xk_struct_lit() {
         sname: string = ast_name(a, e.a)
         if str_eq(sname, "error") { return cty_error(c) }
@@ -150,7 +222,7 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
         base_e: ExprNode = vec_get((*a).exprs, e.a)
         if base_e.kind == xk_ident() {
             bname: string = ast_name(a, base_e.a)
-            if !gs_has(s, bname) && gp_enum_id(a, bname) >= 0 {
+            if !gs_has(s, bname) && cty_enum_id(c, bname) >= 0 {
                 return cty_intern(c, ctyk_enum(), 0, 0, bname)
             }
         }
@@ -224,6 +296,8 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
                 // A cast builtin spelled as a call, float64(n), yields the cast's type.
                 castt: int64 = gp_cast_ret(c, cname)
                 if vec_get(cty_nodes(c), castt).kind != ctyk_void() { return castt }
+                bret: int64 = gp_builtin_ret(s, cname, e.b, e.c)
+                if vec_get(cty_nodes(c), bret).kind != ctyk_void() { return bret }
                 if genctx_has_fn((*s).ctx, cname) {
                     sig: GenFnSig = genctx_fn((*s).ctx, cname)
                     return sig.ret
@@ -238,7 +312,7 @@ export func static_expr_ty(s: *GenFuncState, id: int64) -> int64 {
             cbase: ExprNode = vec_get((*a).exprs, callee.a)
             if cbase.kind == xk_ident() {
                 cbname: string = ast_name(a, cbase.a)
-                if !gs_has(s, cbname) && gp_enum_id(a, cbname) >= 0 {
+                if !gs_has(s, cbname) && cty_enum_id(c, cbname) >= 0 {
                     return cty_intern(c, ctyk_enum(), 0, 0, cbname)
                 }
             }
@@ -346,6 +420,72 @@ func guard_char_index(s: *GenFuncState, cls: int64, data: string, index: string)
     if cls == 0 { unclassified_index(s) }
 }
 
+// The element address of a base that has a place, the array, slice, managed
+// pointer, or raw pointer bp names, bound checked or char guarded as elem_addr says
+func elem_addr_at(s: *GenFuncState, bp: Place, index: string, cls: int64) -> Place {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), bp.ty)
+    mut data: string = bp.ptr
+    elem: int64 = n.a
+    if n.kind == ctyk_array() {
+        nb: *StringBuilder = alloc(sb_new())
+        sb_push_int(nb, n.b)
+        ns: string = gs_built(nb)
+        sb_free(nb)
+        free(nb)
+        bounds_check(s, index, ns)
+    } else if n.kind == ctyk_slice() {
+        lenp: string = next_tmp((*s).fb)
+        b0: *StringBuilder = alloc(sb_new())
+        sb_push(b0, lenp)
+        sb_push(b0, " = getelementptr { ptr, i64 }, ptr ")
+        sb_push(b0, bp.ptr)
+        sb_push(b0, ", i32 0, i32 1")
+        tx0: string = gs_built(b0)
+        sb_free(b0)
+        free(b0)
+        line((*s).fb, tx0)
+        free(tx0)
+        len: string = gen_load_slot(s, cty_int(c, 64), lenp)
+        bounds_check(s, index, len)
+        data = gen_load_slot(s, cty_rawptr(c, n.a), bp.ptr)
+    } else if n.kind == ctyk_ptr() {
+        fatv2: string = gen_load_slot(s, bp.ty, bp.ptr)
+        data = fat_checked(s, fatv2)
+    } else if n.kind == ctyk_rawptr() {
+        data = gen_load_slot(s, bp.ty, bp.ptr)
+        if vec_get(cty_nodes(c), elem).kind == ctyk_char() { guard_char_index(s, cls, data, index) }
+    } else {
+        return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
+    }
+    d: string = next_tmp((*s).fb)
+    ell: string = cty_ll(c, elem)
+    mut base_ll: string = ell
+    mut prefix: string = ""
+    if n.kind == ctyk_array() {
+        base_ll = cty_ll(c, bp.ty)
+        prefix = ", i64 0"
+    }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, d)
+    sb_push(b, " = getelementptr ")
+    sb_push(b, base_ll)
+    sb_push(b, ", ptr ")
+    sb_push(b, data)
+    sb_push(b, prefix)
+    sb_push(b, ", i64 ")
+    sb_push(b, index)
+    text: string = gs_built(b)
+    sb_free(b)
+    free(b)
+    line((*s).fb, text)
+    free(text)
+    free(ell)
+    // An element of a temporary array is part of the temporary; a pointer or a slice
+    // in a temporary slot still addresses the storage it points at
+    return Place { ok: true, ty: elem, ptr: d, temp: bp.temp && n.kind == ctyk_array() }
+}
+
 /** The address of one element of base_id at index, the place an index expression
  *  reads or writes. An array or slice base is bound checked against its length; a
  *  char pointer base is guarded by cls, the class the ground pass recorded on the
@@ -358,66 +498,7 @@ func guard_char_index(s: *GenFuncState, cls: int64, data: string, index: string)
 export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int64) -> Place {
     c: *CTyArena = genctx_ctys((*s).ctx)
     bp: Place = gen_place(s, base_id)
-    if bp.ok {
-        n: CTyNode = vec_get(cty_nodes(c), bp.ty)
-        mut data: string = bp.ptr
-        elem: int64 = n.a
-        if n.kind == ctyk_array() {
-            nb: *StringBuilder = alloc(sb_new())
-            sb_push_int(nb, n.b)
-            ns: string = gs_built(nb)
-            sb_free(nb)
-            free(nb)
-            bounds_check(s, index, ns)
-        } else if n.kind == ctyk_slice() {
-            lenp: string = next_tmp((*s).fb)
-            b0: *StringBuilder = alloc(sb_new())
-            sb_push(b0, lenp)
-            sb_push(b0, " = getelementptr { ptr, i64 }, ptr ")
-            sb_push(b0, bp.ptr)
-            sb_push(b0, ", i32 0, i32 1")
-            tx0: string = gs_built(b0)
-            sb_free(b0)
-            free(b0)
-            line((*s).fb, tx0)
-            free(tx0)
-            len: string = gen_load_slot(s, cty_int(c, 64), lenp)
-            bounds_check(s, index, len)
-            data = gen_load_slot(s, cty_rawptr(c, n.a), bp.ptr)
-        } else if n.kind == ctyk_ptr() {
-            fatv2: string = gen_load_slot(s, bp.ty, bp.ptr)
-            data = fat_checked(s, fatv2)
-        } else if n.kind == ctyk_rawptr() {
-            data = gen_load_slot(s, bp.ty, bp.ptr)
-            if vec_get(cty_nodes(c), elem).kind == ctyk_char() { guard_char_index(s, cls, data, index) }
-        } else {
-            return Place { ok: false, ty: cty_void(c), ptr: gs_copy("") }
-        }
-        d: string = next_tmp((*s).fb)
-        ell: string = cty_ll(c, elem)
-        mut base_ll: string = ell
-        mut prefix: string = ""
-        if n.kind == ctyk_array() {
-            base_ll = cty_ll(c, bp.ty)
-            prefix = ", i64 0"
-        }
-        b: *StringBuilder = alloc(sb_new())
-        sb_push(b, d)
-        sb_push(b, " = getelementptr ")
-        sb_push(b, base_ll)
-        sb_push(b, ", ptr ")
-        sb_push(b, data)
-        sb_push(b, prefix)
-        sb_push(b, ", i64 ")
-        sb_push(b, index)
-        text: string = gs_built(b)
-        sb_free(b)
-        free(b)
-        line((*s).fb, text)
-        free(text)
-        free(ell)
-        return Place { ok: true, ty: elem, ptr: d }
-    }
+    if bp.ok { return elem_addr_at(s, bp, index, cls) }
     bv: Val = gen_expr(s, base_id)
     bn: CTyNode = vec_get(cty_nodes(c), bv.ty)
     if bn.kind == ctyk_slice() {
@@ -449,9 +530,18 @@ export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int6
         free(b3)
         line((*s).fb, tx3)
         free(tx3)
-        return Place { ok: true, ty: bn.a, ptr: d2 }
+        return Place { ok: true, ty: bn.a, ptr: d2, temp: false }
     }
-    return Place { ok: false, ty: cty_void(c), ptr: gs_copy("") }
+    // A base with no place, a call result, a concatenation, a vector element, is
+    // evaluated once, spilled to an entry block slot, and indexed through the
+    // slot exactly as a place is, so its bound check or string guard is the one a
+    // local of the same type takes
+    if bn.kind == ctyk_array() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() {
+        slot: string = gen_alloca(s, bv.ty)
+        gen_store_slot(s, bv.ty, bv.op, slot)
+        return elem_addr_at(s, Place { ok: true, ty: bv.ty, ptr: slot, temp: bn.kind == ctyk_array() }, index, cls)
+    }
+    return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
 }
 
 export func gen_place(s: *GenFuncState, id: int64) -> Place {
@@ -462,30 +552,30 @@ export func gen_place(s: *GenFuncState, id: int64) -> Place {
         name: string = ast_name(a, e.a)
         ok, lv := gs_lookup(s, name)
         if ok {
-            return Place { ok: true, ty: lv.ty, ptr: lv.op }
+            return Place { ok: true, ty: lv.ty, ptr: lv.op, temp: false }
         }
     }
     if e.kind == xk_unary() && e.a == uop_deref() {
         v: Val = gen_expr(s, e.b)
         n: CTyNode = vec_get(cty_nodes(c), v.ty)
-        if n.kind == ctyk_ptr() { return Place { ok: true, ty: n.a, ptr: fat_checked(s, v.op) } }
-        if n.kind == ctyk_rawptr() { return Place { ok: true, ty: n.a, ptr: v.op } }
+        if n.kind == ctyk_ptr() { return Place { ok: true, ty: n.a, ptr: fat_checked(s, v.op), temp: false } }
+        if n.kind == ctyk_rawptr() { return Place { ok: true, ty: n.a, ptr: v.op, temp: false } }
     }
     if e.kind == xk_field() {
         base: Place = gen_place(s, e.a)
         if base.ok {
             index: int64 = cty_struct_field(c, base.ty, ast_name(a, e.b))
-            if index >= 0 { return Place { ok: true, ty: cty_struct_field_ty(c, base.ty, index), ptr: field_ptr(s, base.ty, base.ptr, index) } }
+            if index >= 0 { return Place { ok: true, ty: cty_struct_field_ty(c, base.ty, index), ptr: field_ptr(s, base.ty, base.ptr, index), temp: base.temp } }
         }
     }
     if e.kind == xk_index() {
         // A range index is a slice rvalue, not a place; it falls to the
         // rvalue slice path so a chained range like s[0..4][1..3] lowers.
         idx: ExprNode = vec_get((*a).exprs, e.b)
-        if idx.kind == xk_range() { return Place { ok: false, ty: cty_void(c), ptr: gs_copy("") } }
+        if idx.kind == xk_range() { return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false } }
         iv: Val = gen_expr(s, e.b)
         io: string = coerce(s, iv.ty, iv.op, cty_int(c, 64))
         return elem_addr(s, e.a, io, e.d)
     }
-    return Place { ok: false, ty: cty_void(c), ptr: gs_copy("") }
+    return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
 }

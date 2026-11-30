@@ -117,6 +117,10 @@ export struct TypeChecker {
     ground_tys: *Map<int64, int64>,
     // Preserve erased interface receiver names while each expression's scope is live
     ground_ifaces: *Map<int64, string>,
+    // The type every scalar index's base inferred to, keyed by the index expression's
+    // id, so the place rule and the immutable string rule judge a base that is no
+    // binding, a call result or a member of one, by its type rather than its spelling
+    index_bases: *Map<int64, int64>,
     lambda_returns: *Map<string, int64>,
     lambda_sinks: *Map<string, int64>,
     lambda_collect_sinks: *Map<string, int64>,
@@ -146,6 +150,12 @@ export struct TypeChecker {
     // the iterand is a struct field or a call whose type mono cannot re-infer.
     for_iter_asts: *Map<int64, int64>,
     match_ctx: int64,
+    // Each `zero()` call a declaring site licensed, keyed by expression id, mapped to
+    // the type the site declares; and each one that stands where only a type parameter
+    // of the named owner could supply its type. Surface only: monomorphization turns
+    // every `zero()` into a typed node, so the ground pass never meets a call.
+    zero_ctx: *Map<int64, int64>,
+    zero_generic: *Map<int64, string>,
     summary: SummaryHandle,
     sum_tables: *SumTables,
     // The frame relation of the function whose stores the escape check last asked
@@ -205,6 +215,9 @@ export func tc_new(a: *Ast, types_only: bool, future_table: *Map<string, int64>)
     for_iter_asts: *Map<int64, int64> = alloc(map_new())
     ground_tys: *Map<int64, int64> = alloc(map_new())
     ground_ifaces: *Map<int64, string> = alloc(map_new())
+    index_bases: *Map<int64, int64> = alloc(map_new())
+    zero_ctx: *Map<int64, int64> = alloc(map_new())
+    zero_generic: *Map<int64, string> = alloc(map_new())
     cur_generics: *Map<string, int64> = alloc(map_new())
     errors: *Vector<SpanDiagnostic> = alloc(vec_new())
     return alloc(TypeChecker {
@@ -254,6 +267,7 @@ export func tc_new(a: *Ast, types_only: bool, future_table: *Map<string, int64>)
         method_returns: ground_method_returns(sigs, types_only),
         ground_tys: ground_tys,
         ground_ifaces: ground_ifaces,
+        index_bases: index_bases,
         lambda_returns: lambda_returns,
         lambda_sinks: lambda_sinks,
         lambda_collect_sinks: lambda_collect_sinks,
@@ -271,6 +285,8 @@ export func tc_new(a: *Ast, types_only: bool, future_table: *Map<string, int64>)
         for_iters: for_iters,
         for_iter_asts: for_iter_asts,
         match_ctx: 0,
+        zero_ctx: zero_ctx,
+        zero_generic: zero_generic,
         summary: SummaryHandle { empty: true, returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() },
         sum_tables: sum_tables_new(a),
         relation_memo: relation_memo_new(),
@@ -315,14 +331,50 @@ export func reject_alloc_shadow(tc: *TypeChecker, name: string, lo: int64, hi: i
  *  @param hi the span end byte offset
  *  @return the "lo:hi" key */
 export func span_key(lo: int64, hi: int64) -> string {
-    b: *StringBuilder = alloc(sb_new())
-    sb_push_int(b, lo)
-    sb_push_char(b, 58)
-    sb_push_int(b, hi)
-    out: string = substring(sb_cstr(b), 0, sb_size(b))
-    sb_free(b)
-    free(b)
-    return out
+    lo_len: int64 = decimal_len(lo)
+    total: int64 = lo_len + 1 + decimal_len(hi)
+    d: *raw char = alloc_bytes(total + 1)
+    put_decimal(d, lo_len, lo)
+    d[lo_len] = ':'
+    put_decimal(d, total, hi)
+    d[total] = 0
+    return cstr(d)
+}
+
+// The byte count of n written in decimal, its sign included, as sb_push_int writes it
+func decimal_len(n: int64) -> int64 {
+    mut count: int64 = 1
+    if n < 0 {
+        count++
+    }
+    mut m: int64 = n / 10
+    while m != 0 {
+        count++
+        m = m / 10
+    }
+    return count
+}
+
+// Writes n in decimal into d so that its last digit sits just before end, the digits
+// read off the negated magnitude so the most negative value needs no special case
+func put_decimal(d: *raw char, end: int64, n: int64) -> void {
+    mut m: int64 = n
+    if n > 0 {
+        m = 0 - n
+    }
+    mut at: int64 = end
+    at--
+    d[at] = char(48 - (m % 10))
+    m = m / 10
+    while m != 0 {
+        at--
+        d[at] = char(48 - (m % 10))
+        m = m / 10
+    }
+    if n < 0 {
+        at--
+        d[at] = '-'
+    }
 }
 
 /** Lowers a written AST type to its checker type id, fixing signatures and

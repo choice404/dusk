@@ -1,0 +1,220 @@
+/** sumtemp: the written type of a range slice's base for the summary walk, read off the
+ *  declarations the base reaches, so a slice of an array a method, an interface method,
+ *  a field function, a function value, or any branch of an if, a ternary, or a match
+ *  returned is known to view the slot the lowering spills the array to. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+@import sumplace
+@import sumtype
+@import sumscope
+@import tcown
+@import tctemp
+@import tempdecl
+@import temparm
+
+// The base is a string literal or an f-string: no array, and no written type to name
+func literal_text() -> int64 { return -2 }
+
+/** How a range slice's base reads for the temporary test
+ *  @params c - The current summary walk
+ *  @params id - The base expression
+ *  @returns {int64} - 1 for an array, 2 when no declaration types it or it is spelled
+ *  as a type parameter, which may stand for an array, 0 otherwise */
+export func sum_temp_kind(c: *SumCtx, id: int64) -> int64 {
+    type_id: int64 = sum_temp_base_ty(c, id)
+    if type_id < 0 { return 0 }
+    kind: int64 = vec_get((*(*(*c).t).ast).types, type_id).kind
+    if kind == tk_array() { return 1 }
+    if kind == tk_infer() || spells_type_parameter((*c).t, type_id) { return 2 }
+    return 0
+}
+
+/** The written type a range slice's base holds: a call's declared result by its callee,
+ *  the type any branch of a branching expression yields, and a field, element, or
+ *  pointee of either, with every other shape typed as the projection walk types it
+ *  @params c - The current summary walk
+ *  @params id - The base expression
+ *  @returns {int64} - The written type, the inference placeholder when nothing declares
+ *  it, or literal_text for a string literal */
+export func sum_temp_base_ty(c: *SumCtx, id: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    if id < 0 { return (*t).infer_ty }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_str() || e.kind == xk_fstr() { return literal_text() }
+    if e.kind == xk_call() { return temp_call_written(c, e) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() { return temp_branch_written(c, e) }
+    if e.kind == xk_field() {
+        // A struct literal names no type arguments, so its field holds the literal's value
+        base_node: ExprNode = vec_get((*a).exprs, e.a)
+        if base_node.kind == xk_struct_lit() {
+            value: int64 = literal_field_value(a, base_node, ast_name(a, e.b))
+            if value >= 0 { return sum_temp_base_ty(c, value) }
+        }
+        return temp_field_written(c, sum_temp_base_ty(c, e.a), ast_name(a, e.b))
+    }
+    if e.kind == xk_index() {
+        base: int64 = sum_temp_base_ty(c, e.a)
+        if base < 0 { return literal_text() }
+        if vec_get((*a).exprs, e.b).kind == xk_range() { return ast_type(a, tk_slice(), sum_elem_of(t, base), 0, 0) }
+        return sum_elem_of(t, base)
+    }
+    if e.kind == xk_unary() && e.a == uop_deref() {
+        base2: int64 = sum_temp_base_ty(c, e.b)
+        if base2 < 0 { return (*t).infer_ty }
+        pointer: TypeNode = vec_get((*a).types, base2)
+        if pointer.kind == tk_ptr() || pointer.kind == tk_rawptr() || pointer.kind == tk_collector() { return pointer.a }
+        return (*t).infer_ty
+    }
+    return sum_chain_ty(c, id)
+}
+
+// The named type under any pointers, or -1 when the type is no name
+func named_under(c: *SumCtx, type_id: int64) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    if type_id < 0 { return -1 }
+    mut current: int64 = type_id
+    mut node: TypeNode = vec_get((*a).types, current)
+    while node.kind == tk_ptr() || node.kind == tk_rawptr() {
+        current = node.a
+        node = vec_get((*a).types, current)
+    }
+    if node.kind != tk_named() { return -1 }
+    // A type parameter of the walked function may stand for any type
+    if map_has((*c).gens, ast_name(a, node.a)) { return -1 }
+    return current
+}
+
+// A struct field's written type, a type parameter of its struct replaced by the type
+// argument the base's written type carries. A base nothing types, or one that carries
+// no argument for the field's parameter, reads the field by every struct field of its
+// name, which a parameter typed field leaves unknown
+func temp_field_written(c: *SumCtx, base: int64, field: string) -> int64 {
+    written: int64 = instance_field_written((*c).t, named_under(c, base), field)
+    if written < 0 { return untyped_field(c, field) }
+    return written
+}
+
+// A field read off a base nothing types, by every struct field of the name, with a
+// slice of the unknown type for fields that differ but hold no array
+func untyped_field(c: *SumCtx, field: string) -> int64 {
+    t: *SumTables = (*c).t
+    held: int64 = untyped_field_written(t, field)
+    if held >= 0 { return held }
+    if held == methods_disagree() { return ast_type((*t).ast, tk_slice(), (*t).infer_ty, 0, 0) }
+    return (*t).infer_ty
+}
+
+// The result a written function type returns, unknown for anything else
+func written_result(c: *SumCtx, type_id: int64) -> int64 {
+    t: *SumTables = (*c).t
+    if type_id < 0 { return (*t).infer_ty }
+    node: TypeNode = vec_get((*(*t).ast).types, type_id)
+    if node.kind == tk_func() { return node.c }
+    return (*t).infer_ty
+}
+
+// A call's declared result by its callee
+func temp_call_written(c: *SumCtx, e: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind == xk_field() { return temp_method_written(c, callee, e) }
+    if callee.kind != xk_ident() { return written_result(c, sum_temp_base_ty(c, e.a)) }
+    name: string = ast_name(a, callee.a)
+    if sum_name_bound(c, name) {
+        bound: int64 = unwrap_or(map_get((*c).local_types, name), -1)
+        if bound >= 0 && vec_get((*a).types, bound).kind == tk_func() { return written_result(c, bound) }
+        target: string = sum_bound_target(c, name)
+        if str_len(target) == 0 { return (*t).infer_ty }
+        return temp_function_written(c, target, e)
+    }
+    if str_eq(name, "move") && e.c == 1 { return sum_temp_base_ty(c, vec_get((*a).kids, e.b)) }
+    if map_has((*t).module_fns, name) { return temp_function_written(c, name, e) }
+    return sum_call_ty(c, e)
+}
+
+// A module function's result, with a bare type parameter bound from the argument
+// written at a parameter of that bare type, and any other generic result read as the
+// walk's erased form of it
+func temp_function_written(c: *SumCtx, name: string, call: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    function_id: int64 = unwrap_or(map_get((*t).module_fns, name), -1)
+    if function_id < 0 { return (*t).infer_ty }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    result: TypeNode = vec_get((*a).types, function.ret)
+    if function.generics_len > 0 && result.kind == tk_named() && result.c == 0 {
+        for i in 0..function.params_len {
+            if i >= call.c { break }
+            param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+            pattern: TypeNode = vec_get((*a).types, param.ty)
+            if pattern.kind != tk_named() || pattern.c != 0 || pattern.a != result.a { continue }
+            actual: int64 = sum_temp_base_ty(c, vec_get((*a).kids, call.b + i))
+            if actual < 0 || vec_get((*a).types, actual).kind != tk_infer() { return actual }
+        }
+    }
+    return sum_function_ty(c, name, call)
+}
+
+// A call spelled `receiver.name(...)`: the receiver type's method, a field holding a
+// function, or the method the receiver's interface declares
+func temp_method_written(c: *SumCtx, callee: ExprNode, call: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    named: int64 = named_under(c, sum_temp_base_ty(c, callee.a))
+    if named < 0 { return untyped_method_written(c, callee, call) }
+    type_name: string = ast_name(a, vec_get((*a).types, named).a)
+    method: string = ast_name(a, callee.b)
+    declared: int64 = unwrap_or(map_get((*t).fn_returns, sum_variant_key(type_name, method)), -1)
+    if declared >= 0 { return declared }
+    field: int64 = temp_field_written(c, named, method)
+    if vec_get((*a).types, field).kind == tk_func() { return written_result(c, field) }
+    required: int64 = interface_method_ret(a, type_name, method)
+    if required >= 0 { return required }
+    return (*t).infer_ty
+}
+
+// A method call through a receiver nothing types, read off every declaration of the
+// method's name, with a slice of the unknown type for declarations that disagree but
+// return no array: no temporary for a range, and nothing more for a member of it
+func untyped_method_written(c: *SumCtx, callee: ExprNode, call: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    typed: int64 = sum_call_ty(c, call)
+    if typed < 0 || vec_get((*a).types, typed).kind != tk_infer() { return typed }
+    written: int64 = untyped_method_ret(t, ast_name(a, callee.b))
+    if written >= 0 { return written }
+    if written == methods_disagree() { return ast_type(a, tk_slice(), (*t).infer_ty, 0, 0) }
+    return (*t).infer_ty
+}
+
+// The type a branching expression yields: the first branch read as an array, since
+// the checker holds every branch to one type, then the first branch read as any known
+// type. A branch whose tail reads a binder or a local of its own is skipped, since a
+// local of the walk may be spelled the same
+func temp_branch_written(c: *SumCtx, e: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    mut known: int64 = (*t).infer_ty
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail < 0 || tail_reads_branch_name(a, e, i, tail) { continue }
+        branch: int64 = sum_temp_base_ty(c, tail)
+        if branch < 0 {
+            known = branch
+            continue
+        }
+        kind: int64 = vec_get((*a).types, branch).kind
+        if kind == tk_array() { return branch }
+        if kind != tk_infer() { known = branch }
+    }
+    return known
+}

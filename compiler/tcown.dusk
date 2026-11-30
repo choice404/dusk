@@ -1,4 +1,4 @@
-/** tcown: ownership, must-handle helpers, and mutable place checks. */
+/** tcown: ownership and must-handle helpers. */
 
 @paradigm procedural
 
@@ -10,31 +10,11 @@
 @import ty
 @import tysigs
 @import tcstate
+@import tczero
 @import tcscope
 @import summary
 @import tcesc2
-
-/** Whether an expression names storage a write can reach: a binding, a field chain, a
- *  scalar index (a range mints an rvalue slice), or a dereference. Everything else has
- *  no address, and codegen would silently drop the store. Both writers ask it, the
- *  assignment statements and the increment and decrement expression, so the two agree
- *  on what a place is.
- *  @param a the AST holding the expression
- *  @param id the expression to test
- *  @return true when the expression names storage */
-export func is_place_expr(a: *Ast, id: int64) -> bool {
-    e: ExprNode = vec_get((*a).exprs, id)
-    if e.kind == xk_ident() { return true }
-    if e.kind == xk_field() { return is_place_expr(a, e.a) }
-    if e.kind == xk_index() {
-        idx: ExprNode = vec_get((*a).exprs, e.b)
-        return idx.kind != xk_range()
-    }
-    if e.kind == xk_unary() {
-        if e.a == uop_deref() { return true }
-    }
-    return false
-}
+@import tcplace
 
 /** Whether a lowered type is a managed pointer, a non raw pointer to a non unit type,
  *  the base test the ownership discipline uses to decide a value must be tracked and
@@ -241,8 +221,8 @@ func arg_borrows(tc: *TypeChecker, call: ExprNode, callee: ExprNode, idx: int64)
     arg: ExprNode = vec_get((*a).exprs, arg_id)
     if arg.kind == xk_ident() && own_of(tc, ast_name(a, arg.a)) == own_borrow() { return true }
     if arg.kind == xk_call() { return str_call_verdict(tc, arg) == own_borrow() }
-    mut is_place: bool = is_place_expr(a, arg_id)
-    if arg.kind == xk_index() { is_place = is_place || is_place_expr(a, arg.a) }
+    mut is_place: bool = is_place_expr(tc, arg_id)
+    if arg.kind == xk_index() { is_place = is_place || is_place_expr(tc, arg.a) }
     if !is_place { return false }
     tyid: int64 = own_chain_ty(tc, arg_id)
     kind: int64 = ty_get((*tc).ty, tyid).kind
@@ -291,6 +271,8 @@ func classify_value_own(tc: *TypeChecker, value: ExprNode, vt: int64) -> int64 {
     if value.kind == xk_call() {
         if is_owning_call(tc, value) { return own_owner() }
         if is_managed_ty(tc, vt) { return own_owner() }
+        // A zero pointer is the binding's own null, borrowed from nothing, and freeing it is a no op
+        if is_zero_call(tc, value) { return own_owner() }
         return own_borrow()
     }
     if value.kind == xk_ident() {
@@ -634,110 +616,6 @@ export func check_assign_ownership(tc: *TypeChecker, lhs_id: int64, rhs_id: int6
         if own_of(tc, dst) == own_owner() {
             tc_emit(tc, "cannot reassign an owning pointer; it leaks the allocation it holds, free it first or bind a new pointer", lhs.lo, lhs.hi)
         }
-    }
-}
-
-func struct_field_index(tc: *TypeChecker, st: StructSig, fname: string) -> int64 {
-    sigs: *TypeSigs = (*tc).sigtab
-    for i in 0..st.len {
-        f: FieldSig = vec_get((*sigs).fields, st.off + i)
-        if str_eq(f.name, fname) { return i }
-    }
-    return -1
-}
-
-func chain_field_ty(tc: *TypeChecker, base_ty: int64, fname: string) -> int64 {
-    n: TyNode = ty_get((*tc).ty, base_ty)
-    if n.kind == tyk_named() {
-        sname: string = ty_name((*tc).ty, base_ty)
-        structs: *Map<string, StructSig> = (*tc).structs
-        if !map_has(structs, sname) { return ty_unknown((*tc).ty) }
-        st: StructSig = sig_struct((*tc).sigtab, sname)
-        idx: int64 = struct_field_index(tc, st, fname)
-        if idx < 0 { return ty_unknown((*tc).ty) }
-        fld: FieldSig = vec_get((*(*tc).sigtab).fields, st.off + idx)
-        return fld.ty
-    }
-    if n.kind == tyk_error() && str_eq(fname, "message") { return ty_str((*tc).ty) }
-    return ty_unknown((*tc).ty)
-}
-
-/** The structural type of an lvalue chain, following idents, fields, index, and
- *  deref to the type the value sits at, the resolver the ownership and place checks
- *  walk a target expression through. ty_unknown when the chain does not resolve.
- *  @param tc the type checker holding the type arena and scope
- *  @param expr_id the lvalue chain expression
- *  @return the lowered type the chain resolves to, or ty_unknown */
-export func own_chain_ty(tc: *TypeChecker, expr_id: int64) -> int64 {
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, expr_id)
-    if e.kind == xk_ident() { return lookup(tc, ast_name(a, e.a)) }
-    if e.kind == xk_field() {
-        return chain_field_ty(tc, own_chain_ty(tc, e.a), ast_name(a, e.b))
-    }
-    if e.kind == xk_index() {
-        base_ty: int64 = own_chain_ty(tc, e.a)
-        idx: ExprNode = vec_get((*a).exprs, e.b)
-        if idx.kind == xk_range() { return ty_slice((*tc).ty, elem_of((*tc).ty, base_ty)) }
-        return elem_of((*tc).ty, base_ty)
-    }
-    if e.kind == xk_unary() && e.a == uop_deref() {
-        pt: int64 = own_chain_ty(tc, e.b)
-        pn: TyNode = ty_get((*tc).ty, pt)
-        if pn.kind == tyk_ptr() || pn.kind == tyk_rawptr() || pn.kind == tyk_collector() { return pn.a }
-    }
-    return ty_unknown((*tc).ty)
-}
-
-func value_chain_root(tc: *TypeChecker, expr_id: int64) -> (bool, string, int64, int64) {
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, expr_id)
-    if e.kind == xk_ident() { return (true, ast_name(a, e.a), e.lo, e.hi) }
-    if e.kind == xk_field() { return value_chain_root(tc, e.a) }
-    if e.kind == xk_index() {
-        bt: TyNode = ty_get((*tc).ty, own_chain_ty(tc, e.a))
-        if bt.kind == tyk_array() { return value_chain_root(tc, e.a) }
-    }
-    return (false, "", 0, 0)
-}
-
-/** Enforces the place rule on an assignment target: a field store through a pointer
- *  needs an explicit dereference, so a bare p.field lhs is rejected with the fix.
- *  @param tc the type checker to record a diagnostic against
- *  @param lhs_id the assignment target expression */
-export func check_assign_target(tc: *TypeChecker, lhs_id: int64) -> void {
-    a: *Ast = (*tc).ast
-    lhs: ExprNode = vec_get((*a).exprs, lhs_id)
-    if lhs.kind == xk_ident() { return }
-    if lhs.kind == xk_field() {
-        base_ty: TyNode = ty_get((*tc).ty, own_chain_ty(tc, lhs.a))
-        if base_ty.kind == tyk_ptr() || base_ty.kind == tyk_rawptr() {
-            tc_emit(tc, "a field store through a pointer needs an explicit dereference; write (*p).field", lhs.lo, lhs.hi)
-            return
-        }
-        if base_ty.kind == tyk_error() {
-            tc_emit(tc, "an error's message is read only; build a new error instead", lhs.lo, lhs.hi)
-            return
-        }
-    }
-    if lhs.kind == xk_index() {
-        idx: ExprNode = vec_get((*a).exprs, lhs.b)
-        base_ty2: TyNode = ty_get((*tc).ty, own_chain_ty(tc, lhs.a))
-        if idx.kind != xk_range() && base_ty2.kind == tyk_str() {
-            tc_emit(tc, "a string is immutable; build a new one with a StringBuilder", lhs.lo, lhs.hi)
-            return
-        }
-    }
-    ok, root, lo, hi := value_chain_root(tc, lhs_id)
-    if ok && !str_eq(root, "self") && !is_mutable(tc, root) {
-        b: *StringBuilder = alloc(sb_new())
-        sb_push(b, "cannot assign through immutable '")
-        sb_push(b, root)
-        sb_push(b, "'; declare it 'mut'")
-        msg: string = substring(sb_cstr(b), 0, sb_size(b))
-        sb_free(b)
-        free(b)
-        tc_emit(tc, msg, lo, hi)
     }
 }
 

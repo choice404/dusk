@@ -16,7 +16,10 @@
 @import ast
 @import monoemit
 @import monosolve
+@import monozero
+@import monozeroarg
 @import monoguard
+@import monolocal
 
 func mk_ident(a: *Ast, name: string, lo: int64, hi: int64) -> int64 {
     nid: int64 = intern_owned((*a).interner, name)
@@ -91,7 +94,10 @@ export func rw_method(m: *Mono, fid: int64, subst: *Map<string, int64>, mangled:
     ret_applied: int64 = subst_apply(m, f.ret, subst)
     check_future_spell(m, ret_applied, f.lo, f.hi)
     ret: int64 = emit_ty(m, ret_applied, f.lo, f.hi)
+    saved_zero_ret: int64 = (*m).zero_ret
+    (*m).zero_ret = ret_applied
     body: int64 = rw_block(m, f.body, subst, env, ret_applied)
+    (*m).zero_ret = saved_zero_ret
     gempty: *Vector<int64> = alloc(vec_new())
     goff, glen := ast_kids(a, gempty)
     poff, plen := ast_kids(a, params_out)
@@ -167,7 +173,9 @@ func rw_stmt(m: *Mono, sid: int64, subst: *Map<string, int64>, env: *Map<string,
     }
     if s.kind == sk_return() {
         if s.a < 0 { return ast_stmt(a, sk_return(), -1, 0, 0, 0) }
-        return ast_stmt(a, sk_return(), rw_expr(m, s.a, subst, env, ret), 0, 0, 0)
+        mut ret_exp: int64 = ret
+        if mono_holds_zero(a, s.a) { ret_exp = (*m).zero_ret }
+        return ast_stmt(a, sk_return(), rw_expr(m, s.a, subst, env, ret_exp), 0, 0, 0)
     }
     if s.kind == sk_defer() {
         return ast_stmt(a, sk_defer(), rw_expr(m, s.a, subst, env, -1), 0, 0, 0)
@@ -186,7 +194,9 @@ func rw_stmt(m: *Mono, sid: int64, subst: *Map<string, int64>, env: *Map<string,
     }
     if s.kind == sk_for() {
         iter: int64 = rw_expr(m, s.b, subst, env, -1)
-        fbody: int64 = rw_block(m, s.c, subst, map_clone_i64(env), ret)
+        body_env: *Map<string, int64> = map_clone_i64(env)
+        bind_for_names(m, s, subst, body_env)
+        fbody: int64 = rw_block(m, s.c, subst, body_env, ret)
         return ast_stmt(a, sk_for(), s.a, iter, fbody, s.d)
     }
     if s.kind == sk_match() {
@@ -210,9 +220,10 @@ func rw_let(m: *Mono, s: StmtNode, subst: *Map<string, int64>, env: *Map<string,
             check_future_spell(m, subst_apply(m, b.ty, subst), val.lo, val.hi)
         }
     }
-    value: int64 = rw_expr(m, s.c, subst, env, exp)
+    value: int64 = rw_expr(m, s.c, subst, env, zero_let_expected(m, s, subst, exp))
     mut vt: int64 = exp
     if vt < 0 { vt = static_ty(m, s.c, subst, env) }
+    if vt < 0 { vt = lambda_literal_ty(m, s.c, subst) }
     // Tuple element types for a destructuring bind.
     mut parts_ok: bool = false
     parts: *Vector<int64> = alloc(vec_new())
@@ -255,9 +266,8 @@ func rw_let(m: *Mono, s: StmtNode, subst: *Map<string, int64>, env: *Map<string,
         } else if s.b == 1 {
             envt = vt
         }
-        if envt >= 0 {
-            map_put(env, ast_name(a, b2.name), envt)
-        }
+        // A binder the walk cannot type is in scope too, as untyped_local
+        map_put(env, ast_name(a, b2.name), envt)
         vec_push(binds_out, ast_bind(a, b2.name, bty))
     }
     boff, blen := ast_kids(a, binds_out)
@@ -272,6 +282,7 @@ func rw_match(m: *Mono, scrut: int64, off: int64, len: int64, subst: *Map<string
     for i in 0..len {
         arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
         e2: *Map<string, int64> = map_clone_i64(env)
+        bind_pattern_names(a, arm.pat, e2)
         bind_pattern(m, arm.pat, scrut_ty, subst, e2)
         body: int64 = rw_block(m, arm.body, subst, e2, ret)
         vec_push(arms_out, ast_arm(a, arm.pat, body))
@@ -368,7 +379,12 @@ func rw_expr(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
         return ast_expr(a, xk_range(), e.lo, e.hi, rw_expr(m, e.a, subst, env, -1), rw_expr(m, e.b, subst, env, -1), e.c, e.d)
     }
     if e.kind == xk_tuple() {
-        off, len := rw_expr_list(m, e.a, e.b, subst, env)
+        members: *Vector<int64> = alloc(vec_new())
+        for ti in 0..e.b {
+            x: int64 = vec_get((*a).kids, e.a + ti)
+            vec_push(members, rw_expr(m, x, subst, env, zero_member_expected(m, expected, e.b, ti, x)))
+        }
+        off, len := ast_kids(a, members)
         return ast_expr(a, xk_tuple(), e.lo, e.hi, off, len, 0, 0)
     }
     if e.kind == xk_array() {
@@ -430,7 +446,12 @@ func rw_expr(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
         rarg: int64 = rw_expr(m, e.b, subst, env, ground)
         return ast_expr(a, xk_collect(), e.lo, e.hi, emit_ty(m, ground, e.lo, e.hi), rarg, 0, 0)
     }
-    // Int, Float, Str, Char, Rune, Bool, Ident, SizeofType: unchanged.
+    if e.kind == xk_sizeof_type() {
+        // The measured type is written in the generic body, so each instance measures
+        // its own ground type, and emitting it requests any instance only sizeof names
+        return ast_expr(a, xk_sizeof_type(), e.lo, e.hi, emit_ty(m, subst_apply(m, e.a, subst), e.lo, e.hi), 0, 0, 0)
+    }
+    // Int, Float, Str, Char, Rune, Bool, Ident: unchanged.
     return ast_expr(a, e.kind, e.lo, e.hi, e.a, e.b, e.c, e.d)
 }
 
@@ -443,7 +464,10 @@ func rw_lambda_plain(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map
         map_put(e2, ast_name(a, lp.name), subst_apply(m, lp.ty, subst))
     }
     ret: int64 = subst_apply(m, e.c, subst)
+    saved_zero_ret: int64 = (*m).zero_ret
+    (*m).zero_ret = ret
     body: int64 = rw_block(m, e.d, subst, e2, ret)
+    (*m).zero_ret = saved_zero_ret
     params_out: *Vector<int64> = alloc(vec_new())
     for j in 0..e.b {
         lp2: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + j))
@@ -487,6 +511,7 @@ func rw_call(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
     }
     if callee.kind == xk_ident() {
         f: string = ast_name(a, callee.a)
+        if mono_is_zero_call(a, eid) { return rw_zero(m, e, expected) }
         if str_eq(f, "sizeof") && vec_len(args) == 1 {
             a0: ExprNode = vec_get((*a).exprs, vec_get(args, 0))
             if a0.kind == xk_ident() {
@@ -497,7 +522,9 @@ func rw_call(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
                 }
             }
         }
-        if map_has(m_gfuncs(m), f) {
+        // A local or parameter of the function's name, typed or not, is the callee, not
+        // the module function it shadows
+        if map_has(m_gfuncs(m), f) && !map_has(env, f) {
             return rw_generic_call(m, e, callee, f, args, subst, env, expected)
         }
         if str_eq(f, "alloc") && vec_len(args) == 1 {
@@ -518,7 +545,7 @@ func rw_call(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
     c: int64 = rw_expr(m, e.a, subst, env, -1)
     if callee.kind == xk_ident() {
         fname: string = ast_name(a, callee.a)
-        if map_has(m_nfuncs(m), fname) {
+        if map_has(m_nfuncs(m), fname) && !map_has(env, fname) {
             out_args: *Vector<int64> = alloc(vec_new())
             for i in 0..vec_len(args) {
                 x: int64 = vec_get(args, i)
@@ -542,7 +569,11 @@ func rw_call(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<string,
             return ast_expr(a, xk_call(), e.lo, e.hi, c, aoff, alen, 0)
         }
     }
-    plain_off, plain_len := rw_expr_list(m, e.b, e.c, subst, env)
+    plain: *Vector<int64> = alloc(vec_new())
+    for pi in 0..e.c {
+        vec_push(plain, rw_expr(m, vec_get((*a).kids, e.b + pi), subst, env, zero_arg_expected(m, e, pi, subst, env)))
+    }
+    plain_off, plain_len := ast_kids(a, plain)
     return ast_expr(a, xk_call(), e.lo, e.hi, c, plain_off, plain_len, 0)
 }
 
@@ -690,7 +721,7 @@ func rw_struct_lit(m: *Mono, eid: int64, subst: *Map<string, int64>, env: *Map<s
         fname_id2: int64 = vec_get((*a).kids, e.b + j)
         fexpr2: int64 = vec_get((*a).kids, e.b + j + 1)
         vec_push(new_pairs2, fname_id2)
-        vec_push(new_pairs2, rw_expr(m, fexpr2, subst, env, -1))
+        vec_push(new_pairs2, rw_expr(m, fexpr2, subst, env, zero_field_expected(m, name, ast_name(a, fname_id2), fexpr2)))
     }
     poff2, plen2 := ast_kids(a, new_pairs2)
     return ast_expr(a, xk_struct_lit(), e.lo, e.hi, e.a, poff2, plen2, 0)

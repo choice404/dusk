@@ -1,0 +1,342 @@
+/** tctemp: the type a range slice's base holds, read off the declarations the base
+ *  reaches rather than off surface inference, which leaves a method call, a generic
+ *  call, a call through a function value, and a branching expression unknown. The
+ *  temporary rules ask it whether a base that is no place is an array the lowering
+ *  spills to a slot of the current frame. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcown
+@import tcplace
+@import tcesc4
+@import tcesctype
+@import summary
+@import sumfix
+@import sumtype
+@import tempdecl
+@import temparm
+
+/** The type an expression holds when a range slices it: a binding's inferred type, a
+ *  call's declared result (a method's, an interface method's, a field function's, a
+ *  function value's, or a generic's with its type parameters bound from the
+ *  arguments), the type any branch of an if, a ternary, or a match yields, a struct or
+ *  array literal's own type, and a field, element, or pointee of any of these.
+ *  @params tc - The checker holding scopes, signatures, and the declarations
+ *  @params id - The expression a range slices
+ *  @returns {int64} - The lowered type, or ty_unknown when nothing declares it */
+export func temp_base_ty(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() {
+        bound: int64 = lookup(tc, ast_name(a, e.a))
+        if ty_get((*tc).ty, bound).kind != tyk_unknown() { return bound }
+        return receiver_value_ty(tc, id)
+    }
+    if e.kind == xk_call() { return temp_call_ty(tc, id) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() { return temp_branch_ty(tc, id) }
+    if e.kind == xk_field() { return temp_field_ty(tc, e) }
+    if e.kind == xk_index() {
+        base: int64 = temp_base_ty(tc, e.a)
+        idx: ExprNode = vec_get((*a).exprs, e.b)
+        if idx.kind == xk_range() { return ty_slice((*tc).ty, elem_of((*tc).ty, base)) }
+        return elem_of((*tc).ty, base)
+    }
+    if e.kind == xk_unary() && e.a == uop_deref() {
+        pointer: TyNode = ty_get((*tc).ty, temp_base_ty(tc, e.b))
+        if pointer.kind == tyk_ptr() || pointer.kind == tyk_rawptr() || pointer.kind == tyk_collector() { return pointer.a }
+        return ty_unknown((*tc).ty)
+    }
+    if e.kind == xk_struct_lit() { return ty_named((*tc).ty, ast_name(a, e.a)) }
+    if e.kind == xk_array() { return temp_array_ty(tc, e) }
+    if e.kind == xk_str() || e.kind == xk_fstr() { return ty_str((*tc).ty) }
+    return receiver_value_ty(tc, id)
+}
+
+// An array literal is an array of its first member's type; an empty one names no element
+func temp_array_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    if e.b == 0 { return ty_unknown((*tc).ty) }
+    first: int64 = vec_get((*(*tc).ast).kids, e.a)
+    return ty_array((*tc).ty, temp_base_ty(tc, first), e.b)
+}
+
+// A field's declared type, and for a field a struct's type parameter types, the type
+// the instance gives it: a struct literal's own value for the field, or the type
+// argument the base's written type carries. A base nothing types reads the field by
+// every struct field of its name
+func temp_field_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    field: string = ast_name(a, e.b)
+    declared: int64 = chain_field_ty(tc, pointee_named(tc, temp_base_ty(tc, e.a)), field)
+    if ty_get((*tc).ty, declared).kind != tyk_unknown() { return declared }
+    base: ExprNode = vec_get((*a).exprs, e.a)
+    if base.kind == xk_struct_lit() {
+        value: int64 = literal_field_value(a, base, field)
+        if value < 0 { return declared }
+        return temp_base_ty(tc, value)
+    }
+    written: int64 = instance_field_written((*tc).sum_tables, temp_base_ast(tc, e.a), field)
+    if written >= 0 {
+        if spells_type_parameter((*tc).sum_tables, written) { return declared }
+        return tc_type(tc, written)
+    }
+    return untyped_field_ty(tc, field)
+}
+
+// A field read off a base nothing types, by every struct field of the name: their
+// written type when they agree, and a slice of the unknown type when they differ but
+// none is an array, as for a method call through an untyped receiver
+func untyped_field_ty(tc: *TypeChecker, field: string) -> int64 {
+    held: int64 = untyped_field_written((*tc).sum_tables, field)
+    if held >= 0 { return tc_type(tc, held) }
+    if held == methods_disagree() { return ty_slice((*tc).ty, ty_unknown((*tc).ty)) }
+    return ty_unknown((*tc).ty)
+}
+
+// The written type an expression holds with its type arguments intact, so a generic
+// struct's field can be read off it: a method's declared result by its receiver, a
+// field read off its base's instance, and every other shape as the escape walk types it
+func temp_base_ast(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_field() { return instance_field_written((*tc).sum_tables, temp_base_ast(tc, e.a), ast_name(a, e.b)) }
+    if e.kind == xk_call() {
+        callee: ExprNode = vec_get((*a).exprs, e.a)
+        if callee.kind == xk_field() { return method_written(tc, callee) }
+    }
+    return escape_receiver_ast(tc, id)
+}
+
+// A method's declared result by its receiver's type, or by every declaration of its
+// name when nothing types the receiver; -1 when neither gives one written type
+func method_written(tc: *TypeChecker, callee: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    method: string = ast_name(a, callee.b)
+    receiver: int64 = pointee_named(tc, temp_base_ty(tc, callee.a))
+    type_name: string = receiver_type_name(tc, receiver, callee.a)
+    if str_len(type_name) == 0 { return untyped_method_ret((*tc).sum_tables, method) }
+    declared: int64 = unwrap_or(map_get((*(*tc).sum_tables).fn_returns, method_key(type_name, method)), -1)
+    if declared >= 0 { return declared }
+    return interface_method_ret(a, type_name, method)
+}
+
+// The name of the type a method call's receiver holds, the named type under its
+// pointers or the name its written type carries, or empty when nothing types it
+func receiver_type_name(tc: *TypeChecker, receiver: int64, receiver_id: int64) -> string {
+    if ty_get((*tc).ty, receiver).kind == tyk_named() { return ty_name((*tc).ty, receiver) }
+    return written_receiver_name(tc, receiver_id)
+}
+
+// The named type under any pointers, so a field or a method reads through them
+func pointee_named(tc: *TypeChecker, type_id: int64) -> int64 {
+    mut current: int64 = type_id
+    mut node: TyNode = ty_get((*tc).ty, current)
+    while node.kind == tyk_ptr() || node.kind == tyk_rawptr() {
+        current = node.a
+        node = ty_get((*tc).ty, current)
+    }
+    return current
+}
+
+// The result a function type returns, unknown for anything else
+func function_result(tc: *TypeChecker, type_id: int64) -> int64 {
+    node: TyNode = ty_get((*tc).ty, type_id)
+    if node.kind == tyk_func() { return node.a }
+    return ty_unknown((*tc).ty)
+}
+
+// A call's result by its callee: a method or field function by its receiver's type, a
+// module function by its declaration, and a function value by its own type
+func temp_call_ty(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind == xk_field() { return temp_method_ty(tc, callee, id) }
+    if callee.kind == xk_ident() {
+        name: string = ast_name(a, callee.a)
+        if !is_local(tc, name) {
+            if str_eq(name, "move") && e.c == 1 { return temp_base_ty(tc, vec_get((*a).kids, e.b)) }
+            if sig_has_fn((*tc).sigtab, name) { return temp_function_ty(tc, name, id) }
+            return receiver_value_ty(tc, id)
+        }
+    }
+    return function_result(tc, temp_base_ty(tc, e.a))
+}
+
+// A module function's declared result, with a result that is one of its own type
+// parameters bound from the argument written at a parameter of that bare type, and
+// any other result built over its parameters substituted from the arguments' types
+func temp_function_ty(tc: *TypeChecker, name: string, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    declared: int64 = sig_fn((*tc).sigtab, name).ret
+    function_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).module_fns, name), -1)
+    if function_id < 0 { return declared }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if function.generics_len == 0 { return declared }
+    call: ExprNode = vec_get((*a).exprs, id)
+    result: TypeNode = vec_get((*a).types, function.ret)
+    if result.kind == tk_named() && result.c == 0 {
+        for i in 0..function.params_len {
+            if i >= call.c { break }
+            param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+            pattern: TypeNode = vec_get((*a).types, param.ty)
+            if pattern.kind != tk_named() || pattern.c != 0 || pattern.a != result.a { continue }
+            actual: int64 = temp_base_ty(tc, vec_get((*a).kids, call.b + i))
+            if ty_get((*tc).ty, actual).kind != tyk_unknown() { return actual }
+        }
+    }
+    recovered: int64 = escape_receiver_ast(tc, id)
+    if recovered < 0 { return declared }
+    // A result still spelled as one of the callee's own type parameters is one no
+    // argument's written type bound, and the callee's name says nothing in the caller
+    recovered_node: TypeNode = vec_get((*a).types, recovered)
+    if recovered_node.kind == tk_named() && recovered_node.c == 0 {
+        for g in 0..function.generics_len {
+            if vec_get((*a).kids, function.generics_off + g) == recovered_node.a { return ty_unknown((*tc).ty) }
+        }
+    }
+    return tc_type(tc, recovered)
+}
+
+// A call spelled `receiver.name(...)`: the receiver type's method, a field holding a
+// function, or the interface method the receiver's interface declares
+func temp_method_ty(tc: *TypeChecker, callee: ExprNode, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    receiver: int64 = pointee_named(tc, temp_base_ty(tc, callee.a))
+    type_name: string = receiver_type_name(tc, receiver, callee.a)
+    method: string = ast_name(a, callee.b)
+    if str_len(type_name) == 0 { return untyped_method_ty(tc, method, id) }
+    declared: int64 = unwrap_or(map_get((*(*tc).sum_tables).fn_returns, method_key(type_name, method)), -1)
+    if declared >= 0 { return tc_type(tc, declared) }
+    field: int64 = chain_field_ty(tc, receiver, method)
+    if ty_get((*tc).ty, field).kind == tyk_func() { return function_result(tc, field) }
+    required: int64 = interface_method_ret(a, type_name, method)
+    if required >= 0 { return tc_type(tc, required) }
+    return receiver_value_ty(tc, id)
+}
+
+// A method call through a receiver nothing types, read off every declaration of the
+// method's name. Declarations that disagree but return no array give a slice of the
+// unknown type: no temporary for a range, a write through for a store, and nothing
+// more for a field or an element of it
+func untyped_method_ty(tc: *TypeChecker, method: string, id: int64) -> int64 {
+    inferred: int64 = receiver_value_ty(tc, id)
+    if ty_get((*tc).ty, inferred).kind != tyk_unknown() { return inferred }
+    written: int64 = untyped_method_ret((*tc).sum_tables, method)
+    if written >= 0 { return tc_type(tc, written) }
+    if written == methods_disagree() { return ty_slice((*tc).ty, ty_unknown((*tc).ty)) }
+    return inferred
+}
+
+// The name a receiver's written type carries under any pointers, which an interface
+// keeps where its lowered type is the unknown type
+func written_receiver_name(tc: *TypeChecker, receiver_id: int64) -> string {
+    a: *Ast = (*tc).ast
+    written: int64 = escape_receiver_ast(tc, receiver_id)
+    if written < 0 { return "" }
+    mut node: TypeNode = vec_get((*a).types, written)
+    while node.kind == tk_ptr() || node.kind == tk_rawptr() { node = vec_get((*a).types, node.a) }
+    if node.kind != tk_named() { return "" }
+    name: string = ast_name(a, node.a)
+    if map_has((*tc).cur_generics, name) { return "" }
+    return name
+}
+
+/** The written result an interface declares for one of its methods
+ *  @params a - The AST holding the interface declarations
+ *  @params iface_name - The interface's name
+ *  @params method - The method's name
+ *  @returns {int64} - The written result type, or -1 when no interface of the name
+ *  declares the method */
+export func interface_method_ret(a: *Ast, iface_name: string, method: string) -> int64 {
+    for item in (*a).items {
+        if item.kind != ik_interface() { continue }
+        iface: InterfaceNode = vec_get((*a).interfaces, item.id)
+        if !str_eq(ast_name(a, iface.name), iface_name) { continue }
+        for i in 0..iface.methods_len {
+            required: MethodSigNode = vec_get((*a).method_sigs, vec_get((*a).kids, iface.methods_off + i))
+            if str_eq(ast_name(a, required.name), method) { return required.ret }
+        }
+        return -1
+    }
+    return -1
+}
+
+// The type a branching expression yields: the written type its branches agree on, or
+// failing that the first branch read as an array, since the checker holds every branch
+// to one type, then the first branch read as any known type. A branch whose tail reads
+// a binder or a local of its own is skipped, since a name of the scope around the
+// expression may be spelled the same
+func temp_branch_ty(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    recovered: int64 = escape_receiver_ast(tc, id)
+    if recovered >= 0 {
+        written: int64 = tc_type(tc, recovered)
+        if ty_get((*tc).ty, written).kind != tyk_unknown() { return written }
+    }
+    mut known: int64 = ty_unknown((*tc).ty)
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail < 0 || tail_reads_branch_name(a, e, i, tail) { continue }
+        branch: int64 = temp_base_ty(tc, tail)
+        kind: int64 = ty_get((*tc).ty, branch).kind
+        if kind == tyk_array() { return branch }
+        if kind != tyk_unknown() { known = branch }
+    }
+    return known
+}
+
+/** Whether a callee's store into a destination operand can keep a view there: what the
+ *  destination's written type holds, through a pointer to its pointee and through a
+ *  slice or an array to its element, can hold a slice or a function value, directly or
+ *  in a member or a type argument. A vector of integers or a struct of numbers takes
+ *  the elements a callee copies out of a slice and never the slice. A destination with
+ *  no written type may hold anything.
+ *  @params tc - The checker holding the declarations and the current type parameters
+ *  @params destination_id - The operand a call's flow edge stores into
+ *  @returns {bool} - False only when the destination's type can hold no view */
+export func destination_keeps_view(tc: *TypeChecker, destination_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    written: int64 = destination_written(tc, destination_id)
+    if written < 0 { return true }
+    node: TypeNode = vec_get((*a).types, written)
+    mut held: int64 = written
+    if node.kind == tk_slice() || node.kind == tk_array() { held = node.a }
+    seen: *Map<string, int64> = alloc(map_new())
+    return view_within((*tc).sum_tables, held, (*tc).cur_generics, seen)
+}
+
+// The written type a destination operand holds. The escape walk types a range as its
+// base's element, so a chain with a range in it is typed here a link at a time, a range
+// keeping its base's level as a slice of the element; a field, a call, or a pointer
+// under such a range is not followed and types nothing
+func destination_written(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    if !chain_has_range(a, id) { return escape_receiver_ast(tc, id) }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind != xk_index() { return -1 }
+    base: int64 = destination_written(tc, e.a)
+    if base < 0 { return -1 }
+    node: TypeNode = vec_get((*a).types, base)
+    if node.kind != tk_slice() && node.kind != tk_array() { return -1 }
+    if vec_get((*a).exprs, e.b).kind == xk_range() { return ast_type(a, tk_slice(), node.a, 0, 0) }
+    return node.a
+}
+
+// Whether a place chain ranges over one of its links
+func chain_has_range(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() { return vec_get((*a).exprs, e.b).kind == xk_range() || chain_has_range(a, e.a) }
+    if e.kind == xk_field() { return chain_has_range(a, e.a) }
+    if e.kind == xk_unary() && e.a == uop_deref() { return chain_has_range(a, e.b) }
+    return false
+}

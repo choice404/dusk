@@ -1,0 +1,194 @@
+// tcsizeof: the type pass's half of `sizeof`. A call whose argument spells a type is
+// settled here into the SizeofType node the parser builds for a type only spelling, so
+// monomorphization and code generation read one node and never decide type against value
+// again. A spelled type is judged the way an annotation is, unknown names and a wrong
+// count of type arguments refused, and `void`, which has no size, is refused in either
+// reading.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcrun
+@import sizeofspell
+
+func sizeof_void_msg() -> string {
+    return "sizeof(void) has no size"
+}
+
+// Whether a bare name in a `sizeof` argument reads as a type here: a type parameter in
+// scope first, then a local binding, which shadows any type of its spelling, then a
+// builtin type word or a declared struct, enum, or interface. Resolve reads the names in
+// the same order from its own scopes.
+func tc_sizeof_names_type(tc: *TypeChecker, name: string) -> bool {
+    gens: *Map<string, int64> = (*tc).cur_generics
+    if map_has(gens, name) { return true }
+    if is_local(tc, name) { return false }
+    if sizeof_type_word(name) { return true }
+    structs: *Map<string, StructSig> = (*tc).structs
+    enums: *Map<string, EnumSig> = (*tc).enums
+    ifaces: *Map<string, int64> = (*tc).ifaces
+    return map_has(structs, name) || map_has(enums, name) || map_has(ifaces, name)
+}
+
+func tc_sizeof_spelling(tc: *TypeChecker, id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    leaves: *Vector<int64> = alloc(vec_new())
+    if !sizeof_spell_leaves(a, id, leaves) { return false }
+    for leaf in leaves {
+        e: ExprNode = vec_get((*a).exprs, leaf)
+        if !tc_sizeof_names_type(tc, ast_name(a, e.a)) { return false }
+    }
+    return true
+}
+
+/** Whether a call is the `sizeof` builtin: the bare name, with no local binding or
+ *  function of the module taking it.
+ *  @params tc - The checker
+ *  @params e - The call expression
+ *  @returns {bool} - Whether the call is the builtin */
+export func is_sizeof_call(tc: *TypeChecker, e: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return false }
+    if !str_eq(ast_name(a, callee.a), "sizeof") { return false }
+    return !is_local(tc, "sizeof") && !sig_has_fn((*tc).sigtab, "sizeof")
+}
+
+// The number of type parameters a declared struct or enum takes, or -1 for a name that
+// declares neither, a builtin type, an interface, or a type parameter.
+func declared_type_arity(a: *Ast, name: string) -> int64 {
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_struct() {
+            s: StructNode = vec_get((*a).structs, it.id)
+            if str_eq(ast_name(a, s.name), name) { return s.generics_len }
+        } else if it.kind == ik_enum() {
+            en: EnumNode = vec_get((*a).enums, it.id)
+            if str_eq(ast_name(a, en.name), name) { return en.generics_len }
+        }
+    }
+    return -1
+}
+
+func count_words(b: *StringBuilder, n: int64, one: string, many: string) -> void {
+    if n == 0 {
+        sb_push(b, "no ")
+        sb_push(b, many)
+        return
+    }
+    sb_push_int(b, n)
+    sb_push_char(b, 32)
+    if n == 1 { sb_push(b, one) } else { sb_push(b, many) }
+}
+
+func type_arity_msg(name: string, want: int64, got: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push_char(b, 39)
+    sb_push(b, name)
+    sb_push(b, "' takes ")
+    count_words(b, want, "type argument", "type arguments")
+    sb_push(b, ", but ")
+    if got == 0 { sb_push(b, "none") } else { sb_push_int(b, got) }
+    if got == 1 { sb_push(b, " was given") } else { sb_push(b, " were given") }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// Refuses a named type in a spelled sizeof that no declaration supplies, or one given a
+// count of type arguments its declaration does not take, then judges the arguments.
+func judge_named_spelling(tc: *TypeChecker, n: TypeNode, lo: int64, hi: int64) -> void {
+    a: *Ast = (*tc).ast
+    name: string = ast_name(a, n.a)
+    if !is_known_type_name(tc, name) {
+        tc_emit(tc, unknown_type_msg(name), lo, hi)
+        return
+    }
+    mut want: int64 = declared_type_arity(a, name)
+    if str_eq(name, "Future") { want = 1 }
+    if want < 0 { want = 0 }
+    if want != n.c {
+        tc_emit(tc, type_arity_msg(name, want, n.c), lo, hi)
+        return
+    }
+    for i in 0..n.c {
+        judge_sizeof_type(tc, vec_get((*a).kids, n.b + i), lo, hi, false)
+    }
+}
+
+/** Judges a type `sizeof` was handed the way an annotation of that type is judged:
+ *  every name declared or a type parameter in scope, every generic instance given the
+ *  count its declaration takes. `void` has no size, so it is refused at the top; inside
+ *  a pointer or a function type it is the ordinary `*void` or `-> void`.
+ *  @params tc - The checker
+ *  @params id - The type node
+ *  @params lo - The span start the diagnostic carries
+ *  @params hi - The span end
+ *  @params is_top - Whether the node is the measured type itself */
+export func judge_sizeof_type(tc: *TypeChecker, id: int64, lo: int64, hi: int64, is_top: bool) -> void {
+    if (*tc).types_only || id < 0 { return }
+    a: *Ast = (*tc).ast
+    n: TypeNode = vec_get((*a).types, id)
+    if n.kind == tk_unit() {
+        if is_top { tc_emit(tc, sizeof_void_msg(), lo, hi) }
+        return
+    }
+    if n.kind == tk_named() {
+        if is_top && str_eq(ast_name(a, n.a), "void") {
+            tc_emit(tc, sizeof_void_msg(), lo, hi)
+            return
+        }
+        judge_named_spelling(tc, n, lo, hi)
+        return
+    }
+    if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        judge_sizeof_type(tc, n.a, lo, hi, false)
+        return
+    }
+    if n.kind == tk_tuple() || n.kind == tk_func() {
+        for i in 0..n.b {
+            judge_sizeof_type(tc, vec_get((*a).kids, n.a + i), lo, hi, false)
+        }
+    }
+    if n.kind == tk_func() { judge_sizeof_type(tc, n.c, lo, hi, false) }
+}
+
+/** Types a `sizeof` call. An argument that spells a type is settled into a SizeofType
+ *  node in place, so no later pass reads it as a value, and judged as a type; any other
+ *  argument is inferred as the value whose static type is measured, and a void value has
+ *  no size either.
+ *  @params tc - The checker
+ *  @params id - The call expression
+ *  @params e - The call node
+ *  @returns {int64} - int64, the type of every size */
+export func infer_sizeof_call(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    if e.c != 1 {
+        tc_emit(tc, "sizeof takes one type or value, as in sizeof(int64) or sizeof(x)", e.lo, e.hi)
+        for i in 0..e.c {
+            infer_expr(tc, vec_get((*a).kids, e.b + i))
+        }
+        return ty_int((*tc).ty, 64)
+    }
+    arg_id: int64 = vec_get((*a).kids, e.b)
+    if tc_sizeof_spelling(tc, arg_id) {
+        spelled: int64 = sizeof_spelling_type(a, arg_id)
+        vec_set((*a).exprs, id, ExprNode { kind: xk_sizeof_type(), lo: e.lo, hi: e.hi, a: spelled, b: 0, c: 0, d: 0 })
+        judge_sizeof_type(tc, spelled, e.lo, e.hi, true)
+        return ty_int((*tc).ty, 64)
+    }
+    vt: int64 = infer_expr(tc, arg_id)
+    if ty_get((*tc).ty, vt).kind == tyk_unit() {
+        arg: ExprNode = vec_get((*a).exprs, arg_id)
+        tc_emit(tc, sizeof_void_msg(), arg.lo, arg.hi)
+    }
+    return ty_int((*tc).ty, 64)
+}

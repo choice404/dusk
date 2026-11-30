@@ -33,6 +33,14 @@ func esc_or(a: EscPair, b: EscPair) -> EscPair { return EscPair { slice: a.slice
 // function or a builtin, or the conservative TOP of an opaque callee.
 export struct CalleeEsc { opaque: bool, sum: SummaryHandle }
 
+// The call relation the sink check read, when it read one, for the store edge routing
+// after it at the same call
+struct CallEscRead { known: bool, ce: CalleeEsc }
+
+func no_call_esc_read() -> CallEscRead {
+    return CallEscRead { known: false, ce: CalleeEsc { opaque: true, sum: empty_summary() } }
+}
+
 // A local of function type shadows any module function of the same name, so its
 // call is opaque; a local proven bound once to one module function resolves to
 // that function's relation.
@@ -312,6 +320,10 @@ export func report_slice_escape(tc: *TypeChecker, expr_id: int64) -> void {
         emit_flow_escape(tc, sp.lo, sp.hi, sp.src, sp.dst)
         return
     }
+    if slices_untyped_base(tc, expr_id) {
+        tc_emit(tc, untyped_base_msg(), e.lo, e.hi)
+        return
+    }
     tc_emit(tc, "a slice into a local array escapes its frame; put the backing on the heap", e.lo, e.hi)
 }
 
@@ -360,12 +372,14 @@ export func send_value_root(tc: *TypeChecker, expr_id: int64) -> string {
 // leaf channel send for a direct chan_send in the sending frame.
 export func enforce_call_escape(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
     if (*tc).types_only { return }
-    check_call_sinks(tc, callee_id, arg_off, arg_len, lo, hi)
+    // The checks between the two only report and raise escape flags, and tc_call_esc
+    // reads none of them, so the relation the sink check read is the one routing needs
+    read: CallEscRead = check_call_sinks(tc, callee_id, arg_off, arg_len, lo, hi)
     check_lambda_call_sinks(tc, callee_id, arg_off, arg_len, lo, hi)
     check_opaque_call_send(tc, callee_id, arg_off, arg_len, lo, hi)
     apply_lambda_capture_flows(tc, callee_id, arg_off, arg_len, lo, hi)
     apply_callback_capture_flows(tc, callee_id, arg_off, arg_len, lo, hi)
-    apply_call_flows(tc, callee_id, arg_off, arg_len, lo, hi)
+    apply_call_flows(tc, read, callee_id, arg_off, arg_len, lo, hi)
     check_method_call_escape(tc, callee_id, arg_off, arg_len, lo, hi)
     check_deep_method_escape(tc, callee_id, arg_off, arg_len, lo, hi)
     check_chan_send_flow(tc, callee_id, arg_off, arg_len)
@@ -503,34 +517,38 @@ func emit_opaque_send(tc: *TypeChecker, root: string, prov: FlowProv, lo: int64,
 // For each sink parameter j of a callee's summary, reject a polluted argument in
 // that position. The channel-send builtins defer to the leaf check below, which
 // owns the send in the frame that holds the value.
-func check_call_sinks(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
+func check_call_sinks(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> CallEscRead {
     a: *Ast = (*tc).ast
     callee: ExprNode = vec_get((*a).exprs, callee_id)
-    if callee.kind != xk_ident() { return }
+    if callee.kind != xk_ident() { return no_call_esc_read() }
     cname: string = ast_name(a, callee.a)
-    if str_eq(cname, "chan_send") || str_eq(cname, "chan_try_send") { return }
+    if str_eq(cname, "chan_send") || str_eq(cname, "chan_try_send") { return no_call_esc_read() }
     sums: *Map<string, SummaryHandle> = (*tc).summaries
     mut target: string = cname
     if is_local(tc, cname) {
         rfb: *Map<string, string> = (*tc).resolvable_fn_binds
-        if !map_has(rfb, cname) { return }
+        if !map_has(rfb, cname) { return no_call_esc_read() }
         target = unwrap_or(map_get(rfb, cname), "")
     }
-    if !map_has(sums, target) { return }
-    sum: SummaryHandle = tc_call_esc(tc, callee_id, arg_off, arg_len).sum
+    if !map_has(sums, target) { return no_call_esc_read() }
+    ce: CalleeEsc = tc_call_esc(tc, callee_id, arg_off, arg_len)
+    sum: SummaryHandle = ce.sum
     fp: *Map<string, FlowProv> = (*tc).flow_prov
     mut j: int64 = 0
     while j < arg_len && j < 64 {
         if ps_has(sum.sinks, j) {
             arg_id: int64 = vec_get((*a).kids, arg_off + j)
             root: string = send_value_root(tc, arg_id)
-            if str_len(root) > 0 && (is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
+            if holds_temporary_slice(tc, arg_id) {
+                refuse_kept_temporary(tc, arg_id, lo, hi)
+            } else if str_len(root) > 0 && (is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
                 prov: FlowProv = unwrap_or(map_get(fp, root), no_flow_prov())
                 emit_sink_reject(tc, cname, root, ps_has(sum.collect_sinks, j), prov, lo, hi)
             }
         }
         j++
     }
+    return CallEscRead { known: true, ce: ce }
 }
 
 // For a local bound to a lambda literal, reject a polluted argument in one of the
@@ -611,11 +629,12 @@ export func emit_sink_reject(tc: *TypeChecker, cname: string, root: string, coll
 // i is a frame-local view, the view flows into argument j's place. A place rooted
 // at a parameter escapes at once; a place rooted at a local raises that local's
 // flag and records the store provenance for its own later egress check.
-func apply_call_flows(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
+func apply_call_flows(tc: *TypeChecker, read: CallEscRead, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
     a: *Ast = (*tc).ast
     if str_len(variant_name(tc, callee_id)) > 0 { return }
     if has_method_summary(tc, callee_id) { return }
-    ce: CalleeEsc = tc_call_esc(tc, callee_id, arg_off, arg_len)
+    mut ce: CalleeEsc = read.ce
+    if !read.known { ce = tc_call_esc(tc, callee_id, arg_off, arg_len) }
     // Snapshot every argument's frame-view kind before any edge raises a flag, so
     // an edge reads the pre-call state (a `two(s, x, y)` that stores s into x then
     // reads x back into y sees x clean at both edges).
@@ -628,6 +647,9 @@ func apply_call_flows(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_le
     while x < arg_len && x < 64 {
         src_esc: EscPair = vec_get(src, x)
         if src_esc.slice || src_esc.closure {
+            // A slice of a temporary array is refused once at the first place the callee
+            // keeps it whose type can hold a view, rather than flagging the destination
+            is_temporary: bool = holds_temporary_slice(tc, vec_get((*a).kids, arg_off + x))
             mut y: int64 = 0
             while y < arg_len && y < 64 {
                 mut edge: bool = false
@@ -638,6 +660,11 @@ func apply_call_flows(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_le
                 }
                 destination_id: int64 = vec_get((*a).kids, arg_off + y)
                 if edge && destination_holds_no_place(tc, destination_id) { edge = false }
+                if edge && is_temporary && destination_keeps_view(tc, destination_id) {
+                    refuse_kept_temporary(tc, vec_get((*a).kids, arg_off + x), lo, hi)
+                    y = arg_len
+                    edge = false
+                }
                 if edge {
                     if ce.opaque && callee_is_opaque(tc, callee_id) {
                         // The opaque send check already refused the source; retain rooted provenance

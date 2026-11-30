@@ -87,6 +87,9 @@ export struct SumTables {
     alias_mode: bool,
     byte_ty: int64,
     view_cache: *Map<int64, bool>,
+    // sum_carries_nothing's top level answer by written type, for an empty generic
+    // context only; fresh in the alias tables, where a string is no longer plain
+    nothing_cache: *Map<int64, bool>,
     // The frame relation of the function a direct store sits in, built once per function
     relation_memo: *RelationMemo,
     managed_cache: *Map<int64, bool>,
@@ -95,6 +98,9 @@ export struct SumTables {
     // Every field name a struct of the module declares, since a call spelled like a
     // method may read a closure out of a field of that name
     field_names: *Map<string, bool>,
+    // Each field name of a struct to its written type, the first field of the name, by
+    // struct index, built the first time a lookup reads that struct
+    struct_fields: *Map<int64, *Map<string, int64>>,
     // The function type each lambda literal declares, by expression id
     lam_fn_types: *Map<int64, int64>,
     // Every name some declaration of the module takes as a type parameter
@@ -243,6 +249,7 @@ func is_neutral_builtin(name: string) -> bool {
     if str_eq(name, "println") { return true }
     if str_eq(name, "printerr") { return true }
     if str_eq(name, "sizeof") { return true }
+    if str_eq(name, "zero") { return true }
     if str_eq(name, "hash") { return true }
     if str_eq(name, "alloc_bytes") { return true }
     if str_eq(name, "ptr_add") { return true }
@@ -332,6 +339,7 @@ export func sum_tables_new(a: *Ast) -> *SumTables {
         }
     }
     view_cache: *Map<int64, bool> = alloc(map_new())
+    nothing_cache: *Map<int64, bool> = alloc(map_new())
     managed_cache: *Map<int64, bool> = alloc(map_new())
     infer_ty: int64 = ast_type(a, tk_infer(), 0, 0, 0)
     fn_bind_cache: *Map<int64, *Map<string, string>> = alloc(map_new())
@@ -350,9 +358,10 @@ export func sum_tables_new(a: *Ast) -> *SumTables {
     lam_store_empty: *Vector<FlowProv> = alloc(vec_new())
     erased_returns: *Map<int64, int64> = alloc(map_new())
     field_names: *Map<string, bool> = struct_field_names(a)
+    struct_fields: *Map<int64, *Map<string, int64>> = alloc(map_new())
     lam_fn_types: *Map<int64, int64> = alloc(map_new())
     type_param_names: *Map<string, int64> = module_type_params(a)
-    return alloc(SumTables { ast: a, ifaces: ifaces, struct_idx: struct_idx, struct_gens: struct_gens, enum_idx: enum_idx, variant_idx: variant_idx, variant_by_enum: variant_by_enum, module_fns: module_fns, method_funcs: method_funcs, method_receivers: method_receivers, method_names: method_names, fn_returns: fn_returns, variant_gens: variant_gens, fn_bind_cache: fn_bind_cache, fn_bind_empty: fn_bind_empty, fn_bodies: fn_bodies, lam_used_cache: lam_used_cache, lam_used_empty: lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: lam_store_empty, infer_ty: infer_ty, alias_mode: false, byte_ty: infer_ty, view_cache: view_cache, managed_cache: managed_cache, relation_memo: relation_memo_new(), erased_returns: erased_returns, field_names: field_names, lam_fn_types: lam_fn_types, type_param_names: type_param_names })
+    return alloc(SumTables { ast: a, ifaces: ifaces, struct_idx: struct_idx, struct_gens: struct_gens, enum_idx: enum_idx, variant_idx: variant_idx, variant_by_enum: variant_by_enum, module_fns: module_fns, method_funcs: method_funcs, method_receivers: method_receivers, method_names: method_names, fn_returns: fn_returns, variant_gens: variant_gens, fn_bind_cache: fn_bind_cache, fn_bind_empty: fn_bind_empty, fn_bodies: fn_bodies, lam_used_cache: lam_used_cache, lam_used_empty: lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: lam_store_empty, infer_ty: infer_ty, alias_mode: false, byte_ty: infer_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: managed_cache, relation_memo: relation_memo_new(), erased_returns: erased_returns, field_names: field_names, struct_fields: struct_fields, lam_fn_types: lam_fn_types, type_param_names: type_param_names })
 }
 
 // The names the module's functions, methods, structs, enums, and interfaces take as
@@ -369,6 +378,33 @@ func module_type_params(a: *Ast) -> *Map<string, int64> {
 
 func add_names(a: *Ast, names: *Map<string, int64>, off: int64, len: int64) -> void {
     for i in 0..len { map_put(names, ast_name(a, vec_get((*a).kids, off + i)), 1) }
+}
+
+/** The fields of the struct at struct_index, each name to the written type of the
+ *  first field of that name, as a scan of its fields from the front finds. The map is
+ *  built on the first lookup into the struct and kept for the tables' life, shared
+ *  with the alias tables, since it reads only the AST, which never changes under them
+ *  @params t - The surface tables
+ *  @params struct_index - An index into the module's structs
+ *  @returns {*Map<string, int64>} - The struct's field types by name */
+export func sum_struct_fields(t: *SumTables, struct_index: int64) -> *Map<string, int64> {
+    memo: *Map<int64, *Map<string, int64>> = (*t).struct_fields
+    match map_get(memo, struct_index) {
+        Some(fields) => { return fields }
+        None => {}
+    }
+    a: *Ast = (*t).ast
+    record: StructNode = vec_get((*a).structs, struct_index)
+    fields: *Map<string, int64> = alloc(map_new())
+    for i in 0..record.fields_len {
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, record.fields_off + i))
+        name: string = ast_name(a, field.name)
+        if !map_has(fields, name) {
+            map_put(fields, name, field.ty)
+        }
+    }
+    map_put(memo, struct_index, fields)
+    return fields
 }
 
 // The set of field names the module's structs declare, read once so a per call test
@@ -395,8 +431,9 @@ export func sum_tables_alias(t: *SumTables) -> *SumTables {
     lam_caps_cache: *Map<int64, string> = alloc(map_new())
     lam_store_cache: *Map<int64, *Vector<FlowProv>> = alloc(map_new())
     view_cache: *Map<int64, bool> = alloc(map_new())
+    nothing_cache: *Map<int64, bool> = alloc(map_new())
     byte_ty: int64 = ast_type((*t).ast, tk_unit(), 0, 0, 0)
-    return alloc(SumTables { ast: (*t).ast, ifaces: (*t).ifaces, struct_idx: (*t).struct_idx, struct_gens: (*t).struct_gens, enum_idx: (*t).enum_idx, variant_idx: (*t).variant_idx, variant_by_enum: (*t).variant_by_enum, module_fns: (*t).module_fns, method_funcs: (*t).method_funcs, method_receivers: (*t).method_receivers, method_names: (*t).method_names, fn_returns: (*t).fn_returns, variant_gens: (*t).variant_gens, fn_bind_cache: (*t).fn_bind_cache, fn_bind_empty: (*t).fn_bind_empty, fn_bodies: (*t).fn_bodies, lam_used_cache: (*t).lam_used_cache, lam_used_empty: (*t).lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: (*t).lam_store_empty, infer_ty: (*t).infer_ty, alias_mode: true, byte_ty: byte_ty, view_cache: view_cache, managed_cache: (*t).managed_cache, relation_memo: (*t).relation_memo, erased_returns: (*t).erased_returns, field_names: (*t).field_names, lam_fn_types: (*t).lam_fn_types, type_param_names: (*t).type_param_names })
+    return alloc(SumTables { ast: (*t).ast, ifaces: (*t).ifaces, struct_idx: (*t).struct_idx, struct_gens: (*t).struct_gens, enum_idx: (*t).enum_idx, variant_idx: (*t).variant_idx, variant_by_enum: (*t).variant_by_enum, module_fns: (*t).module_fns, method_funcs: (*t).method_funcs, method_receivers: (*t).method_receivers, method_names: (*t).method_names, fn_returns: (*t).fn_returns, variant_gens: (*t).variant_gens, fn_bind_cache: (*t).fn_bind_cache, fn_bind_empty: (*t).fn_bind_empty, fn_bodies: (*t).fn_bodies, lam_used_cache: (*t).lam_used_cache, lam_used_empty: (*t).lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: (*t).lam_store_empty, infer_ty: (*t).infer_ty, alias_mode: true, byte_ty: byte_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: (*t).managed_cache, relation_memo: (*t).relation_memo, erased_returns: (*t).erased_returns, field_names: (*t).field_names, struct_fields: (*t).struct_fields, lam_fn_types: (*t).lam_fn_types, type_param_names: (*t).type_param_names })
 }
 
 /** The element an index reads under alias_mode, where the ordinary walk answers the

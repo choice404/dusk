@@ -291,26 +291,56 @@ static int cool_heap_signal_number(const char *spec) {
 }
 
 /* Whether a signal number is one the report may take: a signal a handler can catch
-   that no fault or the runtime's own machinery raises. */
+   that no fault or the runtime's own machinery raises. The numbers between the
+   classic signals and SIGRTMIN, 32 and 33 under glibc, belong to the C library's
+   threads and take no handler. */
 static int cool_heap_signal_usable(int sig) {
     switch (sig) {
     case SIGKILL: case SIGSTOP: case SIGSEGV: case SIGBUS: case SIGFPE:
     case SIGILL: case SIGTRAP: case SIGABRT: case SIGPIPE: case SIGCHLD:
         return 0;
     default:
+#ifdef SIGRTMIN
+        if (sig > 31 && sig < SIGRTMIN) {
+            return 0;
+        }
+#endif
         return sig > 0 && sig < NSIG;
     }
 }
 
-/* Opens the pipe, both ends closed at exec and the write end nonblocking. */
+/* One end of the pipe at a descriptor above 2 and closed at exec. A program started
+   with stdin or stdout closed gets those numbers back from pipe(), and an end left
+   there would take the program's own reads and writes, so it moves up. */
+static int cool_heap_sigpipe_lift(int fd) {
+    if (fd > 2) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
+            return fd;
+        }
+        close(fd);
+        return -1;
+    }
+    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    close(fd);
+    return moved;
+}
+
+/* Opens the pipe, both ends above 2 and closed at exec, the write end nonblocking. */
 static int cool_heap_sigpipe_open(void) {
-    if (pipe(cool_heap_sigpipe) != 0) {
+    int ends[2];
+    if (pipe(ends) != 0) {
         return 0;
     }
-    for (int i = 0; i < 2; i++) {
-        fcntl(cool_heap_sigpipe[i], F_SETFD, FD_CLOEXEC);
+    int rd = cool_heap_sigpipe_lift(ends[0]);
+    int wr = cool_heap_sigpipe_lift(ends[1]);
+    if (rd < 0 || wr < 0) {
+        if (rd >= 0) close(rd);
+        if (wr >= 0) close(wr);
+        return 0;
     }
-    fcntl(cool_heap_sigpipe[1], F_SETFL, fcntl(cool_heap_sigpipe[1], F_GETFL) | O_NONBLOCK);
+    fcntl(wr, F_SETFL, fcntl(wr, F_GETFL) | O_NONBLOCK);
+    cool_heap_sigpipe[0] = rd;
+    cool_heap_sigpipe[1] = wr;
     return 1;
 }
 
@@ -346,7 +376,9 @@ static void cool_heap_signal_start(const char *spec) {
     sa.sa_handler = cool_heap_signal_handler;
     sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    sigaction(sig, &sa, NULL);
+    if (sigaction(sig, &sa, NULL) != 0) {
+        fprintf(stderr, "dusk heap: DUSK_HEAP_SIGNAL '%s' could not take a handler (%s); no report signal\n", spec, strerror(errno));
+    }
 }
 
 /* Reads the three variables once, before main, and registers the exit report. */

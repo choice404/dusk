@@ -1,0 +1,264 @@
+// tczero: where `zero()` may stand on the surface pass. `zero()` has no type of its own;
+// it is the all zero value of the type its context declares, so it is legal only where a
+// declared type receives it directly: an annotated binding's initializer, the right side
+// of an assignment, a return, a struct literal field, a call or method call argument, an
+// enum constructor's payload, and a member of a tuple literal standing in one of those.
+// Each of those sites licenses its value against the declared type before the value is
+// inferred, and the inference of a `zero()` call reads the license back; a call with no
+// license is refused here. Whether the declared type has a zero a program could use is
+// judged once the type is ground, by monomorphization, for every instance. The call
+// sites, a function, a method, a function value, and a constructor, license their
+// arguments through tczerocall.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+
+func zero_context_msg() -> string {
+    return "zero() needs a type from its context; write it where a declared type receives it, as in 'x: T = zero()'"
+}
+
+func zero_generic_msg(owner: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "zero() cannot take its type from a type parameter of '")
+    sb_push(b, owner)
+    sb_push(b, "'; bind it to an annotated local first")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+/** Whether an expression is a call of the `zero` builtin. A local named `zero` shadows
+ *  nothing, since a function typed binding of the name is refused and no other binding
+ *  can be called, so only a function the module declares, itself refused, takes it.
+ *  @params tc - The checker
+ *  @params e - The expression
+ *  @returns {bool} - Whether the expression is a `zero(...)` call */
+export func is_zero_call(tc: *TypeChecker, e: ExprNode) -> bool {
+    if e.kind != xk_call() { return false }
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return false }
+    if !str_eq(ast_name(a, callee.a), "zero") { return false }
+    return !sig_has_fn((*tc).sigtab, "zero")
+}
+
+/** Licenses a value standing where a declared type receives it. A `zero()` call takes
+ *  the declared type; a tuple literal against a tuple type of its arity licenses each
+ *  member against the member type. Any other value is left to its own inference.
+ *  @params tc - The checker
+ *  @params value_id - The value expression
+ *  @params declared - The type the site declares */
+export func license_zero(tc: *TypeChecker, value_id: int64, declared: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if is_zero_call(tc, e) {
+        ctx: *Map<int64, int64> = (*tc).zero_ctx
+        map_put(ctx, value_id, declared)
+        return
+    }
+    if e.kind != xk_tuple() { return }
+    n: TyNode = ty_get((*tc).ty, declared)
+    if n.kind != tyk_tuple() || n.len != e.b { return }
+    for i in 0..e.b {
+        license_zero(tc, vec_get((*a).kids, e.a + i), vec_get((*(*tc).ty).kids, n.off + i))
+    }
+}
+
+/** Marks every `zero()` a value holds, itself or as a tuple member at any depth, as
+ *  standing where a type parameter of owner would have to supply its type.
+ *  @params tc - The checker
+ *  @params value_id - The value expression
+ *  @params owner - The generic function, struct, or enum whose parameter it would be */
+export func refuse_generic_zero(tc: *TypeChecker, value_id: int64, owner: string) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if is_zero_call(tc, e) {
+        gen: *Map<int64, string> = (*tc).zero_generic
+        map_put(gen, value_id, owner)
+        return
+    }
+    if e.kind != xk_tuple() { return }
+    for i in 0..e.b {
+        refuse_generic_zero(tc, vec_get((*a).kids, e.a + i), owner)
+    }
+}
+
+// Whether a value is a `zero()` call or a tuple literal holding one at any depth, the
+// only values a site's license can reach. Every site asks this first, so a call or a
+// literal with no `zero()` in it pays no declaration lookup.
+func holds_zero(tc: *TypeChecker, value_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if is_zero_call(tc, e) { return true }
+    if e.kind != xk_tuple() { return false }
+    for i in 0..e.b {
+        if holds_zero(tc, vec_get((*a).kids, e.a + i)) { return true }
+    }
+    return false
+}
+
+/** Whether any value of a slice holds a `zero()`, stepping by stride from first: one
+ *  for an argument list, two for a struct literal's value slots.
+ *  @params tc - The checker
+ *  @params off - The slice offset in the kids arena
+ *  @params len - The slice length
+ *  @params first - The first slot to read
+ *  @params stride - The step between slots
+ *  @returns {bool} - Whether a site's license has a `zero()` to reach */
+export func slice_holds_zero(tc: *TypeChecker, off: int64, len: int64, first: int64, stride: int64) -> bool {
+    a: *Ast = (*tc).ast
+    mut i: int64 = first
+    while i < len {
+        if holds_zero(tc, vec_get((*a).kids, off + i)) { return true }
+        i = i + stride
+    }
+    return false
+}
+
+/** The set of names a slice of the kids arena holds, a declaration's type parameters.
+ *  @params a - The module
+ *  @params off - The slice offset
+ *  @params len - The slice length
+ *  @returns {*Map<string, int64>} - Each name mapped to 1 */
+export func names_set(a: *Ast, off: int64, len: int64) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..len {
+        map_put(out, ast_name(a, vec_get((*a).kids, off + i)), 1)
+    }
+    return out
+}
+
+/** Whether a written type names any of the given type parameters, at any depth.
+ *  @params a - The module
+ *  @params id - The written type, or -1
+ *  @params names - The type parameter names
+ *  @returns {bool} - Whether any of them appears */
+export func type_mentions(a: *Ast, id: int64, names: *Map<string, int64>) -> bool {
+    if id < 0 || map_len(names) == 0 { return false }
+    n: TypeNode = vec_get((*a).types, id)
+    if n.kind == tk_named() {
+        if map_has(names, ast_name(a, n.a)) { return true }
+        for i in 0..n.c {
+            if type_mentions(a, vec_get((*a).kids, n.b + i), names) { return true }
+        }
+        return false
+    }
+    if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        return type_mentions(a, n.a, names)
+    }
+    if n.kind != tk_tuple() && n.kind != tk_func() { return false }
+    for j in 0..n.b {
+        if type_mentions(a, vec_get((*a).kids, n.a + j), names) { return true }
+    }
+    return n.kind == tk_func() && type_mentions(a, n.c, names)
+}
+
+/** Licenses one value against a declared type, unless the written declaration names a
+ *  type parameter of its owner, which only the call site's instance could settle.
+ *  @params tc - The checker
+ *  @params value_id - The value expression
+ *  @params declared - The declared type on this pass
+ *  @params written - The declaration's written type
+ *  @params gens - The owner's type parameters
+ *  @params owner - The owner's name, for the refusal */
+export func license_or_generic(tc: *TypeChecker, value_id: int64, declared: int64, written: int64, gens: *Map<string, int64>, owner: string) -> void {
+    if type_mentions((*tc).ast, written, gens) {
+        refuse_generic_zero(tc, value_id, owner)
+        return
+    }
+    license_zero(tc, value_id, declared)
+}
+
+/** Licenses the initializer of an annotated `let`: the value of a single annotated
+ *  binding against its annotation, and each member of a tuple literal a destructuring
+ *  binding takes apart against its own binder's annotation.
+ *  @params tc - The checker
+ *  @params stmt - The let statement */
+export func license_let_value(tc: *TypeChecker, stmt: StmtNode) -> void {
+    a: *Ast = (*tc).ast
+    if stmt.b == 1 {
+        b0: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a))
+        if b0.ty >= 0 { license_zero(tc, stmt.c, tc_type(tc, b0.ty)) }
+        return
+    }
+    value: ExprNode = vec_get((*a).exprs, stmt.c)
+    if value.kind != xk_tuple() || value.b != stmt.b { return }
+    for i in 0..stmt.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + i))
+        if b.ty >= 0 { license_zero(tc, vec_get((*a).kids, value.a + i), tc_type(tc, b.ty)) }
+    }
+}
+
+func find_struct(a: *Ast, name: string) -> int64 {
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_struct() {
+            s: StructNode = vec_get((*a).structs, it.id)
+            if str_eq(ast_name(a, s.name), name) { return it.id }
+        }
+    }
+    return -1
+}
+
+/** Licenses each field value of a struct literal against the field's declared type. A
+ *  field a generic struct types by its own parameter cannot give `zero()` a type, since
+ *  the literal's instance is inferred from its values.
+ *  @params tc - The checker
+ *  @params name - The struct name
+ *  @params off - The field pair slice offset, name then value
+ *  @params len - The slice length */
+export func license_struct_fields(tc: *TypeChecker, name: string, off: int64, len: int64) -> void {
+    if !slice_holds_zero(tc, off, len, 1, 2) { return }
+    a: *Ast = (*tc).ast
+    sid: int64 = find_struct(a, name)
+    if sid < 0 { return }
+    s: StructNode = vec_get((*a).structs, sid)
+    gens: *Map<string, int64> = names_set(a, s.generics_off, s.generics_len)
+    st: StructSig = sig_struct((*tc).sigtab, name)
+    for i in 0..len by 2 {
+        fname: string = ast_name(a, vec_get((*a).kids, off + i))
+        val_id: int64 = vec_get((*a).kids, off + i + 1)
+        for j in 0..s.fields_len {
+            fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, s.fields_off + j))
+            if str_eq(ast_name(a, fld.name), fname) && j < st.len {
+                sig: FieldSig = vec_get((*(*tc).sigtab).fields, st.off + j)
+                license_or_generic(tc, val_id, sig.ty, fld.ty, gens, name)
+            }
+        }
+    }
+}
+
+/** Types a `zero()` call: the type its site licensed, or the refusal for a call that
+ *  stands where no declared type receives it or where only a type parameter could.
+ *  Either refusal answers the wildcard, so nothing downstream reports again.
+ *  @params tc - The checker
+ *  @params id - The call expression
+ *  @params e - The call node
+ *  @returns {int64} - The declared type, or the wildcard */
+export func infer_zero_call(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    if e.c > 0 {
+        tc_emit(tc, "zero() takes no arguments; its type comes from where it stands", e.lo, e.hi)
+        for i in 0..e.c {
+            infer_expr(tc, vec_get((*a).kids, e.b + i))
+        }
+    }
+    gen: *Map<int64, string> = (*tc).zero_generic
+    if map_has(gen, id) {
+        tc_emit(tc, zero_generic_msg(unwrap_or(map_get(gen, id), "")), e.lo, e.hi)
+        return ty_unknown((*tc).ty)
+    }
+    ctx: *Map<int64, int64> = (*tc).zero_ctx
+    if map_has(ctx, id) { return unwrap_or(map_get(ctx, id), ty_unknown((*tc).ty)) }
+    tc_emit(tc, zero_context_msg(), e.lo, e.hi)
+    return ty_unknown((*tc).ty)
+}

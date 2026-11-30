@@ -25,6 +25,7 @@
 @import genclos
 @import gencollect
 @import genprint
+@import genstmt
 
 func gx_hex_digit(n: int64) -> int64 {
     if n >= 10 { return 55 + n }
@@ -416,7 +417,7 @@ func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, rhs: int64) -> Val {
 func gen_incdec(s: *GenFuncState, e: ExprNode) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
     p: Place = gen_place(s, e.a)
-    if !p.ok {
+    if !p.ok || p.temp {
         emit_error((*s).module, "unsupported increment target")
         return Val { ty: cty_int(c, 64), op: gs_copy("0") }
     }
@@ -427,6 +428,52 @@ func gen_incdec(s: *GenFuncState, e: ExprNode) -> Val {
     gen_store_slot(s, p.ty, fresh, p.ptr)
     if e.c == incdec_pre() { return Val { ty: p.ty, op: fresh } }
     return Val { ty: p.ty, op: old }
+}
+
+// The all zero value of the ground type tid, a constant operand: 0, 0.0, or false
+// for a scalar, null for a string, an error, or a raw pointer, and zeroinitializer
+// for a managed pointer, a slice, a struct, a tuple, an array, or an enum, whose
+// tag 0 is its first variant. The type pass refused every type whose zero would
+// be a live looking value, so a closure, an interface, or void reaching here is a
+// build error rather than a constant
+func gx_zero_value(s: *GenFuncState, tid: int64) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ty: int64 = cty_lower_ast(c, a, tid)
+    k: int64 = vec_get(cty_nodes(c), ty).kind
+    if k == ctyk_void() || k == ctyk_unknown() || k == ctyk_closure() || k == ctyk_iface() || k == ctyk_thread() {
+        emit_error((*s).module, "internal: zero() reached code generation with a type that has no zero value")
+        return Val { ty: cty_int(c, 64), op: gs_copy("0") }
+    }
+    ll: string = cty_ll(c, ty)
+    op: string = gs_copy(gen_zero_text(ll))
+    free(ll)
+    return Val { ty: ty, op: op }
+}
+
+// The length of an array or slice that has no place, a call result or a range of
+// one, already evaluated once into v: an array's is its fixed count and a slice's
+// its second member
+func gx_len_of_value(s: *GenFuncState, v: Val) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), v.ty)
+    if n.kind == ctyk_array() { return Val { ty: cty_int(c, 64), op: gx_int_text(n.b) } }
+    if n.kind != ctyk_slice() {
+        emit_error((*s).module, "unsupported field expression")
+        return Val { ty: cty_int(c, 64), op: gs_copy("0") }
+    }
+    ld: string = next_tmp((*s).fb)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, ld)
+    sb_push(b, " = extractvalue { ptr, i64 } ")
+    sb_push(b, v.op)
+    sb_push(b, ", 1")
+    t: string = gs_built(b)
+    sb_free(b)
+    free(b)
+    line((*s).fb, t)
+    free(t)
+    return Val { ty: cty_int(c, 64), op: ld }
 }
 
 export func gen_expr(s: *GenFuncState, id: int64) -> Val {
@@ -522,6 +569,7 @@ export func gen_expr(s: *GenFuncState, id: int64) -> Val {
         return gen_call(s, e.a, e.b, e.c)
     }
     if e.kind == xk_sizeof_type() { return gen_sizeof_ty(s, cty_lower_ast(c, a, e.a)) }
+    if e.kind == xk_zero_type() { return gx_zero_value(s, e.a) }
     if e.kind == xk_field() {
         ety: int64 = static_expr_ty(s, e.a)
         if vec_get(cty_nodes(c), ety).kind == ctyk_error() {
@@ -532,6 +580,7 @@ export func gen_expr(s: *GenFuncState, id: int64) -> Val {
             bn0: CTyNode = vec_get(cty_nodes(c), bsty)
             if bn0.kind == ctyk_array() || bn0.kind == ctyk_slice() {
                 basep: Place = gen_place(s, e.a)
+                if !basep.ok { return gx_len_of_value(s, gen_expr(s, e.a)) }
                 bn: CTyNode = vec_get(cty_nodes(c), basep.ty)
                 if bn.kind == ctyk_array() {
                     gen_load_slot(s, basep.ty, basep.ptr)

@@ -10,6 +10,7 @@
 @import diag
 @import resolveexpr
 @import resolvenames
+@import sizeofspell
 @import rtdecl
 @import tcown
 
@@ -20,6 +21,9 @@ struct Resolver {
     imports: *Map<string, int64>,
     scopes: *Vector<*Map<string, Var>>,
     cur_generics: *Map<string, int64>,
+    // The declared struct, enum, and interface names, the type names a bare `sizeof`
+    // argument may spell. globals also holds functions and variants, which never do.
+    types: *Map<string, int64>,
     depth: int64,
     errors: *Vector<SpanDiagnostic>,
 }
@@ -78,9 +82,11 @@ func collect_globals(r: *Resolver) -> void {
         } else if it.kind == ik_struct() {
             s: StructNode = vec_get((*a).structs, it.id)
             map_put((*r).globals, ast_name(a, s.name), 1)
+            map_put((*r).types, ast_name(a, s.name), 1)
         } else if it.kind == ik_enum() {
             e: EnumNode = vec_get((*a).enums, it.id)
             map_put((*r).globals, ast_name(a, e.name), 1)
+            map_put((*r).types, ast_name(a, e.name), 1)
             for j in 0..e.variants_len {
                 v: VariantNode = vec_get((*a).variants, vec_get((*a).kids, e.variants_off + j))
                 map_put((*r).globals, ast_name(a, v.name), 1)
@@ -88,6 +94,7 @@ func collect_globals(r: *Resolver) -> void {
         } else if it.kind == ik_interface() {
             iface: InterfaceNode = vec_get((*a).interfaces, it.id)
             map_put((*r).globals, ast_name(a, iface.name), 1)
+            map_put((*r).types, ast_name(a, iface.name), 1)
         } else if it.kind == ik_foreign() {
             fb: ForeignNode = vec_get((*a).foreigns, it.id)
             for k in 0..fb.funcs_len {
@@ -117,6 +124,7 @@ func resolver_new(a: *Ast, files: *Vector<FileSrc>) -> *Resolver {
         imports: new_set(),
         scopes: scopes,
         cur_generics: new_set(),
+        types: new_set(),
         depth: 0,
         errors: errors,
     })
@@ -314,40 +322,29 @@ func resolve_expr_slice(r: *Resolver, off: int64, len: int64) -> void {
     }
 }
 
-// Whether an expression is a spelled-out type rather than a value: a bare type
-// name (builtin, declared struct/enum/interface, or in-scope generic) or a tuple
-// of such. sizeof accepts a named type or a value, so a tuple type spelled inline
-// (int64, int32) is neither and must be rejected with the named-struct hint.
-func rs_type_spelling(r: *Resolver, id: int64) -> bool {
+// Whether a bare name in a `sizeof` argument reads as a type here: a type parameter in
+// scope first, then a local binding, which shadows any type of its spelling, then a
+// builtin type word or a declared struct, enum, or interface.
+func rs_sizeof_names_type(r: *Resolver, name: string) -> bool {
+    generics: *Map<string, int64> = (*r).cur_generics
+    if map_has(generics, name) { return true }
+    if has_local(r, name) { return false }
+    if sizeof_type_word(name) { return true }
+    types: *Map<string, int64> = (*r).types
+    return map_has(types, name)
+}
+
+// Whether a `sizeof` argument spells a type rather than naming a value, by the one
+// structural reading every pass shares and this pass's own reading of the names.
+func rs_sizeof_spelling(r: *Resolver, id: int64) -> bool {
     a: *Ast = (*r).ast
-    e: ExprNode = vec_get((*a).exprs, id)
-    if e.kind == xk_ident() {
-        n: string = ast_name(a, e.a)
-        // A name bound as a local shadows any type or top-level of the same name, so
-        // sizeof of a tuple built from such locals is a value, not a type spelling: check
-        // the scope stack before the type tables so `a := 5; sizeof((a, b))` reads the
-        // values' size rather than rejecting a phantom tuple type.
-        scopes4: *Vector<*Map<string, Var>> = (*r).scopes
-        mut si: int64 = vec_len(scopes4) - 1
-        while si >= 0 {
-            if map_has(vec_get(scopes4, si), n) { return false }
-            si--
-        }
-        if is_type_name(n) { return true }
-        globals3: *Map<string, int64> = (*r).globals
-        generics3: *Map<string, int64> = (*r).cur_generics
-        if map_has(globals3, n) { return true }
-        if map_has(generics3, n) { return true }
-        return false
+    leaves: *Vector<int64> = alloc(vec_new())
+    if !sizeof_spell_leaves(a, id, leaves) { return false }
+    for leaf in leaves {
+        e: ExprNode = vec_get((*a).exprs, leaf)
+        if !rs_sizeof_names_type(r, ast_name(a, e.a)) { return false }
     }
-    if e.kind == xk_tuple() {
-        if e.b == 0 { return false }
-        for i in 0..e.b {
-            if !rs_type_spelling(r, vec_get((*a).kids, e.a + i)) { return false }
-        }
-        return true
-    }
-    return false
+    return true
 }
 
 // The binding a name resolves to in the scope stack, innermost first, and whether
@@ -455,26 +452,8 @@ func resolve_expr(r: *Resolver, id: int64) -> void {
         }
         for i in 0..e.c {
             arg_id: int64 = vec_get((*a).kids, e.b + i)
-            mut walk_arg: bool = true
-            if is_sizeof {
-                arg: ExprNode = vec_get((*a).exprs, arg_id)
-                if arg.kind == xk_ident() {
-                    n: string = ast_name(a, arg.a)
-                    globals2: *Map<string, int64> = (*r).globals
-                    generics: *Map<string, int64> = (*r).cur_generics
-                    if is_type_name(n) {
-                        walk_arg = false
-                    } else if map_has(globals2, n) {
-                        walk_arg = false
-                    } else if map_has(generics, n) {
-                        walk_arg = false
-                    }
-                } else if arg.kind == xk_tuple() && rs_type_spelling(r, arg_id) {
-                    emit(r, "sizeof takes a type or a value; a tuple type is written through a named struct", arg.lo, arg.hi)
-                    walk_arg = false
-                }
-            }
-            if walk_arg {
+            // A type spelling names no value, so its names are not uses
+            if !is_sizeof || !rs_sizeof_spelling(r, arg_id) {
                 resolve_expr(r, arg_id)
             }
         }

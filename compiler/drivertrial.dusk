@@ -1,0 +1,323 @@
+/** drivertrial: the library build's check that a C call of a dusk function's name
+ *  has C to reach. A library's link happens at the host, and `ld -r` never complains
+ *  about a name left undefined, so a C source's bare call of a dusk function, which
+ *  no C defines, would ride the archive to the host's link and bind there to whatever
+ *  the host defines. The names come from the merged object itself, read with
+ *  llvm-nm beside the llvm-objcopy and llvm-ar the build already runs: every name it
+ *  leaves undefined that a dusk function of the program's own files also takes, and
+ *  every such name a @link object or archive on disk leaves undefined, since a
+ *  prebuilt object's call rides to the host the same way. A trial link then decides
+ *  only whether C defines each, by linking a probe that references those names and
+ *  nothing else against the runtime objects, the C library, and, when that is not
+ *  enough, the @link libraries. The build passes only when a trial link exits 0, so
+ *  a trial that stops early, at a missing library or an error cap, or that says what
+ *  it says in words the reader does not know, fails the build by name rather than
+ *  passing it, and so does an llvm-nm whose list leaves out the runtime names every
+ *  merged object calls. Any other undefined name is the host's to provide. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.os
+@import std.process
+@import source
+@import diag
+@import driverlink
+@import drivercs
+
+// The names an object leaves undefined, one per line of llvm-nm's output, and
+// whether llvm-nm could read the object at all. flag is empty or --dynamic, the
+// form that reads a shared object's own table
+func object_undefined(obj: string, flag: string) -> (*Vector<string>, bool) {
+    q: string = quote(obj)
+    cmd: string = "llvm-nm --undefined-only --just-symbol-name " + flag + " " + q + " 2>/dev/null"
+    free(q)
+    text, code, e := run_capture(cmd)
+    free(cmd)
+    if e.exists() || code != 0 {
+        if code >= 0 {
+            free(text)
+        }
+        empty: *Vector<string> = alloc(vec_new())
+        return (empty, false)
+    }
+    names: *Vector<string> = str_split(text, "\n")
+    free(text)
+    return (names, true)
+}
+
+// The undefined names a dusk function of the program's own files also takes, each
+// once, in the order llvm-nm listed them
+func dusk_named(undefined: *Vector<string>, fn_names: *Vector<string>) -> *Vector<string> {
+    dusk_fns: *Map<string, int64> = alloc(map_new())
+    for fname in fn_names {
+        map_put(dusk_fns, fname, 1)
+    }
+    seen: *Map<string, int64> = alloc(map_new())
+    out: *Vector<string> = alloc(vec_new())
+    for sym in undefined {
+        if str_len(sym) > 0 && map_has(dusk_fns, sym) && !map_has(seen, sym) {
+            map_put(seen, sym, 1)
+            vec_push(out, substring(sym, 0, str_len(sym)))
+        }
+    }
+    return out
+}
+
+// Whether llvm-nm's list of the merged object's undefined names holds a runtime
+// name. Every export calls cool_lib_init, so the list of a library that exports a
+// function and holds no runtime name comes from a tool that read nothing, or that
+// writes its list in a form this reader does not know. A library with no export
+// may call nothing of the runtime's, and its object is never pulled from the
+// archive by a host's link anyway
+func lists_runtime_name(names: *Vector<string>) -> bool {
+    for one in names {
+        if starts_with(one, "cool_") {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether a @link value names a file on disk, one llvm-nm can be asked about; a
+// library name, and a file this machine lacks, are not
+func link_file_on_disk(val: string) -> bool {
+    return link_is_file(val) && source_is_file(val)
+}
+
+// Whether any @link value names a file on disk
+func any_link_file(links: *Vector<string>) -> bool {
+    for val in links {
+        if link_file_on_disk(val) {
+            return true
+        }
+    }
+    return false
+}
+
+// The llvm-nm flag that reads a @link file's undefined names: a shared object's
+// come from its dynamic table, which a stripped one still carries
+func link_nm_flag(val: string) -> string {
+    if str_has_suffix(val, ".so") || str_contains(val, ".so.") {
+        return "--dynamic"
+    }
+    return ""
+}
+
+// Appends the names every @link file on disk leaves undefined. A prebuilt object
+// or archive the host links beside the library calls a dusk function's name the
+// way a C source does, so its names are asked about the same way. A file llvm-nm
+// cannot read stops the build by name, since its calls cannot be told. Returns
+// whether every file read
+func add_link_undefined(stem: string, names: *Vector<string>, links: *Vector<string>) -> bool {
+    for val in links {
+        if link_file_on_disk(val) {
+            spelled: string = tool_path(val)
+            found, read := object_undefined(spelled, link_nm_flag(val))
+            free(spelled)
+            if !read {
+                msg: string = f"llvm-nm could not read the @link file '{val}', which the build reads for a call of a dusk function's name; link an object, an archive, or a shared object by its path, or a library by its name"
+                diag_emit(diag_new(stem, 0, 0, msg))
+                free(msg)
+                return false
+            }
+            for one in found {
+                vec_push(names, substring(one, 0, str_len(one)))
+            }
+        }
+    }
+    return true
+}
+
+// The symbol of the probe's entry, which the trial link names with -e. A dusk
+// identifier never holds a dot, so no dusk function can take it
+func trial_entry() -> string {
+    return "dusk.trial.entry"
+}
+
+// The probe's C text: one reference to each name by its symbol, so a link must find
+// a definition of each, and an entry symbol, so a link with no start files has one
+func probe_text(names: *Vector<string>) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "/* Written by dusk build --lib to learn whether C defines these names. */\n")
+    for i in 0..vec_len(names) {
+        sb_push(b, "extern char dusk_trial_")
+        sb_push_int(b, i)
+        sb_push(b, "[] __asm__(\"")
+        sb_push(b, vec_get(names, i))
+        sb_push(b, "\");\n")
+    }
+    // The table and the entry take symbols no dusk identifier can spell, and the
+    // table is local, so neither can answer a name the probe asks about
+    sb_push(b, "static void *dusk_trial_refs[] __asm__(\"dusk.trial.refs\") __attribute__((used)) = {")
+    for j in 0..vec_len(names) {
+        sb_push(b, " dusk_trial_")
+        sb_push_int(b, j)
+        sb_push_char(b, 44)
+    }
+    sb_push(b, " 0 };\nvoid dusk_trial_entry(void) __asm__(\"")
+    sb_push(b, trial_entry())
+    sb_push(b, "\");\nvoid dusk_trial_entry(void) {}\n")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// One trial link of the probe against the runtime objects, objs past the first, and
+// the given @link values, in the C locale so the report reads in the words the
+// reader knows. Returns clang's code and its report; the trial's output is removed
+func probe_link(out: string, stem: string, probe: string, objs: *Vector<string>, links: *Vector<string>) -> (int64, string) {
+    trial: string = path_join(out, f"{stem}.trial")
+    report_path: string = trial + ".txt"
+    cmd: *StringBuilder = alloc(sb_new())
+    sb_push(cmd, "LC_ALL=C clang -nostartfiles -w -Wl,-e,")
+    sb_push(cmd, trial_entry())
+    push_arg(cmd, probe)
+    for k in 1..vec_len(objs) {
+        push_arg(cmd, vec_get(objs, k))
+    }
+    for one in links {
+        push_link(cmd, one)
+    }
+    sb_push(cmd, " -pthread -lm -o")
+    push_arg(cmd, trial)
+    sb_push(cmd, " 2>")
+    push_arg(cmd, report_path)
+    line: string = substring(sb_cstr(cmd), 0, sb_size(cmd))
+    sb_free(cmd)
+    free(cmd)
+    code: int64 = run(line)
+    free(line)
+    report: string = take_report(report_path)
+    remove_quietly(trial)
+    free(trial)
+    free(report_path)
+    return (code, report)
+}
+
+// Removes a file the build wrote for itself, if it is there
+func remove_quietly(path: string) -> void {
+    q: string = quote(path)
+    rm: string = "rm -f " + q
+    run(rm)
+    free(rm)
+    free(q)
+}
+
+// The names as a person reads a list of them, 'a', 'b', and 'c'
+func quoted_list(names: *Vector<string>) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    n: int64 = vec_len(names)
+    for i in 0..n {
+        if i > 0 && n > 2 { sb_push_char(b, 44) }
+        if i > 0 { sb_push_char(b, 32) }
+        if i > 0 && i == n - 1 { sb_push(b, "and ") }
+        sb_push_char(b, 39)
+        sb_push(b, vec_get(names, i))
+        sb_push_char(b, 39)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The verdict of a trial that failed. When the report holds undefined references
+// and nothing else and names one of the names, each it names is refused where a C
+// source spells it; otherwise the report prints whole and the build stops by name,
+// since a trial that stopped early cannot tell a defined name from a bare call
+func refuse_from_trial(stem: string, report: string, names: *Vector<string>, csources: *Vector<string>) -> void {
+    wanted: *Map<string, int64> = alloc(map_new())
+    for one in names {
+        map_put(wanted, one, 1)
+    }
+    found: *Vector<string> = undefined_refs(report)
+    mut named: int64 = 0
+    for sym in found {
+        if map_has(wanted, sym) { named++ }
+    }
+    if named > 0 && report_names_only(report) {
+        for sym2 in found {
+            if map_has(wanted, sym2) {
+                report_one(sym2, csources, "an object in the library")
+            }
+        }
+        return
+    }
+    if str_len(report) > 0 {
+        printerr(report)
+    }
+    list: string = quoted_list(names)
+    msg: string = "the library's trial link failed before it could tell whether C defines " + list + ", which the library's C code calls and a dusk function also takes; fix what the linker reports above, or declare the dusk function export \"C\" if the call means it"
+    diag_emit(diag_new(stem, 0, 0, msg))
+    free(msg)
+    free(list)
+}
+
+/** Whether every name the library's merged object, or a @link file on disk, leaves
+ *  undefined that a dusk function of the program's own files takes has a C
+ *  definition to reach. A library with no @csource and no @link file has no C call
+ *  of its own and passes at once. Every refusal is emitted here.
+ *  @param out the build's output directory
+ *  @param stem the library's stem
+ *  @param objs the merged object first, then the runtime objects
+ *  @param links the @link values
+ *  @param csources the @csource paths
+ *  @param fn_names the internal top level functions of the program's own files
+ *  @param exported whether the library exports a function, each of which calls
+ *  cool_lib_init, so llvm-nm's list must name the runtime
+ *  @return true when the build may archive the object */
+export func trial_link_ok(out: string, stem: string, objs: *Vector<string>, links: *Vector<string>, csources: *Vector<string>, fn_names: *Vector<string>, exported: bool) -> bool {
+    if vec_len(csources) == 0 && !any_link_file(links) {
+        return true
+    }
+    undefined, read := object_undefined(vec_get(objs, 0), "")
+    if !read {
+        diag_emit(diag_new(stem, 0, 0, "llvm-nm could not read the library's merged object, which the build reads for a dusk function a C source calls by name"))
+        return false
+    }
+    if exported && !lists_runtime_name(undefined) {
+        diag_emit(diag_new(stem, 0, 0, "llvm-nm listed none of the runtime's cool_ names the library's merged object calls, so its list cannot be read for a dusk function a C source calls by name; put LLVM's own llvm-nm on PATH"))
+        return false
+    }
+    if !add_link_undefined(stem, undefined, links) {
+        return false
+    }
+    names: *Vector<string> = dusk_named(undefined, fn_names)
+    if vec_len(names) == 0 {
+        return true
+    }
+    probe: string = path_join(out, f"{stem}.trial.c")
+    text: string = probe_text(names)
+    werr := write_file(probe, text)
+    free(text)
+    if werr.exists() {
+        diag_emit(diag_new(stem, 0, 0, "could not write the library's trial link probe"))
+        return false
+    }
+    code, report := run_trials(out, stem, probe, objs, links)
+    remove_quietly(probe)
+    free(probe)
+    if code != 0 {
+        refuse_from_trial(stem, report, names, csources)
+    }
+    free(report)
+    return code == 0
+}
+
+// Links the probe against the runtime and the C library, which answer most names,
+// and against the @link libraries too only when those two do not, since the build
+// machine may not have a library the host links. Returns the last trial's code and
+// report
+func run_trials(out: string, stem: string, probe: string, objs: *Vector<string>, links: *Vector<string>) -> (int64, string) {
+    no_links: *Vector<string> = alloc(vec_new())
+    code, report := probe_link(out, stem, probe, objs, no_links)
+    if code == 0 || vec_len(links) == 0 {
+        return (code, report)
+    }
+    free(report)
+    return probe_link(out, stem, probe, objs, links)
+}

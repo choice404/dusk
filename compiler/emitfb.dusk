@@ -19,6 +19,10 @@ export struct FuncBuilder {
     // build without the flag, in a standard library function, and before the first
     // statement of a body
     site: string,
+    // The next guard number. A guard names its compare %ng.K and its two blocks
+    // ng.fault.K and ng.ok.K, a family apart from the %tN temps and LN labels, so
+    // a guard consumes neither counter and every later name keeps its number
+    guard: int64,
 }
 
 func fb_built_string(b: *StringBuilder) -> string {
@@ -44,13 +48,14 @@ export func func_new_head(head: string) -> *FuncBuilder {
         tmp: 0,
         label: 0,
         site: "",
+        guard: 0,
     })
 }
 
 export func func_async_new() -> *FuncBuilder {
     body: *StringBuilder = alloc(sb_new())
     allocas: *StringBuilder = alloc(sb_new())
-    return alloc(FuncBuilder { header: fb_copy_string(""), body: body, entry_allocas: allocas, tmp: 0, label: 0, site: "" })
+    return alloc(FuncBuilder { header: fb_copy_string(""), body: body, entry_allocas: allocas, tmp: 0, label: 0, site: "", guard: 0 })
 }
 
 export func next_tmp(f: *FuncBuilder) -> string {
@@ -205,6 +210,97 @@ func fb_site_exempt(callee: string) -> bool {
         return true
     }
     return starts_with(callee, "@cool_") && str_contains(callee, "_fault") && !str_contains(callee, ".")
+}
+
+/** Writes the guard an indirect call takes on the pointer it calls through: when
+ *  the pointer is null, a call of the named fault with the location constant,
+ *  which ends the process, and otherwise a fall into a fresh block where the call
+ *  follows. Six lines, every one in the guard's own name family:
+ *    %ng.K = icmp eq ptr <operand>, null
+ *    br i1 %ng.K, label %ng.fault.K, label %ng.ok.K
+ *  ng.fault.K:
+ *    call void @<fault_fn>(ptr <loc>)
+ *    unreachable
+ *  ng.ok.K:
+ *  The lines go straight into the body, never through line, so a guard is never
+ *  bracketed and always precedes the bracket of the call it protects.
+ *  @param f the builder
+ *  @param operand the pointer the call goes through, an SSA value
+ *  @param fault_fn the runtime fault to call, without its sigil
+ *  @param loc the location constant, an @.loc.N the module owns */
+export func fb_guard_nonnull(f: *FuncBuilder, operand: string, fault_fn: string, loc: string) -> void {
+    k: int64 = (*f).guard
+    (*f).guard++
+    body: *StringBuilder = (*f).body
+    sb_push(body, "  %ng.")
+    sb_push_int(body, k)
+    sb_push(body, " = icmp eq ptr ")
+    sb_push(body, operand)
+    sb_push(body, ", null\n  br i1 %ng.")
+    sb_push_int(body, k)
+    sb_push(body, ", label %ng.fault.")
+    sb_push_int(body, k)
+    sb_push(body, ", label %ng.ok.")
+    sb_push_int(body, k)
+    sb_push(body, "\nng.fault.")
+    sb_push_int(body, k)
+    sb_push(body, ":\n  call void @")
+    sb_push(body, fault_fn)
+    sb_push(body, "(ptr ")
+    sb_push(body, loc)
+    sb_push(body, ")\n  unreachable\nng.ok.")
+    sb_push_int(body, k)
+    sb_push(body, ":\n")
+}
+
+/** Opens the skip a free of a managed pointer takes when the pointer is null, the
+ *  zero of a pointer type, which owns nothing: a null data word jumps past the
+ *  generation check and the free to the block fb_null_free_close places. Three
+ *  lines and a label, every one in the nf.K family, a number shared with the guards
+ *  so neither family moves a %tN temp or an LN label:
+ *    %nf.K.p = extractvalue { ptr, i64 } <value>, 0
+ *    %nf.K = icmp eq ptr %nf.K.p, null
+ *    br i1 %nf.K, label %nf.end.K, label %nf.go.K
+ *  nf.go.K:
+ *  Like a guard, the lines go straight into the body, never through line.
+ *  @param f the builder
+ *  @param value the fat managed pointer being freed, an SSA value or a constant
+ *  @return K, to hand to fb_null_free_close */
+export func fb_null_free_open(f: *FuncBuilder, value: string) -> int64 {
+    k: int64 = (*f).guard
+    (*f).guard++
+    body: *StringBuilder = (*f).body
+    sb_push(body, "  %nf.")
+    sb_push_int(body, k)
+    sb_push(body, ".p = extractvalue { ptr, i64 } ")
+    sb_push(body, value)
+    sb_push(body, ", 0\n  %nf.")
+    sb_push_int(body, k)
+    sb_push(body, " = icmp eq ptr %nf.")
+    sb_push_int(body, k)
+    sb_push(body, ".p, null\n  br i1 %nf.")
+    sb_push_int(body, k)
+    sb_push(body, ", label %nf.end.")
+    sb_push_int(body, k)
+    sb_push(body, ", label %nf.go.")
+    sb_push_int(body, k)
+    sb_push(body, "\nnf.go.")
+    sb_push_int(body, k)
+    sb_push(body, ":\n")
+    return k
+}
+
+/** Closes the skip fb_null_free_open opened, after the free: a branch to the join
+ *  block and the join block's label.
+ *  @param f the builder
+ *  @param k the number fb_null_free_open returned */
+export func fb_null_free_close(f: *FuncBuilder, k: int64) -> void {
+    body: *StringBuilder = (*f).body
+    sb_push(body, "  br label %nf.end.")
+    sb_push_int(body, k)
+    sb_push(body, "\nnf.end.")
+    sb_push_int(body, k)
+    sb_push(body, ":\n")
 }
 
 export func call_void(f: *FuncBuilder, callee_and_args: string) -> void {

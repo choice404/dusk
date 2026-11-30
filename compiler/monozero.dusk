@@ -1,0 +1,418 @@
+// monozero: `zero()` at monomorphization. The surface pass has already placed every
+// `zero()` where a declared type receives it; here that declared type is ground, for
+// every instance a generic body is expanded at, so this is where the type is judged and
+// where the call becomes the typed ZeroType node code generation writes as a constant.
+// A zero is refused when it would be a live looking value at any depth: a function value
+// or an interface value with nothing behind it, an enum whose first variant carries a
+// payload, a thread handle or a future, anywhere inside a struct, a tuple, or an array.
+// A pointer, a slice, and a raw pointer stop the walk, since their zero holds nothing to
+// look at: a managed pointer's null faults by name on its first dereference.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import monoemit
+@import monosolve
+@import monozerotype
+@import tcstate
+
+// What a zero would wrongly be. kind is one of the zk_ tags below; at is the type node
+// whose zero it is; path is the member path from the measured value, empty at the top.
+struct ZeroFault { kind: int64, at: int64, path: string }
+
+func zk_none() -> int64 { return 0 }
+func zk_func() -> int64 { return 1 }
+func zk_iface() -> int64 { return 2 }
+func zk_payload() -> int64 { return 3 }
+func zk_void() -> int64 { return 4 }
+func zk_thread() -> int64 { return 5 }
+func zk_future() -> int64 { return 6 }
+// A type nested past the depth the walk judges, refused rather than taken on trust
+func zk_deep() -> int64 { return 7 }
+// A struct reached again inside its own value, a cycle the by value rule names
+func zk_cycle() -> int64 { return 8 }
+
+// How many members deep the walk judges a zero before it refuses the type
+func zero_depth_cap() -> int64 { return 64 }
+
+func no_fault() -> ZeroFault {
+    return ZeroFault { kind: zk_none(), at: -1, path: "" }
+}
+
+/** Whether an expression is a `zero(...)` call. A function the module declares cannot
+ *  take the name, and a local of that name that is not a function cannot be called, so
+ *  the spelling alone is the builtin here.
+ *  @params a - The module
+ *  @params eid - The expression
+ *  @returns {bool} - Whether it is a `zero()` call */
+export func mono_is_zero_call(a: *Ast, eid: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, eid)
+    if e.kind != xk_call() { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    return callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "zero")
+}
+
+/** Whether a value is a `zero()` call or a tuple literal holding one at any depth.
+ *  @params a - The module
+ *  @params eid - The value expression
+ *  @returns {bool} - Whether a declared type must reach the value */
+export func mono_holds_zero(a: *Ast, eid: int64) -> bool {
+    if mono_is_zero_call(a, eid) { return true }
+    e: ExprNode = vec_get((*a).exprs, eid)
+    if e.kind != xk_tuple() { return false }
+    for i in 0..e.b {
+        if mono_holds_zero(a, vec_get((*a).kids, e.a + i)) { return true }
+    }
+    return false
+}
+
+func path_join(path: string, seg: string) -> string {
+    if str_len(path) == 0 { return seg }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, path)
+    if seg[0] != 91 { sb_push_char(b, 46) }
+    sb_push(b, seg)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The declared, non generic struct of a name, or -1. The original declarations come
+// first in the arena, ahead of every copy this pass appends under the same name.
+func plain_struct_id(m: *Mono, name: string) -> int64 {
+    a: *Ast = (*m).ast
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_struct() {
+            s: StructNode = vec_get((*a).structs, it.id)
+            if s.generics_len == 0 && str_eq(ast_name(a, s.name), name) { return it.id }
+        }
+    }
+    return -1
+}
+
+func fields_fault(m: *Mono, sid: int64, args: *Vector<int64>, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+    a: *Ast = (*m).ast
+    s: StructNode = vec_get((*a).structs, sid)
+    fsubst: *Map<string, int64> = build_subst(m, s.generics_off, s.generics_len, args)
+    for i in 0..s.fields_len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, s.fields_off + i))
+        ft: int64 = subst_apply(m, fld.ty, fsubst)
+        f: ZeroFault = zero_fault(m, ft, path_join(path, ast_name(a, fld.name)), depth + 1, held)
+        if f.kind != zk_none() { return f }
+    }
+    return no_fault()
+}
+
+// Whether the walk is already inside a value of this named type, so it holds itself
+func walk_holds(held: *Vector<string>, key: string) -> bool {
+    for k in held {
+        if str_eq(k, key) { return true }
+    }
+    return false
+}
+
+func enum_id_of(m: *Mono, name: string) -> int64 {
+    if map_has(m_genums(m), name) { return unwrap_or(map_get(m_genums(m), name), -1) }
+    if map_has(m_nenums(m), name) { return unwrap_or(map_get(m_nenums(m), name), -1) }
+    return -1
+}
+
+func first_variant(a: *Ast, en: EnumNode) -> VariantNode {
+    return vec_get((*a).variants, vec_get((*a).kids, en.variants_off))
+}
+
+func named_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+    a: *Ast = (*m).ast
+    zn: ZeroNamed = zero_named(m, ty)
+    name: string = zn.name
+    if str_eq(name, "thread") { return ZeroFault { kind: zk_thread(), at: ty, path: path } }
+    if str_eq(name, "Future") { return ZeroFault { kind: zk_future(), at: ty, path: path } }
+    if map_has(m_ifaces(m), name) { return ZeroFault { kind: zk_iface(), at: ty, path: path } }
+    args: *Vector<int64> = zn.args
+    mut sid: int64 = plain_struct_id(m, name)
+    if map_has(m_gstructs(m), name) { sid = unwrap_or(map_get(m_gstructs(m), name), -1) }
+    if sid >= 0 {
+        key: string = zero_type_quoted(m, ty)
+        if walk_holds(held, key) { return ZeroFault { kind: zk_cycle(), at: ty, path: path } }
+        vec_push(held, key)
+        f: ZeroFault = fields_fault(m, sid, args, path, depth, held)
+        vec_pop(held)
+        return f
+    }
+    eid: int64 = enum_id_of(m, name)
+    if eid < 0 { return no_fault() }
+    en: EnumNode = vec_get((*a).enums, eid)
+    if en.variants_len > 0 && first_variant(a, en).fields_len > 0 {
+        return ZeroFault { kind: zk_payload(), at: ty, path: path }
+    }
+    return no_fault()
+}
+
+// The first member of a ground type whose zero would be a live looking value, walking
+// structs, tuples, and arrays by value and stopping at every pointer and slice.
+func zero_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+    if ty < 0 { return no_fault() }
+    if depth > zero_depth_cap() { return ZeroFault { kind: zk_deep(), at: ty, path: path } }
+    a: *Ast = (*m).ast
+    n: TypeNode = vec_get((*a).types, ty)
+    if n.kind == tk_unit() { return ZeroFault { kind: zk_void(), at: ty, path: path } }
+    if n.kind == tk_func() { return ZeroFault { kind: zk_func(), at: ty, path: path } }
+    if n.kind == tk_collector() {
+        inner: TypeNode = vec_get((*a).types, n.a)
+        if inner.kind == tk_func() { return ZeroFault { kind: zk_func(), at: ty, path: path } }
+        return no_fault()
+    }
+    if n.kind == tk_array() { return zero_fault(m, n.a, path_join(path, "[0]"), depth + 1, held) }
+    if n.kind == tk_tuple() {
+        for i in 0..n.b {
+            f: ZeroFault = zero_fault(m, vec_get((*a).kids, n.a + i), path_join(path, int_to_string(i)), depth + 1, held)
+            if f.kind != zk_none() { return f }
+        }
+        return no_fault()
+    }
+    if n.kind == tk_named() { return named_fault(m, ty, path, depth, held) }
+    return no_fault()
+}
+
+// The spelling of a payload's zero in a diagnostic: the literal for a number or a bool,
+// and zero() itself for anything else.
+func zero_spelling(a: *Ast, ty: int64) -> string {
+    n: TypeNode = vec_get((*a).types, ty)
+    if n.kind != tk_named() || n.c != 0 { return "zero()" }
+    name: string = ast_name(a, n.a)
+    if str_eq(name, "bool") { return "false" }
+    if str_eq(name, "float32") || str_eq(name, "float64") { return "0.0" }
+    if str_eq(name, "int8") || str_eq(name, "int16") || str_eq(name, "int32") || str_eq(name, "int64") { return "0" }
+    if str_eq(name, "uint8") || str_eq(name, "uint16") || str_eq(name, "uint32") || str_eq(name, "uint64") { return "0" }
+    return "zero()"
+}
+
+// The first variant with its payload zeroed, as in Some(0), for the enum instance ty.
+func push_zero_variant(b: *StringBuilder, m: *Mono, ty: int64) -> void {
+    a: *Ast = (*m).ast
+    zn: ZeroNamed = zero_named(m, ty)
+    en: EnumNode = vec_get((*a).enums, enum_id_of(m, zn.name))
+    v: VariantNode = first_variant(a, en)
+    fsubst: *Map<string, int64> = build_subst(m, en.generics_off, en.generics_len, zn.args)
+    sb_push(b, ast_name(a, v.name))
+    sb_push_char(b, 40)
+    for i in 0..v.fields_len {
+        if i > 0 { sb_push(b, ", ") }
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, v.fields_off + i))
+        sb_push(b, zero_spelling(a, subst_apply(m, fld.ty, fsubst)))
+    }
+    sb_push_char(b, 41)
+}
+
+// The first variant of the enum instance that carries no payload, or "" when every
+// variant carries one.
+func payloadless_variant(m: *Mono, ty: int64) -> string {
+    a: *Ast = (*m).ast
+    en: EnumNode = vec_get((*a).enums, enum_id_of(m, zero_named(m, ty).name))
+    for i in 0..en.variants_len {
+        v: VariantNode = vec_get((*a).variants, vec_get((*a).kids, en.variants_off + i))
+        if v.fields_len == 0 { return ast_name(a, v.name) }
+    }
+    return ""
+}
+
+// What the zero of the offending member would be, for the sentence that names a member
+// path: "an empty function value, with nothing to call", "Some(0)", and the rest.
+func push_fault_value(b: *StringBuilder, m: *Mono, f: ZeroFault) -> void {
+    a: *Ast = (*m).ast
+    if f.kind == zk_func() { sb_push(b, "an empty function value, with nothing to call") }
+    if f.kind == zk_iface() { sb_push(b, "an empty interface value, with no methods to call") }
+    if f.kind == zk_thread() { sb_push(b, "a thread handle that joins no thread") }
+    if f.kind == zk_future() {
+        sb_push(b, "a ")
+        sb_push(b, zero_type_quoted(m, f.at))
+        sb_push(b, " that awaits no task")
+    }
+    if f.kind != zk_payload() { return }
+    if str_len(payloadless_variant(m, f.at)) > 0 {
+        push_zero_variant(b, m, f.at)
+        return
+    }
+    sb_push(b, "its first variant '")
+    en: EnumNode = vec_get((*a).enums, enum_id_of(m, zero_named(m, f.at).name))
+    sb_push(b, ast_name(a, first_variant(a, en).name))
+    sb_push(b, "' with a zero payload")
+}
+
+// The sentence for a refused zero of the measured type itself.
+func push_top_fault(b: *StringBuilder, m: *Mono, f: ZeroFault) -> void {
+    if f.kind == zk_void() {
+        sb_push(b, "zero() has no value of type void")
+        return
+    }
+    if f.kind == zk_func() {
+        sb_push(b, "zero() of a function type would be an empty function value, with nothing to call")
+        return
+    }
+    if f.kind == zk_thread() {
+        sb_push(b, "zero() of a thread handle would join no thread")
+        return
+    }
+    sb_push(b, "zero() of ")
+    if f.kind == zk_iface() { sb_push(b, "interface ") }
+    sb_push(b, zero_type_quoted(m, f.at))
+    if f.kind == zk_iface() { sb_push(b, " would be an empty interface value, with no methods to call") }
+    if f.kind == zk_future() { sb_push(b, " would await no task") }
+    if f.kind != zk_payload() { return }
+    sb_push(b, " would be ")
+    none: string = payloadless_variant(m, f.at)
+    if str_len(none) == 0 {
+        push_fault_value(b, m, f)
+        sb_push(b, "; construct the variant you mean")
+        return
+    }
+    push_zero_variant(b, m, f.at)
+    sb_push(b, "; write ")
+    sb_push(b, zero_named(m, f.at).name)
+    sb_push_char(b, 46)
+    sb_push(b, none)
+}
+
+func zero_fault_msg(m: *Mono, ty: int64, f: ZeroFault) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    if f.kind == zk_deep() {
+        sb_push(b, "zero() of a type nested more than ")
+        sb_push_int(b, zero_depth_cap())
+        sb_push(b, " members deep cannot be judged; build the value with a literal instead")
+    } else if str_len(f.path) == 0 {
+        push_top_fault(b, m, f)
+    } else {
+        sb_push(b, "zero() of ")
+        sb_push(b, zero_type_quoted(m, ty))
+        sb_push(b, " would set '")
+        sb_push(b, f.path)
+        sb_push(b, "' to ")
+        push_fault_value(b, m, f)
+        sb_push(b, "; build the value with a literal instead")
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// Reports a refused zero once per span: a generic body expanded at several refused
+// instances names the first, and fixing it fixes the rest.
+func report_zero(m: *Mono, msg: string, lo: int64, hi: int64) -> void {
+    seen: *Map<string, int64> = (*m).zero_spans
+    key: string = span_key(lo, hi)
+    if map_has(seen, key) { return }
+    map_put(seen, key, 1)
+    mono_diag(m, msg, lo, hi)
+}
+
+/** Rewrites a `zero()` call into the ZeroType node of its declared type, ground for this
+ *  instance, after judging that the type's zero is a value a program can use.
+ *  @params m - The mono state
+ *  @params e - The call node
+ *  @params expected - The type the call's site declares, already ground for this
+ *  instance, or -1 when none reached it
+ *  @returns {int64} - The ZeroType expression */
+export func rw_zero(m: *Mono, e: ExprNode, expected: int64) -> int64 {
+    a: *Ast = (*m).ast
+    if expected < 0 || mentions_infer(a, expected) {
+        report_zero(m, "the type zero() takes here could not be inferred; bind it to an annotated local first", e.lo, e.hi)
+        return ast_expr(a, xk_zero_type(), e.lo, e.hi, mt_named0(a, "int64"), 0, 0, 0)
+    }
+    ground: int64 = expected
+    held: *Vector<string> = alloc(vec_new())
+    f: ZeroFault = zero_fault(m, ground, "", 0, held)
+    vec_free(held)
+    free(held)
+    // A type that holds itself has no zero to judge, and the by value rule refuses it
+    // by name at its declaration, so the walk stops there without a sentence of its own
+    if f.kind != zk_none() && f.kind != zk_cycle() { report_zero(m, zero_fault_msg(m, ground, f), e.lo, e.hi) }
+    return ast_expr(a, xk_zero_type(), e.lo, e.hi, emit_ty(m, ground, e.lo, e.hi), 0, 0, 0)
+}
+
+// Whether a type holds an inference hole anywhere, a type no declaration wrote.
+func mentions_infer(a: *Ast, ty: int64) -> bool {
+    n: TypeNode = vec_get((*a).types, ty)
+    if n.kind == tk_infer() { return true }
+    if n.kind == tk_named() {
+        for i in 0..n.c {
+            if mentions_infer(a, vec_get((*a).kids, n.b + i)) { return true }
+        }
+        return false
+    }
+    if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        return mentions_infer(a, n.a)
+    }
+    if n.kind != tk_tuple() && n.kind != tk_func() { return false }
+    for j in 0..n.b {
+        if mentions_infer(a, vec_get((*a).kids, n.a + j)) { return true }
+    }
+    return n.kind == tk_func() && mentions_infer(a, n.c)
+}
+
+/** The expected type of one member of a tuple literal: the member type of an expected
+ *  tuple of the same arity, for a member that holds a `zero()`, and -1 for any other
+ *  member, so a tuple with no `zero()` in it rewrites exactly as before.
+ *  @params m - The mono state
+ *  @params expected - The tuple literal's expected type, or -1
+ *  @params len - The literal's member count
+ *  @params i - The member index
+ *  @params member - The member expression
+ *  @returns {int64} - The member's expected type, or -1 */
+export func zero_member_expected(m: *Mono, expected: int64, len: int64, i: int64, member: int64) -> int64 {
+    a: *Ast = (*m).ast
+    if expected < 0 || !mono_holds_zero(a, member) { return -1 }
+    n: TypeNode = vec_get((*a).types, expected)
+    if n.kind != tk_tuple() || n.b != len { return -1 }
+    return vec_get((*a).kids, n.a + i)
+}
+
+/** The expected type of a destructuring `let` whose value is a tuple literal holding a
+ *  `zero()`: the tuple of each binder's annotation, an inference hole for a binder with
+ *  none. Any other `let` keeps the expected type it had.
+ *  @params m - The mono state
+ *  @params s - The let statement
+ *  @params subst - This instance's substitution
+ *  @params exp - The expected type the let computed from its first binder
+ *  @returns {int64} - The value's expected type */
+export func zero_let_expected(m: *Mono, s: StmtNode, subst: *Map<string, int64>, exp: int64) -> int64 {
+    a: *Ast = (*m).ast
+    if s.b < 2 || !mono_holds_zero(a, s.c) { return exp }
+    xs: *Vector<int64> = alloc(vec_new())
+    for i in 0..s.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+        if b.ty >= 0 {
+            vec_push(xs, subst_apply(m, b.ty, subst))
+        } else {
+            vec_push(xs, mt_infer(a))
+        }
+    }
+    return mt_tuple(a, xs)
+}
+
+/** The expected type of a field value in a non generic struct literal: the field's
+ *  declared type, so a `zero()` or a nullary variant of a generic enum, `Maybe.None`,
+ *  takes the type the field declares, and -1 for a field the struct does not have.
+ *  @params m - The mono state
+ *  @params sname - The struct name
+ *  @params fname - The field name
+ *  @params value - The field value expression
+ *  @returns {int64} - The field's expected type, or -1 */
+export func zero_field_expected(m: *Mono, sname: string, fname: string, value: int64) -> int64 {
+    a: *Ast = (*m).ast
+    sid: int64 = plain_struct_id(m, sname)
+    if sid < 0 { return -1 }
+    s: StructNode = vec_get((*a).structs, sid)
+    for i in 0..s.fields_len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, s.fields_off + i))
+        if str_eq(ast_name(a, fld.name), fname) { return fld.ty }
+    }
+    return -1
+}

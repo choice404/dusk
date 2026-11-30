@@ -52,10 +52,24 @@ static void *cool_thread_tramp(void *arg) {
     return NULL;
 }
 
+/* A spawned or submitted body that is no function. Codegen hands these entries
+   a function symbol, so this is a backstop: the call would happen here in C,
+   where no dusk location is known, and it is reported by name rather than as a
+   jump through address zero on another thread. */
+static void cool_fnval_entry_check(void *fn) {
+    if (fn) {
+        return;
+    }
+    fflush(stdout);
+    fputs("fatal: call of an empty function value\n", stderr);
+    abort();
+}
+
 /* Spawns a thread running fn(env). Returns the handle record's data pointer,
    or NULL when the task allocation, the handle allocation, or pthread_create
    fails, in which case env is freed here since the trampoline never runs. */
 void *cool_thread_spawn(void *fn, void *env) {
+    cool_fnval_entry_check(fn);
     cool_task *task = malloc(sizeof(cool_task));
     if (!task) {
         free(env);
@@ -755,6 +769,7 @@ int64_t cool_pool_start(int64_t workers) {
    case env is freed here because no worker will ever run the body. Queue
    node exhaustion aborts like every allocation the runtime owns. */
 int64_t cool_pool_submit(void *fn, void *env) {
+    cool_fnval_entry_check(fn);
     cool_pool *p = &cool_the_pool;
     pthread_mutex_lock(&p->mu);
     if (!p->running) {

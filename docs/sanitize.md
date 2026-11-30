@@ -65,10 +65,10 @@ The collector scans the heap's blocks as roots with no lock held. Under `address
 
 A sanitized runtime sets two AddressSanitizer options of its own:
 
-- `detect_stack_use_after_return=0`. With the option on, a local of an instrumented function lives on a fake stack in the heap, where the collector's conservative stack scan never looks, so a `collector<T>` value held only in a local is swept while it is live and the next read of it faults. This one is a soundness requirement for any program that uses `collector<T>`.
+- `detect_stack_use_after_return=0`. A local that lives on a fake stack in the heap is out of the collector's conservative stack scan, so a `collector<T>` value held only in a local would be swept while it is live. The module, every `@csource`, and the runtime of an address build compile with `-fsanitize-address-use-after-return=never`, so no instrumented function can take a fake stack frame at all, and the option is a second guard.
 - `detect_leaks=0`. Every live block is reachable through the heap's registry, so LeakSanitizer would only ever report the runtime's own residue. The leak tool is `--heap-sites`, below.
 
-`ASAN_OPTIONS` still applies on top of these, one option at a time, so `ASAN_OPTIONS=hard_rss_limit_mb=4096` keeps both defaults. Setting `detect_stack_use_after_return=1` there is unsupported in a program that uses `collector<T>`. The defaults are one strong `__asan_default_options` in the runtime, so a `@csource` that defines its own fails to link; set `ASAN_OPTIONS` instead.
+`ASAN_OPTIONS` still applies on top of these, one option at a time, so `ASAN_OPTIONS=hard_rss_limit_mb=4096` keeps both defaults. Setting `detect_stack_use_after_return=1` there changes nothing, since the compiled code has no fake stack path to take; `examples/gcprobe.dusk`, `gcvector.dusk`, and `gcstress.dusk` run the same with it. The defaults are one strong `__asan_default_options` in the runtime, so a `@csource` that defines its own fails to link; set `ASAN_OPTIONS` instead.
 
 ## ThreadSanitizer
 
@@ -115,7 +115,7 @@ AddressSanitizer and ThreadSanitizer reserve terabytes of address space for thei
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/sanitize.manifest
 ```
 
-For a hunt across the whole suite, build every `run` record of `tests/goldens.manifest` with `--sanitize=address`, run it the way the runner does, and compare its exit status and stdout with the plain build's. A record whose plain build faults by name, a use after free or a double free the suite pins on purpose, reports there as an AddressSanitizer error at the access instead, which is the sanitizer doing its job. For 2.0.0 every other report was read: two examples read a received datagram as a string past the end of its buffer, `examples/anet_udp.dusk` and `examples/udp_round6.dusk`, and now terminate it inside the buffer, and `examples/heapclass_grow.dusk` caps its own address space at one gibibyte, below what the sanitizer reserves, so it cannot run sanitized by design.<!--TODO: the tally once the release gate reruns the sweep-->
+For a hunt across the whole suite, build every `run` and `run_raw` record of `tests/goldens.manifest` with `--sanitize=address`, run it the way the runner does, and compare its exit status and stdout with the plain build's. A record whose plain build faults by name, a use after free or a double free the suite pins on purpose, reports there as an AddressSanitizer error at the access instead, which is the sanitizer doing its job. For 2.0.0 every other report was read: two examples read a received datagram as a string past the end of its buffer, `examples/anet_udp.dusk` and `examples/udp_round6.dusk`, and now terminate it inside the buffer, and `examples/heapclass_grow.dusk` caps its own address space at one gibibyte, below what the sanitizer reserves, so it cannot run sanitized by design. The tally for 2.0.0, over the 1045 `run` and `run_raw` records: 1017 exit and print as their plain build does with no report, 24 are records whose plain build faults by name and which report a heap use after free at the access instead, one is `examples/heapclass_grow.dusk`, and three are records whose expectation is a refused build, which no flag can change.
 
 ## The collector and one benign read
 

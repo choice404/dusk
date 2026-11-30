@@ -1,0 +1,306 @@
+/** tcplace: the place rule and the mutable place checks, what an assignment or a step
+ *  may write through and the type each link of an lvalue chain sits at. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tctemp
+
+/** Whether an expression names storage a write can reach: a binding, a field chain over
+ *  one, a scalar index (a range mints an rvalue slice) whose base is itself a place or a
+ *  view that writes through, or a dereference. Everything else has no address, and
+ *  codegen would silently drop the store. An index over a call result or a member of
+ *  one is a place only when the base's type reaches storage that outlives the
+ *  expression (see index_writes_through), since an array valued base is a copy the
+ *  statement throws away, and an index straight into an array literal never is. Both writers ask it, the assignment statements and the
+ *  increment and decrement expression, so the two agree on what a place is.
+ *  @param tc the type checker holding the AST and each index base's inferred type
+ *  @param id the expression to test
+ *  @return true when the expression names storage */
+export func is_place_expr(tc: *TypeChecker, id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() { return true }
+    if e.kind == xk_field() { return is_place_expr(tc, e.a) }
+    if e.kind == xk_index() {
+        idx: ExprNode = vec_get((*a).exprs, e.b)
+        if idx.kind == xk_range() { return false }
+        // An array literal is a fresh copy whatever its members are typed
+        if vec_get((*a).exprs, e.a).kind == xk_array() { return false }
+        return is_place_expr(tc, e.a) || index_writes_through(tc, id)
+    }
+    if e.kind == xk_unary() {
+        if e.a == uop_deref() { return true }
+    }
+    return false
+}
+
+/** The type an index's base inferred to when the index was typed, or the type the
+ *  base's declarations give it (see temp_base_ty) when inference never ran on it or
+ *  left it unknown, as the surface pass leaves a method call, a generic call, and a
+ *  branching expression. A check that runs before a call's arguments are inferred,
+ *  the escape enforcement at a call site, reads the declared type too.
+ *  @param tc the type checker holding the recorded base types
+ *  @param index_id the index expression
+ *  @return the base's lowered type, or ty_unknown */
+export func index_base_ty(tc: *TypeChecker, index_id: int64) -> int64 {
+    recorded: int64 = unwrap_or(map_get((*tc).index_bases, index_id), -1)
+    if recorded >= 0 && ty_get((*tc).ty, recorded).kind != tyk_unknown() { return recorded }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, index_id)
+    return temp_base_ty(tc, e.a)
+}
+
+// Whether an index's base, whatever its spelling, reaches storage the store outlives:
+// a slice, a pointer, or a collector writes through to its backing, and a string passes
+// here so the immutable string rule refuses it by name. An array, a struct, or a tuple
+// valued base that is no place is a temporary copy. An unresolved base is the hole a
+// generic body leaves, judged on the ground pass once mono makes it concrete, and a
+// scalar base already earned the cannot index refusal
+func index_writes_through(tc: *TypeChecker, index_id: int64) -> bool {
+    kind: int64 = ty_get((*tc).ty, index_base_ty(tc, index_id)).kind
+    return kind != tyk_array() && kind != tyk_named() && kind != tyk_tuple()
+}
+
+/** Whether a target fails the place rule because an index in its chain writes into a
+ *  temporary, an array valued call result or a member of one, so the refusal can say the
+ *  store would be lost rather than list the place shapes the target already has.
+ *  @param tc the type checker holding the recorded base types
+ *  @param id the assignment or step target
+ *  @return true when the chain indexes a temporary */
+export func indexes_temporary(tc: *TypeChecker, id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_field() { return indexes_temporary(tc, e.a) }
+    if e.kind != xk_index() { return false }
+    idx: ExprNode = vec_get((*a).exprs, e.b)
+    if idx.kind == xk_range() { return false }
+    if vec_get((*a).exprs, e.a).kind == xk_array() { return true }
+    return !is_place_expr(tc, e.a) && !index_writes_through(tc, id)
+}
+
+/** The refusal for an assignment target that is not a place, naming the lost store
+ *  when the target indexes a temporary.
+ *  @param tc the type checker holding the recorded base types
+ *  @param id the assignment target
+ *  @return the diagnostic text */
+export func assign_place_msg(tc: *TypeChecker, id: int64) -> string {
+    if indexes_temporary(tc, id) {
+        return "the left side of an assignment must be a place, and this index writes into a temporary copy that is gone after the statement; bind the value to a 'mut' name and assign through it"
+    }
+    return "the left side of an assignment must be a place: a name, a field, an index, or a dereference"
+}
+
+/** Whether a range slice views a temporary array: its base is no place and its type is
+ *  an array, a call result, a literal, or a member or element of one. The lowering
+ *  spills such a base to a slot of the current frame and slices the slot, so the slice
+ *  is a view of the frame like a slice of a local array, and the slot is written again
+ *  each time the expression runs. A base that is no place and that no declaration
+ *  types counts as one too: a slice that might view the frame is refused rather than
+ *  left to dangle.
+ *  @param tc the type checker holding the recorded base types
+ *  @param id the expression to test
+ *  @return true when id is a range slice of a temporary array */
+export func slices_temporary(tc: *TypeChecker, id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind != xk_index() { return false }
+    idx: ExprNode = vec_get((*a).exprs, e.b)
+    if idx.kind != xk_range() { return false }
+    if is_place_expr(tc, e.a) { return false }
+    kind: int64 = ty_get((*tc).ty, index_base_ty(tc, id)).kind
+    return kind == tyk_array() || kind == tyk_unknown()
+}
+
+/** Whether a value carries a slice of a temporary array where a container, a field, or
+ *  a callee could keep it: the slice itself, a range of one, or a member of a tuple,
+ *  array, or struct literal holding one.
+ *  @param tc the type checker holding the recorded base types
+ *  @param id the value expression
+ *  @return true when the value holds a slice of a temporary */
+export func holds_temporary_slice(tc: *TypeChecker, id: int64) -> bool {
+    if (*tc).types_only { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() {
+        idx: ExprNode = vec_get((*a).exprs, e.b)
+        if idx.kind != xk_range() { return false }
+        return slices_temporary(tc, id) || holds_temporary_slice(tc, e.a)
+    }
+    if e.kind == xk_tuple() || e.kind == xk_array() {
+        for i in 0..e.b {
+            if holds_temporary_slice(tc, vec_get((*a).kids, e.a + i)) { return true }
+        }
+        return false
+    }
+    if e.kind == xk_struct_lit() {
+        for j in 0..e.c by 2 {
+            if holds_temporary_slice(tc, vec_get((*a).kids, e.b + j + 1)) { return true }
+        }
+    }
+    return false
+}
+
+/** Whether a value is refused as a slice of a temporary only because nothing types
+ *  the slice's base: a range slice whose base is no place and no declaration types, or
+ *  a range of one or a literal member holding one, rather than a base read as an array.
+ *  @param tc the type checker holding the recorded base types
+ *  @param id the value expression
+ *  @return true when the refused base is untyped */
+export func slices_untyped_base(tc: *TypeChecker, id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() {
+        if vec_get((*a).exprs, e.b).kind != xk_range() { return false }
+        if slices_temporary(tc, id) { return ty_get((*tc).ty, index_base_ty(tc, id)).kind == tyk_unknown() }
+        return slices_untyped_base(tc, e.a)
+    }
+    if e.kind == xk_tuple() || e.kind == xk_array() {
+        for i in 0..e.b {
+            if slices_untyped_base(tc, vec_get((*a).kids, e.a + i)) { return true }
+        }
+        return false
+    }
+    if e.kind == xk_struct_lit() {
+        for j in 0..e.c by 2 {
+            if slices_untyped_base(tc, vec_get((*a).kids, e.b + j + 1)) { return true }
+        }
+    }
+    return false
+}
+
+/** The refusal for a slice whose base nothing types where a temporary would dangle
+ *  @return the diagnostic text */
+export func untyped_base_msg() -> string {
+    return "this slice's base has no type the checker can read here, so it may be a temporary array the slice outlives; bind the base to a name with a written type and slice that"
+}
+
+/** Refuses a container, a field, or a callee keeping a slice of a temporary array. A
+ *  binding may hold one for the frame, as it may a slice of a local array, but a store
+ *  outlives the statement, and inside a loop the next pass writes the temporary's slot
+ *  again, so every kept slice would read the last pass's elements. A slice refused only
+ *  because nothing types its base says so and asks for the type.
+ *  @param tc the type checker to record against
+ *  @param value_id the value the store or the call keeps
+ *  @param lo the span start of the store or the call
+ *  @param hi the span end of the store or the call */
+export func refuse_kept_temporary(tc: *TypeChecker, value_id: int64, lo: int64, hi: int64) -> void {
+    if slices_untyped_base(tc, value_id) {
+        tc_emit(tc, untyped_base_msg(), lo, hi)
+        return
+    }
+    if (*tc).loop_depth > 0 {
+        tc_emit(tc, "a container or a field cannot keep a slice of a temporary array, a copy each pass of the loop overwrites; bind the array to a name outside the loop and slice that, or copy the elements to the heap", lo, hi)
+        return
+    }
+    tc_emit(tc, "a container or a field cannot keep a slice of a temporary array, a copy that is gone after the statement; bind the array to a name and slice that", lo, hi)
+}
+
+/** A field's declared type on a struct type, or a string for an error's message.
+ *  @param tc the type checker holding the struct signatures
+ *  @param base_ty the type the field is read off
+ *  @param fname the field's name
+ *  @return the field's lowered type, or ty_unknown */
+export func chain_field_ty(tc: *TypeChecker, base_ty: int64, fname: string) -> int64 {
+    n: TyNode = ty_get((*tc).ty, base_ty)
+    if n.kind == tyk_named() {
+        sname: string = ty_name((*tc).ty, base_ty)
+        structs: *Map<string, StructSig> = (*tc).structs
+        if !map_has(structs, sname) { return ty_unknown((*tc).ty) }
+        st: StructSig = sig_struct((*tc).sigtab, sname)
+        idx: int64 = sig_field_index((*tc).sigtab, sname, fname)
+        if idx < 0 { return ty_unknown((*tc).ty) }
+        fld: FieldSig = vec_get((*(*tc).sigtab).fields, st.off + idx)
+        return fld.ty
+    }
+    if n.kind == tyk_error() && str_eq(fname, "message") { return ty_str((*tc).ty) }
+    return ty_unknown((*tc).ty)
+}
+
+/** The structural type of an lvalue chain, following idents, fields, index, and
+ *  deref to the type the value sits at, the resolver the ownership and place checks
+ *  walk a target expression through. ty_unknown when the chain does not resolve.
+ *  @param tc the type checker holding the type arena and scope
+ *  @param expr_id the lvalue chain expression
+ *  @return the lowered type the chain resolves to, or ty_unknown */
+export func own_chain_ty(tc: *TypeChecker, expr_id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind == xk_ident() { return lookup(tc, ast_name(a, e.a)) }
+    if e.kind == xk_field() {
+        return chain_field_ty(tc, own_chain_ty(tc, e.a), ast_name(a, e.b))
+    }
+    if e.kind == xk_index() {
+        base_ty: int64 = own_chain_ty(tc, e.a)
+        idx: ExprNode = vec_get((*a).exprs, e.b)
+        if idx.kind == xk_range() { return ty_slice((*tc).ty, elem_of((*tc).ty, base_ty)) }
+        return elem_of((*tc).ty, base_ty)
+    }
+    if e.kind == xk_unary() && e.a == uop_deref() {
+        pt: int64 = own_chain_ty(tc, e.b)
+        pn: TyNode = ty_get((*tc).ty, pt)
+        if pn.kind == tyk_ptr() || pn.kind == tyk_rawptr() || pn.kind == tyk_collector() { return pn.a }
+    }
+    return ty_unknown((*tc).ty)
+}
+
+func value_chain_root(tc: *TypeChecker, expr_id: int64) -> (bool, string, int64, int64) {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind == xk_ident() { return (true, ast_name(a, e.a), e.lo, e.hi) }
+    if e.kind == xk_field() { return value_chain_root(tc, e.a) }
+    if e.kind == xk_index() {
+        bt: TyNode = ty_get((*tc).ty, own_chain_ty(tc, e.a))
+        if bt.kind == tyk_array() { return value_chain_root(tc, e.a) }
+    }
+    return (false, "", 0, 0)
+}
+
+/** Enforces the place rule on an assignment target: a field store through a pointer
+ *  needs an explicit dereference, so a bare p.field lhs is rejected with the fix.
+ *  @param tc the type checker to record a diagnostic against
+ *  @param lhs_id the assignment target expression */
+export func check_assign_target(tc: *TypeChecker, lhs_id: int64) -> void {
+    a: *Ast = (*tc).ast
+    lhs: ExprNode = vec_get((*a).exprs, lhs_id)
+    if lhs.kind == xk_ident() { return }
+    if lhs.kind == xk_field() {
+        base_ty: TyNode = ty_get((*tc).ty, own_chain_ty(tc, lhs.a))
+        if base_ty.kind == tyk_ptr() || base_ty.kind == tyk_rawptr() {
+            tc_emit(tc, "a field store through a pointer needs an explicit dereference; write (*p).field", lhs.lo, lhs.hi)
+            return
+        }
+        if base_ty.kind == tyk_error() {
+            tc_emit(tc, "an error's message is read only; build a new error instead", lhs.lo, lhs.hi)
+            return
+        }
+    }
+    if lhs.kind == xk_index() {
+        // The base is read by the type it inferred to, so a string that is a call
+        // result or a member of one takes the same refusal as a string binding
+        idx: ExprNode = vec_get((*a).exprs, lhs.b)
+        base_ty2: TyNode = ty_get((*tc).ty, index_base_ty(tc, lhs_id))
+        if idx.kind != xk_range() && base_ty2.kind == tyk_str() {
+            tc_emit(tc, "a string is immutable; build a new one with a StringBuilder", lhs.lo, lhs.hi)
+            return
+        }
+    }
+    ok, root, lo, hi := value_chain_root(tc, lhs_id)
+    if ok && !str_eq(root, "self") && !is_mutable(tc, root) {
+        b: *StringBuilder = alloc(sb_new())
+        sb_push(b, "cannot assign through immutable '")
+        sb_push(b, root)
+        sb_push(b, "'; declare it 'mut'")
+        msg: string = substring(sb_cstr(b), 0, sb_size(b))
+        sb_free(b)
+        free(b)
+        tc_emit(tc, msg, lo, hi)
+    }
+}

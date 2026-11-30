@@ -18,6 +18,7 @@
 @import docty
 @import resolveexpr
 @import rtdecl
+@import resolveforeign
 
 /** Every function name a foreign block declares anywhere in the merged program, the
  *  standard library's included, each mapped to the span start of its first
@@ -42,20 +43,6 @@ export func collect_foreign_names(a: *Ast) -> *Map<string, int64> {
     return names
 }
 
-// Where a span sits, as a person would name it: "this file" when it is the file of
-// the span it is named from, otherwise the module an import spelled, std.math, or
-// the display path of the root file.
-func place_of(files: *Vector<FileSrc>, at: int64, from: int64) -> string {
-    fi: int64 = file_for_span(files, at)
-    if fi < 0 {
-        return substring("this program", 0, 12)
-    }
-    if fi == file_for_span(files, from) {
-        return substring("this file", 0, 9)
-    }
-    f: FileSrc = vec_get(files, fi)
-    return substring(f.module, 0, str_len(f.module))
-}
 
 /** The refusal for a top level function under a name the program declares foreign,
  *  naming where the foreign declaration is. A call of the name could mean either
@@ -243,48 +230,12 @@ func ll_in_words(ll: string) -> string {
     return substring(ll, 0, str_len(ll))
 }
 
-// The key two foreign declarations of one name are compared by: the dusk types the
-// declaration spells, its parameters, a variadic tail, and its result. Every call
-// of the name binds to one declaration, so two that only lower alike, an int32 and
-// a uint32, would retype one file's calls by the other's words
-func foreign_shape_key(a: *Ast, ff: ForeignFuncNode) -> string {
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, "(")
-    for i in 0..ff.params_len {
-        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, ff.params_off + i))
-        if i > 0 { sb_push(b, ", ") }
-        t: string = docty_type(a, p.ty)
-        sb_push(b, t)
-        free(t)
-    }
-    if ff.variadic { sb_push(b, ", ...") }
-    sb_push(b, ") -> ")
-    if ff.ret < 0 {
-        sb_push(b, "void")
-    } else {
-        rt: string = docty_type(a, ff.ret)
-        sb_push(b, rt)
-        free(rt)
-    }
-    out: string = substring(sb_cstr(b), 0, sb_size(b))
-    sb_free(b)
-    free(b)
-    return out
-}
-
-// The refusal for a second foreign declaration of a name whose signature differs
-// from the first one's.
-func foreign_mismatch_msg(files: *Vector<FileSrc>, name: string, first_lo: int64, lo: int64) -> string {
-    place: string = place_of(files, first_lo, lo)
-    msg: string = "foreign '" + name + "' differs from its declaration in " + place + "; every foreign declaration of a name must say the same"
-    free(place)
-    return msg
-}
-
 /** Judges every foreign declaration of the program and appends each refusal, pointing
  *  at the declaration: a C entry symbol; a runtime function the compiler declares
  *  with another prototype; a second declaration of a name whose dusk types differ
- *  from the first's, a variadic tail and a struct by value included.
+ *  from the first's, a variadic tail and a struct by value included. A pair with a
+ *  standard library declaration in it points at the program's own, once however
+ *  many standard library modules declare the name.
  *  @param a the merged program
  *  @param files the loaded files
  *  @param errors the diagnostics to append to */
@@ -292,28 +243,32 @@ export func check_foreign_decls(a: *Ast, files: *Vector<FileSrc>, errors: *Vecto
     table: *Map<string, string> = runtime_decl_table()
     lines: *Map<string, string> = alloc(map_new())
     firsts: *Map<string, int64> = alloc(map_new())
+    refused: *Map<int64, int64> = alloc(map_new())
     items: *Vector<ItemNode> = (*a).items
     for it in items {
         if it.kind == ik_foreign() {
             fb: ForeignNode = vec_get((*a).foreigns, it.id)
             for k in 0..fb.funcs_len {
-                ff: ForeignFuncNode = vec_get((*a).foreign_funcs, vec_get((*a).kids, fb.funcs_off + k))
-                msg: string = foreign_decl_msg(a, files, table, lines, firsts, ff)
-                if str_len(msg) > 0 {
-                    vec_push(errors, span_diag(ff.lo, ff.hi, msg))
+                fid: int64 = vec_get((*a).kids, fb.funcs_off + k)
+                msg, at := foreign_decl_msg(a, files, table, lines, firsts, fid)
+                if str_len(msg) > 0 && !map_has(refused, at) {
+                    map_put(refused, at, 1)
+                    node: ForeignFuncNode = vec_get((*a).foreign_funcs, at)
+                    vec_push(errors, span_diag(node.lo, node.hi, msg))
                 }
             }
         }
     }
 }
 
-// The refusal for one foreign declaration, or the empty string, recording the
-// declaration as the first of its name when it is.
-func foreign_decl_msg(a: *Ast, files: *Vector<FileSrc>, table: *Map<string, string>, lines: *Map<string, string>, firsts: *Map<string, int64>, ff: ForeignFuncNode) -> string {
+// The refusal for one foreign declaration, or the empty string, and the declaration
+// it points at, recording the declaration as the first of its name when it is.
+func foreign_decl_msg(a: *Ast, files: *Vector<FileSrc>, table: *Map<string, string>, lines: *Map<string, string>, firsts: *Map<string, int64>, fid: int64) -> (string, int64) {
+    ff: ForeignFuncNode = vec_get((*a).foreign_funcs, fid)
     name: string = ast_name(a, ff.name)
     entry: string = entry_msg(name)
     if str_len(entry) > 0 {
-        return entry
+        return (entry, fid)
     }
     if map_has(table, name) {
         want: string = unwrap_or(map_get(table, name), "")
@@ -321,18 +276,18 @@ func foreign_decl_msg(a: *Ast, files: *Vector<FileSrc>, table: *Map<string, stri
         same: bool = str_eq(lowered, want)
         free(lowered)
         if !same {
-            return runtime_mismatch_msg(name, want)
+            return (runtime_mismatch_msg(name, want), fid)
         }
     }
     line: string = foreign_shape_key(a, ff)
     if !map_has(firsts, name) {
-        map_put(firsts, name, ff.lo)
+        map_put(firsts, name, fid)
         map_put(lines, name, line)
-        return ""
+        return ("", fid)
     }
     prior: string = unwrap_or(map_get(lines, name), "")
     if str_eq(prior, line) {
-        return ""
+        return ("", fid)
     }
-    return foreign_mismatch_msg(files, name, unwrap_or(map_get(firsts, name), 0), ff.lo)
+    return foreign_mismatch(a, files, name, unwrap_or(map_get(firsts, name), fid), fid)
 }

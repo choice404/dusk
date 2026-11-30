@@ -1,0 +1,250 @@
+/** tcbyvalue: the refusal of a struct or enum that contains itself by value. Such a
+ *  type has no finite size, so it is refused on the ground module, where every
+ *  generic instance is a declaration of its own and a cycle through `Maybe<S>` or
+ *  `Pair<E>` is as plain as a field of the type's own name. The layout graph is walked
+ *  once, its cycles found as the strongly connected components of one depth first
+ *  search, so the check is linear in the declarations and their fields. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+
+/** The by value layout graph: one node per struct or enum in item order, and one edge,
+ *  labeled with its field, for each type name a field holds by value. The edges of node
+ *  i run from edge_off[i] to edge_off[i + 1] in field order */
+struct LayoutGraph { items: *Vector<int64>, names: *Vector<string>, edge_off: *Vector<int64>, edge_to: *Vector<int64>, edge_field: *Vector<int64> }
+
+func item_layout_name(a: *Ast, it: ItemNode) -> string {
+    if it.kind == ik_struct() { return ast_name(a, vec_get((*a).structs, it.id).name) }
+    return ast_name(a, vec_get((*a).enums, it.id).name)
+}
+
+// The type parameters an item declares, which name no declared type in its fields
+func item_generics(a: *Ast, it: ItemNode) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    mut off: int64 = 0
+    mut len: int64 = 0
+    if it.kind == ik_struct() {
+        sd: StructNode = vec_get((*a).structs, it.id)
+        off = sd.generics_off
+        len = sd.generics_len
+    } else {
+        ed: EnumNode = vec_get((*a).enums, it.id)
+        off = ed.generics_off
+        len = ed.generics_len
+    }
+    for i in 0..len { map_put(out, ast_name(a, vec_get((*a).kids, off + i)), 1) }
+    return out
+}
+
+// The fields an item lays out by value: a struct's fields, or every payload field of
+// every variant of an enum, in declaration order
+func item_fields(a: *Ast, it: ItemNode) -> *Vector<FieldNode> {
+    out: *Vector<FieldNode> = alloc(vec_new())
+    if it.kind == ik_struct() {
+        sd: StructNode = vec_get((*a).structs, it.id)
+        for i in 0..sd.fields_len { vec_push(out, vec_get((*a).fields, vec_get((*a).kids, sd.fields_off + i))) }
+        return out
+    }
+    ed: EnumNode = vec_get((*a).enums, it.id)
+    for v in 0..ed.variants_len {
+        va: VariantNode = vec_get((*a).variants, vec_get((*a).kids, ed.variants_off + v))
+        for j in 0..va.fields_len { vec_push(out, vec_get((*a).fields, vec_get((*a).kids, va.fields_off + j))) }
+    }
+    return out
+}
+
+// The type names a field type holds by value: the name it spells, the element an
+// array repeats, each member of a tuple. A pointer, a slice, a function, or a
+// collector holds its target behind a word, so it adds none
+func by_value_names(a: *Ast, ty: int64, out: *Vector<string>) -> void {
+    if ty < 0 { return }
+    n: TypeNode = vec_get((*a).types, ty)
+    if n.kind == tk_named() {
+        vec_push(out, ast_name(a, n.a))
+        return
+    }
+    if n.kind == tk_array() {
+        by_value_names(a, n.a, out)
+        return
+    }
+    if n.kind != tk_tuple() { return }
+    for j in 0..n.b { by_value_names(a, vec_get((*a).kids, n.a + j), out) }
+}
+
+// Builds the layout graph over every struct and enum the module declares
+func layout_graph(a: *Ast) -> LayoutGraph {
+    node_items: *Vector<int64> = alloc(vec_new())
+    node_names: *Vector<string> = alloc(vec_new())
+    edge_off: *Vector<int64> = alloc(vec_new())
+    edge_to: *Vector<int64> = alloc(vec_new())
+    edge_field: *Vector<int64> = alloc(vec_new())
+    g: LayoutGraph = LayoutGraph { items: node_items, names: node_names, edge_off: edge_off, edge_to: edge_to, edge_field: edge_field }
+    node_of: *Map<string, int64> = alloc(map_new())
+    items: *Vector<ItemNode> = (*a).items
+    for i in 0..vec_len(items) {
+        it: ItemNode = vec_get(items, i)
+        if it.kind != ik_struct() && it.kind != ik_enum() { continue }
+        map_put(node_of, item_layout_name(a, it), vec_len(g.items))
+        vec_push(g.items, i)
+        vec_push(g.names, item_layout_name(a, it))
+    }
+    for node in 0..vec_len(g.items) {
+        vec_push(g.edge_off, vec_len(g.edge_to))
+        it2: ItemNode = vec_get(items, vec_get(g.items, node))
+        gens: *Map<string, int64> = item_generics(a, it2)
+        for f in item_fields(a, it2) {
+            held: *Vector<string> = alloc(vec_new())
+            by_value_names(a, f.ty, held)
+            for name in held {
+                if map_has(gens, name) || !map_has(node_of, name) { continue }
+                vec_push(g.edge_to, unwrap_or(map_get(node_of, name), 0))
+                vec_push(g.edge_field, f.name)
+            }
+            vec_free(held)
+            free(held)
+        }
+    }
+    vec_push(g.edge_off, vec_len(g.edge_to))
+    return g
+}
+
+// A vector of count copies of value
+func filled(count: int64, value: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..count { vec_push(out, value) }
+    return out
+}
+
+func lower_to(v: *Vector<int64>, i: int64, x: int64) -> void {
+    if x < vec_get(v, i) { vec_set(v, i, x) }
+}
+
+/** The strongly connected component of every node, from one depth first search over
+ *  the whole graph that keeps its own stack, so a chain of any length walks in linear
+ *  time without deepening the native stack
+ *  @params g - The layout graph
+ *  @returns {*Vector<int64>} - The component id of each node */
+func layout_components(g: LayoutGraph) -> *Vector<int64> {
+    count: int64 = vec_len(g.items)
+    order: *Vector<int64> = filled(count, -1)
+    low: *Vector<int64> = filled(count, 0)
+    open: *Vector<int64> = filled(count, 0)
+    component: *Vector<int64> = filled(count, -1)
+    pending: *Vector<int64> = alloc(vec_new())
+    walk_node: *Vector<int64> = alloc(vec_new())
+    walk_edge: *Vector<int64> = alloc(vec_new())
+    mut visited: int64 = 0
+    mut components: int64 = 0
+    for root in 0..count {
+        if vec_get(order, root) >= 0 { continue }
+        vec_set(order, root, visited)
+        vec_set(low, root, visited)
+        visited++
+        vec_push(pending, root)
+        vec_set(open, root, 1)
+        vec_push(walk_node, root)
+        vec_push(walk_edge, vec_get(g.edge_off, root))
+        while vec_len(walk_node) > 0 {
+            top: int64 = vec_len(walk_node) - 1
+            v: int64 = vec_get(walk_node, top)
+            e: int64 = vec_get(walk_edge, top)
+            if e < vec_get(g.edge_off, v + 1) {
+                vec_set(walk_edge, top, e + 1)
+                w: int64 = vec_get(g.edge_to, e)
+                if vec_get(order, w) < 0 {
+                    vec_set(order, w, visited)
+                    vec_set(low, w, visited)
+                    visited++
+                    vec_push(pending, w)
+                    vec_set(open, w, 1)
+                    vec_push(walk_node, w)
+                    vec_push(walk_edge, vec_get(g.edge_off, w))
+                } else if vec_get(open, w) != 0 {
+                    lower_to(low, v, vec_get(order, w))
+                }
+                continue
+            }
+            vec_pop(walk_node)
+            vec_pop(walk_edge)
+            if vec_len(walk_node) > 0 { lower_to(low, vec_get(walk_node, vec_len(walk_node) - 1), vec_get(low, v)) }
+            if vec_get(low, v) != vec_get(order, v) { continue }
+            // v roots a component: everything above it on the pending stack is in it
+            mut member: int64 = -1
+            while member != v {
+                member = vec_get(pending, vec_len(pending) - 1)
+                vec_pop(pending)
+                vec_set(open, member, 0)
+                vec_set(component, member, components)
+            }
+            components++
+        }
+    }
+    return component
+}
+
+// The field name of the node's first edge back into its own component, the member the
+// cycle runs through, or -1 when the node has a finite size
+func cycle_field(g: LayoutGraph, component: *Vector<int64>, node: int64) -> int64 {
+    for e in vec_get(g.edge_off, node)..vec_get(g.edge_off, node + 1) {
+        if vec_get(component, vec_get(g.edge_to, e)) == vec_get(component, node) { return vec_get(g.edge_field, e) }
+    }
+    return -1
+}
+
+// The name a refusal shows: an instance's mangled name read back as its generic's
+func shown_type_name(name: string) -> string {
+    cut: int64 = str_find(name, "$")
+    if cut < 0 { return name }
+    return substring(name, 0, cut)
+}
+
+func by_value_msg(name: string, field: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push_char(b, 39)
+    sb_push(b, shown_type_name(name))
+    sb_push(b, "' contains itself by value through '")
+    sb_push(b, field)
+    sb_push(b, "', so it has no finite size; hold it behind a pointer")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func item_span(a: *Ast, it: ItemNode) -> (int64, int64) {
+    if it.kind == ik_struct() {
+        sd: StructNode = vec_get((*a).structs, it.id)
+        return (sd.lo, sd.hi)
+    }
+    ed: EnumNode = vec_get((*a).enums, it.id)
+    return (ed.lo, ed.hi)
+}
+
+/** Refuses each struct or enum that contains itself by value, once per cycle, at the
+ *  first declaration in it the program wrote, ahead of any generic instance inside
+ *  the same cycle; an instance is named by its generic.
+ *  @param tc the type checker whose AST is the module it judges */
+export func check_by_value_cycles(tc: *TypeChecker) -> void {
+    a: *Ast = (*tc).ast
+    g: LayoutGraph = layout_graph(a)
+    component: *Vector<int64> = layout_components(g)
+    reported: *Map<int64, int64> = alloc(map_new())
+    for pass in 0..2 {
+        for node in 0..vec_len(g.items) {
+            name: string = vec_get(g.names, node)
+            is_instance: bool = str_find(name, "$") >= 0
+            if is_instance != (pass == 1) || map_has(reported, vec_get(component, node)) { continue }
+            field: int64 = cycle_field(g, component, node)
+            if field < 0 { continue }
+            lo, hi := item_span(a, vec_get((*a).items, vec_get(g.items, node)))
+            tc_emit(tc, by_value_msg(name, ast_name(a, field)), lo, hi)
+            map_put(reported, vec_get(component, node), 1)
+        }
+    }
+}

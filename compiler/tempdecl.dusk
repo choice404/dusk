@@ -1,0 +1,186 @@
+/** tempdecl: what the declarations alone say a range slice's base holds when surface
+ *  inference left it untyped, shared by the checker and the summary walk. A method
+ *  call through a receiver no declaration types is read off every declaration of the
+ *  method's name, and a generic struct's field off the type arguments its instance
+ *  carries, so a base that is plainly no array is not refused for want of a type. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+@import sumtype
+@import tcesctype
+
+/** The answer untyped_method_ret and untyped_field_written give when the declarations
+ *  of a name hold different types, none of them an array or a bare type parameter
+ *  @returns {int64} - The sentinel, distinct from every written type and from -1 */
+export func methods_disagree() -> int64 { return -2 }
+
+/** The written result every declaration of a method name returns: each impl's method
+ *  of the name, each interface's, and each struct field of the name holding a function
+ *  @params t - The surface type tables
+ *  @params method - The method's name
+ *  @returns {int64} - The written type they all return, methods_disagree when they
+ *  return different types none of which is an array, or -1 when nothing declares the
+ *  name, one declaration returns a bare type parameter, or they differ over an array */
+export func untyped_method_ret(t: *SumTables, method: string) -> int64 {
+    return agreed_written(t, declared_results(t, method))
+}
+
+/** The written type every struct field of a name is declared with, for a field read
+ *  off a base nothing types
+ *  @params t - The surface type tables
+ *  @params field - The field's name
+ *  @returns {int64} - The written type they all hold, methods_disagree when they hold
+ *  different types none of which is an array, or -1 when no struct declares the name,
+ *  one declares it a bare type parameter, or they differ over an array */
+export func untyped_field_written(t: *SumTables, field: string) -> int64 {
+    a: *Ast = (*t).ast
+    held: *Vector<int64> = alloc(vec_new())
+    for record in (*a).structs {
+        for j in 0..record.fields_len {
+            declared: FieldNode = vec_get((*a).fields, vec_get((*a).kids, record.fields_off + j))
+            if str_eq(ast_name(a, declared.name), field) { vec_push(held, declared.ty) }
+        }
+    }
+    return agreed_written(t, held)
+}
+
+// The one written type a run of declarations agrees on, an array included, then
+// methods_disagree when they differ but none is an array, or -1 when there are none,
+// one is a bare type parameter, or they differ and one is an array
+func agreed_written(t: *SumTables, declared: *Vector<int64>) -> int64 {
+    a: *Ast = (*t).ast
+    mut agreed: int64 = -1
+    mut is_split: bool = false
+    mut has_array: bool = false
+    for written in declared {
+        if spells_type_parameter(t, written) { return -1 }
+        if vec_get((*a).types, written).kind == tk_array() { has_array = true }
+        if agreed < 0 {
+            agreed = written
+        } else if !same_written(a, agreed, written) {
+            is_split = true
+        }
+    }
+    if !is_split { return agreed }
+    if has_array { return -1 }
+    return methods_disagree()
+}
+
+// The written results of every declaration a call spelled `x.method()` may reach
+func declared_results(t: *SumTables, method: string) -> *Vector<int64> {
+    a: *Ast = (*t).ast
+    results: *Vector<int64> = alloc(vec_new())
+    match map_get((*t).method_names, method) {
+        Some(keys) => { push_method_results(t, keys, results) }
+        None => {}
+    }
+    for iface in (*a).interfaces {
+        for i in 0..iface.methods_len {
+            required: MethodSigNode = vec_get((*a).method_sigs, vec_get((*a).kids, iface.methods_off + i))
+            if str_eq(ast_name(a, required.name), method) && required.ret >= 0 { vec_push(results, required.ret) }
+        }
+    }
+    if !map_has((*t).field_names, method) { return results }
+    for record in (*a).structs {
+        for j in 0..record.fields_len {
+            field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, record.fields_off + j))
+            if !str_eq(ast_name(a, field.name), method) { continue }
+            node: TypeNode = vec_get((*a).types, field.ty)
+            if node.kind == tk_func() && node.c >= 0 { vec_push(results, node.c) }
+        }
+    }
+    return results
+}
+
+// The declared result of each impl method a method name's keys name
+func push_method_results(t: *SumTables, keys: *Vector<string>, results: *Vector<int64>) -> void {
+    for key in keys {
+        written: int64 = unwrap_or(map_get((*t).fn_returns, key), -1)
+        if written >= 0 { vec_push(results, written) }
+    }
+}
+
+/** Whether a written type is a bare name some declaration of the module takes as a
+ *  type parameter, which may stand for any type, an array included
+ *  @params t - The surface type tables
+ *  @params type_id - The written type
+ *  @returns {bool} - True for a bare name of a type parameter */
+export func spells_type_parameter(t: *SumTables, type_id: int64) -> bool {
+    if type_id < 0 { return false }
+    a: *Ast = (*t).ast
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind != tk_named() || node.c != 0 { return false }
+    return map_has((*t).type_param_names, ast_name(a, node.a))
+}
+
+// Whether two written types are spelled alike, member by member
+func same_written(a: *Ast, first_id: int64, second_id: int64) -> bool {
+    if first_id == second_id { return true }
+    if first_id < 0 || second_id < 0 { return false }
+    first: TypeNode = vec_get((*a).types, first_id)
+    second: TypeNode = vec_get((*a).types, second_id)
+    if first.kind != second.kind { return false }
+    if first.kind == tk_named() {
+        if first.a != second.a || first.c != second.c { return false }
+        return same_kids(a, first.b, second.b, first.c)
+    }
+    if first.kind == tk_ptr() || first.kind == tk_rawptr() || first.kind == tk_slice() || first.kind == tk_collector() {
+        return same_written(a, first.a, second.a)
+    }
+    if first.kind == tk_array() { return first.b == second.b && same_written(a, first.a, second.a) }
+    if first.kind == tk_tuple() { return first.b == second.b && same_kids(a, first.a, second.a, first.b) }
+    if first.kind == tk_func() {
+        return first.b == second.b && same_kids(a, first.a, second.a, first.b) && same_written(a, first.c, second.c)
+    }
+    return first.kind == tk_unit()
+}
+
+func same_kids(a: *Ast, first_off: int64, second_off: int64, count: int64) -> bool {
+    for i in 0..count {
+        if !same_written(a, vec_get((*a).kids, first_off + i), vec_get((*a).kids, second_off + i)) { return false }
+    }
+    return true
+}
+
+/** A struct field's written type read off an instance: the declared type, with the
+ *  struct's type parameters replaced by the type arguments the base's written type
+ *  carries when the field is typed by one
+ *  @params t - The surface type tables
+ *  @params base - The written type the field is read off, through any pointers
+ *  @params field - The field's name
+ *  @returns {int64} - The field's written type, or -1 when the base names no struct of
+ *  the field, or the field is typed by a parameter the base gives no argument for */
+export func instance_field_written(t: *SumTables, base: int64, field: string) -> int64 {
+    a: *Ast = (*t).ast
+    if base < 0 { return -1 }
+    mut node: TypeNode = vec_get((*a).types, base)
+    while node.kind == tk_ptr() || node.kind == tk_rawptr() { node = vec_get((*a).types, node.a) }
+    if node.kind != tk_named() { return -1 }
+    name: string = ast_name(a, node.a)
+    index: int64 = unwrap_or(map_get((*t).struct_idx, name), -1)
+    if index < 0 { return -1 }
+    written: int64 = unwrap_or(map_get(sum_struct_fields(t, index), field), -1)
+    if written < 0 || !names_struct_parameter(t, name, written) { return written }
+    record: StructNode = vec_get((*a).structs, index)
+    if node.c != record.generics_len { return -1 }
+    substitutions: *Map<string, int64> = type_substitutions(a, node, record.generics_off, record.generics_len)
+    return substitute_ast(a, written, substitutions)
+}
+
+/** The value a struct literal writes for one of its fields
+ *  @params a - The AST holding the literal
+ *  @params literal - The struct literal
+ *  @params field - The field's name
+ *  @returns {int64} - The value expression, or -1 when the literal writes no such field */
+export func literal_field_value(a: *Ast, literal: ExprNode, field: string) -> int64 {
+    for j in 0..literal.c by 2 {
+        if str_eq(ast_name(a, vec_get((*a).kids, literal.b + j)), field) { return vec_get((*a).kids, literal.b + j + 1) }
+    }
+    return -1
+}

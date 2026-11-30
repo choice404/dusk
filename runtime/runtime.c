@@ -704,6 +704,24 @@ void cool_shift_fault_at(const char *loc) {
     abort();
 }
 
+/* Reports a call through a function value that holds no function. Codegen tests
+   the code pointer before every indirect call and calls this on null, so the
+   empty value faults by name instead of jumping to address zero. */
+void cool_fnval_fault_at(const char *loc) {
+    fflush(stdout);
+    fprintf(stderr, "fatal: call of an empty function value at %s\n", loc);
+    abort();
+}
+
+/* Reports a method call on an interface value that holds no implementation.
+   Codegen tests the dispatch table pointer before it loads a method slot and
+   calls this on null. */
+void cool_iface_fault_at(const char *loc) {
+    fflush(stdout);
+    fprintf(stderr, "fatal: method call on an empty interface value at %s\n", loc);
+    abort();
+}
+
 /* Reports a shift amount at or above the operand width. LLVM shifts are poison
    at such an amount, so codegen guards every dynamic shift and calls this on a
    miss, trapping loudly rather than silently masking to a wrong value. */
@@ -935,6 +953,13 @@ char *cool_read_file(const char *path) {
 }
 
 int64_t cool_write_file(const char *path, const char *data) {
+    /* The zero string names no file, and as data it is the empty string */
+    if (!path) {
+        return -1;
+    }
+    if (!data) {
+        data = "";
+    }
     FILE *f = fopen(path, "wb");
     if (!f) {
         return -1;
@@ -1197,15 +1222,25 @@ void cool_lib_init(void) {
    generic map builds on. It reproduces the dusk hash `h = h*31 + c` exactly: each
    byte reads unsigned, the accumulator wraps in uint64_t the same way dusk's int64
    wraps in two's complement, and the final bit pattern reinterprets as int64_t, so a
-   string key probes to the identical slot the old pure dusk hash reached. */
+   string key probes to the identical slot the old pure dusk hash reached. The zero
+   string, a null pointer, hashes as the empty string it compares equal to, so a map
+   keyed by strings finds one under the other. */
 int64_t cool_hash_str(const char *s) {
     uint64_t h = 0;
-    const unsigned char *p = (const unsigned char *)s;
+    const unsigned char *p = (const unsigned char *)(s ? s : "");
     while (*p != 0) {
         h = h * 31u + (uint64_t)(*p);
         p++;
     }
     return (int64_t)h;
+}
+
+/* The byte length of a dusk string a for loop or a range slice measures. The zero
+   string is a null pointer and reads as empty everywhere, so it measures 0, and the
+   loop over it takes no pass. Codegen calls this only for a string that is not a
+   literal; a literal keeps the plain strlen. */
+int64_t cool_text_len(const char *s) {
+    return s ? (int64_t)strlen(s) : 0;
 }
 
 int64_t cool_f64_str(double v, char *buf, int64_t cap) {
@@ -1441,7 +1476,8 @@ char *cool_read_all(void) {
    value is returned through the result and the validity through *ok, so the
    caller can build a (float64, error) pair. */
 double cool_parse_float(const char *s, int64_t *ok) {
-    if (s[0] == '\0') {
+    /* The zero string is empty, so it is no number */
+    if (!s || s[0] == '\0') {
         *ok = 0;
         return 0.0;
     }

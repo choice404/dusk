@@ -22,6 +22,19 @@ export struct CTyArena {
     // scans the item list exactly once.
     named: *Map<string, int64>,
     named_ready: bool,
+    // Name to arena index of the struct or enum item of that name, built in the
+    // same pass as named. Mono leaves a non generic declaration's pre mono node in
+    // the arena beside the rewritten one its item points at, so a layout question
+    // answered by scanning the arena by name reads the stale node; every struct
+    // and enum lookup in code generation goes through these two maps instead.
+    struct_ids: *Map<string, int64>,
+    enum_ids: *Map<string, int64>,
+    // Fields whose type lowered to no layout, one sentence each, read back by
+    // gen_compile as build errors so an unresolved field is never sized as i64.
+    layout_faults: *Vector<string>,
+    // The structs and enums whose size is being worked out, innermost last, so a type
+    // that holds itself by value records a layout fault instead of recursing forever
+    sizing: *Map<string, int64>,
 }
 
 export func ctyk_int() -> int64 { return 0 }
@@ -54,8 +67,25 @@ export func cty_new(a: *Ast) -> *CTyArena {
     nodes: *Vector<CTyNode> = alloc(vec_new())
     dedup: *Map<string, int64> = alloc(map_new())
     named: *Map<string, int64> = alloc(map_new())
-    return alloc(CTyArena { ast: a, nodes: nodes, dedup: dedup, named: named, named_ready: false })
+    struct_ids: *Map<string, int64> = alloc(map_new())
+    enum_ids: *Map<string, int64> = alloc(map_new())
+    layout_faults: *Vector<string> = alloc(vec_new())
+    sizing: *Map<string, int64> = alloc(map_new())
+    return alloc(CTyArena {
+        ast: a,
+        nodes: nodes,
+        dedup: dedup,
+        named: named,
+        named_ready: false,
+        struct_ids: struct_ids,
+        enum_ids: enum_ids,
+        layout_faults: layout_faults,
+        sizing: sizing,
+    })
 }
+
+// The layout faults recorded so far, in the order they were met
+export func cty_layout_faults(c: *CTyArena) -> *Vector<string> { return (*c).layout_faults }
 
 export func cty_nodes(c: *CTyArena) -> *Vector<CTyNode> { return (*c).nodes }
 func cty_dedup(c: *CTyArena) -> *Map<string, int64> { return (*c).dedup }
@@ -122,10 +152,11 @@ export func cty_void(c: *CTyArena) -> int64 { return cty_intern(c, ctyk_void(), 
 export func cty_error(c: *CTyArena) -> int64 { return cty_intern(c, ctyk_error(), 0, 0, "") }
 export func cty_rawptr(c: *CTyArena, inner: int64) -> int64 { return cty_intern(c, ctyk_rawptr(), inner, 0, "") }
 
-// The name table cty_named reads, built on the first lookup and reused after.
-// The linear scan it replaces answered with the first item of that name in item
-// order, so a name already recorded is never overwritten by a later duplicate.
-// Codegen never appends an item, so one build covers the whole run.
+// The name tables cty_named, cty_struct_id, and cty_enum_id read, built on the
+// first lookup and reused after. The linear scans they replace answered with the
+// first item of that name in item order, so a name already recorded is never
+// overwritten by a later duplicate. Codegen never appends an item, so one build
+// covers the whole run.
 func cty_names(c: *CTyArena) -> *Map<string, int64> {
     named: *Map<string, int64> = (*c).named
     if (*c).named_ready { return named }
@@ -149,7 +180,11 @@ func cty_names(c: *CTyArena) -> *Map<string, int64> {
             nm = ast_name(a, iface.name)
             k = ctyk_iface()
         }
-        if k >= 0 && !map_has(named, nm) { map_put(named, nm, k) }
+        if k >= 0 && !map_has(named, nm) {
+            map_put(named, nm, k)
+            if k == ctyk_struct() { map_put((*c).struct_ids, nm, it.id) }
+            if k == ctyk_enum() { map_put((*c).enum_ids, nm, it.id) }
+        }
     }
     return named
 }
@@ -286,14 +321,48 @@ func cty_align_up(n: int64, align: int64) -> int64 {
     return ((n + align - 1) / align) * align
 }
 
+// The arena index of the struct item named name, or -1. It reads the item the
+// ground module holds, never a pre mono node of the same name
 func cty_struct_id(c: *CTyArena, name: string) -> int64 {
+    cty_names(c)
+    return unwrap_or(map_get((*c).struct_ids, name), -1)
+}
+
+// Whether a field type lowered to no layout, itself, as the element an array of it
+// repeats, or as a member of a tuple; a pointer to one is a word whatever it points at
+func cty_unresolved(c: *CTyArena, ty: int64) -> bool {
+    mut n: CTyNode = vec_get(cty_nodes(c), ty)
+    while n.kind == ctyk_array() { n = vec_get(cty_nodes(c), n.a) }
+    if n.kind != ctyk_tuple() { return n.kind == ctyk_unknown() }
     a: *Ast = (*c).ast
-    structs: *Vector<StructNode> = (*a).structs
-    for i in 0..vec_len(structs) {
-        s: StructNode = vec_get(structs, i)
-        if str_eq(ast_name(a, s.name), name) { return i }
+    for i in 0..n.b {
+        if cty_unresolved(c, cty_lower_ast(c, a, vec_get((*a).kids, n.a + i))) { return true }
     }
-    return -1
+    return false
+}
+
+// Records one layout fault for a field whose type lowered to no layout. The
+// owner is the struct name, or Enum.Variant for a payload field; a repeat of the
+// same sentence is dropped so a field asked about many times reports once
+export func cty_layout_check(c: *CTyArena, owner: string, f: FieldNode, fty: int64) -> void {
+    if !cty_unresolved(c, fty) { return }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "internal: field '")
+    sb_push(b, ast_name((*c).ast, f.name))
+    sb_push(b, "' of '")
+    sb_push(b, owner)
+    sb_push(b, "' has no resolved layout")
+    msg: string = cty_built(b)
+    sb_free(b)
+    free(b)
+    faults: *Vector<string> = (*c).layout_faults
+    for seen in faults {
+        if str_eq(seen, msg) {
+            free(msg)
+            return
+        }
+    }
+    vec_push(faults, msg)
 }
 
 export func cty_struct_field(c: *CTyArena, ty: int64, name: string) -> int64 {
@@ -330,7 +399,9 @@ export func cty_struct_field_ty(c: *CTyArena, ty: int64, index: int64) -> int64 
     if index < 0 || index >= s.fields_len { return cty_void(c) }
     fid: int64 = vec_get((*a).kids, s.fields_off + index)
     f: FieldNode = vec_get((*a).fields, fid)
-    return cty_lower_ast(c, a, f.ty)
+    fty: int64 = cty_lower_ast(c, a, f.ty)
+    cty_layout_check(c, n.text, f, fty)
+    return fty
 }
 
 export func cty_tuple_elem(c: *CTyArena, ty: int64, index: int64) -> int64 {
@@ -417,24 +488,25 @@ export func cty_tuple_make(c: *CTyArena, elems: *Vector<int64>) -> int64 {
     return cty_intern(c, ctyk_tuple(), off, len, "")
 }
 
-func cty_enum_id(c: *CTyArena, name: string) -> int64 {
-    a: *Ast = (*c).ast
-    enums: *Vector<EnumNode> = (*a).enums
-    for i in 0..vec_len(enums) {
-        e: EnumNode = vec_get(enums, i)
-        if str_eq(ast_name(a, e.name), name) { return i }
-    }
-    return -1
+// The arena index of the enum item named name, or -1, read from the same item
+// table as cty_struct_id so a payload's layout is the ground module's
+export func cty_enum_id(c: *CTyArena, name: string) -> int64 {
+    cty_names(c)
+    return unwrap_or(map_get((*c).enum_ids, name), -1)
 }
 
-func cty_fields_size_align(c: *CTyArena, off: int64, len: int64) -> SizeAlign {
+// The packed size and alignment of a field list, a struct's or one variant's
+// payload; owner names it for a layout fault
+func cty_fields_size_align(c: *CTyArena, owner: string, off: int64, len: int64) -> SizeAlign {
     a: *Ast = (*c).ast
     mut size: int64 = 0
     mut align: int64 = 1
     for i in 0..len {
         fid: int64 = vec_get((*a).kids, off + i)
         f: FieldNode = vec_get((*a).fields, fid)
-        sa: SizeAlign = cty_size_align(c, cty_lower_ast(c, a, f.ty))
+        fty: int64 = cty_lower_ast(c, a, f.ty)
+        cty_layout_check(c, owner, f, fty)
+        sa: SizeAlign = cty_size_align(c, fty)
         size = cty_align_up(size, sa.align) + sa.size
         if sa.align > align { align = sa.align }
     }
@@ -450,6 +522,18 @@ export func cty_enum_tag_bits(c: *CTyArena, name: string) -> int64 {
     return 32
 }
 
+// The Enum.Variant spelling a payload field's layout fault names
+func cty_variant_owner(a: *Ast, ename: string, v: VariantNode) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, ename)
+    sb_push_char(b, 46)
+    sb_push(b, ast_name(a, v.name))
+    out: string = cty_built(b)
+    sb_free(b)
+    free(b)
+    return out
+}
+
 export func cty_enum_blob_lanes(c: *CTyArena, name: string) -> int64 {
     id: int64 = cty_enum_id(c, name)
     if id < 0 { return 0 }
@@ -459,10 +543,39 @@ export func cty_enum_blob_lanes(c: *CTyArena, name: string) -> int64 {
     for i in 0..e.variants_len {
         vid: int64 = vec_get((*a).kids, e.variants_off + i)
         v: VariantNode = vec_get((*a).variants, vid)
-        sa: SizeAlign = cty_fields_size_align(c, v.fields_off, v.fields_len)
+        owner: string = cty_variant_owner(a, name, v)
+        sa: SizeAlign = cty_fields_size_align(c, owner, v.fields_off, v.fields_len)
+        free(owner)
         if sa.size > largest { largest = sa.size }
     }
     return (largest + 7) / 8
+}
+
+// Marks a struct or enum as being sized, or records a layout fault and answers false
+// when it already is, a type that holds itself by value. The type pass refuses such a
+// type on the ground module, so this is the backstop that keeps a missed one a named
+// build error rather than a stack overflow
+func cty_enter_sizing(c: *CTyArena, name: string) -> bool {
+    if !map_has((*c).sizing, name) {
+        map_put((*c).sizing, name, 1)
+        return true
+    }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "internal: '")
+    sb_push(b, name)
+    sb_push(b, "' contains itself by value")
+    msg: string = cty_built(b)
+    sb_free(b)
+    free(b)
+    faults: *Vector<string> = (*c).layout_faults
+    for seen in faults {
+        if str_eq(seen, msg) {
+            free(msg)
+            return false
+        }
+    }
+    vec_push(faults, msg)
+    return false
 }
 
 export func cty_size_align(c: *CTyArena, id: int64) -> SizeAlign {
@@ -480,15 +593,23 @@ export func cty_size_align(c: *CTyArena, id: int64) -> SizeAlign {
         sa: SizeAlign = cty_size_align(c, n.a)
         return SizeAlign { size: cty_align_up(sa.size, sa.align) * n.b, align: sa.align }
     }
+    if (n.kind == ctyk_struct() || n.kind == ctyk_enum()) && !cty_enter_sizing(c, n.text) {
+        return SizeAlign { size: 8, align: 8 }
+    }
     if n.kind == ctyk_struct() {
         sid: int64 = cty_struct_id(c, n.text)
-        if sid < 0 { return SizeAlign { size: 8, align: 8 } }
-        s: StructNode = vec_get((*(*c).ast).structs, sid)
-        return cty_fields_size_align(c, s.fields_off, s.fields_len)
+        mut sa: SizeAlign = SizeAlign { size: 8, align: 8 }
+        if sid >= 0 {
+            s: StructNode = vec_get((*(*c).ast).structs, sid)
+            sa = cty_fields_size_align(c, n.text, s.fields_off, s.fields_len)
+        }
+        map_remove((*c).sizing, n.text)
+        return sa
     }
     if n.kind == ctyk_enum() {
         mut size: int64 = cty_align_up(cty_enum_tag_bits(c, n.text) / 8, 8) + cty_enum_blob_lanes(c, n.text) * 8
         if size < 8 { size = 8 }
+        map_remove((*c).sizing, n.text)
         return SizeAlign { size: size, align: 8 }
     }
     if n.kind == ctyk_tuple() {

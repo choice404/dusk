@@ -38,20 +38,51 @@ build() {
   # compiler with clang, then have the seed self-build this source tree.
   # Each self build peaks around 11GB, so it runs caged.
   xz -dkc "../dusk-seed-${_seedver}.ll.xz" > seed.ll
-  clang seed.ll runtime/*.c -pthread -lm -o seed
+  # The seed IR links against the runtime of its own release, never against this
+  # checkout's: the runtime moves with the source, and an entry point the seed's
+  # IR calls may be gone from it. A release lists its runtime sources in
+  # runtime/SOURCES; 1.17.3 predates the list and links a fixed seven.
+  seed_rt="../seed-runtime-${_seedver}"
+  rm -rf "$seed_rt"
+  mkdir -p "$seed_rt"
+  git archive "refs/tags/v${_seedver}" runtime | tar -x -C "$seed_rt"
+  if [ -f "$seed_rt/runtime/SOURCES" ]; then
+    seed_names=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e '/^#/d' -e '/^$/d' "$seed_rt/runtime/SOURCES")
+  else
+    seed_names="runtime.c collect.c thread.c async.c reactor.c reactor_epoll.c reactor_kqueue.c"
+  fi
+  # Each name is held to the rule the compiler reads the list by, a C source
+  # basename that is in the runtime directory, and globbing is off while the list
+  # splits into words, so a name holding a space or a '*' stops the build by name
+  # rather than splitting in two or matching files in the build directory.
+  seed_srcs=()
+  set -f
+  for name in $seed_names; do
+    if ! [[ "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*\.c$ ]] || [ ! -f "$seed_rt/runtime/$name" ]; then
+      set +f
+      echo "ERROR: the v${_seedver} runtime/SOURCES names '$name', which is not a C source basename in its runtime directory" >&2
+      return 1
+    fi
+    seed_srcs+=("$seed_rt/runtime/$name")
+  done
+  set +f
+  clang seed.ll "${seed_srcs[@]}" -pthread -lm -o seed
   # Preflight: a release binary is guaranteed to build only the very next
-  # release's source, so the pinned seed must be at least the newest tag older
-  # than this source's own version. A stale pin fails here with the reason,
-  # instead of mid-build with an undefined-name error.
+  # release's source, so the pinned seed must be at least the newest release
+  # tag older than this source's own version. A prerelease tag, such as
+  # v2.0.0-alpha.1, is never a release this package builds or pins, so it is
+  # left out of the comparison. A stale pin fails here with the reason, instead
+  # of mid-build with an undefined-name error.
   seed_ver=$(./seed version | awk '{print $2}')
   # The version lives in compiler/version.dusk since 1.14.0 and in
-  # compiler/dusk.dusk before it; read whichever this checkout carries.
-  src_ver=$(grep -ohE 'return "(dusk )?[0-9]+\.[0-9]+\.[0-9]+"' compiler/version.dusk compiler/dusk.dusk 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)
+  # compiler/dusk.dusk before it; read whichever this checkout carries. A
+  # development or prerelease literal, 2.0.0-dev or 2.0.0-alpha.1, reads whole.
+  src_ver=$(grep -ohE 'return "(dusk )?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?"' compiler/version.dusk compiler/dusk.dusk 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' | head -1)
   if [ -z "$src_ver" ]; then
     echo "ERROR: cannot read the source version from compiler/version.dusk or compiler/dusk.dusk" >&2
     return 1
   fi
-  min_seed=$(git tag -l 'v*' | sed 's/^v//' | grep -vx "$src_ver" | sort -V | tail -1)
+  min_seed=$(git tag -l 'v*' | sed 's/^v//' | grep -v -e '-' | grep -vx "$src_ver" | sort -V | tail -1)
   echo "seed compiler: $seed_ver, source: $src_ver, minimum seed: $min_seed"
   if [ -n "$min_seed" ] && [ "$(printf '%s\n%s\n' "$min_seed" "$seed_ver" | sort -V | head -1)" != "$min_seed" ]; then
     echo "ERROR: the published seed release ($seed_ver) is older than this source needs ($min_seed)." >&2
