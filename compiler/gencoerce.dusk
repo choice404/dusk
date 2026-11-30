@@ -1,0 +1,524 @@
+/** gencoerce: the seam a value crosses to meet the type it is wanted at. coerce
+ *  lowers the scalar conversions and stops the build where a string or an error
+ *  meets a value of another layout, adapt boxes a concrete struct into an interface
+ *  fat value where that is the target, and iface_slot reads one method's slot out
+ *  of an interface value. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import cty
+@import ctyprobe
+@import emit
+@import emitfb
+@import genctx
+@import genopts
+@import genptr
+@import genstate
+@import frame
+
+// Coerces scalar integer values with the signedness convention already pinned by
+// Phase A: bool, char, and an unsigned width widen with zext, every other integer
+// widening uses sext.
+// Emits one LLVM conversion instruction, `<dest> = <opcode> <fromll> <op> to
+// <toll>`, into the current block and returns the fresh destination temporary. The
+// fromll and toll strings are only read; the caller frees them. Used for the integer
+// and float conversions coerce lowers a numeric cast through.
+func emit_conv(s: *GenFuncState, opcode: string, fromll: string, op: string, toll: string) -> string {
+    dest: string = next_tmp((*s).fb)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, dest)
+    sb_push(b, " = ")
+    sb_push(b, opcode)
+    sb_push_char(b, 32)
+    sb_push(b, fromll)
+    sb_push_char(b, 32)
+    sb_push(b, op)
+    sb_push(b, " to ")
+    sb_push(b, toll)
+    text: string = gs_built(b)
+    sb_free(b)
+    free(b)
+    line((*s).fb, text)
+    free(text)
+    return dest
+}
+
+// Lowers a float to integer cast through the saturating LLVM intrinsic rather than
+// a bare fptosi or fptoui. A magnitude out of the target's range, a NaN, or an
+// infinity clamps into range (NaN to zero) instead of yielding the LLVM poison a
+// plain fptosi leaves for exactly those inputs, the same undefined result C's own
+// conversion gives. This keeps a misused cast deterministic, dusk's safety posture
+// over C's undefined behavior. signed selects fptosi.sat for a signed target and
+// fptoui.sat for a char, a bool, or an unsigned width. The saturation bounds are
+// the intrinsic's own, so the unsigned range is exactly [0, 2^w - 1] and the u64
+// edge is right without a hand written constant that float64 could not name
+// exactly; NaN converts to 0 under both forms. The intrinsic is declared on demand
+// and the declare set deduplicates, so a module carries it only when a cast needs it.
+func emit_fp_to_int(s: *GenFuncState, from: int64, op: string, to: int64, signed: bool) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    toll: string = cty_ll(c, to)
+    fromll: string = cty_ll(c, from)
+    mut fbits: string = "f64"
+    if str_eq(fromll, "float") { fbits = "f32" }
+    mut opname: string = "llvm.fptoui.sat."
+    if signed { opname = "llvm.fptosi.sat." }
+    nameb: *StringBuilder = alloc(sb_new())
+    sb_push(nameb, opname)
+    sb_push(nameb, toll)
+    sb_push_char(nameb, 46)
+    sb_push(nameb, fbits)
+    iname: string = gs_built(nameb)
+    sb_free(nameb)
+    free(nameb)
+    declb: *StringBuilder = alloc(sb_new())
+    sb_push(declb, toll)
+    sb_push(declb, " @")
+    sb_push(declb, iname)
+    sb_push_char(declb, 40)
+    sb_push(declb, fromll)
+    sb_push_char(declb, 41)
+    decl: string = gs_built(declb)
+    sb_free(declb)
+    free(declb)
+    emit_declare((*s).module, decl)
+    free(decl)
+    dest: string = next_tmp((*s).fb)
+    callb: *StringBuilder = alloc(sb_new())
+    sb_push(callb, dest)
+    sb_push(callb, " = call ")
+    sb_push(callb, toll)
+    sb_push(callb, " @")
+    sb_push(callb, iname)
+    sb_push_char(callb, 40)
+    sb_push(callb, fromll)
+    sb_push_char(callb, 32)
+    sb_push(callb, op)
+    sb_push_char(callb, 41)
+    callt: string = gs_built(callb)
+    sb_free(callb)
+    free(callb)
+    line((*s).fb, callt)
+    free(callt)
+    free(iname)
+    free(toll)
+    free(fromll)
+    return dest
+}
+
+/** Coerces a scalar operand between integer types, widening bool, char, and an
+ *  unsigned width with zext and every other integer with sext, the one place the
+ *  signedness convention lives. Extension always follows the SOURCE type's
+ *  signedness, never the destination's, so a uint8 widened into an int64 slot keeps
+ *  its magnitude. A same-width cross-sign pair (uint32 to int32) is a bit
+ *  reinterpretation and emits nothing.
+ *  Returns the operand unchanged when the types already match.
+ *  @param s the function state to emit the conversion into
+ *  @param from the source ctype id
+ *  @param op the operand to convert
+ *  @param to the target ctype id
+ *  @return the operand at the target type, a fresh temporary when a conversion emitted */
+export func coerce(s: *GenFuncState, from: int64, op: string, to: int64) -> string {
+    if from == to { return gs_copy(op) }
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    f0: CTyNode = vec_get(cty_nodes(c), from)
+    t0: CTyNode = vec_get(cty_nodes(c), to)
+    if f0.kind == ctyk_rawptr() && t0.kind == ctyk_rawptr() { return gs_copy(op) }
+    if f0.kind != t0.kind && (gs_is_strlike_kind(f0.kind) || gs_is_strlike_kind(t0.kind)) {
+        return gs_strlike_coerce(s, from, op, to)
+    }
+    fb: int64 = cty_int_bits(c, from)
+    tb: int64 = cty_int_bits(c, to)
+    if fb > 0 {
+        if tb > 0 {
+            if fb == tb { return gs_copy(op) }
+            mut cast: string = "sext"
+            if tb < fb {
+                cast = "trunc"
+            } else {
+                n: CTyNode = vec_get(cty_nodes(c), from)
+                if n.kind == ctyk_bool() { cast = "zext" }
+                if n.kind == ctyk_char() { cast = "zext" }
+                // An unsigned source widens by magnitude, the same rule char and
+                // bool already follow. Reading the DESTINATION here instead would
+                // sign extend a uint8 255 into an int64 -1.
+                if cty_is_unsigned(c, from) { cast = "zext" }
+            }
+            dest: string = next_tmp((*s).fb)
+            fromll: string = cty_ll(c, from)
+            toll: string = cty_ll(c, to)
+            b: *StringBuilder = alloc(sb_new())
+            sb_push(b, dest)
+            sb_push(b, " = ")
+            sb_push(b, cast)
+            sb_push_char(b, 32)
+            sb_push(b, fromll)
+            sb_push_char(b, 32)
+            sb_push(b, op)
+            sb_push(b, " to ")
+            sb_push(b, toll)
+            text: string = gs_built(b)
+            sb_free(b)
+            free(b)
+            line((*s).fb, text)
+            free(text)
+            free(fromll)
+            free(toll)
+            return dest
+        }
+        if cty_is_float(c, to) {
+            // An integer to a float: signed by default, unsigned for the sources
+            // coerce widens with zext rather than sext, so a char, a bool, or an
+            // unsigned width crosses by its magnitude, not sign extended.
+            fk: CTyNode = vec_get(cty_nodes(c), from)
+            mut fop: string = "sitofp"
+            if fk.kind == ctyk_char() || fk.kind == ctyk_bool() { fop = "uitofp" }
+            if cty_is_unsigned(c, from) { fop = "uitofp" }
+            ffromll: string = cty_ll(c, from)
+            ftoll: string = cty_ll(c, to)
+            fdest: string = emit_conv(s, fop, ffromll, op, ftoll)
+            free(ffromll)
+            free(ftoll)
+            return fdest
+        }
+    }
+    if cty_is_float(c, from) {
+        if tb > 0 {
+            // A float to an integer: truncates toward zero, signed by default,
+            // unsigned for a char, a bool, or an unsigned width target so a
+            // magnitude round trips and the clamp runs to [0, 2^w - 1].
+            // Saturating so an out of range or NaN input clamps rather than poisons.
+            tk: CTyNode = vec_get(cty_nodes(c), to)
+            mut signed: bool = !(tk.kind == ctyk_char() || tk.kind == ctyk_bool())
+            if cty_is_unsigned(c, to) { signed = false }
+            return emit_fp_to_int(s, from, op, to, signed)
+        }
+        if cty_is_float(c, to) {
+            fromll2: string = cty_ll(c, from)
+            toll2: string = cty_ll(c, to)
+            mut cast2: string = "fpext"
+            if str_eq(fromll2, "double") { cast2 = "fptrunc" }
+            dest2: string = next_tmp((*s).fb)
+            b2: *StringBuilder = alloc(sb_new())
+            sb_push(b2, dest2)
+            sb_push(b2, " = ")
+            sb_push(b2, cast2)
+            sb_push_char(b2, 32)
+            sb_push(b2, fromll2)
+            sb_push_char(b2, 32)
+            sb_push(b2, op)
+            sb_push(b2, " to ")
+            sb_push(b2, toll2)
+            text2: string = gs_built(b2)
+            sb_free(b2)
+            free(b2)
+            line((*s).fb, text2)
+            free(text2)
+            free(fromll2)
+            free(toll2)
+            return dest2
+        }
+    }
+    fn: CTyNode = vec_get(cty_nodes(c), from)
+    tn: CTyNode = vec_get(cty_nodes(c), to)
+    if fn.kind == ctyk_closure() {
+        if tn.kind == ctyk_closure() { return gs_copy(op) }
+    }
+    if fn.kind == ctyk_ptr() {
+        if tn.kind == ctyk_rawptr() { return fat_data(s, op) }
+    }
+    if fn.kind == ctyk_rawptr() {
+        if tn.kind == ctyk_ptr() { return fat(s, op, "0") }
+    }
+    if fn.kind == ctyk_tuple() && tn.kind == ctyk_tuple() && fn.b == tn.b {
+        mut same: bool = true
+        for si in 0..fn.b {
+            if cty_tuple_elem(c, from, si) != cty_tuple_elem(c, to, si) { same = false }
+        }
+        if same { return gs_copy(op) }
+        mut agg: string = gs_copy("undef")
+        for i in 0..fn.b {
+            m: string = next_tmp((*s).fb)
+            fll: string = cty_ll(c, from)
+            b3: *StringBuilder = alloc(sb_new())
+            sb_push(b3, m)
+            sb_push(b3, " = extractvalue ")
+            sb_push(b3, fll)
+            sb_push_char(b3, 32)
+            sb_push(b3, op)
+            sb_push(b3, ", ")
+            sb_push_int(b3, i)
+            tx: string = gs_built(b3)
+            sb_free(b3)
+            free(b3)
+            line((*s).fb, tx)
+            free(tx)
+            ft: int64 = cty_tuple_elem(c, from, i)
+            tt: int64 = cty_tuple_elem(c, to, i)
+            cm: string = adapt(s, Val { ty: ft, op: m }, tt).op
+            d3: string = next_tmp((*s).fb)
+            tll: string = cty_ll(c, to)
+            ell: string = cty_ll(c, tt)
+            b4: *StringBuilder = alloc(sb_new())
+            sb_push(b4, d3)
+            sb_push(b4, " = insertvalue ")
+            sb_push(b4, tll)
+            sb_push_char(b4, 32)
+            sb_push(b4, agg)
+            sb_push(b4, ", ")
+            sb_push(b4, ell)
+            sb_push_char(b4, 32)
+            sb_push(b4, cm)
+            sb_push(b4, ", ")
+            sb_push_int(b4, i)
+            tx2: string = gs_built(b4)
+            sb_free(b4)
+            free(b4)
+            line((*s).fb, tx2)
+            free(tx2)
+            agg = d3
+        }
+        return agg
+    }
+    if fn.kind == ctyk_array() && tn.kind == ctyk_array() && fn.b == tn.b {
+        mut agg2: string = gs_copy("undef")
+        for j in 0..fn.b {
+            m2: string = next_tmp((*s).fb)
+            fll2: string = cty_ll(c, from)
+            b5: *StringBuilder = alloc(sb_new())
+            sb_push(b5, m2)
+            sb_push(b5, " = extractvalue ")
+            sb_push(b5, fll2)
+            sb_push_char(b5, 32)
+            sb_push(b5, op)
+            sb_push(b5, ", ")
+            sb_push_int(b5, j)
+            tx3: string = gs_built(b5)
+            sb_free(b5)
+            free(b5)
+            line((*s).fb, tx3)
+            free(tx3)
+            cm2: string = adapt(s, Val { ty: fn.a, op: m2 }, tn.a).op
+            d4: string = next_tmp((*s).fb)
+            tll2: string = cty_ll(c, to)
+            ell2: string = cty_ll(c, tn.a)
+            b6: *StringBuilder = alloc(sb_new())
+            sb_push(b6, d4)
+            sb_push(b6, " = insertvalue ")
+            sb_push(b6, tll2)
+            sb_push_char(b6, 32)
+            sb_push(b6, agg2)
+            sb_push(b6, ", ")
+            sb_push(b6, ell2)
+            sb_push_char(b6, 32)
+            sb_push(b6, cm2)
+            sb_push(b6, ", ")
+            sb_push_int(b6, j)
+            tx4: string = gs_built(b6)
+            sb_free(b6)
+            free(b6)
+            line((*s).fb, tx4)
+            free(tx4)
+            agg2 = d4
+        }
+        return agg2
+    }
+    return gs_copy(op)
+}
+
+// Whether a type kind is a string or an error, the two kinds no other kind converts
+// to or from
+func gs_is_strlike_kind(k: int64) -> bool {
+    return k == ctyk_string() || k == ctyk_error()
+}
+
+// A value of one kind meeting a string or an error of another, a raw pointer, a
+// managed pointer, an error where a string is wanted, or any other pair. No
+// conversion joins them, so the build stops here naming both types and the line,
+// and a builtin argument the checker leaves untyped never reaches the call as the
+// wrong word
+func gs_strlike_coerce(s: *GenFuncState, from: int64, op: string, to: int64) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    fs: string = cty_show(c, from)
+    ts: string = cty_show(c, to)
+    loc: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    hint: string = gs_strlike_hint(c, from, to)
+    msg: string = gs_article(fs) + " " + fs + " value is used where " + gs_article(ts) + " " + ts + " is expected at " + loc + hint
+    emit_error((*s).module, msg)
+    free(msg)
+    free(hint)
+    free(loc)
+    free(fs)
+    free(ts)
+    return gs_copy(op)
+}
+
+// The way across a string mismatch, when one exists, as a clause to end the message
+func gs_strlike_hint(c: *CTyArena, from: int64, to: int64) -> string {
+    if cty_is_string(c, to) && cty_is_raw_char(c, from) { return gs_copy("; cstr(p) reads a C string as a string") }
+    if cty_is_string(c, to) && cty_is_error(c, from) { return gs_copy("; e.message is an error's text") }
+    tn: CTyNode = vec_get(cty_nodes(c), to)
+    if cty_is_string(c, from) && tn.kind == ctyk_rawptr() { return gs_copy("; cbuf(s) copies a string into a C string") }
+    return gs_copy("")
+}
+
+// The indefinite article a type name takes
+func gs_article(name: string) -> string {
+    if str_len(name) == 0 { return "a" }
+    ch: char = name[0]
+    if ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' { return "an" }
+    return "a"
+}
+
+/** Adapts a lowered value to a target type, boxing a concrete struct into an
+ *  interface fat value where that is the target and otherwise falling back to scalar
+ *  coercion, the seam an argument or assignment crosses to meet its expected type.
+ *  @param s the function state to emit into
+ *  @param v the source value
+ *  @param target the target ctype id
+ *  @return the value at the target type */
+export func adapt(s: *GenFuncState, v: Val, target: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    from: CTyNode = vec_get(cty_nodes(c), v.ty)
+    to: CTyNode = vec_get(cty_nodes(c), target)
+    if from.kind == ctyk_struct() && to.kind == ctyk_iface() {
+        slot: string = gen_backing_slot(s, v.ty)
+        gen_store_slot(s, v.ty, v.op, slot)
+        first: string = next_tmp((*s).fb)
+        b0: *StringBuilder = alloc(sb_new())
+        sb_push(b0, first)
+        sb_push(b0, " = insertvalue { ptr, ptr } undef, ptr ")
+        sb_push(b0, slot)
+        sb_push(b0, ", 0")
+        text0: string = gs_built(b0)
+        sb_free(b0)
+        free(b0)
+        line((*s).fb, text0)
+        free(text0)
+        out: string = next_tmp((*s).fb)
+        b1: *StringBuilder = alloc(sb_new())
+        sb_push(b1, out)
+        sb_push(b1, " = insertvalue { ptr, ptr } ")
+        sb_push(b1, first)
+        sb_push(b1, ", ptr @vtable.")
+        sb_push(b1, to.text)
+        sb_push_char(b1, 46)
+        sb_push(b1, from.text)
+        sb_push(b1, ".vt, 1")
+        text1: string = gs_built(b1)
+        sb_free(b1)
+        free(b1)
+        line((*s).fb, text1)
+        free(text1)
+        return Val { ty: target, op: out }
+    }
+    if from.kind == ctyk_array() && to.kind == ctyk_slice() {
+        mut arr: Val = v
+        if from.a != to.a {
+            aty: int64 = cty_intern(c, ctyk_array(), to.a, from.b, "")
+            arr = Val { ty: aty, op: coerce(s, v.ty, v.op, aty) }
+        }
+        return slice_from_array(s, arr, from.b)
+    }
+    // Slice covariance backstop. A slice value of a concrete element cannot be
+    // reinterpreted as a slice of an interface: each element would need reboxing
+    // into { data, vtable }, and a whole-slice cast dispatches through garbage.
+    // A missed sema sink lands here as a loud, named build error, never a
+    // miscompile. Same-element and unknown-element slices fall through.
+    if from.kind == ctyk_slice() && to.kind == ctyk_slice() && from.a != to.a {
+        sn: CTyNode = vec_get(cty_nodes(c), from.a)
+        tn2: CTyNode = vec_get(cty_nodes(c), to.a)
+        if sn.kind != ctyk_unknown() && tn2.kind == ctyk_iface() {
+            mut src_name: string = sn.text
+            if sn.kind != ctyk_struct() && sn.kind != ctyk_enum() && sn.kind != ctyk_iface() {
+                src_name = cty_ll(c, from.a)
+            }
+            mb: *StringBuilder = alloc(sb_new())
+            sb_push(mb, "cannot pass a slice of '")
+            sb_push(mb, src_name)
+            sb_push(mb, "' as a slice of interface '")
+            sb_push(mb, tn2.text)
+            sb_push(mb, "'; a slice of concrete values cannot be reinterpreted as a slice of interfaces")
+            msg: string = gs_built(mb)
+            sb_free(mb)
+            free(mb)
+            emit_error((*s).module, msg)
+            free(msg)
+            return Val { ty: target, op: gs_copy("zeroinitializer") }
+        }
+    }
+    return Val { ty: target, op: coerce(s, v.ty, v.op, target) }
+}
+
+/** Resolves an interface value's receiver and function pointer for a method call,
+ *  returning ok false when the value is not an interface, the seam a dynamic method
+ *  dispatch lowers through.
+ *  @param s the function state holding the module and context
+ *  @param value_ty the ctype id of the receiver value
+ *  @param value the operand carrying the interface fat value
+ *  @param method the method name being dispatched
+ *  @return the receiver and function pointer, or ok false when value_ty is not an interface */
+export func iface_slot(s: *GenFuncState, value_ty: int64, value: string, method: string) -> IfaceSlot {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), value_ty)
+    if n.kind != ctyk_iface() { return IfaceSlot { ok: false, data: gs_copy(""), fp: gs_copy("") } }
+    interfaces: *Vector<InterfaceNode> = (*a).interfaces
+    mut iface_id: int64 = -1
+    for ii in 0..vec_len(interfaces) {
+        cand: InterfaceNode = vec_get(interfaces, ii)
+        if str_eq(ast_name(a, cand.name), n.text) { iface_id = ii }
+    }
+    if iface_id < 0 { return IfaceSlot { ok: false, data: gs_copy(""), fp: gs_copy("") } }
+    iface: InterfaceNode = vec_get(interfaces, iface_id)
+    mut slot_index: int64 = -1
+    for mi in 0..iface.methods_len {
+        mid: int64 = vec_get((*a).kids, iface.methods_off + mi)
+        ms: MethodSigNode = vec_get((*a).method_sigs, mid)
+        if str_eq(ast_name(a, ms.name), method) { slot_index = mi }
+    }
+    if slot_index < 0 { return IfaceSlot { ok: false, data: gs_copy(""), fp: gs_copy("") } }
+    data: string = next_tmp((*s).fb)
+    b0: *StringBuilder = alloc(sb_new())
+    sb_push(b0, data)
+    sb_push(b0, " = extractvalue { ptr, ptr } ")
+    sb_push(b0, value)
+    sb_push(b0, ", 0")
+    t0: string = gs_built(b0)
+    sb_free(b0)
+    free(b0)
+    line((*s).fb, t0)
+    free(t0)
+    vt: string = next_tmp((*s).fb)
+    b1: *StringBuilder = alloc(sb_new())
+    sb_push(b1, vt)
+    sb_push(b1, " = extractvalue { ptr, ptr } ")
+    sb_push(b1, value)
+    sb_push(b1, ", 1")
+    t1: string = gs_built(b1)
+    sb_free(b1)
+    free(b1)
+    line((*s).fb, t1)
+    free(t1)
+    guard_call_target(s, vt, "cool_iface_fault_at")
+    slot: string = next_tmp((*s).fb)
+    b2: *StringBuilder = alloc(sb_new())
+    sb_push(b2, slot)
+    sb_push(b2, " = getelementptr [")
+    sb_push_int(b2, iface.methods_len)
+    sb_push(b2, " x ptr], ptr ")
+    sb_push(b2, vt)
+    sb_push(b2, ", i64 0, i64 ")
+    sb_push_int(b2, slot_index)
+    t2: string = gs_built(b2)
+    sb_free(b2)
+    free(b2)
+    line((*s).fb, t2)
+    free(t2)
+    fp: string = next_tmp((*s).fb)
+    fb_load((*s).fb, fp, "ptr", slot)
+    return IfaceSlot { ok: true, data: data, fp: fp }
+}

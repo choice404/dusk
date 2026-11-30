@@ -1,0 +1,125 @@
+/** ctyprobe: what the layout tools and the build errors read off a lowered type,
+ *  its spelling in a sentence and whether its layout holds a string or an error,
+ *  the walk --layout-marks counts touches with. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import cty
+@import genopts
+
+/** A type as a build error names it, in dusk's own spelling for a string, an error,
+ *  a scalar, a pointer, a slice, an array, and a struct or enum, and by its LLVM
+ *  spelling for any other type.
+ *  @param c the arena
+ *  @param id the type id
+ *  @return the name, a fresh string */
+export func cty_show(c: *CTyArena, id: int64) -> string {
+    n: CTyNode = vec_get(cty_nodes(c), id)
+    if n.kind == ctyk_string() { return cty_copy("string") }
+    if n.kind == ctyk_error() { return cty_copy("error") }
+    if n.kind == ctyk_char() { return cty_copy("char") }
+    if n.kind == ctyk_bool() { return cty_copy("bool") }
+    if n.kind == ctyk_f64() { return cty_copy("float64") }
+    if n.kind == ctyk_f32() { return cty_copy("float32") }
+    if n.kind == ctyk_int() {
+        mut sign: string = "int"
+        if cty_is_unsigned(c, id) { sign = "uint" }
+        return sign + int_to_string(n.a)
+    }
+    if n.kind == ctyk_struct() || n.kind == ctyk_enum() { return cty_copy(n.text) }
+    if n.kind == ctyk_rawptr() || n.kind == ctyk_ptr() || n.kind == ctyk_slice() || n.kind == ctyk_array() {
+        return cty_show_wrapped(c, n)
+    }
+    return cty_ll(c, id)
+}
+
+// A pointer, slice, or array named around its element
+func cty_show_wrapped(c: *CTyArena, n: CTyNode) -> string {
+    inner: string = cty_show(c, n.a)
+    mut out: string = ""
+    if n.kind == ctyk_rawptr() { out = "*raw " + inner }
+    if n.kind == ctyk_ptr() { out = "*" + inner }
+    if n.kind == ctyk_slice() { out = inner + "[]" }
+    if n.kind == ctyk_array() { out = inner + "[" + int_to_string(n.b) + "]" }
+    free(inner)
+    return out
+}
+
+/** Counts one lowered type, size, or value whose layout holds a string or an error,
+ *  the touch --layout-marks reads; nothing at all when marks are off. Spelling a
+ *  type counts on its own, and a helper that hands a string or an error across as a
+ *  bare word with no type spelled counts here itself.
+ *  @param c the arena
+ *  @param id the type id */
+export func cty_touch(c: *CTyArena, id: int64) -> void {
+    if !(*c).layout_marks { return }
+    if cty_holds_strlike(c, id) {
+        t: *LayoutTally = (*c).tally
+        (*t).strlike_touch++
+    }
+}
+
+/** Whether a type's own bytes hold a string or an error: the two themselves, and an
+ *  array, tuple, struct, or enum with one among its members, payloads included. A
+ *  pointer, slice, closure, or interface is a fixed shape whatever it reaches, so it
+ *  answers false. Memoized per type id.
+ *  @param c the arena
+ *  @param id the type id
+ *  @return true when the layout holds a string or an error */
+export func cty_holds_strlike(c: *CTyArena, id: int64) -> bool {
+    memo: *Vector<int64> = (*c).strlike_memo
+    while vec_len(memo) <= id { vec_push(memo, 0) }
+    known: int64 = vec_get(memo, id)
+    if known != 0 { return known == 2 }
+    // Answered no while the members are walked, so a malformed type that reaches
+    // itself ends the walk instead of recursing forever
+    vec_set(memo, id, 1)
+    held: bool = cty_members_strlike(c, id)
+    if held { vec_set(memo, id, 2) }
+    return held
+}
+
+// The walk cty_holds_strlike memoizes
+func cty_members_strlike(c: *CTyArena, id: int64) -> bool {
+    n: CTyNode = vec_get(cty_nodes(c), id)
+    if n.kind == ctyk_string() || n.kind == ctyk_error() { return true }
+    if n.kind == ctyk_array() { return cty_holds_strlike(c, n.a) }
+    if n.kind == ctyk_tuple() {
+        for ti in 0..n.b {
+            if cty_holds_strlike(c, cty_tuple_elem(c, id, ti)) { return true }
+        }
+        return false
+    }
+    a: *Ast = (*c).ast
+    if n.kind == ctyk_struct() {
+        sid: int64 = cty_struct_id(c, n.text)
+        if sid < 0 { return false }
+        s: StructNode = vec_get((*a).structs, sid)
+        return cty_fields_strlike(c, s.fields_off, s.fields_len)
+    }
+    if n.kind == ctyk_enum() {
+        eid: int64 = cty_enum_id(c, n.text)
+        if eid < 0 { return false }
+        e: EnumNode = vec_get((*a).enums, eid)
+        for vi in 0..e.variants_len {
+            v: VariantNode = vec_get((*a).variants, vec_get((*a).kids, e.variants_off + vi))
+            if cty_fields_strlike(c, v.fields_off, v.fields_len) { return true }
+        }
+    }
+    return false
+}
+
+// Whether any field of a field list, a struct's or one variant's payload, holds a
+// string or an error
+func cty_fields_strlike(c: *CTyArena, off: int64, len: int64) -> bool {
+    a: *Ast = (*c).ast
+    for i in 0..len {
+        f: FieldNode = vec_get((*a).fields, vec_get((*a).kids, off + i))
+        if cty_holds_strlike(c, cty_lower_ast(c, a, f.ty)) { return true }
+    }
+    return false
+}
