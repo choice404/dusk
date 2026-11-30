@@ -113,8 +113,7 @@ func gp_builtin_ret(s: *GenFuncState, name: string, off: int64, len: int64) -> i
     if str_eq(name, "ptr_add") {
         pn: CTyNode = vec_get(cty_nodes(c), static_expr_ty(s, first))
         if pn.kind == ctyk_ptr() || pn.kind == ctyk_rawptr() { return cty_rawptr(c, pn.a) }
-        // A string operand steps its data and stays a string, as gen_ptr_add lowers it
-        if pn.kind == ctyk_string() { return cty_string(c) }
+        // The checker refuses a string operand, and gen_ptr_add stops one by name
         return cty_void(c)
     }
     if str_eq(name, "reduce") {
@@ -433,43 +432,20 @@ func field_ptr(s: *GenFuncState, sty: int64, base: string, index: int64) -> stri
     return d
 }
 
-// Refuses an index over a char pointer whose base the ground pass left untyped. A
-// string and a raw char pointer lower alike, and only the string's read is bounded,
-// so guessing either way would drop a check or fault a correct raw buffer read; the
-// build stops at the line instead.
-func unclassified_index(s: *GenFuncState) -> void {
-    loc: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, "an index over a char pointer was left unclassified at ")
-    sb_push(b, loc)
-    sb_push(b, "; annotate the base")
-    msg: string = gs_built(b)
-    sb_free(b)
-    free(b)
-    free(loc)
-    emit_error((*s).module, msg)
-    free(msg)
-}
-
-// Guards one index read through a char pointer by the class the ground pass wrote
-// on the index node: 1, a string, is bound checked before its element address is
-// formed; 2, a raw char pointer or any other resolved base, reads unchecked; 0 was
-// never classified and is a build error by name.
-func guard_char_index(s: *GenFuncState, cls: int64, data: string, index: string) -> void {
-    if cls == 1 {
-        str_index_call(s, data, index)
-        return
-    }
-    if cls == 0 { unclassified_index(s) }
-}
-
 // The element address of a base that has a place, the array, slice, managed
-// pointer, or raw pointer bp names, bound checked or char guarded as elem_addr says
-func elem_addr_at(s: *GenFuncState, bp: Place, index: string, cls: int64) -> Place {
+// pointer, raw pointer, or string bp names, bound checked as elem_addr says
+func elem_addr_at(s: *GenFuncState, bp: Place, index: string) -> Place {
     c: *CTyArena = genctx_ctys((*s).ctx)
     n: CTyNode = vec_get(cty_nodes(c), bp.ty)
     mut data: string = bp.ptr
     elem: int64 = n.a
+    // A string's byte is checked against the length the string carries, and an index
+    // at the length reads the constant zero byte, so the address is the helper's whole
+    // answer rather than a step from the data pointer
+    if n.kind == ctyk_string() {
+        sv: Val = Val { ty: bp.ty, op: gen_load_slot(s, bp.ty, bp.ptr) }
+        return Place { ok: true, ty: elem, ptr: str_index_val(s, sv, index), temp: false }
+    }
     if n.kind == ctyk_array() {
         nb: *StringBuilder = alloc(sb_new())
         sb_push_int(nb, n.b)
@@ -497,12 +473,6 @@ func elem_addr_at(s: *GenFuncState, bp: Place, index: string, cls: int64) -> Pla
         data = fat_checked(s, fatv2)
     } else if n.kind == ctyk_rawptr() {
         data = gen_load_slot(s, bp.ty, bp.ptr)
-        if vec_get(cty_nodes(c), elem).kind == ctyk_char() { guard_char_index(s, cls, data, index) }
-    } else if n.kind == ctyk_string() {
-        // TODO: the type says string, so this arm should stop reading the ground
-        // pass's index class; drop guard_char_index here when strings carry a length
-        data = str_data(s, Val { ty: bp.ty, op: gen_load_slot(s, bp.ty, bp.ptr) })
-        guard_char_index(s, cls, data, index)
     } else {
         return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
     }
@@ -535,20 +505,23 @@ func elem_addr_at(s: *GenFuncState, bp: Place, index: string, cls: int64) -> Pla
 }
 
 /** The address of one element of base_id at index, the place an index expression
- *  reads or writes. An array or slice base is bound checked against its length; a
- *  char pointer base is guarded by cls, the class the ground pass recorded on the
- *  index node (see guard_char_index).
+ *  reads or writes. An array, slice, or string base is bound checked against its
+ *  length, a string's through str_index_val; a raw pointer base reads unchecked.
  *  @param s the function state
  *  @param base_id the indexed expression's id
  *  @param index the operand carrying the index, already an i64
- *  @param cls the index node's base class: 1 string, 2 other, 0 unclassified
  *  @return the element's place, or ok false when the base has no element address */
-export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int64) -> Place {
+export func elem_addr(s: *GenFuncState, base_id: int64, index: string) -> Place {
     c: *CTyArena = genctx_ctys((*s).ctx)
     bp: Place = gen_place(s, base_id)
-    if bp.ok { return elem_addr_at(s, bp, index, cls) }
+    if bp.ok { return elem_addr_at(s, bp, index) }
     bv: Val = gen_expr(s, base_id)
     bn: CTyNode = vec_get(cty_nodes(c), bv.ty)
+    // A string with no place, a call result or a concatenation, is indexed as the
+    // value it is, with no slot
+    if bn.kind == ctyk_string() {
+        return Place { ok: true, ty: bn.a, ptr: str_index_val(s, bv, index), temp: false }
+    }
     if bn.kind == ctyk_slice() {
         data2: string = fat_data(s, bv.op)
         len2: string = next_tmp((*s).fb)
@@ -580,14 +553,13 @@ export func elem_addr(s: *GenFuncState, base_id: int64, index: string, cls: int6
         free(tx3)
         return Place { ok: true, ty: bn.a, ptr: d2, temp: false }
     }
-    // A base with no place, a call result, a concatenation, a vector element, is
-    // evaluated once, spilled to an entry block slot, and indexed through the
-    // slot exactly as a place is, so its bound check or string guard is the one a
-    // local of the same type takes
-    if bn.kind == ctyk_array() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() || bn.kind == ctyk_string() {
+    // Any other base with no place, a call result or a vector element, is evaluated
+    // once, spilled to an entry block slot, and indexed through the slot exactly as a
+    // place is, so its bound check is the one a local of the same type takes
+    if bn.kind == ctyk_array() || bn.kind == ctyk_ptr() || bn.kind == ctyk_rawptr() {
         slot: string = gen_alloca(s, bv.ty)
         gen_store_slot(s, bv.ty, bv.op, slot)
-        return elem_addr_at(s, Place { ok: true, ty: bv.ty, ptr: slot, temp: bn.kind == ctyk_array() }, index, cls)
+        return elem_addr_at(s, Place { ok: true, ty: bv.ty, ptr: slot, temp: bn.kind == ctyk_array() }, index)
     }
     return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
 }
@@ -634,7 +606,7 @@ func gp_place(s: *GenFuncState, id: int64) -> Place {
         if idx.kind == xk_range() { return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false } }
         iv: Val = gen_expr(s, e.b)
         io: string = coerce(s, iv.ty, iv.op, cty_int(c, 64))
-        return elem_addr(s, e.a, io, e.d)
+        return elem_addr(s, e.a, io)
     }
     return Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
 }

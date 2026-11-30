@@ -1146,7 +1146,7 @@ Without the flag the report prints the totals and `dusk heap: build with --heap-
 
 ## std.unicode
 
-UTF-8 decode, encode, and validation over the string's existing byte view. A string's representation is unchanged: it is still a NUL terminated byte buffer, `s[i]` still reads one byte, and this module is what walks that buffer scalar by scalar. Every function is total, no fault and no unbounded read; a malformed byte or an invalid scalar resyncs to the standard replacement character U+FFFD rather than stopping the walk. Case folding, normalization, and grapheme clustering sit outside this layer.
+UTF-8 decode, encode, and validation over the string's existing byte view. A string is bytes and a length with no encoding of its own, `s[i]` reads one byte, and this module is what walks those bytes scalar by scalar, up to the first NUL as the other `std.string` helpers do in this release. Every function is total, no fault and no unbounded read; a malformed byte or an invalid scalar resyncs to the standard replacement character U+FFFD rather than stopping the walk. Case folding, normalization, and grapheme clustering sit outside this layer.
 
 | Function                                            | Description                                                       |
 | ---------------------------------------------------- | ------------------------------------------------------------------ |

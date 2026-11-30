@@ -298,6 +298,21 @@ single run line. The special's name selects its handler.
   over it with `--lib`: with a C source beside it and without one, each of which
   must be refused with the sentence for an object in the library, and with the
   dusk function declared `export "C"`, which must build.
+- `stdout_hex` builds the record's `file`, runs the binary with no arguments and no
+  stdin, and compares its stdout, dumped by `od` as two digit hex bytes separated
+  by single spaces, with the record's `out`. A program whose output holds a NUL is
+  checked this way, since a manifest value holds no raw NUL and the runner refuses
+  a capture that hides one.
+- `ir_links_runtime` links the record's `file`, a `.ll` an earlier compiler
+  emitted, against every source `runtime/SOURCES` lists with `clang` alone, runs it
+  with no arguments and no stdin, and compares its stdout with the record's `out`.
+  `tests/abi/old_forms.ll` is the IR the chain's seed emits for
+  `tests/abi/old_forms.dusk`, and it calls the runtime entries a string used while
+  it was one word, so the record proves the runtime still defines them.
+- `release_fault` builds the record's `file` with `build --release`, runs the
+  binary with the record's `args` and no stdin, and requires a non zero exit, the
+  record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name
+  and its line at `-O2`, where `run` cannot build.
 - `directive_paths_at_cwd` copies `examples/csource_at_name_ok.dusk` and its C
   source, `@csource_at_name.c`, into `target/testrun/at_cwd/`, beside a file named
   `csource_at_name.c` that holds `--ld-path=` and a marker script. It runs and then
@@ -379,12 +394,13 @@ Three build flags, read by `build`, `run`, and `ir` alike, prove that a change t
 how a string or an error is laid out reached every site that lowers one. Each is off in a plain build, and a
 build with all three off emits the same bytes as one that never heard of them.
 
-- `--layout-probe` lowers a string and an error to one member identified structs,
-  `%dusk.string = type { ptr }` and `%dusk.error = type { ptr }`. They are the size
-  of the word a string and an error lower to otherwise, so every size, frame, and
-  runtime record stays as it is, but each is its own LLVM type, so a site that
-  spells either by hand, or passes one where the other or a raw pointer belongs,
-  is a clang type error on the path that runs.
+- `--layout-probe` lowers an error to the one member identified struct
+  `%dusk.error = type { ptr }`. It is the size of the word an error lowers to
+  otherwise, so every size, frame, and runtime record stays as it is, but it is its
+  own LLVM type, so a site that spells an error by hand, or passes one where a
+  string or a raw pointer belongs, is a clang type error on the path that runs. A
+  string needs no probe: it is the identified pair `%dusk.string = type { ptr, i64 }`
+  in every build, apart from a slice or a managed pointer of the same layout.
 - `--layout-check` asks the type pass for the kind of every expression of the
   module codegen lowers, a string, an error, a `*raw char`, another type, or none,
   and holds what codegen lowers each to against it, at every expression, place,

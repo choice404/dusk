@@ -1,0 +1,206 @@
+// testrun bytespecial: the specials that read a program's bytes rather than its
+// text. stdout_hex builds a record's file, runs it, and compares its stdout as hex
+// bytes, since a manifest holds no raw NUL and the runner refuses a capture that
+// hides one. ir_links_runtime links a committed .ll an earlier compiler emitted
+// against the tree's runtime sources with clang alone and runs it, so a runtime
+// entry that IR still calls is shown to link and behave until the chain moves past
+// the compiler that wrote it. release_fault builds a record's file at -O2 and holds
+// the fault it raises to the record, the faulting twin of release_out.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.os
+@import manifest
+@import exec
+
+// The output stem the compiler gives a source path, its basename with the
+// extension dropped.
+func byte_stem(path: string) -> string {
+    n: int64 = str_len(path)
+    mut start: int64 = 0
+    for i in 0..n {
+        if path[i] == 47 {
+            start = i + 1
+        }
+    }
+    mut end: int64 = n
+    for j in start + 1..n {
+        if path[j] == 46 {
+            end = j
+        }
+    }
+    return substring(path, start, end)
+}
+
+// The hex dump od writes for a file, its bytes as two digit lowercase pairs with
+// one space between them and none at either end, or the empty string when the dump
+// could not be taken.
+func hex_of(path: string) -> string {
+    q: string = quote(path)
+    line: string = "od -An -v -tx1 " + q + " | tr -s ' \\n' '  ' | sed -e 's/^ *//' -e 's/ *$//' > target/testrun/hex_dump.txt"
+    rc: int64 = run(line)
+    free(line)
+    free(q)
+    if rc != 0 {
+        return ""
+    }
+    dump: string = slurp("target/testrun/hex_dump.txt")
+    n: int64 = str_len(dump)
+    if n > 0 && dump[n - 1] == 10 {
+        return substring(dump, 0, n - 1)
+    }
+    return dump
+}
+
+/** Builds the record's file, runs the binary with no arguments and no stdin, and
+ *  compares its stdout, dumped as hex bytes separated by single spaces, with the
+ *  record's out. A build failure, a non zero exit, or other bytes each fail by name.
+ *  @param rec the record, which needs a file and an out
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func stdout_hex(rec: Record, bin: string) -> string {
+    if str_eq(rec.file, "") || !rec.has_out {
+        return "stdout_hex needs a 'file' and an 'out'"
+    }
+    qbin: string = quote(bin)
+    qfile: string = quote(rec.file)
+    build: string = "mkdir -p target/testrun && " + qbin + " build " + qfile + " > target/testrun/hex_build.txt 2>&1"
+    brc: int64 = run(build)
+    free(build)
+    free(qbin)
+    free(qfile)
+    if brc != 0 {
+        return "dusk build failed: " + slurp("target/testrun/hex_build.txt")
+    }
+    stem: string = byte_stem(rec.file)
+    qexe: string = quote("target/dusk-out/" + stem)
+    rc: int64 = run(qexe + " > target/testrun/hex_out.bin 2> target/testrun/hex_err.txt < /dev/null; echo $? > target/testrun/hex_code.txt")
+    free(qexe)
+    if rc != 0 {
+        return "the harness could not run the binary"
+    }
+    code: int64 = slurp_int("target/testrun/hex_code.txt")
+    if code != 0 {
+        return f"the binary exited with code {code}: " + slurp("target/testrun/hex_err.txt")
+    }
+    got: string = hex_of("target/testrun/hex_out.bin")
+    if !str_eq(got, rec.out) {
+        return f"the binary wrote '{got}', want '{rec.out}'"
+    }
+    return ""
+}
+
+/** Links the record's file, a .ll an earlier compiler emitted, against every source
+ *  runtime/SOURCES lists with clang and nothing else, runs the binary with no
+ *  arguments and no stdin, and compares its stdout with the record's out. The IR
+ *  names the runtime entries that compiler called, so a link failure names an entry
+ *  the runtime no longer defines.
+ *  @param rec the record, which needs a file and an out
+ *  @param bin the compiler under test, unused, since no dusk compiler runs
+ *  @return the empty string on success, else the reason */
+func ir_links_runtime(rec: Record, bin: string) -> string {
+    if str_eq(rec.file, "") || !rec.has_out {
+        return "ir_links_runtime needs a 'file' and an 'out'"
+    }
+    qfile: string = quote(rec.file)
+    srcs: string = "$(sed -e '/^#/d' -e '/^$/d' -e 's|^|runtime/|' runtime/SOURCES)"
+    link: string = "mkdir -p target/testrun && clang -x ir " + qfile + " -x c " + srcs + " -pthread -lm -o target/testrun/ir_links_runtime > target/testrun/ir_links_build.txt 2>&1"
+    lrc: int64 = run(link)
+    free(link)
+    free(qfile)
+    if lrc != 0 {
+        return "clang could not link the IR against the runtime: " + slurp("target/testrun/ir_links_build.txt")
+    }
+    rc: int64 = run("target/testrun/ir_links_runtime > target/testrun/ir_links_out.txt 2> target/testrun/ir_links_err.txt < /dev/null; echo $? > target/testrun/ir_links_code.txt")
+    if rc != 0 {
+        return "the harness could not run the linked binary"
+    }
+    code: int64 = slurp_int("target/testrun/ir_links_code.txt")
+    if code != 0 {
+        return f"the linked binary exited with code {code}: " + slurp("target/testrun/ir_links_err.txt")
+    }
+    out: string = slurp("target/testrun/ir_links_out.txt")
+    if !str_eq(out, rec.out) {
+        return f"the linked binary printed '{out}', want '{rec.out}'"
+    }
+    return ""
+}
+
+/** Builds the record's file with build --release, runs the binary with the record's
+ *  args and no stdin, and requires a non zero exit, stdout equal to the record's out,
+ *  and every err_has in stderr, so a fault the -O0 build names is shown to keep its
+ *  name and its line at -O2, where run cannot build.
+ *  @param rec the record, which needs a file, an out, and an err_has
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func release_fault(rec: Record, bin: string) -> string {
+    if str_eq(rec.file, "") || !rec.has_out || vec_len(rec.err_has) == 0 {
+        return "release_fault needs a 'file', an 'out', and an 'err_has'"
+    }
+    qbin: string = quote(bin)
+    qfile: string = quote(rec.file)
+    build: string = "mkdir -p target/testrun && " + qbin + " build --release " + qfile + " > target/testrun/relfault_build.txt 2>&1"
+    brc: int64 = run(build)
+    free(build)
+    free(qbin)
+    free(qfile)
+    if brc != 0 {
+        return "dusk build --release failed: " + slurp("target/testrun/relfault_build.txt")
+    }
+    cmd: *StringBuilder = alloc(sb_new())
+    qexe: string = quote("target/dusk-out/" + byte_stem(rec.file))
+    sb_push(cmd, qexe)
+    free(qexe)
+    words: *Vector<string> = split_ws(rec.args)
+    for w in words {
+        qw: string = quote(w)
+        sb_push_char(cmd, 32)
+        sb_push(cmd, qw)
+        free(qw)
+    }
+    sb_push(cmd, " > target/testrun/relfault_out.txt 2> target/testrun/relfault_err.txt < /dev/null; echo $? > target/testrun/relfault_code.txt")
+    line: string = substring(sb_cstr(cmd), 0, sb_size(cmd))
+    sb_free(cmd)
+    free(cmd)
+    rc: int64 = run(line)
+    free(line)
+    if rc != 0 {
+        return "the harness could not run the release build"
+    }
+    code: int64 = slurp_int("target/testrun/relfault_code.txt")
+    if code == 0 {
+        return "the release build exited 0, want a fault"
+    }
+    out: string = slurp("target/testrun/relfault_out.txt")
+    if !str_eq(out, rec.out) {
+        return f"the release build printed '{out}', want '{rec.out}'"
+    }
+    err: string = slurp("target/testrun/relfault_err.txt")
+    for want in rec.err_has {
+        if str_find(err, want) < 0 {
+            return f"the release build's stderr lacks '{want}': {err}"
+        }
+    }
+    return ""
+}
+
+/** Whether a special name belongs to this family.
+ *  @param name the record's special
+ *  @return whether run_byte_special takes it */
+export func is_byte_special(name: string) -> bool {
+    return str_eq(name, "stdout_hex") || str_eq(name, "ir_links_runtime") || str_eq(name, "release_fault")
+}
+
+/** Dispatches one special of this family.
+ *  @param name the record's special
+ *  @param rec the record
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+export func run_byte_special(name: string, rec: Record, bin: string) -> string {
+    if str_eq(name, "stdout_hex") { return stdout_hex(rec, bin) }
+    if str_eq(name, "ir_links_runtime") { return ir_links_runtime(rec, bin) }
+    if str_eq(name, "release_fault") { return release_fault(rec, bin) }
+    return f"unknown special '{name}'"
+}

@@ -1,8 +1,10 @@
 /** genstr: strings and errors as code generation reads and builds them. Every
  *  lowering that touches a string's data or length, or an error's message, goes
- *  through these helpers, so the layout of either changes in one place; under the
- *  probe each is a one member struct and the helpers extract and insert its word.
- *  The kind check --layout-check runs at every expression lives here beside them.
+ *  through these helpers, so the layout of either changes in one place. A string is
+ *  the pair %dusk.string, its data pointer and its byte length; an error is one word,
+ *  its message pointer, and under the probe a one member struct the helpers extract
+ *  and insert its word through. The kind check --layout-check runs at every
+ *  expression lives here beside them.
  */
 
 @paradigm procedural
@@ -69,8 +71,9 @@ func gs_kind_name(k: int64) -> string {
     return "neither a string, an error, nor a raw char pointer"
 }
 
-/** The value a string literal lowers to: its constant's address, or under the probe
- *  the one member struct around it, a constant with no instruction either way.
+/** The value a string literal lowers to: the constant pair of its constant's address
+ *  and the byte count it decodes to, an embedded NUL counted, an operand with no
+ *  instruction.
  *  @param s the function state
  *  @param lit the literal emit_string_lit or emit_string_text interned
  *  @return the value, typed string */
@@ -78,62 +81,131 @@ export func str_lit_val(s: *GenFuncState, lit: StrLit) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
     ty: int64 = cty_string(c)
     cty_touch(c, ty)
-    if !cty_probe(c) { return Val { ty: ty, op: gs_copy(lit.label) } }
-    return Val { ty: ty, op: "{ ptr " + lit.label + " }" }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "{ ptr ")
+    sb_push(b, lit.label)
+    sb_push(b, ", i64 ")
+    sb_push_int(b, lit.n)
+    sb_push(b, " }")
+    op: string = gs_built(b)
+    sb_free(b)
+    free(b)
+    return Val { ty: ty, op: op }
 }
 
-/** The data pointer of a string value, the address of its first byte. The value is
- *  its own pointer while a string is one word; under the probe it is read out of the
- *  struct. A raw char pointer is its own data at every width.
+/** The data pointer of a string value, the address of its first byte, read out of the
+ *  pair. A constant string, a literal or the zero string, answers its pointer with no
+ *  instruction. Any other value, an error's message or a raw char pointer, is its own
+ *  word, read through the probe's struct where it has one.
  *  @param s the function state
  *  @param v the string value
  *  @return the pointer operand */
 export func str_data(s: *GenFuncState, v: Val) -> string {
-    return gs_word_of(s, v)
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    if !cty_is_string(c, v.ty) { return gs_word_of(s, v) }
+    cty_touch(c, v.ty)
+    known, data, len := gs_const_parts(v.op)
+    if known {
+        free(len)
+        return data
+    }
+    free(data)
+    free(len)
+    return gs_pair_part(s, v, 0)
 }
 
-/** The byte length of a string value as an i64 operand, a scan of its data while a
- *  string carries no length. The zero string, a null data pointer, measures 0 through
- *  the runtime's cool_text_len, as it reads empty everywhere else, so a loop over it
- *  takes no pass and a range of it is empty. A global constant, a string literal, is
- *  never null and keeps the plain strlen scan, so its IR stays as it was.
+/** The byte length a string value carries, an i64 operand read out of the pair, so no
+ *  byte is scanned and a NUL inside the string counts as one of its bytes. A constant
+ *  string answers its count with no instruction, 0 for the zero string.
  *  @param s the function state
  *  @param v the string value
  *  @return the length operand */
 export func str_len_op(s: *GenFuncState, v: Val) -> string {
-    data: string = str_data(s, v)
-    mut callee: string = "@strlen"
-    if !starts_with(data, "@") {
-        emit_declare((*s).module, "i64 @cool_text_len(ptr)")
-        callee = "@cool_text_len"
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    if !cty_is_string(c, v.ty) {
+        emit_error((*s).module, "internal: a length was read from a value that is not a string")
+        return gs_copy("0")
     }
-    dest: string = next_tmp((*s).fb)
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, dest)
-    sb_push(b, " = call i64 ")
-    sb_push(b, callee)
-    sb_push(b, "(ptr ")
-    sb_push(b, data)
-    sb_push_char(b, 41)
-    text: string = gs_built(b)
-    sb_free(b)
-    free(b)
-    line((*s).fb, text)
-    free(text)
+    cty_touch(c, v.ty)
+    known, data, len := gs_const_parts(v.op)
+    if known {
+        free(data)
+        return len
+    }
     free(data)
+    free(len)
+    return gs_pair_part(s, v, 1)
+}
+
+/** A string value made from a data pointer and its byte length, the pair built
+ *  member by member.
+ *  @param s the function state
+ *  @param data the pointer operand
+ *  @param len the length operand, an i64
+ *  @return the string operand */
+export func str_make(s: *GenFuncState, data: string, len: string) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ty: int64 = cty_string(c)
+    if str_len(len) == 0 {
+        emit_error((*s).module, "internal: a string was built with no length")
+    }
+    ll: string = cty_ll(c, ty)
+    half: string = next_tmp((*s).fb)
+    fb_insertvalue((*s).fb, half, ll, "undef", "ptr", data, 0)
+    whole: string = next_tmp((*s).fb)
+    fb_insertvalue((*s).fb, whole, ll, half, "i64", len, 1)
+    free(half)
+    free(ll)
+    return whole
+}
+
+/** The length of a C string measured once, as an i64 operand, the zero string's 0 for
+ *  a null pointer: the one scan a string made from a NUL terminated buffer takes, so
+ *  every later read of it goes by the length it carries.
+ *  @param s the function state
+ *  @param p the pointer operand
+ *  @return the length operand */
+export func str_measure(s: *GenFuncState, p: string) -> string {
+    emit_declare((*s).module, "i64 @cool_strlen0(ptr)")
+    dest: string = next_tmp((*s).fb)
+    args: string = "ptr " + p
+    fb_call((*s).fb, dest, "i64", "cool_strlen0", args)
+    free(args)
     return dest
 }
 
-/** A string value made from a data pointer and a length. While a string is one word
- *  the value is the pointer and the length is not read, so a caller with no length
- *  in hand passes the empty string; under the probe the pointer is wrapped in the
- *  struct.
+/** A string value over a NUL terminated buffer, its length measured once here.
  *  @param s the function state
- *  @param data the pointer operand
- *  @param len the length operand, or empty while unread
+ *  @param p the pointer operand, null for the zero string
  *  @return the string operand */
-export func str_make(s: *GenFuncState, data: string, len: string) -> string {
-    return gs_wrap_word(s, cty_string(genctx_ctys((*s).ctx)), data)
+export func str_from_cstring(s: *GenFuncState, p: string) -> string {
+    len: string = str_measure(s, p)
+    out: string = str_make(s, p, len)
+    free(len)
+    return out
+}
+
+// The data and the length of a string constant, the pair str_lit_val writes or the
+// zero string's zeroinitializer, so a read of either part is an operand and emits no
+// instruction. known is false for any other operand, a register or an instruction's
+// result, which is read with an extractvalue
+func gs_const_parts(op: string) -> (bool, string, string) {
+    if str_eq(op, "zeroinitializer") { return (true, gs_copy("null"), gs_copy("0")) }
+    if !starts_with(op, "{ ptr @") { return (false, gs_copy(""), gs_copy("")) }
+    n: int64 = str_len(op)
+    comma: int64 = str_find(op, ", i64 ")
+    if comma < 0 || n < 3 || op[n - 1] != 125 { return (false, gs_copy(""), gs_copy("")) }
+    return (true, substring(op, 6, comma), substring(op, comma + 6, n - 2))
+}
+
+// One member of a string pair, 0 its data and 1 its length, read with an extractvalue
+func gs_pair_part(s: *GenFuncState, v: Val, index: int64) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    dest: string = next_tmp((*s).fb)
+    ll: string = cty_ll(c, v.ty)
+    fb_extractvalue((*s).fb, dest, ll, v.op, index)
+    free(ll)
+    return dest
 }
 
 /** The message pointer of an error value, null for no error.
@@ -144,25 +216,48 @@ export func err_data(s: *GenFuncState, v: Val) -> string {
     return gs_word_of(s, v)
 }
 
-/** An error value carrying a string as its message.
+/** An error value carrying a string as its message. An error is one word, its
+ *  message pointer, so the string's length is not kept and the message is measured
+ *  again where it is read as a string. A message whose data is null, the zero string,
+ *  becomes the static empty text, so the error exists as one made with an empty
+ *  message does; a literal message is never null and takes no select.
  *  @param s the function state
  *  @param msg the message, a string value
  *  @return the error operand */
 export func err_make(s: *GenFuncState, msg: Val) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
     data: string = str_data(s, msg)
-    out: string = gs_wrap_word(s, cty_error(genctx_ctys((*s).ctx)), data)
+    known, cdata, clen := gs_const_parts(msg.op)
+    free(clen)
+    mut word: string = gs_copy(data)
+    if known && str_eq(cdata, "null") {
+        free(word)
+        word = gs_copy(emit_string_text((*s).module, "").label)
+    } else if !known {
+        empty: string = emit_string_text((*s).module, "").label
+        isnull: string = next_tmp((*s).fb)
+        op2((*s).fb, isnull, "icmp eq", "ptr", data, "null")
+        free(word)
+        word = next_tmp((*s).fb)
+        fb_select((*s).fb, word, isnull, "ptr", empty, data)
+        free(isnull)
+    }
+    free(cdata)
     free(data)
+    out: string = gs_wrap_word(s, cty_error(c), word)
+    free(word)
     return out
 }
 
-/** The message of an error value as a string value, its own pointer while both are
- *  one word. No error reads as the zero string.
+/** The message of an error value as a string value: its message pointer and the
+ *  length measured once here, since an error keeps only the pointer. No error reads
+ *  as the zero string.
  *  @param s the function state
  *  @param v the error value
  *  @return the string operand */
 export func err_msg(s: *GenFuncState, v: Val) -> string {
     data: string = err_data(s, v)
-    out: string = str_make(s, data, "")
+    out: string = str_from_cstring(s, data)
     free(data)
     return out
 }
@@ -177,19 +272,38 @@ export func err_none(s: *GenFuncState) -> string {
     return gs_copy("null")
 }
 
-/** The address of byte idx of a string value, bound checked by the runtime first: an
- *  index below zero or past the string's end faults by name at the statement's
- *  line.
+/** The address of byte idx of a string value, the byte an index reads, bound checked
+ *  inline against the length the string carries with no runtime call. An index from
+ *  0 below the length addresses its byte; an index equal to the length addresses the
+ *  module's constant zero byte, so s[len] reads 0 without touching the string's
+ *  memory, which may end right there; anything else, a negative index among them,
+ *  since it compares as a huge unsigned value, faults by name at the statement's
+ *  line. No load is ever formed outside the string's bytes, and the choice of
+ *  address is a select, so no value crosses a label.
  *  @param s the function state
  *  @param v the string value
  *  @param idx the index operand, an i64
- *  @return the address operand */
+ *  @return the address operand, the byte to load */
 export func str_index_val(s: *GenFuncState, v: Val, idx: string) -> string {
     data: string = str_data(s, v)
-    str_index_call(s, data, idx)
-    dest: string = next_tmp((*s).fb)
+    len: string = str_len_op(s, v)
+    past: string = next_tmp((*s).fb)
+    op2((*s).fb, past, "icmp ugt", "i64", idx, len)
+    fault: int64 = fresh_label((*s).fb)
+    ok: int64 = fresh_label((*s).fb)
+    fl: string = branch_label(fault)
+    ol: string = branch_label(ok)
+    br_cond((*s).fb, past, fl, ol)
+    place_label((*s).fb, fault)
+    fault_call(s, "cool_bounds_fault_at")
+    br((*s).fb, ol)
+    place_label((*s).fb, ok)
+    inside: string = next_tmp((*s).fb)
+    op2((*s).fb, inside, "icmp ult", "i64", idx, len)
+    // No inbounds: at the length this address is formed but never loaded
+    at: string = next_tmp((*s).fb)
     b: *StringBuilder = alloc(sb_new())
-    sb_push(b, dest)
+    sb_push(b, at)
     sb_push(b, " = getelementptr i8, ptr ")
     sb_push(b, data)
     sb_push(b, ", i64 ")
@@ -199,18 +313,25 @@ export func str_index_val(s: *GenFuncState, v: Val, idx: string) -> string {
     free(b)
     line((*s).fb, text)
     free(text)
+    dest: string = next_tmp((*s).fb)
+    fb_select((*s).fb, dest, inside, "ptr", at, emit_zero_byte((*s).module))
+    free(at)
+    free(inside)
+    free(past)
+    free(fl)
+    free(ol)
+    free(len)
     free(data)
     return dest
 }
 
-// The one word under a string or an error: the value itself, or under the probe
-// member 0 of its struct. Any other value, a raw char pointer included, is its own
-// word
+// The one word under an error: the value itself, or under the probe member 0 of its
+// struct. Any other value, a raw char pointer included, is its own word
 func gs_word_of(s: *GenFuncState, v: Val) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
     cty_touch(c, v.ty)
     if !cty_probe(c) { return gs_copy(v.op) }
-    if !cty_is_string(c, v.ty) && !cty_is_error(c, v.ty) { return gs_copy(v.op) }
+    if !cty_is_error(c, v.ty) { return gs_copy(v.op) }
     dest: string = next_tmp((*s).fb)
     ll: string = cty_ll(c, v.ty)
     fb_extractvalue((*s).fb, dest, ll, v.op, 0)
@@ -218,8 +339,8 @@ func gs_word_of(s: *GenFuncState, v: Val) -> string {
     return dest
 }
 
-// A string or an error of type ty around one word: the word itself, or under the
-// probe a fresh struct holding it
+// An error of type ty around one word: the word itself, or under the probe a fresh
+// struct holding it
 func gs_wrap_word(s: *GenFuncState, ty: int64, word: string) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
     cty_touch(c, ty)

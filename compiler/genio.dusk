@@ -49,60 +49,111 @@ func gio_err_select(s: *GenFuncState, dest: string, cond: string, msg: StrLit) -
     return text
 }
 
-// The data pointer of a string argument a builtin hands the runtime
+// The data pointer and the length of a string argument a builtin hands the runtime,
+// as the two typed arguments `ptr data, i64 len`
 func gio_str_arg(s: *GenFuncState, v: Val) -> string {
     strty: int64 = cty_string(genctx_ctys((*s).ctx))
-    sv: string = coerce(s, v.ty, v.op, strty)
-    return str_data(s, Val { ty: strty, op: sv })
+    sv: Val = Val { ty: strty, op: coerce(s, v.ty, v.op, strty) }
+    data: string = str_data(s, sv)
+    len: string = str_len_op(s, sv)
+    out: string = "ptr " + data + ", i64 " + len
+    free(len)
+    free(data)
+    return out
 }
 
-func gio_read_result(s: *GenFuncState, runtime: string, msg_text: string, with_arg: bool, args_off: int64) -> Val {
-    a: *Ast = (*(*s).ctx).ast
+// The error of a builtin that takes a path: the path refusal when the runtime
+// answered -2 for a path holding a NUL byte, msg_text for any other failure, no error
+// otherwise. The two failures are chosen between first, then the failure against no
+// error, so the line written last is the error's own select
+func gio_path_err(s: *GenFuncState, status: string, bad: string, msg_text: string) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    isnul: string = next_tmp((*s).fb)
+    op2((*s).fb, isnul, "icmp eq", "i64", status, "-2")
+    nul_err: string = err_make(s, str_lit_val(s, emit_string_text((*s).module, "path holds a NUL byte")))
+    other_err: string = err_make(s, str_lit_val(s, emit_string_text((*s).module, msg_text)))
+    ll: string = cty_ll(c, cty_error(c))
+    why: string = next_tmp((*s).fb)
+    fb_select((*s).fb, why, isnul, ll, nul_err, other_err)
+    no: string = err_none(s)
+    err: string = next_tmp((*s).fb)
+    fb_select((*s).fb, err, bad, ll, why, no)
+    free(no)
+    free(why)
+    free(ll)
+    free(other_err)
+    free(nul_err)
+    free(isnul)
+    return err
+}
+
+// The (string, error) pair of a read: the bytes the runtime handed back and the
+// length it wrote through len_slot, or on a failure, a null buffer, the empty string
+// beside err, never null
+func gio_read_pair(s: *GenFuncState, buf: string, len_slot: string, err: string) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
     strty: int64 = cty_string(c)
-    mut p: string = ""
-    if with_arg {
-        v: Val = gen_expr(s, vec_get((*a).kids, args_off))
-        p = gio_str_arg(s, v)
-    }
-    buf: string = next_tmp((*s).fb)
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, buf)
-    sb_push(b, " = call ptr @")
-    sb_push(b, runtime)
-    sb_push_char(b, 40)
-    if with_arg {
-        sb_push(b, "ptr ")
-        sb_push(b, p)
-    }
-    sb_push_char(b, 41)
-    tx: string = gs_built(b)
-    sb_free(b)
-    free(b)
-    line((*s).fb, tx)
-    free(tx)
     isnull: string = next_tmp((*s).fb)
     op2((*s).fb, isnull, "icmp eq", "ptr", buf, "null")
-    msg: StrLit = emit_string_text((*s).module, msg_text)
-    empty: StrLit = emit_string_text((*s).module, "")
-    err: string = next_tmp((*s).fb)
-    et: string = gio_err_select(s, err, isnull, msg)
-    // A failed read answers the empty string beside its error, never null
+    len: string = gen_load_slot(s, cty_int(c, 64), len_slot)
+    got: string = str_make(s, buf, len)
+    empty: Val = str_lit_val(s, emit_string_text((*s).module, ""))
     data: string = next_tmp((*s).fb)
     sll: string = cty_ll(c, strty)
-    got: string = str_make(s, buf, "")
-    dt: string = fb_select_text(data, isnull, sll, str_lit_val(s, empty).op, got)
-    line((*s).fb, et)
-    line((*s).fb, dt)
-    free(et)
-    free(dt)
+    fb_select((*s).fb, data, isnull, sll, empty.op, got)
     free(sll)
     free(got)
+    free(len)
+    free(isnull)
     return gio_pair(s, strty, data, err)
 }
 
-export func gen_read_file(s: *GenFuncState, args_off: int64, args_len: int64) -> Val { return gio_read_result(s, "cool_read_file", "cannot read file", true, args_off) }
-export func gen_stdin_read(s: *GenFuncState, runtime: string, msg: string) -> Val { return gio_read_result(s, runtime, msg, false, 0) }
+export func gen_read_file(s: *GenFuncState, args_off: int64, args_len: int64) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gen_expr(s, vec_get((*a).kids, args_off))
+    path: string = gio_str_arg(s, v)
+    len_slot: string = gen_alloca(s, cty_int(c, 64))
+    emit_declare((*s).module, "ptr @cool_read_file_n(ptr, i64, ptr)")
+    buf: string = next_tmp((*s).fb)
+    args: string = path + ", ptr " + len_slot
+    fb_call((*s).fb, buf, "ptr", "cool_read_file_n", args)
+    free(args)
+    status: string = gen_load_slot(s, cty_int(c, 64), len_slot)
+    bad: string = next_tmp((*s).fb)
+    op2((*s).fb, bad, "icmp slt", "i64", status, "0")
+    err: string = gio_path_err(s, status, bad, "cannot read file")
+    free(bad)
+    free(status)
+    free(path)
+    return gio_read_pair(s, buf, len_slot, err)
+}
+
+/** Lowers read_line or read_all, each a read of stdin whose runtime entry writes the
+ *  length it read through a slot and answers null at end of input or on a failure.
+ *  @param s the function state
+ *  @param runtime the runtime entry, cool_read_line_n or cool_read_all_n
+ *  @param msg the error message a null result carries
+ *  @return the (string, error) pair */
+export func gen_stdin_read(s: *GenFuncState, runtime: string, msg: string) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    len_slot: string = gen_alloca(s, cty_int(c, 64))
+    decl: string = "ptr @" + runtime + "(ptr)"
+    emit_declare((*s).module, decl)
+    free(decl)
+    buf: string = next_tmp((*s).fb)
+    args: string = "ptr " + len_slot
+    fb_call((*s).fb, buf, "ptr", runtime, args)
+    free(args)
+    isnull: string = next_tmp((*s).fb)
+    op2((*s).fb, isnull, "icmp eq", "ptr", buf, "null")
+    err: string = next_tmp((*s).fb)
+    et: string = gio_err_select(s, err, isnull, emit_string_text((*s).module, msg))
+    line((*s).fb, et)
+    free(et)
+    free(isnull)
+    return gio_read_pair(s, buf, len_slot, err)
+}
 
 export func gen_write_file(s: *GenFuncState, args_off: int64, args_len: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
@@ -111,26 +162,17 @@ export func gen_write_file(s: *GenFuncState, args_off: int64, args_len: int64) -
     d: Val = gen_expr(s, vec_get((*a).kids, args_off + 1))
     pp: string = gio_str_arg(s, p)
     dp: string = gio_str_arg(s, d)
+    emit_declare((*s).module, "i64 @cool_write_file_n(ptr, i64, ptr, i64)")
     rc: string = next_tmp((*s).fb)
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, rc)
-    sb_push(b, " = call i64 @cool_write_file(ptr ")
-    sb_push(b, pp)
-    sb_push(b, ", ptr ")
-    sb_push(b, dp)
-    sb_push_char(b, 41)
-    tx: string = gs_built(b)
-    sb_free(b)
-    free(b)
-    line((*s).fb, tx)
-    free(tx)
+    args: string = pp + ", " + dp
+    fb_call((*s).fb, rc, "i64", "cool_write_file_n", args)
+    free(args)
     bad: string = next_tmp((*s).fb)
     op2((*s).fb, bad, "icmp slt", "i64", rc, "0")
-    msg: StrLit = emit_string_text((*s).module, "cannot write file")
-    err: string = next_tmp((*s).fb)
-    et: string = gio_err_select(s, err, bad, msg)
-    line((*s).fb, et)
-    free(et)
+    err: string = gio_path_err(s, rc, bad, "cannot write file")
+    free(bad)
+    free(dp)
+    free(pp)
     return Val { ty: cty_error(c), op: err }
 }
 
@@ -140,19 +182,11 @@ export func gen_parse_float(s: *GenFuncState, args_off: int64, args_len: int64) 
     v: Val = gen_expr(s, vec_get((*a).kids, args_off))
     sp: string = gio_str_arg(s, v)
     slot: string = gen_alloca(s, cty_int(c, 64))
+    emit_declare((*s).module, "double @cool_parse_float_n(ptr, i64, ptr)")
     val: string = next_tmp((*s).fb)
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, val)
-    sb_push(b, " = call double @cool_parse_float(ptr ")
-    sb_push(b, sp)
-    sb_push(b, ", ptr ")
-    sb_push(b, slot)
-    sb_push_char(b, 41)
-    tx: string = gs_built(b)
-    sb_free(b)
-    free(b)
-    line((*s).fb, tx)
-    free(tx)
+    args: string = sp + ", ptr " + slot
+    fb_call((*s).fb, val, "double", "cool_parse_float_n", args)
+    free(args)
     ok: string = gen_load_slot(s, cty_int(c, 64), slot)
     bad: string = next_tmp((*s).fb)
     op2((*s).fb, bad, "icmp eq", "i64", ok, "0")

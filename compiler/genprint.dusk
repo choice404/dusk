@@ -134,18 +134,39 @@ func gp_print_char_text(s: *GenFuncState, v: Val, newline: bool, errout: bool) -
     return false
 }
 
-// Whether a value prints through the C string sinks: a string, an error's message,
-// or a raw pointer, each one word holding the address of NUL terminated text
+// Whether a value prints through the C string sinks: an error's message or a raw
+// pointer, each one word holding the address of NUL terminated text. A string
+// carries its length and prints through the byte counted sinks instead
 func gp_is_cstr_like(c: *CTyArena, ty: int64) -> bool {
     k: int64 = vec_get(cty_nodes(c), ty).kind
-    return k == ctyk_string() || k == ctyk_error() || k == ctyk_rawptr()
+    return k == ctyk_error() || k == ctyk_rawptr()
 }
 
-// The text pointer of a value gp_is_cstr_like admits: a string's data, an error's
-// message, a raw pointer itself
+// The text pointer of a value gp_is_cstr_like admits: an error's message, a raw
+// pointer itself
 func gp_cstr_word(s: *GenFuncState, v: Val) -> string {
     if cty_is_error(genctx_ctys((*s).ctx), v.ty) { return err_data(s, v) }
-    return str_data(s, v)
+    return gs_copy(v.op)
+}
+
+// Prints a string's bytes, exactly the length it carries, a NUL among them, through
+// the byte counted sinks: the line printer with its newline on stdout, the plain
+// printer otherwise, and on stderr the plain printer with the newline as its own
+// segment, as every other stderr value takes it
+func gp_print_string(s: *GenFuncState, v: Val, newline: bool, errout: bool) -> void {
+    data: string = str_data(s, v)
+    len: string = str_len_op(s, v)
+    if errout {
+        gp_call_bytes(s, "cool_eprint_bytes", data, len)
+        if newline { gp_newline(s, true) }
+    } else if newline {
+        emit_declare((*s).module, "void @cool_println_bytes(ptr, i64)")
+        gp_call_bytes(s, "cool_println_bytes", data, len)
+    } else {
+        gp_call_bytes(s, "cool_print_bytes", data, len)
+    }
+    free(len)
+    free(data)
 }
 
 func gp_newline(s: *GenFuncState, errout: bool) -> void {
@@ -246,6 +267,10 @@ func gp_print_value(s: *GenFuncState, v: Val, newline: bool, errout: bool) -> vo
     c: *CTyArena = genctx_ctys((*s).ctx)
     n: CTyNode = vec_get(cty_nodes(c), v.ty)
     if gp_print_char_text(s, v, newline, errout) { return }
+    if n.kind == ctyk_string() {
+        gp_print_string(s, v, newline, errout)
+        return
+    }
     if n.kind == ctyk_bool() {
         txt: string = gp_bool_text(s, v)
         if errout {
@@ -348,12 +373,17 @@ func gp_collapse_braces(fmt: string, lo: int64, hi: int64) -> string {
     return r
 }
 
+// Prints one literal piece of a format string. A piece is user text, so it prints by
+// the byte count it decodes to, an escaped NUL among its bytes, never up to the
+// first NUL of its constant
 func gp_emit_fmt_lit(s: *GenFuncState, fmt: string, lo: int64, hi: int64, errout: bool) -> void {
     if hi <= lo { return }
     piece: string = gp_collapse_braces(fmt, lo, hi)
     if str_len(piece) > 0 {
-        label: string = emit_cstring_body((*s).module, piece)
-        if errout { gp_call_cstr(s, "cool_eprint_cstr", label) } else { gp_call_cstr(s, "cool_print_cstr", label) }
+        lit: StrLit = emit_string_lit((*s).module, piece)
+        count: string = int_to_string(lit.n)
+        if errout { gp_call_bytes(s, "cool_eprint_bytes", lit.label, count) } else { gp_call_bytes(s, "cool_print_bytes", lit.label, count) }
+        free(count)
     }
     free(piece)
 }
@@ -490,13 +520,21 @@ func gp_fsb_char_text(s: *GenFuncState, bh: string, v: Val) -> bool {
 
 // Appends one interpolation hole's value to the builder, dispatching on the
 // lowered type exactly as gp_print_value's non-errout, no-newline path does:
-// char text through the byte sink, rawptr and error as C strings, a float
-// coerced to f64, a struct through its toString, everything else coerced to i64.
-// Kept arm for arm with gp_print_value so parity holds for every printable type.
+// char text and a string through the byte sink, rawptr and error as C strings, a
+// float coerced to f64, a struct through its toString, everything else coerced to
+// i64. Kept arm for arm with gp_print_value so parity holds for every printable type.
 func gp_fstr_value(s: *GenFuncState, bh: string, v: Val) -> void {
     c: *CTyArena = genctx_ctys((*s).ctx)
     n: CTyNode = vec_get(cty_nodes(c), v.ty)
     if gp_fsb_char_text(s, bh, v) { return }
+    if n.kind == ctyk_string() {
+        data: string = str_data(s, v)
+        len: string = str_len_op(s, v)
+        gp_fsb_bytes(s, bh, data, len)
+        free(len)
+        free(data)
+        return
+    }
     // The bool twin of the print dispatch: the same select over the same two constants,
     // so f"{b}" and println("{}", b) write the same bytes.
     if n.kind == ctyk_bool() {
@@ -530,11 +568,14 @@ func gp_fstr_value(s: *GenFuncState, bh: string, v: Val) -> void {
 // braces are collapsed on the raw span, where a literal {{ is distinguishable from a
 // \u{7b} escape. So the constant is emitted verbatim, with no brace handling here;
 // a brace fold at this layer would wrongly fold a pair of escape-produced braces.
-// An empty chunk emits nothing.
+// The chunk appends the byte count it decodes to, so an escaped NUL in it is a byte
+// of the result. An empty chunk emits nothing.
 func gp_fsb_chunk(s: *GenFuncState, bh: string, fmt: string) -> void {
     if str_len(fmt) > 0 {
-        label: string = emit_cstring_body((*s).module, fmt)
-        gp_fsb_cstr(s, bh, label)
+        lit: StrLit = emit_string_lit((*s).module, fmt)
+        count: string = int_to_string(lit.n)
+        gp_fsb_bytes(s, bh, lit.label, count)
+        free(count)
     }
 }
 
@@ -579,19 +620,17 @@ export func gen_fstr(s: *GenFuncState, e: ExprNode) -> Val {
         is_chunk = !is_chunk
         i++
     }
+    // The builder's byte count is read before the finish frees it, so the result
+    // carries its length, a NUL from a piece or a hole included
+    emit_declare(m, "i64 @cool_fsb_len(ptr)")
+    handle: string = "ptr " + bh
+    len: string = next_tmp((*s).fb)
+    fb_call((*s).fb, len, "i64", "cool_fsb_len", handle)
     rt: string = next_tmp((*s).fb)
-    fb: *StringBuilder = alloc(sb_new())
-    sb_push(fb, rt)
-    sb_push(fb, " = call ptr @cool_fsb_fin(ptr ")
-    sb_push(fb, bh)
-    sb_push_char(fb, 41)
-    ftext: string = gs_built(fb)
-    sb_free(fb)
-    free(fb)
-    line((*s).fb, ftext)
-    free(ftext)
+    fb_call((*s).fb, rt, "ptr", "cool_fsb_fin", handle)
+    free(handle)
     free(bh)
-    return Val { ty: cty_string(c), op: str_make(s, rt, "") }
+    return Val { ty: cty_string(c), op: str_make(s, rt, len) }
 }
 
 // Lowers the print family; the first string literal selects format expansion.
