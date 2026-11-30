@@ -10,8 +10,10 @@
    16k + 8 bytes, which with the header is exactly the chunk glibc hands an exact
    request of any size in it, so nothing is wasted that malloc was not already
    rounding away. Past that each doubling splits into eight classes, wasting at
-   most an eighth of a request. Class 487 reaches the largest size the header
-   carries, so the table is one static array of 488 list heads.
+   most an eighth of a request. Class 439 reaches the largest size the header
+   carries below its tag bits, COOL_GEN_SIZE_MAX less one. The table keeps the 488
+   list heads that reach class 487, every size below the parked bit, so a size word
+   that is not a request's size still classes inside it.
 
    The list nodes live in their own arrays, never in the parked payload. A use
    after free that writes through a stale pointer therefore cannot corrupt the

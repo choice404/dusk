@@ -34,14 +34,14 @@ Under `address` the program's blocks take a different path. An allocation is one
 ==1744672==ERROR: AddressSanitizer: heap-use-after-free on address 0x7bd26ffe0070
 READ of size 1 at 0x7bd26ffe0070 thread T0
     #0 in strnlen.part.0 asan_interceptors.cpp.o
-    #1 in cool_sx_measure runtime/runtime.c:824:28
-    #2 in cool_str_index_at runtime/runtime.c:847:10
+    #1 in cool_sx_measure runtime/runtime.c:943:28
+    #2 in cool_str_index_at runtime/runtime.c:966:10
     #3 in reader.d asan_string_uaf.ll
     #4 in main.d asan_string_uaf.ll
 freed by thread T0 here:
     #0 in free.part.0 asan_malloc_linux.cpp.o
     #1 in cool_asan_free runtime/heap_asan.h:124:5
-    #2 in cool_gen_free_at runtime/runtime.c:584:5
+    #2 in cool_gen_free_at runtime/runtime.c:685:5
     #3 in main.d asan_string_uaf.ll
 previously allocated by thread T0 here:
     ...

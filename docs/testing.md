@@ -184,6 +184,12 @@ the same way:
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/gauge.manifest
 ```
 
+One gauge record reaches past clang and `timeout`. `wasm_image_guard` compiles
+the runtime for `wasm32-wasip1` and reads its symbols with `llvm-nm`, so it needs
+a wasi sysroot, the one `WASI_SYSROOT` names or `/usr/share/wasi-sysroot`. On a
+machine without one the program prints `wasm_image_guard: skipped, no wasi
+sysroot at <path>` and the record passes without checking the guard.
+
 `tests/sanitize.manifest` holds the records that build with `--sanitize` and so
 need clang's sanitizer runtimes, the compiler-rt package. A sanitized binary
 reserves far more address space than a `ulimit -v` cage allows, so run it under a

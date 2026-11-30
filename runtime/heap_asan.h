@@ -100,9 +100,9 @@ static void *cool_asan_alloc(int64_t size) {
     return q;
 }
 
-/* Frees a block of the program's heap back to libc, after the null, constant, and
-   collected guards of the caller. The flags word is the first read of the block's
-   own memory, so a block freed before is reported by AddressSanitizer right here.
+/* Frees a block of the program's heap back to libc, after the caller's guards.
+   The caller's static test reads the size word first, so a block freed before is
+   reported by AddressSanitizer there, in cool_gen_free_at, before this runs.
    The generation and the string stamp still move, so a stale reference that reads
    the word before libc reuses the address still mismatches. */
 static void cool_asan_free(void *p) {

@@ -3,7 +3,7 @@
    std.async.io. The reactor runs NO user code and touches NO user memory; it
    trades only in file descriptors, its own watch records and cool_event
    buffers, and the exported future and loop entry points (cool_future_new,
-   cool_future_gen, cool_future_complete, cool_loop_kick), which cross from
+   cool_future_gen, cool_future_complete_c, cool_loop_kick), which cross from
    async.c as externs. The kernel poller lives behind the reactor_poller.h
    seam (the epoll backend on Linux, kqueue on the BSDs): one poller with a
    wake sentinel, one-shot arms so each armed token fires exactly once by
@@ -16,11 +16,11 @@
      cool_fd_ready mints the future (the loop mutex is taken and released
      inside cool_future_new / cool_future_gen) BEFORE it takes the reactor
      mutex; the reactor thread does its poller disarm and registry lookup
-     under the reactor mutex, then releases it BEFORE cool_future_complete and
+     under the reactor mutex, then releases it BEFORE cool_future_complete_c and
      cool_loop_kick (the loop mutex) so neither pair overlaps.
 
    - The armed gauge is raised BEFORE the poller arm, so a fire's drop can
-     never precede its raise, and dropped strictly AFTER cool_future_complete
+     never precede its raise, and dropped strictly AFTER cool_future_complete_c
      returns, so the completion is visible under the loop mutex before the
      count can reach zero. Every drop is followed by cool_loop_kick, even on a
      refused complete, so a parked awaiter re evaluates its deadlock gate the
@@ -60,7 +60,7 @@
 
 extern void *cool_future_new(int64_t elem_size);
 extern int64_t cool_future_gen(void *f);
-extern int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage);
+extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
 extern void cool_loop_kick(void);
 
 static void cool_reactor_fatal(const char *msg) {
@@ -206,8 +206,7 @@ static void cool_reactor_handle(void *watch, int64_t mask) {
         cool_poller_disarm(&r->poller, (int)w->fd);
     }
     pthread_mutex_unlock(&r->mu);
-    void *err = NULL;
-    cool_future_complete(w->fut, w->gen, &mask, &err);
+    cool_future_complete_c(w->fut, w->gen, &mask, NULL);
     free(w);
     __atomic_fetch_sub(&cool_reactor_armed_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();

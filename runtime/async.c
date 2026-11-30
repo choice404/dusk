@@ -8,6 +8,7 @@
    await that provably cannot finish, no timer pending, no spawned thread
    alive, no pool task in flight, no armed readiness watch, aborts as a
    deadlock instead of hanging. */
+#include <inttypes.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,14 +35,80 @@ static void cool_async_fatal(const char *msg) {
     abort();
 }
 
+/* An error as a future stores it: the message pointer and its byte count, with a
+   null message for no error. This is the one canonical form. A slot handed in
+   from the emitted IR or std is either this pair, width 16, or the message
+   pointer alone, width 8, the one word error a seed compiler's code still keeps,
+   and the width rides beside the slot on every _w entry. A width 16 writer stores
+   both words and a width 8 writer the pointer with its length measured here; a
+   width 16 reader gets both words and a width 8 reader the pointer alone, so a
+   width 8 slot is written exactly as before the pair existed. The pair crosses
+   only by pointer, never by value. */
+struct cool_err {
+    const char *p;
+    int64_t n;
+};
+
+_Static_assert(sizeof(struct cool_err) == 16, "an error is two words, sixteen bytes");
+
+static const struct cool_err cool_no_err = { NULL, 0 };
+
+/* The width of a C completer's error, which is the message itself rather than a
+   slot holding it */
+#define COOL_ERR_CSTR 0
+
+/* Refuses a slot width that is neither error layout. The width comes from
+   sizeof(error) in std or from codegen, so another value is a build defect,
+   named rather than read as one of the two. */
+static void cool_err_width_check(int64_t width) {
+    if (width != 8 && width != 16) {
+        fflush(stdout);
+        fprintf(stderr, "fatal: an error slot is 8 or 16 bytes wide, not %" PRId64 "\n", width);
+        abort();
+    }
+}
+
+/* The error a completer staged: both words of a width 16 slot, the pointer of a
+   width 8 one with its length measured, or a C completer's message measured. A
+   width 16 pair is stored in the canonical form, so a null message or a negative
+   length is stored with a length of zero and a reader never sees a count beside
+   no bytes. */
+static struct cool_err cool_err_load(const void *stage, int64_t width) {
+    struct cool_err e;
+    if (width == 16) {
+        memcpy(&e, stage, sizeof e);
+        if (!e.p || e.n < 0) {
+            e.n = 0;
+        }
+        return e;
+    }
+    const char *p = (const char *)stage;
+    if (width == 8) {
+        memcpy(&p, stage, sizeof p);
+    }
+    e.p = p;
+    e.n = p ? (int64_t)strlen(p) : 0;
+    return e;
+}
+
+/* Writes a stored error into a reader's slot: both words at width 16, the
+   message pointer alone at width 8, leaving the rest of the slot untouched. */
+static void cool_err_store(void *slot, struct cool_err e, int64_t width) {
+    if (width == 16) {
+        memcpy(slot, &e, sizeof e);
+        return;
+    }
+    memcpy(slot, &e.p, sizeof e.p);
+}
+
 /* A future's record, the payload of a generational block. state moves 0 to 1
-   exactly once, err is the error word the completer supplied with NULL as no
-   error, waiter is the task parked on this future (NULL when none or when a
+   exactly once, err is the error the completer supplied, no error a null
+   message, waiter is the task parked on this future (NULL when none or when a
    pumped await holds it), task is the owning task backref a task future uses to
    reach its frame, and the element bytes follow the header fields. */
 typedef struct {
     int64_t state;
-    void *err;
+    struct cool_err err;
     int64_t elem_size;
     void *waiter;
     void *task;
@@ -238,7 +305,7 @@ static void cool_timers_fire_due(cool_loop *l) {
         if (fut->state == 0) {
             memset(fut->elem, 0, (size_t)fut->elem_size);
             fut->state = 1;
-            fut->err = NULL;
+            fut->err = cool_no_err;
             if (fut->waiter) {
                 cool_task_enqueue(l, (cool_task *)fut->waiter);
                 fut->waiter = NULL;
@@ -311,7 +378,7 @@ void *cool_future_new(int64_t elem_size) {
         cool_async_fatal("fatal: out of memory\n");
     }
     fut->state = 0;
-    fut->err = NULL;
+    fut->err = cool_no_err;
     fut->elem_size = elem_size;
     fut->waiter = NULL;
     fut->task = NULL;
@@ -322,16 +389,16 @@ int64_t cool_future_gen(void *f) {
     return __atomic_load_n((int64_t *)((char *)f - 8), __ATOMIC_SEQ_CST);
 }
 
-/* Completes the future with an element and an error word, from any thread.
-   Returns 0 on the first completion and 1 after, so a losing completer sees
-   the refusal as a value. A completion arriving after the awaiter already
-   consumed the future is a loser too, not a bug: the record's generation has
-   moved on, nothing is written, and the refusal comes back like any other,
-   so racing completers never need to outrun the awaiter. Only a completion
-   into a record whose state it can still win writes anything, and the
-   consume paths take only completed records, so the write can never race a
-   retirement. */
-int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) {
+/* Completes the future with an element and an error, from any thread. Returns 0
+   on the first completion and 1 after, so a losing completer sees the refusal
+   as a value. A completion arriving after the awaiter already consumed the
+   future is a loser too, not a bug: the record's generation has moved on,
+   nothing is written, and the refusal comes back like any other, so racing
+   completers never need to outrun the awaiter. Only a completion into a record
+   whose state it can still win writes anything, and the consume paths take only
+   completed records, so the write can never race a retirement. The staged error
+   is read, and a one word message measured, only once the record accepts it. */
+static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const void *err_stage, int64_t width) {
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
     if (!l->running) {
@@ -353,7 +420,7 @@ int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) 
         return 1;
     }
     memcpy(fut->elem, elem, (size_t)fut->elem_size);
-    fut->err = *(void **)err_stage;
+    fut->err = cool_err_load(err_stage, width);
     fut->state = 1;
     if (fut->waiter) {
         cool_task_enqueue(l, (cool_task *)fut->waiter);
@@ -362,6 +429,24 @@ int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) 
     pthread_cond_broadcast(&l->wake);
     pthread_mutex_unlock(&l->mu);
     return 0;
+}
+
+/* Completes from a staged error slot of the width given, 8 or 16. */
+int64_t cool_future_complete_w(void *f, int64_t gen, void *elem, void *err_stage, int64_t width) {
+    cool_err_width_check(width);
+    return cool_future_complete_from(f, gen, elem, err_stage, width);
+}
+
+/* The one word completion, a width 8 slot holding the message pointer. */
+int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) {
+    return cool_future_complete_w(f, gen, elem, err_stage, 8);
+}
+
+/* The completion the runtime's own C completers use, the channel receive and
+   name resolution bridges and the reactor: the message is a C string, or null
+   for no error, measured when the record accepts it. */
+int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg) {
+    return cool_future_complete_from(f, gen, elem, msg, COOL_ERR_CSTR);
 }
 
 /* Copies the element and error out and retires the record, with the loop
@@ -373,11 +458,11 @@ int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) 
    race a write into the freed record. The heap lock nests inside the loop
    lock here and nowhere takes them in the reverse order: complete never
    touches the heap, and future_new and timer_new allocate outside the loop
-   lock. */
-static void cool_future_take_locked(cool_loop *l, void *f, int64_t gen, void *out, void *err_out) {
+   lock. The error goes out in the width of the reader's slot. */
+static void cool_future_take_locked(cool_loop *l, void *f, int64_t gen, void *out, void *err_out, int64_t width) {
     cool_future *fut = (cool_future *)f;
     memcpy(out, fut->elem, (size_t)fut->elem_size);
-    *(void **)err_out = fut->err;
+    cool_err_store(err_out, fut->err, width);
     cool_timers_purge(l, f);
     int64_t dummy = 0;
     int64_t bad = cool_gen_retire_checked(f, gen, &dummy, 0);
@@ -388,8 +473,10 @@ static void cool_future_take_locked(cool_loop *l, void *f, int64_t gen, void *ou
 }
 
 /* Polls without parking, after firing due timers. Returns 0 and consumes the
-   future when it is ready, or 2 with a zeroed element while it is pending. */
-int64_t cool_future_try(void *f, int64_t gen, void *out, void *err_out) {
+   future when it is ready, or 2 with a zeroed element and no error while it is
+   pending. The error slot is width bytes, 8 or 16. */
+int64_t cool_future_try_w(void *f, int64_t gen, void *out, void *err_out, int64_t width) {
+    cool_err_width_check(width);
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
@@ -398,12 +485,17 @@ int64_t cool_future_try(void *f, int64_t gen, void *out, void *err_out) {
     cool_timers_fire_due(l);
     if (fut->state == 0) {
         memset(out, 0, (size_t)fut->elem_size);
-        *(void **)err_out = NULL;
+        cool_err_store(err_out, cool_no_err, width);
         pthread_mutex_unlock(&l->mu);
         return 2;
     }
-    cool_future_take_locked(l, f, gen, out, err_out);
+    cool_future_take_locked(l, f, gen, out, err_out, width);
     return 0;
+}
+
+/* The one word poll, a width 8 error slot. */
+int64_t cool_future_try(void *f, int64_t gen, void *out, void *err_out) {
+    return cool_future_try_w(f, gen, out, err_out, 8);
 }
 
 /* Turns a relative wait in milliseconds into an absolute monotonic deadline
@@ -429,8 +521,9 @@ static struct timespec cool_abs_deadline(int64_t ms) {
    no pool task in flight, no armed readiness watch, the wait is a deadlock
    and aborts by name; the gauges only drop after their bodies finish, and a
    drop kicks the loop, so the gate never fires against a completion still in
-   flight. */
-void cool_future_wait(void *f, int64_t gen, void *out, void *err_out) {
+   flight. The error slot is width bytes, 8 or 16. */
+void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t width) {
+    cool_err_width_check(width);
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     cool_future *fut = (cool_future *)f;
@@ -439,7 +532,7 @@ void cool_future_wait(void *f, int64_t gen, void *out, void *err_out) {
     for (;;) {
         cool_timers_fire_due(l);
         if (fut->state == 1) {
-            cool_future_take_locked(l, f, gen, out, err_out);
+            cool_future_take_locked(l, f, gen, out, err_out, width);
             return;
         }
         if (l->tlen == 0) {
@@ -454,11 +547,17 @@ void cool_future_wait(void *f, int64_t gen, void *out, void *err_out) {
     }
 }
 
+/* The one word wait, a width 8 error slot. */
+void cool_future_wait(void *f, int64_t gen, void *out, void *err_out) {
+    cool_future_wait_w(f, gen, out, err_out, 8);
+}
+
 /* Parks at most ms milliseconds. Returns 0 and consumes the future when it
-   completes in time, or 2 with a zeroed element on timeout, leaving the
-   future live, the recoverable escape from a wait the forever form would
-   call a deadlock. */
-int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *err_out) {
+   completes in time, or 2 with a zeroed element and no error on timeout,
+   leaving the future live, the recoverable escape from a wait the forever form
+   would call a deadlock. The error slot is width bytes, 8 or 16. */
+int64_t cool_future_await_ms_w(void *f, int64_t gen, int64_t ms, void *out, void *err_out, int64_t width) {
+    cool_err_width_check(width);
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     cool_future *fut = (cool_future *)f;
@@ -471,13 +570,13 @@ int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *
     for (;;) {
         cool_timers_fire_due(l);
         if (fut->state == 1) {
-            cool_future_take_locked(l, f, gen, out, err_out);
+            cool_future_take_locked(l, f, gen, out, err_out, width);
             return 0;
         }
         int64_t now = cool_mono_ms();
         if (now >= deadline) {
             memset(out, 0, (size_t)fut->elem_size);
-            *(void **)err_out = NULL;
+            cool_err_store(err_out, cool_no_err, width);
             pthread_mutex_unlock(&l->mu);
             return 2;
         }
@@ -488,6 +587,11 @@ int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *
         struct timespec ts = cool_abs_deadline(until - now);
         pthread_cond_timedwait(&l->wake, &l->mu, &ts);
     }
+}
+
+/* The one word timed wait, a width 8 error slot. */
+int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *err_out) {
+    return cool_future_await_ms_w(f, gen, ms, out, err_out, 8);
 }
 
 /* Releases a future that will never be consumed, pending or completed. The
@@ -520,7 +624,7 @@ void *cool_timer_new(int64_t ms) {
         cool_async_fatal("fatal: out of memory\n");
     }
     fut->state = 0;
-    fut->err = NULL;
+    fut->err = cool_no_err;
     fut->elem_size = 8;
     fut->waiter = NULL;
     fut->task = NULL;
@@ -558,7 +662,7 @@ void *cool_task_new(void *poll, int64_t frame_size, int64_t result_size) {
         cool_async_fatal("fatal: out of memory\n");
     }
     fut->state = 0;
-    fut->err = NULL;
+    fut->err = cool_no_err;
     fut->elem_size = elem_size;
     fut->waiter = NULL;
     cool_task *t = (cool_task *)malloc(sizeof(cool_task) + (size_t)(frame_size < 0 ? 0 : frame_size));
@@ -642,7 +746,7 @@ void cool_task_return(void *frame, void *result, int64_t n) {
             if (sz > 0) {
                 memcpy(fut->elem, result, (size_t)sz);
             }
-            fut->err = NULL;
+            fut->err = cool_no_err;
             fut->state = 1;
             if (fut->waiter) {
                 cool_task_enqueue(l, (cool_task *)fut->waiter);
@@ -688,8 +792,10 @@ void *cool_task_env_alloc(void *frame, int64_t n) {
 
 /* The exported take a resumed poll calls to consume the future it awaited. The
    pending guard catches an impossible resume on a future still in flight, then
-   the shipped retire under the loop lock runs unchanged. */
-void cool_future_take(void *f, int64_t gen, void *out, void *err_out) {
+   the shipped retire under the loop lock runs unchanged. The error slot is width
+   bytes, the size codegen reserved for an error, 8 or 16. */
+void cool_future_take_w(void *f, int64_t gen, void *out, void *err_out, int64_t width) {
+    cool_err_width_check(width);
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
@@ -699,7 +805,13 @@ void cool_future_take(void *f, int64_t gen, void *out, void *err_out) {
         pthread_mutex_unlock(&l->mu);
         cool_async_fatal("fatal: a task resumed on a pending future\n");
     }
-    cool_future_take_locked(l, f, gen, out, err_out);
+    cool_future_take_locked(l, f, gen, out, err_out, width);
+}
+
+/* The one word take, a width 8 error slot, the form the emitted IR of a one word
+   error calls. */
+void cool_future_take(void *f, int64_t gen, void *out, void *err_out) {
+    cool_future_take_w(f, gen, out, err_out, 8);
 }
 
 /* Cranks the loop until the target future completes, the only sync to async
@@ -723,9 +835,9 @@ void cool_loop_run(void *f, int64_t gen, void *out, int64_t n) {
         cool_future_check(f, gen);
         cool_future *fut = (cool_future *)f;
         if (fut->state == 1) {
-            void *err_scratch = NULL;
+            struct cool_err err_scratch = cool_no_err;
             l->cranking = 0;
-            cool_future_take_locked(l, f, gen, out, &err_scratch);
+            cool_future_take_locked(l, f, gen, out, &err_scratch, 16);
             return;
         }
         if (l->ready_head) {

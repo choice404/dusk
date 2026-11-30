@@ -19,7 +19,7 @@ extern int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t 
 extern void cool_loop_kick(void);
 extern void *cool_future_new(int64_t elem_size);
 extern int64_t cool_future_gen(void *f);
-extern int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage);
+extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
 
 /* Gauges for the event loop's deadlock check: how many spawned threads are
    alive and how many accepted pool tasks have not finished. Each count drops
@@ -369,10 +369,10 @@ typedef struct {
 } cool_recv_bridge;
 
 /* Runs off the loop thread. Blocks in cool_chan_recv, then completes the loop
-   future with the received bytes and a one word error: the closed-and-drained
-   message on the closed sentinel (cool_chan_recv returns 1), else NULL. The
-   error is staged behind a local and passed by address, the cool_future_complete
-   FFI shape. The completion is refusal tolerant, so a freed or already taken
+   future with the received bytes and an error: the closed-and-drained message
+   on the closed sentinel (cool_chan_recv returns 1), else none. The message is a
+   C string handed to cool_future_complete_c, which measures it into the future's
+   error. The completion is refusal tolerant, so a freed or already taken
    awaiter loses quietly with no fault, the racing completer rule. The gauge is
    dropped strictly after the completion returns and the loop kicked, so the
    completion is visible under the loop lock before the count can reach zero. */
@@ -384,11 +384,11 @@ static void *cool_chan_recv_bridge_main(void *arg) {
         cool_thread_fatal("fatal: out of memory\n");
     }
     int64_t rc = cool_chan_recv(b.ch, buf);
-    void *err = NULL;
+    const char *err = NULL;
     if (rc == 1) {
-        err = (void *)"receive on a closed, drained channel";
+        err = "receive on a closed, drained channel";
     }
-    cool_future_complete(b.fut, b.gen, buf, &err);
+    cool_future_complete_c(b.fut, b.gen, buf, err);
     free(buf);
     __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();
@@ -423,8 +423,7 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
         if (!zero) {
             cool_thread_fatal("fatal: out of memory\n");
         }
-        void *err = (void *)"channel receive could not start a helper thread";
-        cool_future_complete(fut, gen, zero, &err);
+        cool_future_complete_c(fut, gen, zero, "channel receive could not start a helper thread");
         free(zero);
         free(b);
         return fut;
@@ -449,24 +448,25 @@ typedef struct {
 
 /* Runs off the loop thread. Resolves one address and reads any resolver error
    immediately on this same thread, then completes the future with the record
-   and the error staged behind a local. No address completes with a zero record
-   and an error. The completion is refusal tolerant, so a freed or already taken
-   awaiter loses quietly with no fault, the racing completer rule. The gauge is
-   dropped strictly after the completion returns and the loop kicked, so the
-   completion is visible under the loop lock before the count can reach zero.
-   Frees the host copy and returns NULL after kicking the loop. */
+   and the error's C string, which the completion measures on this thread. No
+   address completes with a zero record and an error. The completion is refusal
+   tolerant, so a freed or already taken awaiter loses quietly with no fault, the
+   racing completer rule. The gauge is dropped strictly after the completion
+   returns and the loop kicked, so the completion is visible under the loop lock
+   before the count can reach zero. Frees the host copy and returns NULL after
+   kicking the loop. */
 static void *cool_net_resolve_bridge_main(void *arg) {
     cool_resolve_bridge bridge = *(cool_resolve_bridge *)arg;
     free(arg);
     uint8_t rec[32] = {0};
     int64_t count = cool_net_resolve(bridge.host, bridge.port, rec, 1);
-    void *err = NULL;
+    const char *err = NULL;
     if (count < 0) {
         err = cool_net_resolve_error();
     } else if (count == 0) {
-        err = (void *)"no address found";
+        err = "no address found";
     }
-    cool_future_complete(bridge.fut, bridge.gen, rec, &err);
+    cool_future_complete_c(bridge.fut, bridge.gen, rec, err);
     free(bridge.host);
     __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();
@@ -504,8 +504,7 @@ void *cool_net_resolve_future(void *host, int64_t port) {
         if (!zero) {
             cool_thread_fatal("fatal: out of memory\n");
         }
-        void *err = (void *)"name resolution could not start a helper thread";
-        cool_future_complete(fut, gen, zero, &err);
+        cool_future_complete_c(fut, gen, zero, "name resolution could not start a helper thread");
         free(zero);
         free(bridge->host);
         free(bridge);

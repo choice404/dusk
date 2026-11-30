@@ -2,9 +2,16 @@
    clashing with user symbols. The heap is thread safe: one mutex guards the
    generational free list and the debug tables, and the generation word is
    accessed atomically on both sides of the dereference check, so the check
-   machinery itself is never a C level data race. */
+   machinery itself is never a C level data race.
+
+   No entry the emitted IR calls takes or returns a C struct by value, here or in
+   any other runtime source: clang would lower one to an ABI shape no declare the
+   compiler writes spells. A string crosses as its two words, a pointer and an
+   int64 length, and an error slot, struct cool_err in async.c, crosses only by
+   pointer, beside the width the caller's slot holds. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -67,19 +74,41 @@ void cool_flush(void) {
     fflush(stdout);
 }
 
+/* The byte count a length carrying entry may read, defined with the entries
+   below: zero for a length of zero or less, the named null fault for a null
+   pointer beside a positive length. */
+static size_t cool_n_span(const char *p, int64_t n);
+
 /* Byte counted text writers for char, char array, and char slice printing.
    The buffer is not NUL terminated; exactly n bytes go to the stream, so an
    embedded NUL or a multibyte UTF-8 sequence passes through untouched. */
 void cool_print_bytes(const char *p, int64_t n) {
-    if (n > 0) {
-        fwrite(p, 1, (size_t)n, stdout);
+    size_t len = cool_n_span(p, n);
+    if (len > 0) {
+        fwrite(p, 1, len, stdout);
     }
 }
 
+/* The newline twin of cool_print_bytes, the line printer of a string that carries
+   its length: exactly n bytes, then the newline cool_println_cstr's puts writes, so
+   the zero string prints an empty line as a null one did. The stream stays locked
+   from the first byte to the newline, as puts holds it, so a line another thread
+   prints never lands between a text and its newline. */
+void cool_println_bytes(const char *p, int64_t n) {
+    size_t len = cool_n_span(p, n);
+    flockfile(stdout);
+    if (len > 0) {
+        fwrite(p, 1, len, stdout);
+    }
+    fputc('\n', stdout);
+    funlockfile(stdout);
+}
+
 void cool_eprint_bytes(const char *p, int64_t n) {
+    size_t len = cool_n_span(p, n);
     fflush(stdout);
-    if (n > 0) {
-        fwrite(p, 1, (size_t)n, stderr);
+    if (len > 0) {
+        fwrite(p, 1, len, stderr);
     }
 }
 
@@ -240,13 +269,14 @@ void *cool_fsb_new(void) {
    so an embedded NUL or a multibyte UTF-8 sequence passes through, matching
    cool_print_bytes. */
 void cool_fsb_bytes(void *h, const char *p, int64_t n) {
-    if (n <= 0) {
+    size_t len = cool_n_span(p, n);
+    if (len == 0) {
         return;
     }
     cool_fsb *b = (cool_fsb *)h;
-    cool_fsb_reserve(b, (size_t)n);
-    memcpy(b->buf + b->len, p, (size_t)n);
-    b->len += (size_t)n;
+    cool_fsb_reserve(b, len);
+    memcpy(b->buf + b->len, p, len);
+    b->len += len;
 }
 
 /* NUL terminated string sink for a chunk constant, a string hole, a rawptr, an
@@ -312,6 +342,13 @@ char *cool_fsb_fin(void *h) {
     return out;
 }
 
+/* The byte count the builder holds, read before cool_fsb_fin hands back the
+   finished string, so an f-string's value carries its length, NUL bytes from a
+   char hole or a piece included, with no out slot of its own. */
+int64_t cool_fsb_len(void *h) {
+    return (int64_t)((cool_fsb *)h)->len;
+}
+
 /* The std.logging level word. Default 1 (Info). Relaxed ordering is enough:
    the gate check races with a concurrent set at worst by one message, never a
    torn read, and no other memory depends on the ordering. */
@@ -335,14 +372,22 @@ void cool_log_level_set(int64_t l) {
    ever falls inside that range, so an address in it was never handed out by any
    allocator and freeing it is a misuse the runtime can name at the free itself.
    Both symbols are weak, so a linker that does not define them leaves the guard
-   inert rather than failing the link, and the guard compiles out entirely off
-   ELF, on wasm and on Mach-O, where neither symbol exists and a free of a
-   constant keeps its older undefined behavior. */
+   inert rather than failing the link.
+
+   wasm has neither symbol, but wasm-ld lays linear memory out with the static
+   data and the shadow stack below __heap_base and every malloc above it, the
+   stack first layout and the data first one alike, so there the guard is one
+   compare against that symbol, which wasi-libc's own allocator reads too. The
+   guard compiles out on Mach-O, where a free of a constant keeps its older
+   undefined behavior. */
 #if defined(__ELF__) && !defined(__wasm__) && !defined(__APPLE__) && \
     (defined(__linux__) || defined(__unix__))
 #define COOL_IMAGE_GUARD 1
 extern char __executable_start[] __attribute__((weak));
 extern char _end[] __attribute__((weak));
+#elif defined(__wasm__)
+#define COOL_IMAGE_GUARD_WASM 1
+extern unsigned char __heap_base;
 #endif
 
 /* Every free runs this, and the runtime is compiled with no optimization flag, so
@@ -360,6 +405,9 @@ __attribute__((always_inline)) static inline int cool_in_image(const void *p) {
     uintptr_t hi = (uintptr_t)(const void *)_end;
     uintptr_t q = (uintptr_t)p;
     return lo != 0 && hi > lo && q - lo < hi - lo;
+#elif defined(COOL_IMAGE_GUARD_WASM)
+    uintptr_t q = (uintptr_t)p;
+    return q != 0 && q < (uintptr_t)&__heap_base;
 #else
     (void)p;
     return 0;
@@ -377,6 +425,31 @@ static void cool_const_free_fault(const char *loc) {
         fprintf(stderr, "fatal: free of a string literal or other constant at %s; it was never allocated\n", loc);
     } else {
         fputs("fatal: free of a string literal or other constant; it was never allocated\n", stderr);
+    }
+    abort();
+}
+
+/* Every block a free can reclaim starts its payload on this boundary: a
+   generational payload sits a header and a prefix past what malloc handed back,
+   a collected one a header past it, and every header and prefix is a multiple of
+   sixteen bytes while C aligns malloc to max_align_t. The minimum keeps a target
+   whose malloc promises less from refusing a payload it really handed out. */
+#define COOL_PAYLOAD_ALIGN \
+    ((uintptr_t)(_Alignof(max_align_t) < 16 ? _Alignof(max_align_t) : 16))
+
+/* Reports a free of an address off that boundary, which no allocation handed out:
+   a view into the middle of a block, such as a cstr over ptr_add of a buffer.
+   Freeing it would read a header out of the owner's bytes and park the owner's
+   middle as a block of its own. loc is the free's "path:line", or null for a
+   caller that has none. The test catches an interior address at any offset that
+   is not a multiple of the boundary; one at such a multiple, the start of a view
+   included, reads as a block start and is the language's honor system. */
+static void cool_interior_free_fault(const char *loc) {
+    fflush(stdout);
+    if (loc) {
+        fprintf(stderr, "fatal: free of a pointer into the middle of a block at %s\n", loc);
+    } else {
+        fputs("fatal: free of a pointer into the middle of a block\n", stderr);
     }
     abort();
 }
@@ -449,13 +522,17 @@ void cool_free(void *p) {
    beside the header, never inside it. */
 #define COOL_GEN_HDR 16
 
-/* The size word carries one reserved bit. It is set while the block is parked
-   on a free list and cleared when a later allocation hands the block back out,
-   so a free of an already parked block is one load and one test rather than a
-   walk of the list. A payload size is bounded below the bit, which puts the
-   ceiling four exabytes past anything malloc can answer. */
+/* The size word carries tag bits above the size. Bit 62 is set while the block is
+   parked on a free list and cleared when a later allocation hands the block back
+   out, so a free of an already parked block is one load and one test rather than
+   a walk of the list. Bit 61 marks a block the runtime minted as a constant, an
+   argv string: it is never counted, registered, or freed, and a free of it is the
+   named constant fault. Bits 56 to 60 are reserved for a size class. A payload
+   size is bounded below them all, which puts the ceiling sixty four petabytes,
+   still past anything malloc can answer. */
 #define COOL_GEN_FREED_TAG ((int64_t)1 << 62)
-#define COOL_GEN_SIZE_MAX ((int64_t)1 << 62)
+#define COOL_GEN_STATIC_TAG ((int64_t)1 << 61)
+#define COOL_GEN_SIZE_MAX ((int64_t)1 << 56)
 
 /* Header word addresses from a payload, so the offsets are written once. */
 #define COOL_GEN_SIZE_WORD(p) ((int64_t *)((char *)(p) - COOL_GEN_HDR))
@@ -562,9 +639,24 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     }
 }
 
-/* Frees a generational block, naming the free's source line in either fault it
+/* Frees a generational block, naming the free's source line in every fault it
    can raise. Codegen passes the "path:line" of the statement; null keeps the
-   sentences without a place. */
+   sentences without a place. The tests run in this order in every build, and
+   none of them reads a prefix word, the index, flags, site, or chain an
+   AddressSanitizer or --heap-sites build keeps ahead of the header, so a misuse
+   is the same named fault in all three:
+
+     1. null frees nothing;
+     2. an address in the program image is a literal or other constant;
+     3. an address off the payload boundary points into the middle of a block;
+     4. a collected address belongs to the collector, and its free is a no op;
+     5. a size word with the static bit is a constant the runtime minted;
+     6. then the free proper, the sanitizer's gate and prefix reads included.
+
+   The collected test reads no header, by address range alone, and comes before
+   the static test since a collected block's word sixteen bytes ahead is the
+   collector's own header rather than a generational size word. So a misaligned
+   free into a collected block faults as the interior free it is. */
 void cool_gen_free_at(void *p, const char *loc) {
     if (!p) {
         return;
@@ -574,10 +666,19 @@ void cool_gen_free_at(void *p, const char *loc) {
     if (cool_in_image(p)) {
         cool_const_free_fault(loc);
     }
+    if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0) {
+        cool_interior_free_fault(loc);
+    }
     // A collected address is reclaimed by the collector's sweep, never parked on
     // the generational free list, so retiring one here is a no op.
     if (cool_gc_is_collected(p)) {
         return;
+    }
+    // The size word is the one header word read before the free proper. It is
+    // written only under the heap lock, by an allocation or a free of this same
+    // block, so a read here races only a second free of it.
+    if (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_STATIC_TAG) {
+        cool_const_free_fault(loc);
     }
 #ifdef COOL_ASAN
     (void)loc;
@@ -936,7 +1037,7 @@ char *cool_read_file(const char *path) {
         return NULL;
     }
     long n = ftell(f);
-    if (n < 0) {
+    if (n < 0 || (int64_t)n >= INT64_MAX) {
         fclose(f);
         return NULL;
     }
@@ -1488,6 +1589,420 @@ double cool_parse_float(const char *s, int64_t *ok) {
         return 0.0;
     }
     *ok = 1;
+    return v;
+}
+
+/* The length carrying string entries. A string reaches each as its two words, a
+   data pointer and a byte count, so a NUL is a byte like any other and a view
+   need not end in one. Every entry answers a length of zero, or below, before it
+   touches the pointer, so the zero string, a null pointer and a length of zero,
+   reads as empty; a null pointer beside a positive length is the named null
+   fault rather than a read of address zero. An owned result is never null: a
+   zero length result is a real one byte block holding the NUL, and every result
+   holds a NUL at its length. Each allocation goes through cool_gen_alloc, so a
+   --heap-sites build records it under the call site codegen bracketed. */
+
+/* The byte count an entry may read from p, after the zero length and null tests.
+   On a target whose size_t is narrower than a length, a length past it names
+   more bytes than memory holds, so it faults rather than narrowing to a shorter
+   count. */
+static size_t cool_n_span(const char *p, int64_t n) {
+    if (n <= 0) {
+        return 0;
+    }
+    if (!p) {
+        cool_null_fault();
+    }
+#if INT64_MAX > SIZE_MAX
+    if ((uint64_t)n > (uint64_t)SIZE_MAX) {
+        fflush(stdout);
+        fprintf(stderr, "fatal: a string length of %" PRId64 " bytes does not fit this target's memory\n", n);
+        abort();
+    }
+#endif
+    return (size_t)n;
+}
+
+/* A fresh generational string of len bytes plus the NUL after them, written by
+   the caller. Out of memory is fatal, so no owned result is ever null. */
+static char *cool_str_mint(size_t len) {
+    if (len >= (size_t)INT64_MAX) {
+        cool_fsb_oom();
+    }
+    char *out = (char *)cool_gen_alloc((int64_t)len + 1);
+    if (!out) {
+        cool_fsb_oom();
+    }
+    out[len] = 0;
+    return out;
+}
+
+/* Equality by length first, then by address, then by bytes, so two strings of
+   different lengths compare without a read and a string equals itself without
+   one. A NUL compares as a byte, and the zero string equals "". */
+int64_t cool_str_eq_n(const char *a, int64_t la, const char *b, int64_t lb) {
+    size_t x = cool_n_span(a, la);
+    (void)cool_n_span(b, lb);
+    // The lengths compare as the int64 values the strings carry, before any
+    // narrowing to a byte count
+    int64_t wa = la > 0 ? la : 0;
+    int64_t wb = lb > 0 ? lb : 0;
+    if (wa != wb) {
+        return 0;
+    }
+    if (wa == 0 || a == b) {
+        return 1;
+    }
+    return memcmp(a, b, x) == 0 ? 1 : 0;
+}
+
+/* The + operator: a fresh string of both halves' bytes and a NUL, two zero
+   strings included. */
+char *cool_str_concat_n(const char *a, int64_t la, const char *b, int64_t lb) {
+    size_t x = cool_n_span(a, la);
+    size_t y = cool_n_span(b, lb);
+    if (x > (size_t)INT64_MAX - 1 - y) {
+        cool_fsb_oom();
+    }
+    char *out = cool_str_mint(x + y);
+    if (x > 0) {
+        memcpy(out, a, x);
+    }
+    if (y > 0) {
+        memcpy(out + x, b, y);
+    }
+    return out;
+}
+
+/* The hash builtin over a string's bytes, h = h * 31 + byte over the length in
+   uint64_t, so on a string free of NUL it equals cool_hash_str to the bit and a
+   map keyed by strings probes the slots it always did. */
+int64_t cool_hash_bytes(const char *p, int64_t n) {
+    size_t len = cool_n_span(p, n);
+    const unsigned char *q = (const unsigned char *)p;
+    uint64_t h = 0;
+    for (size_t i = 0; i < len; i++) {
+        h = h * 31u + (uint64_t)q[i];
+    }
+    return (int64_t)h;
+}
+
+/* An owned copy of n bytes at p with a NUL after them, the zero length copy a one
+   byte block. A negative count names no bytes and faults by name. */
+char *cool_str_copy(const char *p, int64_t n) {
+    if (n < 0) {
+        fflush(stdout);
+        fprintf(stderr, "fatal: a string length cannot be negative, got %" PRId64 "\n", n);
+        abort();
+    }
+    size_t len = cool_n_span(p, n);
+    char *out = cool_str_mint(len);
+    if (len > 0) {
+        memcpy(out, p, len);
+    }
+    return out;
+}
+
+/* The length of a C string measured once, the zero string's for null. */
+int64_t cool_strlen0(const char *p) {
+    return p ? (int64_t)strlen(p) : 0;
+}
+
+/* The NUL test of a string about to cross to C as a C string. A C string ends at
+   its first NUL, so a NUL inside the length would hand C a shorter text than the
+   program holds; that is a fault naming the offset, never a silent cut. */
+static void cool_nul_check(const char *p, int64_t n, const char *loc) {
+    size_t len = cool_n_span(p, n);
+    if (len == 0) {
+        return;
+    }
+    const char *z = memchr(p, 0, len);
+    if (!z) {
+        return;
+    }
+    int64_t at = (int64_t)(z - p);
+    fflush(stdout);
+    if (loc) {
+        fprintf(stderr, "fatal: string holds a NUL byte at offset %" PRId64 "; a C string cannot carry it at %s\n", at, loc);
+    } else {
+        fprintf(stderr, "fatal: string holds a NUL byte at offset %" PRId64 "; a C string cannot carry it\n", at);
+    }
+    abort();
+}
+
+/* The check of cptr, which hands C a string's own bytes in place. */
+void cool_cptr_check(const char *p, int64_t n, const char *loc) {
+    cool_nul_check(p, n, loc);
+}
+
+/* The check of cbuf, which hands C a terminated copy of a string's bytes. */
+void cool_cbuf_check(const char *p, int64_t n, const char *loc) {
+    cool_nul_check(p, n, loc);
+}
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
+/* Copies a text that carries its length into a NUL terminated buffer for a C
+   call, the caller's stack buffer of cap bytes when it fits and a malloc'd one
+   otherwise. Answers null when the text holds a NUL, which no C string carries,
+   so the caller refuses it before C sees a shorter text than the program holds. */
+static char *cool_ctext(char *stack, size_t cap, const char *p, int64_t n) {
+    size_t len = cool_n_span(p, n);
+    if (len > 0 && memchr(p, 0, len)) {
+        return NULL;
+    }
+    char *buf = stack;
+    if (len >= cap) {
+        buf = malloc(len + 1);
+        if (!buf) {
+            cool_fsb_oom();
+        }
+    }
+    if (len > 0) {
+        memcpy(buf, p, len);
+    }
+    buf[len] = 0;
+    return buf;
+}
+
+/* Releases a cool_ctext buffer that did not fit the stack. */
+static void cool_ctext_done(char *buf, char *stack) {
+    if (buf && buf != stack) {
+        free(buf);
+    }
+}
+
+/* Reads a whole file named by a C path into a generational buffer with a NUL
+   after its bytes, writing the byte count read through len. Null on any failure,
+   as cool_read_file answers, and also where that twin answers a short buffer:
+   when the read itself fails, a directory on some filesystems among them. */
+static char *cool_slurp_file(const char *path, int64_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    long n = ftell(f);
+    if (n < 0 || (int64_t)n >= INT64_MAX) {
+        fclose(f);
+        return NULL;
+    }
+    rewind(f);
+    char *buf = (char *)cool_gen_alloc((int64_t)n + 1);
+    if (!buf) {
+        fclose(f);
+        return NULL;
+    }
+    size_t rd = fread(buf, 1, (size_t)n, f);
+    int failed = ferror(f);
+    fclose(f);
+    if (failed) {
+        cool_gen_free_at(buf, NULL);
+        return NULL;
+    }
+    buf[rd] = '\0';
+    *len = (int64_t)rd;
+    return buf;
+}
+
+/* read_file over a path that carries its length. The path is copied into a
+   terminated buffer before C sees it, so a view with no NUL after it opens the
+   file it names. *status_len is the byte count read on success, -1 for a read
+   failure, and -2 for a path holding a NUL, which is refused before any open;
+   the result is null exactly when the status is negative. Every byte of the file
+   is in the result, a NUL included, and a NUL follows them. */
+char *cool_read_file_n(const char *path, int64_t n, int64_t *status_len) {
+    char stack[PATH_MAX];
+    char *cpath = cool_ctext(stack, sizeof stack, path, n);
+    if (!cpath) {
+        *status_len = -2;
+        return NULL;
+    }
+    int64_t len = -1;
+    char *buf = cool_slurp_file(cpath, &len);
+    cool_ctext_done(cpath, stack);
+    *status_len = buf ? len : -1;
+    return buf;
+}
+
+/* write_file over a path and data that both carry their lengths: truncates the
+   file and writes exactly dn bytes, NUL bytes included. Returns the count
+   written, -1 on failure, the close included, and -2 for a path holding a NUL,
+   refused before any open, so a NUL can never truncate the path into another
+   file's name. */
+int64_t cool_write_file_n(const char *path, int64_t pn, const char *data, int64_t dn) {
+    char stack[PATH_MAX];
+    char *cpath = cool_ctext(stack, sizeof stack, path, pn);
+    if (!cpath) {
+        return -2;
+    }
+    size_t len = cool_n_span(data, dn);
+    FILE *f = fopen(cpath, "wb");
+    cool_ctext_done(cpath, stack);
+    if (!f) {
+        return -1;
+    }
+    size_t wr = len > 0 ? fwrite(data, 1, len, f) : 0;
+    // The bytes may sit in the stream's buffer until the close writes them, so
+    // a failed close is a failed write, a full device among them
+    int closed = fclose(f);
+    if (wr != len || closed != 0) {
+        return -1;
+    }
+    return (int64_t)wr;
+}
+
+/* parse_float over a text that carries its length. The whole length must parse,
+   as cool_parse_float requires of the text up to its NUL; a NUL inside the length
+   is a byte strtod cannot consume, so the text fails as unparsable. */
+double cool_parse_float_n(const char *s, int64_t n, int64_t *ok) {
+    char stack[PATH_MAX];
+    char *text = cool_ctext(stack, sizeof stack, s, n);
+    *ok = 0;
+    if (!text) {
+        return 0.0;
+    }
+    double v = 0.0;
+    if (text[0] != '\0') {
+        char *end;
+        double d = strtod(text, &end);
+        if (*end == '\0') {
+            *ok = 1;
+            v = d;
+        }
+    }
+    cool_ctext_done(text, stack);
+    return v;
+}
+
+/* read_line with the line's length written through len: one line of stdin, the
+   newline stripped and every other byte kept, a NUL included. At end of input,
+   or when memory runs out, the result is null and *len is -1; an empty line is a
+   one byte block holding the NUL. */
+char *cool_read_line_n(int64_t *len) {
+    *len = -1;
+    size_t cap = 128;
+    size_t n = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    int c = fgetc(stdin);
+    if (c == EOF) {
+        free(buf);
+        return NULL;
+    }
+    while (c != EOF && c != '\n') {
+        if (n + 1 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        buf[n] = (char)c;
+        n++;
+        c = fgetc(stdin);
+    }
+    buf[n] = '\0';
+    char *out = cool_gen_dup(buf, n);
+    if (out) {
+        *len = (int64_t)n;
+    }
+    return out;
+}
+
+/* read_all with the byte count written through len: all of stdin, every byte
+   kept. Empty input is a one byte block holding the NUL; the result is null and
+   *len is -1 only when memory runs out. */
+char *cool_read_all_n(int64_t *len) {
+    *len = -1;
+    size_t cap = 1024;
+    size_t n = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    int c = fgetc(stdin);
+    while (c != EOF) {
+        if (n + 1 >= cap) {
+            cap *= 2;
+            char *nb = realloc(buf, cap);
+            if (!nb) {
+                free(buf);
+                return NULL;
+            }
+            buf = nb;
+        }
+        buf[n] = (char)c;
+        n++;
+        c = fgetc(stdin);
+    }
+    buf[n] = '\0';
+    char *out = cool_gen_dup(buf, n);
+    if (out) {
+        *len = (int64_t)n;
+    }
+    return out;
+}
+
+/* One string of an argv block, the layout of a dusk string */
+typedef struct {
+    const char *p;
+    int64_t n;
+} cool_argv_str;
+
+/* A static block of size bytes: this build's whole prefix, zero filled, so every
+   word an AddressSanitizer or --heap-sites build reads ahead of a header lies
+   inside the block, then the header, [size | static][generation 0], then the
+   zeroed payload. The static bit turns a free of it into the named constant
+   fault, and generation zero is the untracked sentinel. It is not counted by the
+   gauge or entered in the registry, so a heap report and the live counters show
+   only what the program allocated. */
+static char *cool_static_mint(size_t size) {
+    if (size >= (size_t)COOL_GEN_SIZE_MAX) {
+        cool_fsb_oom();
+    }
+    char *base = calloc(1, COOL_GEN_PRE + COOL_GEN_HDR + size);
+    if (!base) {
+        cool_fsb_oom();
+    }
+    char *q = base + COOL_GEN_PRE + COOL_GEN_HDR;
+    *COOL_GEN_SIZE_WORD(q) = (int64_t)size | COOL_GEN_STATIC_TAG;
+    *COOL_GEN_GEN_WORD(q) = 0;
+    return q;
+}
+
+/* The strings main(argc, argv) hands a program: one static block of argc pairs
+   and, per argument, its bytes and a NUL copied once into a static block of
+   their own, so no free reclaims the pairs or a string, and each such free is the
+   named constant fault. An empty argv is still a block, so the result is never
+   null. */
+void *cool_argv_strings(int32_t argc, char **argv) {
+    int64_t count = argc > 0 ? (int64_t)argc : 0;
+    size_t slots = (size_t)(count > 0 ? count : 1);
+    if (slots > ((size_t)COOL_GEN_SIZE_MAX - 1) / sizeof(cool_argv_str)) {
+        cool_fsb_oom();
+    }
+    cool_argv_str *v = (cool_argv_str *)cool_static_mint(slots * sizeof(cool_argv_str));
+    for (int64_t i = 0; i < count; i++) {
+        const char *a = argv[i] ? argv[i] : "";
+        size_t len = strlen(a);
+        if (len >= (size_t)COOL_GEN_SIZE_MAX - 1) {
+            cool_fsb_oom();
+        }
+        char *q = cool_static_mint(len + 1);
+        memcpy(q, a, len);
+        v[i].p = q;
+        v[i].n = (int64_t)len;
+    }
     return v;
 }
 
