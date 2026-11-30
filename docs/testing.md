@@ -200,7 +200,9 @@ and `bootstrap_tampered_ll`. The two tampered checks copy the v1.17.3 binary and
 its decompressed IR, change the byte at offset 4096, and pass when the walk refuses
 each copy at its sha256 with exit 2 and caches nothing; the binary check first
 requires the copy to still print `dusk 1.17.3`, so it proves the sum is what
-refuses it. A walk links and
+refuses it. The two IR checks name the root with `--from v1.17.3`, since a bare
+`.ll` is read as the tree's seed, and each walk from the root climbs every hop
+after it to the tree's seed and stops there. A walk links and
 builds compilers, so these run once per gate and never in the golden suite, each
 with an empty seed cache of its own under `target/testrun/chain_<name>/`, and none
 of them builds the tree, so the compiler under test stays in place.
