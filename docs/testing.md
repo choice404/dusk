@@ -309,6 +309,10 @@ single run line. The special's name selects its handler.
   `tests/abi/old_forms.ll` is the IR the chain's seed emits for
   `tests/abi/old_forms.dusk`, and it calls the runtime entries a string used while
   it was one word, so the record proves the runtime still defines them.
+  `tests/abi/old_errors.ll`, the same seed's IR for `tests/abi/old_errors.dusk`,
+  takes an awaited error through the width 8 future entry, `cool_future_take`, and
+  passes std's futures a one word error slot, so its record proves the runtime still
+  reads and writes an error that was one word.
 - `release_fault` builds the record's `file` with `build --release`, runs the
   binary with the record's `args` and no stdin, and requires a non zero exit, the
   record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name
@@ -394,13 +398,13 @@ Three build flags, read by `build`, `run`, and `ir` alike, prove that a change t
 how a string or an error is laid out reached every site that lowers one. Each is off in a plain build, and a
 build with all three off emits the same bytes as one that never heard of them.
 
-- `--layout-probe` lowers an error to the one member identified struct
-  `%dusk.error = type { ptr }`. It is the size of the word an error lowers to
-  otherwise, so every size, frame, and runtime record stays as it is, but it is its
-  own LLVM type, so a site that spells an error by hand, or passes one where a
-  string or a raw pointer belongs, is a clang type error on the path that runs. A
-  string needs no probe: it is the identified pair `%dusk.string = type { ptr, i64 }`
-  in every build, apart from a slice or a managed pointer of the same layout.
+- `--layout-probe` is accepted and changes nothing. It lowered an error to a one
+  member identified struct while an error was one word, so a site that spelled an
+  error by hand was a clang type error. A string and an error are now the identified
+  pairs `%dusk.string` and `%dusk.error`, both `type { ptr, i64 }`, in every build,
+  apart from each other and from a slice or a managed pointer of the same layout, so
+  a site that spells either by hand, or passes one where the other belongs, is a
+  clang type error on the path that runs without the flag.
 - `--layout-check` asks the type pass for the kind of every expression of the
   module codegen lowers, a string, an error, a `*raw char`, another type, or none,
   and holds what codegen lowers each to against it, at every expression, place,

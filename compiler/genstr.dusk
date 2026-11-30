@@ -1,10 +1,10 @@
 /** genstr: strings and errors as code generation reads and builds them. Every
  *  lowering that touches a string's data or length, or an error's message, goes
  *  through these helpers, so the layout of either changes in one place. A string is
- *  the pair %dusk.string, its data pointer and its byte length; an error is one word,
- *  its message pointer, and under the probe a one member struct the helpers extract
- *  and insert its word through. The kind check --layout-check runs at every
- *  expression lives here beside them.
+ *  the pair %dusk.string, its data pointer and its byte length; an error is the pair
+ *  %dusk.error, its message's data pointer and byte length, a null pointer for no
+ *  error. The kind check --layout-check runs at every expression lives here beside
+ *  them.
  */
 
 @paradigm procedural
@@ -95,14 +95,18 @@ export func str_lit_val(s: *GenFuncState, lit: StrLit) -> Val {
 
 /** The data pointer of a string value, the address of its first byte, read out of the
  *  pair. A constant string, a literal or the zero string, answers its pointer with no
- *  instruction. Any other value, an error's message or a raw char pointer, is its own
- *  word, read through the probe's struct where it has one.
+ *  instruction. A raw char pointer is its own word. An error is never read here; its
+ *  message is err_msg's.
  *  @param s the function state
  *  @param v the string value
  *  @return the pointer operand */
 export func str_data(s: *GenFuncState, v: Val) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
-    if !cty_is_string(c, v.ty) { return gs_word_of(s, v) }
+    if cty_is_error(c, v.ty) {
+        emit_error((*s).module, "internal: a string's data was read from an error; its message is the string")
+        return gs_copy("null")
+    }
+    if !cty_is_string(c, v.ty) { return gs_copy(v.op) }
     cty_touch(c, v.ty)
     known, data, len := gs_const_parts(v.op)
     if known {
@@ -198,7 +202,8 @@ func gs_const_parts(op: string) -> (bool, string, string) {
     return (true, substring(op, 6, comma), substring(op, comma + 6, n - 2))
 }
 
-// One member of a string pair, 0 its data and 1 its length, read with an extractvalue
+// One member of a string or error pair, 0 its data and 1 its length, read with an
+// extractvalue
 func gs_pair_part(s: *GenFuncState, v: Val, index: int64) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
     dest: string = next_tmp((*s).fb)
@@ -208,68 +213,155 @@ func gs_pair_part(s: *GenFuncState, v: Val, index: int64) -> string {
     return dest
 }
 
-/** The message pointer of an error value, null for no error.
+/** The message pointer of an error value, null for no error, read out of the pair. A
+ *  constant error, no error or one made from a literal, answers its pointer with no
+ *  instruction.
  *  @param s the function state
  *  @param v the error value
  *  @return the pointer operand */
 export func err_data(s: *GenFuncState, v: Val) -> string {
-    return gs_word_of(s, v)
+    return gs_err_part(s, v, 0)
 }
 
-/** An error value carrying a string as its message. An error is one word, its
- *  message pointer, so the string's length is not kept and the message is measured
- *  again where it is read as a string. A message whose data is null, the zero string,
- *  becomes the static empty text, so the error exists as one made with an empty
- *  message does; a literal message is never null and takes no select.
+// The byte count of an error's message, 0 for no error, read out of the pair
+func err_len(s: *GenFuncState, v: Val) -> string {
+    return gs_err_part(s, v, 1)
+}
+
+// One member of an error pair, 0 its message pointer and 1 its byte count: an operand
+// with no instruction for a constant error, an extractvalue otherwise
+func gs_err_part(s: *GenFuncState, v: Val, index: int64) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    if !cty_is_error(c, v.ty) {
+        emit_error((*s).module, "internal: an error's message was read from a value that is not an error")
+        if index == 0 { return gs_copy("null") }
+        return gs_copy("0")
+    }
+    cty_touch(c, v.ty)
+    known, data, len := gs_const_parts(v.op)
+    if known && index == 0 {
+        free(len)
+        return data
+    }
+    if known {
+        free(data)
+        return len
+    }
+    free(data)
+    free(len)
+    return gs_pair_part(s, v, index)
+}
+
+// The constant pair of a pointer and a byte count, the operand a constant string or
+// error is written as, zeroinitializer for a null pointer, so no error and the zero
+// string are what zero() writes
+func gs_const_pair(data: string, len: string) -> string {
+    if str_eq(data, "null") { return gs_copy("zeroinitializer") }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "{ ptr ")
+    sb_push(b, data)
+    sb_push(b, ", i64 ")
+    sb_push(b, len)
+    sb_push(b, " }")
+    out: string = gs_built(b)
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// A pair of type ty, a string or an error, built member by member from a pointer and
+// a byte count
+func gs_build_pair(s: *GenFuncState, ty: int64, data: string, len: string) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ll: string = cty_ll(c, ty)
+    half: string = next_tmp((*s).fb)
+    fb_insertvalue((*s).fb, half, ll, "undef", "ptr", data, 0)
+    whole: string = next_tmp((*s).fb)
+    fb_insertvalue((*s).fb, whole, ll, half, "i64", len, 1)
+    free(half)
+    free(ll)
+    return whole
+}
+
+/** An error value carrying a string as its message, the string's data pointer and its
+ *  byte count both kept, so a NUL inside the message and a message that is a view
+ *  read back whole. A message whose data is null, the zero string, becomes the static
+ *  empty text with a count of 0, so the error exists as one made with an empty
+ *  message does. A constant message, a literal or the zero string, makes a constant
+ *  error and emits no instruction, so a caller may reserve a name before making one.
  *  @param s the function state
  *  @param msg the message, a string value
  *  @return the error operand */
 export func err_make(s: *GenFuncState, msg: Val) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
-    data: string = str_data(s, msg)
+    ety: int64 = cty_error(c)
+    cty_touch(c, ety)
+    if !cty_is_string(c, msg.ty) {
+        emit_error((*s).module, "internal: an error's message was made from a value that is not a string")
+        return gs_copy("zeroinitializer")
+    }
+    empty: string = emit_string_text((*s).module, "").label
     known, cdata, clen := gs_const_parts(msg.op)
-    free(clen)
-    mut word: string = gs_copy(data)
-    if known && str_eq(cdata, "null") {
-        free(word)
-        word = gs_copy(emit_string_text((*s).module, "").label)
-    } else if !known {
-        empty: string = emit_string_text((*s).module, "").label
-        isnull: string = next_tmp((*s).fb)
-        op2((*s).fb, isnull, "icmp eq", "ptr", data, "null")
-        free(word)
-        word = next_tmp((*s).fb)
-        fb_select((*s).fb, word, isnull, "ptr", empty, data)
-        free(isnull)
+    if known {
+        mut out: string = ""
+        if str_eq(cdata, "null") { out = gs_const_pair(empty, "0") } else { out = gs_const_pair(cdata, clen) }
+        free(cdata)
+        free(clen)
+        return out
     }
     free(cdata)
-    free(data)
-    out: string = gs_wrap_word(s, cty_error(c), word)
+    free(clen)
+    data: string = str_data(s, msg)
+    len: string = str_len_op(s, msg)
+    isnull: string = next_tmp((*s).fb)
+    op2((*s).fb, isnull, "icmp eq", "ptr", data, "null")
+    word: string = next_tmp((*s).fb)
+    fb_select((*s).fb, word, isnull, "ptr", empty, data)
+    count: string = next_tmp((*s).fb)
+    fb_select((*s).fb, count, isnull, "i64", "0", len)
+    out2: string = gs_build_pair(s, ety, word, count)
+    free(count)
     free(word)
-    return out
+    free(isnull)
+    free(len)
+    free(data)
+    return out2
 }
 
-/** The message of an error value as a string value: its message pointer and the
- *  length measured once here, since an error keeps only the pointer. No error reads
- *  as the zero string.
+/** The message of an error value as a string value, the pointer and byte count the
+ *  error carries, with nothing measured. No error reads as the zero string. A
+ *  constant error answers a constant string and emits no instruction.
  *  @param s the function state
  *  @param v the error value
  *  @return the string operand */
 export func err_msg(s: *GenFuncState, v: Val) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    sty: int64 = cty_string(c)
+    cty_touch(c, sty)
+    known, cdata, clen := gs_const_parts(v.op)
+    if known && cty_is_error(c, v.ty) {
+        out: string = gs_const_pair(cdata, clen)
+        free(cdata)
+        free(clen)
+        return out
+    }
+    free(cdata)
+    free(clen)
     data: string = err_data(s, v)
-    out: string = str_from_cstring(s, data)
+    len: string = err_len(s, v)
+    out2: string = gs_build_pair(s, sty, data, len)
+    free(len)
     free(data)
-    return out
+    return out2
 }
 
-/** The no error value, a constant.
+/** The no error value, a constant: a null message pointer and a count of 0.
  *  @param s the function state
  *  @return the operand */
 export func err_none(s: *GenFuncState) -> string {
     c: *CTyArena = genctx_ctys((*s).ctx)
     cty_touch(c, cty_error(c))
-    if cty_probe(c) { return gs_copy("zeroinitializer") }
-    return gs_copy("null")
+    return gs_copy("zeroinitializer")
 }
 
 /** The address of byte idx of a string value, the byte an index reads, bound checked
@@ -321,32 +413,5 @@ export func str_index_val(s: *GenFuncState, v: Val, idx: string) -> string {
     free(ol)
     free(len)
     free(data)
-    return dest
-}
-
-// The one word under an error: the value itself, or under the probe member 0 of its
-// struct. Any other value, a raw char pointer included, is its own word
-func gs_word_of(s: *GenFuncState, v: Val) -> string {
-    c: *CTyArena = genctx_ctys((*s).ctx)
-    cty_touch(c, v.ty)
-    if !cty_probe(c) { return gs_copy(v.op) }
-    if !cty_is_error(c, v.ty) { return gs_copy(v.op) }
-    dest: string = next_tmp((*s).fb)
-    ll: string = cty_ll(c, v.ty)
-    fb_extractvalue((*s).fb, dest, ll, v.op, 0)
-    free(ll)
-    return dest
-}
-
-// An error of type ty around one word: the word itself, or under the probe a fresh
-// struct holding it
-func gs_wrap_word(s: *GenFuncState, ty: int64, word: string) -> string {
-    c: *CTyArena = genctx_ctys((*s).ctx)
-    cty_touch(c, ty)
-    if !cty_probe(c) { return gs_copy(word) }
-    dest: string = next_tmp((*s).fb)
-    ll: string = cty_ll(c, ty)
-    fb_insertvalue((*s).fb, dest, ll, "undef", "ptr", word, 0)
-    free(ll)
     return dest
 }
