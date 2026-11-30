@@ -1,0 +1,229 @@
+// tcstrown: The borrowed string verdicts, the join of a branching value, the demotion of a
+// reassigned binding, and the borrows a branch body carries past its end.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcown
+
+// The joined string verdict of a branching expression shares the branch verdict table
+// with the managed verdict, under the expression's negated id, and each branch tail names
+// the expression it hands its value to in a third key space below both. The managed key
+// must stay apart while the walks run: a present managed entry is the evidence an
+// enclosing walk reads to call a nested branching tail managed, and a string result is
+// never that
+func str_join_key(id: int64) -> int64 { return -1 - id }
+func str_tail_key(id: int64) -> int64 { return -1099511627776 - id }
+func str_typed_key(id: int64) -> int64 { return -2199023255552 - id }
+
+/** Names, before a match or if used as a value is walked, the expression each of its
+ *  branch tails hands a value to, so the tail can be judged when its branch infers it.
+ *  @params tc - The surface checker
+ *  @params id - The branching expression's id
+ *  @params e - The branching expression */
+export func note_branch_tails(tc: *TypeChecker, id: int64, e: ExprNode) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    for i in 0..branch_count(a, e) {
+        tail_id: int64 = branch_tail_at(a, e, i)
+        if tail_id >= 0 { map_put((*tc).match_own, str_tail_key(tail_id), id) }
+    }
+}
+
+/** The branching expression a branch tail hands its value to, or -1 when the expression
+ *  is no branch tail.
+ *  @params tc - The surface checker
+ *  @params tail_id - The expression just inferred
+ *  @returns {int64} - The match or if expression's id, or -1 */
+export func str_tail_owner(tc: *TypeChecker, tail_id: int64) -> int64 {
+    return unwrap_or(map_get((*tc).match_own, str_tail_key(tail_id)), -1)
+}
+
+/** Records that a string valued if, ternary, or match expression hands out a borrow:
+ *  some branch tail is a string the branch does not own. Written as each tail is
+ *  inferred, with its branch scope live, so a tail naming a branch local binding or a
+ *  payload binder is judged by that binding's own record. Surface only.
+ *  @params tc - The surface checker
+ *  @params id - The branching expression's id */
+export func set_str_join(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only { return }
+    map_put((*tc).match_own, str_join_key(id), own_borrow())
+}
+
+/** Records that a string tail, rather than one whose surface type is open, made a join
+ *  borrow, so a refusal of it names a string
+ *  @params tc - The surface checker
+ *  @params id - The branching expression */
+export func set_str_join_typed(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only { return }
+    map_put((*tc).match_own, str_typed_key(id), 1)
+}
+
+/** Whether a string tail made a branching expression's join borrow
+ *  @params tc - The surface checker
+ *  @params id - The branching expression
+ *  @returns {bool} - True when a known string tail borrowed */
+export func str_join_typed(tc: *TypeChecker, id: int64) -> bool {
+    if (*tc).types_only { return false }
+    return map_has((*tc).match_own, str_typed_key(id))
+}
+
+/** Hands a borrowed string join to the consumers once its walk is done. An outermost
+ *  branching expression with no managed verdict of its own takes the borrow as its
+ *  branch verdict, which a binding, a destructured member, a free, and a move already
+ *  read; a nested one keeps it apart, since its enclosing walk joins it as a tail and
+ *  must not mistake it for managed evidence.
+ *  @params tc - The surface checker
+ *  @params id - The branching expression whose walk just finished */
+export func settle_str_join(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only { return }
+    joins: *Map<int64, int64> = (*tc).match_own
+    if !map_has(joins, str_join_key(id)) || map_has(joins, str_tail_key(id)) { return }
+    if match_own_of(tc, id) >= 0 { return }
+    set_match_own(tc, id, own_borrow())
+}
+
+/** The borrowed verdict of a string valued expression, the one judgment every string
+ *  consumer reads: a binding's initializer, a destructured member, a reassignment, and
+ *  free. A call answers its alias verdict, a name its borrow record, and an if, a
+ *  ternary, or a match the join its walk recorded over every branch tail, so a borrow
+ *  laundered through a branch is still a borrow. Anything else is a value the
+ *  expression makes, and answers 0.
+ *  @params tc - The surface checker holding the ownership records
+ *  @params expr_id - The string valued expression
+ *  @returns {int64} - own_borrow() or 0 */
+export func str_value_verdict(tc: *TypeChecker, expr_id: int64) -> int64 {
+    if (*tc).types_only || expr_id < 0 { return 0 }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind == xk_call() { return str_call_verdict(tc, e) }
+    if e.kind == xk_ident() {
+        if own_of(tc, ast_name(a, e.a)) == own_borrow() { return own_borrow() }
+        return 0
+    }
+    if e.kind == xk_match() || e.kind == xk_ifexpr() {
+        return unwrap_or(map_get((*tc).match_own, str_join_key(expr_id)), 0)
+    }
+    return 0
+}
+
+/** Demotes a string binding assigned a borrowed value to a borrow for the rest of its
+ *  scope. The record is written in the scope that declared the name, so an assignment
+ *  inside a branch demotes the binding itself, and nothing promotes it back: past the
+ *  branch the binding may hold either value, and only one of them is its own. The body
+ *  of an if statement or a loop restores the records it started from, so
+ *  keep_str_borrows carries this one past it.
+ *  @params tc - The surface checker
+ *  @params name - The assigned binding */
+export func demote_str_binding(tc: *TypeChecker, name: string) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    i: int64 = name_scope_index(tc, name)
+    if i >= 0 && i < vec_len(owns) { map_put(vec_get(owns, i), name, own_borrow()) }
+}
+
+// The index of the scope that declares a name, the innermost one, or -1
+func name_scope_index(tc: *TypeChecker, name: string) -> int64 {
+    scopes: *Vector<*Map<string, int64>> = (*tc).scopes
+    mut i: int64 = vec_len(scopes) - 1
+    while i >= 0 {
+        if map_has(vec_get(scopes, i), name) { return i }
+        i--
+    }
+    return -1
+}
+
+/** Records a defer that frees or moves a binding, so an assignment that later hands the
+ *  binding a borrow is refused: the defer runs when the function returns and would
+ *  release what the binding holds by then.
+ *  @params tc - The surface checker
+ *  @params expr_id - The deferred expression */
+export func note_defer_release(tc: *TypeChecker, expr_id: int64) -> void {
+    if (*tc).types_only || expr_id < 0 { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind != xk_call() || e.c < 1 { return }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return }
+    fname: string = ast_name(a, callee.a)
+    isMove: bool = str_eq(fname, "move")
+    if (!isMove && !str_eq(fname, "free")) || is_local(tc, fname) { return }
+    arg: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, e.b))
+    if arg.kind != xk_ident() { return }
+    name: string = ast_name(a, arg.a)
+    idx: int64 = name_scope_index(tc, name)
+    if idx < 0 { return }
+    mut tag: int64 = idx * 2
+    if isMove { tag = tag + 1 }
+    map_put((*tc).defer_releases, name, tag)
+}
+
+/** The refusal an assignment of a borrow to a binding earns when a defer of the function
+ *  releases that same binding, or the empty string
+ *  @params tc - The surface checker
+ *  @params name - The assigned binding
+ *  @params noun - What the borrow is, a string or a value
+ *  @returns {string} - The sentence, or the empty string */
+export func defer_release_msg(tc: *TypeChecker, name: string, noun: string) -> string {
+    m: *Map<string, int64> = (*tc).defer_releases
+    if !map_has(m, name) { return "" }
+    tag: int64 = unwrap_or(map_get(m, name), -1)
+    if tag / 2 != name_scope_index(tc, name) { return "" }
+    mut verb: string = "freed"
+    if tag % 2 == 1 { verb = "moved" }
+    return "'" + name + "' is " + verb + " by a defer when the function returns, so it cannot take a borrowed " + noun + "; bind the borrow to a name of its own"
+}
+
+/** How many borrow records the live scopes hold, the measure a loop's fixpoint waits on
+ *  besides its escape snapshot: a borrow a loop body carries out can reach another name
+ *  on the next walk, and the count only grows
+ *  @params tc - The surface checker
+ *  @returns {int64} - The count */
+export func borrow_record_count(tc: *TypeChecker) -> int64 {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    mut n: int64 = 0
+    for i in 0..vec_len(owns) {
+        m: *Map<string, int64> = vec_get(owns, i)
+        for j in 0..map_len(m) {
+            if map_val_at(m, j) == own_borrow() { n++ }
+        }
+    }
+    return n
+}
+
+/** Carries the string borrows a branch or a loop body made past the end of it. The body
+ *  restores the ownership records it started from, which forgets a `mut` string an
+ *  assignment inside it demoted; the binding may hold that borrow on the path through
+ *  the body, so the join is a borrow whichever path ran, a loop's path that never runs
+ *  the body included. Only a binding of an enclosing scope that the body turned into a
+ *  borrow is carried, a string or one whose surface type is still open; every other
+ *  record is restored as it was.
+ *  @params tc - The surface checker, its records as the body left them
+ *  @params saved - The records the body started from, about to be restored */
+export func keep_str_borrows(tc: *TypeChecker, saved: *Vector<*Map<string, int64>>) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    scopes: *Vector<*Map<string, int64>> = (*tc).scopes
+    mut depth: int64 = vec_len(saved)
+    if vec_len(owns) < depth { depth = vec_len(owns) }
+    if vec_len(scopes) < depth { depth = vec_len(scopes) }
+    for i in 0..depth {
+        now: *Map<string, int64> = vec_get(owns, i)
+        before: *Map<string, int64> = vec_get(saved, i)
+        types: *Map<string, int64> = vec_get(scopes, i)
+        for j in 0..map_len(now) {
+            name: string = map_key_at(now, j)
+            demoted: bool = map_val_at(now, j) == own_borrow() && unwrap_or(map_get(before, name), 0) != own_borrow()
+            tyid: int64 = unwrap_or(map_get(types, name), -1)
+            isTextLike: bool = tyid >= 0 && (is_str_ty(tc, tyid) || ty_get((*tc).ty, tyid).kind == tyk_unknown())
+            if demoted && isTextLike { map_put(before, name, own_borrow()) }
+        }
+    }
+}

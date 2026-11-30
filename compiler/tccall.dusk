@@ -15,11 +15,13 @@
 @import tcfit
 @import tciface
 @import tcown
+@import tcstrown
 @import tcesccap
 @import tccallshape
 @import tccallcheck
 @import tczero
 @import tczerocall
+@import tcbuiltinarg
 
 // The free sentence for a name with a borrow record, chosen by the operand's type: a
 // string is borrowed text, everything else the pointer the record was first made for.
@@ -157,6 +159,11 @@ export func borrow_expr_ast(tc: *TypeChecker, expr_id: int64) -> int64 {
     if expr.kind == xk_ident() { return borrow_name_ast(tc, ast_name(a, expr.a)) }
     if expr.kind == xk_call() { return borrow_call_ast(tc, expr) }
     if expr.kind == xk_field() { return borrow_field_ast(tc, borrow_expr_ast(tc, expr.a), expr.b) }
+    // A branching expression whose join a string tail made a borrow is a string; its
+    // surface type is open
+    if (expr.kind == xk_match() || expr.kind == xk_ifexpr()) && str_join_typed(tc, expr_id) {
+        return ast_type(a, tk_named(), ast_intern(a, "string"), 0, 0)
+    }
     if expr.kind == xk_unary() && expr.a == uop_deref() {
         base: int64 = borrow_expr_ast(tc, expr.b)
         if base < 0 { return -1 }
@@ -222,6 +229,58 @@ export func borrow_call_ty(tc: *TypeChecker, call: ExprNode, inferred: int64) ->
     declared: int64 = borrow_call_ast(tc, call)
     if declared >= 0 { return tc_type(tc, declared) }
     return inferred
+}
+
+// The type a branch tail is judged as: its own, or its declaration's when that is open
+func str_tail_ty(tc: *TypeChecker, tail_id: int64, tail_ty: int64) -> int64 {
+    if ty_get((*tc).ty, tail_ty).kind != tyk_unknown() { return tail_ty }
+    a: *Ast = (*tc).ast
+    tail: ExprNode = vec_get((*a).exprs, tail_id)
+    if tail.kind == xk_call() { return borrow_call_ty(tc, tail, tail_ty) }
+    if tail.kind == xk_ident() { return borrow_operand_ty(tc, ast_name(a, tail.a), tail_ty) }
+    return tail_ty
+}
+
+/** Whether a borrowing branch tail is known to be a string, so its join names the string
+ *  in a refusal; an open tail borrows without saying what it is
+ *  @params tc - The surface checker
+ *  @params tail_id - The branch's tail expression
+ *  @params tail_ty - The type the tail inferred to
+ *  @returns {bool} - True for a string tail or a nested join one made */
+export func str_tail_typed(tc: *TypeChecker, tail_id: int64, tail_ty: int64) -> bool {
+    tail: ExprNode = vec_get((*(*tc).ast).exprs, tail_id)
+    if tail.kind == xk_match() || tail.kind == xk_ifexpr() { return str_join_typed(tc, tail_id) }
+    return is_str_ty(tc, str_tail_ty(tc, tail_id, tail_ty))
+}
+
+// The type a refusal of a borrowed branching value names: a string when a string tail made
+// the borrow, and the open type, which reads as a pointer, otherwise
+func join_sentence_ty(tc: *TypeChecker, id: int64) -> int64 {
+    if str_join_typed(tc, id) { return ty_str((*tc).ty) }
+    return ty_unknown((*tc).ty)
+}
+
+/** The borrowed verdict one branch tail of an if, a ternary, or a match hands the join,
+ *  read with the branch scope live. A string tail contributes, and so does a call or a
+ *  name whose surface type stays open once its declaration is read, a method result, an
+ *  interface method, a generic call, or a payload binder, judged the way an open single
+ *  binding is; a managed or a scalar result keeps exactly the verdicts it had, and a
+ *  nested branching tail hands on the join its own walk recorded.
+ *  @params tc - The surface checker
+ *  @params tail_id - The branch's tail expression
+ *  @params tail_ty - The type the tail inferred to
+ *  @returns {int64} - own_borrow() or 0 */
+export func str_branch_verdict(tc: *TypeChecker, tail_id: int64, tail_ty: int64) -> int64 {
+    if (*tc).types_only { return 0 }
+    a: *Ast = (*tc).ast
+    tail: ExprNode = vec_get((*a).exprs, tail_id)
+    if tail.kind == xk_match() || tail.kind == xk_ifexpr() { return str_value_verdict(tc, tail_id) }
+    ty: int64 = str_tail_ty(tc, tail_id, tail_ty)
+    if is_str_ty(tc, ty) { return str_value_verdict(tc, tail_id) }
+    if ty_get((*tc).ty, ty).kind != tyk_unknown() { return 0 }
+    if tail.kind == xk_call() && free_call_arg_aliases(tc, tail) { return own_borrow() }
+    if tail.kind == xk_call() || tail.kind == xk_ident() { return str_value_verdict(tc, tail_id) }
+    return 0
 }
 
 export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64) -> int64 {
@@ -337,16 +396,14 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                 }
             }
             if builtin_arity(tc, name, arg_len, f.lo, f.hi) {
-                for bi in 0..arg_len {
-                    infer_expr(tc, vec_get((*a).kids, arg_off + bi))
-                }
+                hof_tys: *Vector<int64> = infer_call_args(tc, arg_off, arg_len)
+                if arg_len > 0 && !is_local(tc, name) { check_hof_collection(tc, name, vec_get((*a).kids, arg_off), vec_get(hof_tys, 0)) }
                 return ty_unknown((*tc).ty)
             }
             br: int64 = func_builtin_ret(tc, name)
             if br >= 0 {
-                for bri in 0..arg_len {
-                    infer_expr(tc, vec_get((*a).kids, arg_off + bri))
-                }
+                br_tys: *Vector<int64> = infer_call_args(tc, arg_off, arg_len)
+                if !is_local(tc, name) { check_builtin_args(tc, name, arg_off, arg_len, br_tys, f.lo, f.hi) }
                 return br
             }
             // hash(v): a deterministic 64-bit hash of a hashable scalar or string,
@@ -443,9 +500,19 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                         tc_emit(tc, "ptr_add takes a raw pointer; use *raw T or *void, not a managed *T", f.lo, f.hi)
                     }
                 }
-                for pai in 1..arg_len {
-                    infer_expr(tc, vec_get((*a).kids, arg_off + pai))
+                // A string is not a raw pointer: ptr_add over one would mint a string that
+                // starts in the middle of another's block, with no length any rule checks and
+                // a free that frees the middle of a block. A view keeps a length, so the
+                // sentence names the builtins that spell one
+                if pn.kind == tyk_str() {
+                    tc_emit(tc, "ptr_add takes a raw pointer; for part of a string use str_view(s, lo, hi), for its bytes str_ptr(s)", f.lo, f.hi)
                 }
+                pa_tys: *Vector<int64> = alloc(vec_new())
+                vec_push(pa_tys, pt)
+                for pai in 1..arg_len {
+                    vec_push(pa_tys, infer_expr(tc, vec_get((*a).kids, arg_off + pai)))
+                }
+                check_builtin_args(tc, name, arg_off, arg_len, pa_tys, f.lo, f.hi)
                 return pt
             }
             if str_eq(name, "move") {
@@ -481,7 +548,9 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                         // Moving a branching expression whose branches borrow moves a pointer
                         // the subject still owns; the verdict the branch walk stored rejects
                         // it with the same voice a borrowed identifier earns.
-                        if !(*tc).types_only && match_own_of(tc, arg0_id) == own_borrow() {
+                        if !(*tc).types_only && str_value_verdict(tc, arg0_id) == own_borrow() {
+                            tc_emit(tc, borrowed_move_msg(tc, join_sentence_ty(tc, arg0_id)), arg0.lo, arg0.hi)
+                        } else if !(*tc).types_only && match_own_of(tc, arg0_id) == own_borrow() {
                             tc_emit(tc, "cannot move a borrowed pointer; only its owner can be moved", arg0.lo, arg0.hi)
                         }
                     }
@@ -537,7 +606,9 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                         // Freeing a branching expression whose branches borrow frees a
                         // pointer the subject still owns; the stored verdict rejects the
                         // double free.
-                        if !(*tc).types_only && match_own_of(tc, farg_id) == own_borrow() {
+                        if !(*tc).types_only && str_value_verdict(tc, farg_id) == own_borrow() {
+                            tc_emit(tc, borrowed_free_msg(tc, join_sentence_ty(tc, farg_id)), farg.lo, farg.hi)
+                        } else if !(*tc).types_only && match_own_of(tc, farg_id) == own_borrow() {
                             tc_emit(tc, "cannot free a borrowed pointer; only its owner frees it", farg.lo, farg.hi)
                         }
                     }
@@ -567,6 +638,9 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
     }
     license_call_args(tc, f, cn, arg_off, arg_len)
     arg_tys_generic: *Vector<int64> = infer_call_args(tc, arg_off, arg_len)
+    if f.kind == xk_ident() && !direct_toplevel2 && !is_local(tc, ast_name(a, f.a)) {
+        check_builtin_args(tc, ast_name(a, f.a), arg_off, arg_len, arg_tys_generic, f.lo, f.hi)
+    }
     if cn.kind == tyk_func() {
         mut is_variadic: bool = false
         if f.kind == xk_ident() {

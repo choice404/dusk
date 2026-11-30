@@ -257,3 +257,229 @@ func method_summary(c: *SumCtx, key: string, callee: ExprNode) -> SummaryHandle 
 func sum_variant_gens(c: *SumCtx, variant: int64) -> *Map<string, int64> {
     return unwrap_or(map_get((*(*c).t).variant_gens, variant), (*c).gens)
 }
+
+/** The names a function binds exactly once, by a single let, to a lambda literal, and
+ *  never assigns, rebinds, or takes as a parameter anywhere in its body, each to that
+ *  literal's expression id. The rules are the resolvable function binds' own, read flat
+ *  over the whole body, nested lambdas included: a name bound twice, bound as a
+ *  parameter, a pattern binder, or a loop binder, assigned, or shadowing a module
+ *  function or builtin never resolves, so every call of a name in the table calls that
+ *  one literal. Lexical, so it is memoized by body.
+ *  @params t - The checker's summary tables
+ *  @params body - A function body
+ *  @returns {*Map<string, int64>} - Each resolvable name to its lambda's id */
+export func sum_lambda_binds(t: *SumTables, body: int64) -> *Map<string, int64> {
+    cache: *Map<int64, *Map<string, int64>> = (*t).lam_bind_cache
+    match map_get(cache, body) {
+        Some(found) => { return found }
+        None => {}
+    }
+    cand: *Map<string, int64> = alloc(map_new())
+    pois: *Map<string, int64> = alloc(map_new())
+    if map_has((*t).fn_bodies, body) {
+        a: *Ast = (*t).ast
+        owner: FuncNode = vec_get((*a).funcs, unwrap_or(map_get((*t).fn_bodies, body), 0))
+        for i in 0..owner.params_len {
+            param: ParamNode = vec_get((*a).params, kid(a, owner.params_off, i))
+            map_put(pois, ast_name(a, param.name), 1)
+        }
+    }
+    lb_block(t, body, cand, pois)
+    map_put(cache, body, cand)
+    return cand
+}
+
+func lb_poison(name: string, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    map_remove(cand, name).ignore()
+    map_put(pois, name, 1)
+}
+
+func lb_block(t: *SumTables, bid: int64, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    if bid < 0 || bid >= vec_len((*a).blocks) { return }
+    b: BlockNode = vec_get((*a).blocks, bid)
+    for i in 0..b.len { lb_stmt(t, kid(a, b.off, i), cand, pois) }
+}
+
+// One single binding to a lambda literal is a candidate; every other binding of the
+// name, a second one included, poisons it for the whole body
+func lb_let(t: *SumTables, s: StmtNode, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    lb_expr(t, s.c, cand, pois)
+    if s.b != 1 {
+        for i in 0..s.b {
+            other: BindNode = vec_get((*a).binds, kid(a, s.a, i))
+            lb_poison(ast_name(a, other.name), cand, pois)
+        }
+        return
+    }
+    bind: BindNode = vec_get((*a).binds, kid(a, s.a, 0))
+    name: string = ast_name(a, bind.name)
+    value: ExprNode = vec_get((*a).exprs, s.c)
+    bs: SummaryHandle = builtin_summary(name)
+    shadows: bool = map_has((*t).module_fns, name) || !bs.empty
+    if value.kind != xk_lambda() || map_has(cand, name) || map_has(pois, name) || shadows {
+        lb_poison(name, cand, pois)
+        return
+    }
+    map_put(cand, name, s.c)
+}
+
+func lb_stmt(t: *SumTables, sid: int64, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    s: StmtNode = vec_get((*a).stmts, sid)
+    if s.kind == sk_let() {
+        lb_let(t, s, cand, pois)
+    } else if s.kind == sk_assign() {
+        lb_expr(t, s.a, cand, pois)
+        lb_expr(t, s.b, cand, pois)
+        lhs: ExprNode = vec_get((*a).exprs, s.a)
+        if lhs.kind == xk_ident() { lb_poison(ast_name(a, lhs.a), cand, pois) }
+    } else if s.kind == sk_assign_op() {
+        lb_expr(t, s.b, cand, pois)
+        lb_expr(t, s.c, cand, pois)
+        target: ExprNode = vec_get((*a).exprs, s.b)
+        if target.kind == xk_ident() { lb_poison(ast_name(a, target.a), cand, pois) }
+    } else if s.kind == sk_return() || s.kind == sk_defer() || s.kind == sk_expr() {
+        lb_expr(t, s.a, cand, pois)
+    } else if s.kind == sk_if() {
+        lb_expr(t, s.a, cand, pois)
+        lb_block(t, s.b, cand, pois)
+        lb_block(t, s.c, cand, pois)
+    } else if s.kind == sk_while() {
+        lb_expr(t, s.a, cand, pois)
+        lb_block(t, s.b, cand, pois)
+    } else if s.kind == sk_for() {
+        lb_expr(t, s.b, cand, pois)
+        lb_poison(ast_name(a, s.a), cand, pois)
+        if s.d != 0 { lb_poison(ast_name(a, s.d - 1), cand, pois) }
+        lb_block(t, s.c, cand, pois)
+    } else if s.kind == sk_match() {
+        lb_match(t, s.a, s.b, s.c, cand, pois)
+    }
+}
+
+func lb_match(t: *SumTables, scrut: int64, arms_off: int64, arms_len: int64, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    lb_expr(t, scrut, cand, pois)
+    for i in 0..arms_len {
+        arm: ArmNode = vec_get((*a).arms, kid(a, arms_off, i))
+        p: PatternNode = vec_get((*a).patterns, arm.pat)
+        if p.kind == pk_variant() {
+            for k in 0..p.c { lb_poison(ast_name(a, kid(a, p.b, k)), cand, pois) }
+        } else if p.kind == pk_ident() {
+            lb_poison(ast_name(a, p.a), cand, pois)
+        }
+        lb_block(t, arm.body, cand, pois)
+    }
+}
+
+func lb_expr(t: *SumTables, id: int64, cand: *Map<string, int64>, pois: *Map<string, int64>) -> void {
+    if id < 0 { return }
+    a: *Ast = (*t).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_call() {
+        lb_expr(t, e.a, cand, pois)
+        for i in 0..e.c { lb_expr(t, kid(a, e.b, i), cand, pois) }
+    } else if e.kind == xk_unary() || e.kind == xk_binary() {
+        lb_expr(t, e.b, cand, pois)
+        if e.kind == xk_binary() { lb_expr(t, e.c, cand, pois) }
+    } else if e.kind == xk_field() || e.kind == xk_await() || e.kind == xk_incdec() {
+        lb_expr(t, e.a, cand, pois)
+    } else if e.kind == xk_index() || e.kind == xk_range() {
+        lb_expr(t, e.a, cand, pois)
+        lb_expr(t, e.b, cand, pois)
+    } else if e.kind == xk_tuple() || e.kind == xk_array() || e.kind == xk_fstr() {
+        for j in 0..e.b { lb_expr(t, kid(a, e.a, j), cand, pois) }
+    } else if e.kind == xk_struct_lit() {
+        for k in 1..e.c by 2 { lb_expr(t, kid(a, e.b, k), cand, pois) }
+    } else if e.kind == xk_lambda() {
+        for p in 0..e.b {
+            param: ParamNode = vec_get((*a).params, kid(a, e.a, p))
+            lb_poison(ast_name(a, param.name), cand, pois)
+        }
+        lb_block(t, e.d, cand, pois)
+    } else if e.kind == xk_match() {
+        lb_match(t, e.a, e.b, e.c, cand, pois)
+    } else if e.kind == xk_ifexpr() {
+        lb_expr(t, e.a, cand, pois)
+        lb_block(t, e.b, cand, pois)
+        lb_block(t, e.c, cand, pois)
+    } else if e.kind == xk_collect() {
+        lb_expr(t, e.b, cand, pois)
+    } else if e.kind == xk_do() {
+        for m in 0..e.c {
+            db: DoBindNode = vec_get((*a).do_binds, kid(a, e.b, m))
+            lb_expr(t, db.expr, cand, pois)
+        }
+    }
+}
+
+/** The alias summary of a call through a name of the function the checker walks, when
+ *  the name is bound once to a lambda literal: the literal's body summarized over its
+ *  own parameters with a string and a pointer counted as views, the way the alias
+ *  fixpoint summarizes a named function, against its settled tables. A capture is no
+ *  parameter, so a view the lambda reads out of one is not in the summary. The empty
+ *  sentinel for any other name, which leaves the call opaque.
+ *  @params t - The checker's summary tables
+ *  @params name - The called local
+ *  @params fn_sums - The alias fixpoint's function summaries
+ *  @params method_sums - The alias fixpoint's method summaries
+ *  @params gens - The type parameters of the function the call sits in
+ *  @returns {SummaryHandle} - The lambda's alias summary, or one with empty set */
+export func sum_checker_lambda_alias(t: *SumTables, name: string, fn_sums: *Map<string, SummaryHandle>, method_sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>) -> SummaryHandle {
+    mut none: SummaryHandle = empty_summary()
+    none.empty = true
+    if (*t).checker_body < 0 { return none }
+    binds: *Map<string, int64> = sum_lambda_binds(t, (*t).checker_body)
+    id: int64 = unwrap_or(map_get(binds, name), -1)
+    if id < 0 { return none }
+    memo: *Map<int64, SummaryHandle> = (*t).lam_alias_cache
+    match map_get(memo, id) {
+        Some(found) => { return found }
+        None => {}
+    }
+    sums: *Map<string, SummaryHandle> = alloc(map_new())
+    for i in 0..map_len(fn_sums) { map_put(sums, map_key_at(fn_sums, i), map_val_at(fn_sums, i)) }
+    for j in 0..map_len(method_sums) { map_put(sums, map_key_at(method_sums, j), map_val_at(method_sums, j)) }
+    hand_over_owning(t, sums)
+    sum: SummaryHandle = lambda_alias_summary(sum_tables_alias(t), sums, gens, id)
+    map_put(memo, id, sum)
+    return sum
+}
+
+// An owning function hands its result over at the call, so a lambda that returns one's
+// result lends nothing through it. A named function has the marker to say so and a lambda
+// has no spelling for it, so the lambda's summary reads each owning callee as one with no
+// edges, vec_take and map_take among them
+func hand_over_owning(t: *SumTables, sums: *Map<string, SummaryHandle>) -> void {
+    a: *Ast = (*t).ast
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind != ik_func() { continue }
+        function: FuncNode = vec_get((*a).funcs, it.id)
+        if function.owning { map_put(sums, ast_name(a, function.name), empty_summary()) }
+    }
+}
+
+// One lambda body walked standalone over alias tables, its parameters seeded the way a
+// function's are; the lambda tables and frame stores it fills are thrown away
+func lambda_alias_summary(ta: *SumTables, sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>, id: int64) -> SummaryHandle {
+    a: *Ast = (*ta).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    lret: *Map<string, int64> = alloc(map_new())
+    lsink: *Map<string, int64> = alloc(map_new())
+    lcoll: *Map<string, int64> = alloc(map_new())
+    lcap: *Map<string, string> = alloc(map_new())
+    lspans: *Vector<SpanKey> = alloc(vec_new())
+    fs: *Vector<FlowProv> = alloc(vec_new())
+    c: *SumCtx = ctx_new(ta, sums, gens, sum_resolvable_fn_binds(ta, e.d), lret, lsink, lcoll, lcap, lspans, fs)
+    (*c).lambda_id = id
+    (*c).ret_ty = e.c
+    for i in 0..e.b {
+        param: ParamNode = vec_get((*a).params, kid(a, e.a, i))
+        ctx_bind_param(c, ast_name(a, param.name), param.ty, i)
+    }
+    sum_body(c, e.d)
+    return ctx_summary(c)
+}

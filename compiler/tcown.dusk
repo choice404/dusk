@@ -15,6 +15,7 @@
 @import summary
 @import tcesc2
 @import tcplace
+@import tcstrown
 
 /** Whether a lowered type is a managed pointer, a non raw pointer to a non unit type,
  *  the base test the ownership discipline uses to decide a value must be tracked and
@@ -209,6 +210,26 @@ export func str_call_verdict(tc: *TypeChecker, call: ExprNode) -> int64 {
     return 0
 }
 
+/** Whether a match over a call's result hands its payload binders over as their own: the
+ *  call is an owning one, or a function or method whose summary the checker reads, and
+ *  it lends nothing. A call through a local function value keeps its binders borrowed,
+ *  since a lambda's summary does not see what it captures, and so does one through a
+ *  value the checker cannot tie to one function
+ *  @params tc - The surface checker
+ *  @params call_id - The scrutinee
+ *  @returns {bool} - True when a payload is the binder's own */
+export func call_hands_payload(tc: *TypeChecker, call_id: int64) -> bool {
+    if (*tc).types_only { return false }
+    a: *Ast = (*tc).ast
+    call: ExprNode = vec_get((*a).exprs, call_id)
+    if call.kind != xk_call() { return false }
+    if is_owning_call(tc, call) { return true }
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    if callee.kind == xk_ident() && is_local(tc, ast_name(a, callee.a)) { return false }
+    if tc_callee_alias(tc, call.a).opaque { return false }
+    return str_value_verdict(tc, call_id) != own_borrow()
+}
+
 // Whether the value at one summary index of a call is a borrow: index -1 is a method's
 // receiver, every other index an argument. A name borrows by its record, a nested call
 // by its own verdict. A string inside an aggregate place remains held there, including
@@ -221,6 +242,7 @@ func arg_borrows(tc: *TypeChecker, call: ExprNode, callee: ExprNode, idx: int64)
     arg: ExprNode = vec_get((*a).exprs, arg_id)
     if arg.kind == xk_ident() && own_of(tc, ast_name(a, arg.a)) == own_borrow() { return true }
     if arg.kind == xk_call() { return str_call_verdict(tc, arg) == own_borrow() }
+    if arg.kind == xk_match() || arg.kind == xk_ifexpr() { return str_value_verdict(tc, arg_id) == own_borrow() }
     mut is_place: bool = is_place_expr(tc, arg_id)
     if arg.kind == xk_index() { is_place = is_place || is_place_expr(tc, arg.a) }
     if !is_place { return false }
@@ -582,7 +604,8 @@ export func binding_own(tc: *TypeChecker, stmt: StmtNode, value: ExprNode, vt: i
 
 /** Checks that reassigning a managed pointer does not silently leak the value it held,
  *  the owner-side gate on assignment, admitting a bare type parameter alongside a
- *  managed pointer. A no-op on the ground pass.
+ *  managed pointer, then demotes a binding assigned a borrow. A no-op on the ground
+ *  pass.
  *  @param tc the type checker holding the ownership state
  *  @param lhs_id the assignment target expression
  *  @param rhs_id the assigned value expression
@@ -590,33 +613,59 @@ export func binding_own(tc: *TypeChecker, stmt: StmtNode, value: ExprNode, vt: i
  */
 export func check_assign_ownership(tc: *TypeChecker, lhs_id: int64, rhs_id: int64, lhs_ty: int64) -> void {
     if (*tc).types_only { return }
+    // A reassignment refused for the owner it drops is one mistake, so the binding keeps
+    // the record the refusal named
+    if refuse_owner_reassign(tc, lhs_id, rhs_id, lhs_ty) { return }
+    demote_on_borrow(tc, lhs_id, rhs_id, lhs_ty)
+}
+
+// A string binding assigned a string it does not own holds a borrow from here on, and so
+// does a binding whose surface type is still open, `mut v := vec_take(vs, 0)`
+func demote_on_borrow(tc: *TypeChecker, lhs_id: int64, rhs_id: int64, lhs_ty: int64) -> void {
+    a: *Ast = (*tc).ast
+    lhs: ExprNode = vec_get((*a).exprs, lhs_id)
+    if lhs.kind != xk_ident() { return }
+    isTextLike: bool = is_str_ty(tc, lhs_ty) || ty_get((*tc).ty, lhs_ty).kind == tyk_unknown()
+    if !isTextLike || str_value_verdict(tc, rhs_id) != own_borrow() { return }
+    dname: string = ast_name(a, lhs.a)
+    mut noun: string = "value"
+    if is_str_ty(tc, lhs_ty) { noun = "string" }
+    refusal: string = defer_release_msg(tc, dname, noun)
+    if str_len(refusal) > 0 { tc_emit(tc, refusal, lhs.lo, lhs.hi) }
+    demote_str_binding(tc, dname)
+}
+
+// Refuses a reassignment that copies or drops an owning pointer, and answers whether it did.
+// A bare type-parameter lhs is admitted alongside a managed pointer: inside a generic
+// body the reassigned name may hold a managed pointer at some instantiation, and
+// copying or reassigning an owner is a leak the concrete twin already rejects. T lowers
+// to a hole, so an ident lhs consults its declared AST type. The owner/borrow verdicts
+// consulted below are surface-only, so a scalar T is never touched (it carries no owner
+// record) and the ground pass re-checks the concrete type.
+func refuse_owner_reassign(tc: *TypeChecker, lhs_id: int64, rhs_id: int64, lhs_ty: int64) -> bool {
     a: *Ast = (*tc).ast
     lhs: ExprNode = vec_get((*a).exprs, lhs_id)
     rhs: ExprNode = vec_get((*a).exprs, rhs_id)
-    // A bare type-parameter lhs is admitted alongside a managed pointer: inside a generic
-    // body the reassigned name may hold a managed pointer at some instantiation, and
-    // copying or reassigning an owner is a leak the concrete twin already rejects. T lowers
-    // to a hole, so an ident lhs consults its declared AST type. The owner/borrow verdicts
-    // consulted below are surface-only, so a scalar T is never touched (it carries no owner
-    // record) and the ground pass re-checks the concrete type.
     mut relevant: bool = is_managed_ty(tc, lhs_ty)
     if !relevant && lhs.kind == xk_ident() {
         relevant = is_typaram_ast(tc, binding_ast_of(tc, ast_name(a, lhs.a)))
     }
-    if !relevant { return }
+    if !relevant { return false }
     if lhs.kind == xk_ident() && rhs.kind == xk_ident() {
         src: string = ast_name(a, rhs.a)
         if own_of(tc, src) == own_owner() {
             tc_emit(tc, "cannot copy an owning pointer; bind a `ref` alias or `move` it", rhs.lo, rhs.hi)
-            return
+            return true
         }
     }
     if lhs.kind == xk_ident() {
         dst: string = ast_name(a, lhs.a)
         if own_of(tc, dst) == own_owner() {
             tc_emit(tc, "cannot reassign an owning pointer; it leaks the allocation it holds, free it first or bind a new pointer", lhs.lo, lhs.hi)
+            return true
         }
     }
+    return false
 }
 
 /** Declares the binder an await result binds, recording its type, mutability,

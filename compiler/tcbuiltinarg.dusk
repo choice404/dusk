@@ -1,0 +1,240 @@
+// tcbuiltinarg: The argument shapes of the builtins that take a fixed one, the collection a
+// higher order builtin walks, and the interface value a C vararg cannot carry.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcplace
+@import tccallshape
+
+// The parameter kinds a fixed shape builtin takes
+func bp_string() -> int64 { return 1 }
+func bp_cstr() -> int64 { return 2 }
+func bp_int() -> int64 { return 3 }
+func bp_pointer() -> int64 { return 4 }
+func bp_rawptr() -> int64 { return 5 }
+
+// How many arguments a fixed shape builtin takes, or -1 for every other name
+func builtin_param_count(name: string) -> int64 {
+    if str_eq(name, "read_file") || str_eq(name, "parse_float") || str_eq(name, "cstr") { return 1 }
+    if str_eq(name, "alloc_bytes") || str_eq(name, "debug_alloc") || str_eq(name, "debug_free") { return 1 }
+    if str_eq(name, "write_file") || str_eq(name, "ptr_add") { return 2 }
+    return -1
+}
+
+// The kind of a fixed shape builtin's parameter at index i
+func builtin_param_kind(name: string, i: int64) -> int64 {
+    if str_eq(name, "cstr") { return bp_cstr() }
+    if str_eq(name, "alloc_bytes") || str_eq(name, "debug_alloc") { return bp_int() }
+    if str_eq(name, "debug_free") { return bp_pointer() }
+    if str_eq(name, "ptr_add") {
+        if i == 0 { return bp_rawptr() }
+        return bp_int()
+    }
+    return bp_string()
+}
+
+// What a parameter takes, in the words of the refusal
+func bp_want(name: string, kind: int64) -> string {
+    if kind == bp_string() { return "a string" }
+    if kind == bp_cstr() { return "a NUL terminated *raw char, *raw uint8, or *raw int8" }
+    if kind == bp_pointer() { return "a pointer" }
+    if kind == bp_rawptr() { return "a raw pointer" }
+    if str_eq(name, "ptr_add") { return "an integer byte offset" }
+    return "an integer byte count"
+}
+
+// Whether a raw byte buffer cstr reads as a string: a *raw char, or the *raw uint8 and
+// *raw int8 a C byte buffer is often declared as. A pointee the surface leaves open, a
+// generic struct's *raw T field or a generic body's *raw T, is judged by the ground pass,
+// which sees the element mono chose
+func is_raw_bytes(tc: *TypeChecker, tyid: int64) -> bool {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind != tyk_rawptr() { return false }
+    inner: TyNode = ty_get((*tc).ty, n.a)
+    if inner.kind == tyk_char() || inner.kind == tyk_unknown() { return true }
+    return inner.kind == tyk_int() && inner.w == 8
+}
+
+// The buffer a cstr conversion is named for: its own spelling, or the plain words when its
+// pointee is still open
+func raw_bytes_text(tc: *TypeChecker, tyid: int64) -> string {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if ty_get((*tc).ty, n.a).kind == tyk_unknown() { return "byte buffer" }
+    return ty_src((*tc).ty, tyid)
+}
+
+// Whether a known argument type fits a parameter kind. An open type stays accepted, since a
+// generic body's argument is judged again once mono grounds it. A managed pointer and a
+// string reaching ptr_add have refusals of their own in its arm, so this one stays quiet
+func bp_accepts(tc: *TypeChecker, kind: int64, tyid: int64) -> bool {
+    k: int64 = ty_get((*tc).ty, tyid).kind
+    if k == tyk_unknown() { return true }
+    if kind == bp_string() { return k == tyk_str() }
+    if kind == bp_cstr() { return k == tyk_str() || is_raw_bytes(tc, tyid) }
+    if kind == bp_int() { return k == tyk_int() }
+    if kind == bp_pointer() { return k == tyk_ptr() || k == tyk_rawptr() }
+    return k == tyk_ptr() || k == tyk_rawptr() || k == tyk_str()
+}
+
+// The argument's type in a refusal: the spelling a programmer writes for a pointer or an
+// aggregate, where the prose form would say only "a raw pointer", and the prose otherwise
+func arg_ty_text(tc: *TypeChecker, tyid: int64) -> string {
+    k: int64 = ty_get((*tc).ty, tyid).kind
+    isSpelled: bool = k == tyk_ptr() || k == tyk_rawptr() || k == tyk_slice() || k == tyk_array() || k == tyk_tuple() || k == tyk_func()
+    if !isSpelled { return ty_render((*tc).ty, tyid) }
+    // A spelling with an open part would print the checker's own placeholder
+    spelled: string = ty_src((*tc).ty, tyid)
+    if str_contains(spelled, "?") { return ty_render((*tc).ty, tyid) }
+    return spelled
+}
+
+func builtin_arg_msg(name: string, i: int64, want: string, got: string, fix: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "argument ")
+    sb_push_int(b, i + 1)
+    sb_push(b, " to '")
+    sb_push(b, name)
+    sb_push(b, "' has the wrong type; it takes ")
+    sb_push(b, want)
+    if str_len(fix) > 0 {
+        sb_push(b, ", so ")
+        sb_push(b, fix)
+    } else {
+        sb_push(b, ", not ")
+        sb_push(b, got)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The refusal of one argument, or the empty string when it fits. A raw byte buffer handed
+// where a string is wanted names the conversion, and an interface value, which the surface type
+// erases, is named by the interface it was declared with
+func builtin_arg_refusal(tc: *TypeChecker, name: string, i: int64, arg_id: int64, tyid: int64) -> string {
+    kind: int64 = builtin_param_kind(name, i)
+    iface: string = iface_value_name(tc, arg_id)
+    isOpen: bool = ty_get((*tc).ty, tyid).kind == tyk_unknown()
+    if isOpen && str_len(iface) > 0 {
+        quoted: string = "'" + iface + "'"
+        return builtin_arg_msg(name, i, bp_want(name, kind), quoted, "")
+    }
+    if bp_accepts(tc, kind, tyid) { return "" }
+    if kind == bp_string() && is_raw_bytes(tc, tyid) {
+        fix: string = "wrap a NUL terminated " + raw_bytes_text(tc, tyid) + " in cstr(p)"
+        return builtin_arg_msg(name, i, bp_want(name, kind), "", fix)
+    }
+    return builtin_arg_msg(name, i, bp_want(name, kind), arg_ty_text(tc, tyid), "")
+}
+
+/** Checks the arguments of a builtin that takes a fixed shape of argument: the count, then
+ *  each argument against what the builtin reads it as. read_file, write_file, and
+ *  parse_float read strings, cstr reads a *raw char, *raw uint8, or *raw int8 or hands a
+ *  string back as it is,
+ *  alloc_bytes and debug_alloc take a byte count, debug_free a pointer, and ptr_add a raw
+ *  pointer and a byte offset. Any other name is left alone.
+ *  @params tc - The type checker
+ *  @params name - The builtin's name, already known to be no local or declared function
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call passes
+ *  @params arg_tys - Each argument's inferred type, in order
+ *  @params lo - The callee's span start, where a count refusal points
+ *  @params hi - The callee's span end */
+export func check_builtin_args(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>, lo: int64, hi: int64) -> void {
+    want: int64 = builtin_param_count(name)
+    if want < 0 { return }
+    if arg_len != want {
+        tc_emit(tc, builtin_count_msg(name, want, arg_len), lo, hi)
+        return
+    }
+    a: *Ast = (*tc).ast
+    for i in 0..arg_len {
+        arg_id: int64 = vec_get((*a).kids, arg_off + i)
+        arg: ExprNode = vec_get((*a).exprs, arg_id)
+        msg: string = builtin_arg_refusal(tc, name, i, arg_id, field_arg_ty(tc, arg_id, vec_get(arg_tys, i)))
+        if str_len(msg) > 0 { tc_emit(tc, msg, arg.lo, arg.hi) }
+    }
+}
+
+/** Whether a call names a fixed shape builtin whose arguments check_builtin_args reads
+ *  @params name - The callee's name
+ *  @returns {bool} - True for a builtin with a fixed argument shape */
+export func is_fixed_shape_builtin(name: string) -> bool {
+    return builtin_param_count(name) >= 0
+}
+
+/** Checks the collection a higher order builtin walks. map, filter, fold, reduce, and
+ *  foreach take an array or a slice; a string, a container pointer, or any other value
+ *  has no lowering, so it is refused where it is written rather than failing the build
+ *  with no line. A string's bytes as a char[] are a range of it, which the sentence names
+ *  @params tc - The type checker
+ *  @params name - The higher order builtin
+ *  @params arg_id - The collection argument
+ *  @params tyid - Its inferred type */
+export func check_hof_collection(tc: *TypeChecker, name: string, arg_id: int64, tyid: int64) -> void {
+    eff: int64 = field_arg_ty(tc, arg_id, tyid)
+    k: int64 = ty_get((*tc).ty, eff).kind
+    if k == tyk_unknown() || k == tyk_array() || k == tyk_slice() { return }
+    arg: ExprNode = vec_get((*(*tc).ast).exprs, arg_id)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, name)
+    sb_push(b, " takes an array or a slice, not ")
+    rendered: string = arg_ty_text(tc, eff)
+    sb_push(b, rendered)
+    if k == tyk_str() { sb_push(b, "; s[0..str_len(s)] is a string's bytes as a char[]") }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    tc_emit(tc, out, arg.lo, arg.hi)
+}
+
+// The interface a declared type names, or the empty string
+func iface_of_raw(tc: *TypeChecker, raw: int64) -> string {
+    if raw < 0 { return "" }
+    if ty_get((*tc).ty, raw).kind != tyk_named() { return "" }
+    name: string = ty_name((*tc).ty, raw)
+    if !map_has((*tc).ifaces, name) { return "" }
+    return name
+}
+
+// The interface a struct field was declared with, read through its base's type
+func field_iface_name(tc: *TypeChecker, e: ExprNode) -> string {
+    a: *Ast = (*tc).ast
+    bt: int64 = own_chain_ty(tc, e.a)
+    if ty_get((*tc).ty, bt).kind != tyk_named() { return "" }
+    sname: string = ty_name((*tc).ty, bt)
+    if !map_has((*tc).structs, sname) { return "" }
+    idx: int64 = sig_field_index((*tc).sigtab, sname, ast_name(a, e.b))
+    if idx < 0 { return "" }
+    record: StructSig = sig_struct((*tc).sigtab, sname)
+    field: FieldSig = vec_get((*(*tc).sigtab).fields, record.off + idx)
+    return iface_of_raw(tc, field.raw)
+}
+
+/** The interface a value was declared with, which the surface type erases to an open one:
+ *  a binding declared with an interface type, a struct field of one, or a call to a
+ *  declared function returning one. Any other value answers the empty string.
+ *  @params tc - The type checker
+ *  @params id - The value's expression
+ *  @returns {string} - The interface's name, or the empty string */
+export func iface_value_name(tc: *TypeChecker, id: int64) -> string {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() { return iface_bind_name(tc, ast_name(a, e.a)) }
+    if e.kind == xk_field() { return field_iface_name(tc, e) }
+    if e.kind != xk_call() { return "" }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return "" }
+    fname: string = ast_name(a, callee.a)
+    if !sig_has_fn((*tc).sigtab, fname) || is_local(tc, fname) { return "" }
+    return iface_of_raw(tc, sig_fn((*tc).sigtab, fname).raw_ret)
+}

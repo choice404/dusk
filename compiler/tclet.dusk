@@ -14,6 +14,7 @@
 @import tcexpr
 @import tciface
 @import tcown
+@import tcstrown
 @import tcesc
 @import tcesccap
 @import tcesc3
@@ -281,6 +282,16 @@ func member_ident_own(tc: *TypeChecker, name: string) -> int64 {
     return o
 }
 
+// Whether a call written as a tuple literal member hands back a borrowed string. The
+// member's surface type may still be open, a method's result among them, so an open type
+// the declaration cannot settle counts as a string, the way a single binding of the
+// same call is judged; a member recovered as any other type keeps its record as before
+func call_member_borrows(tc: *TypeChecker, call: ExprNode, call_id: int64, member_ty: int64) -> bool {
+    resolved: int64 = borrow_call_ty(tc, call, member_ty)
+    if !is_str_ty(tc, resolved) && ty_get((*tc).ty, resolved).kind != tyk_unknown() { return false }
+    return str_value_verdict(tc, call_id) == own_borrow()
+}
+
 // Records the per-member ownership of a tuple literal recursively, so a borrowed leaf at any
 // nesting depth is remembered under its path key (name#i, name#i#j, ...). A nested tuple
 // member recurses so a launder through ((p, 1), 2) survives the inner destructure; an
@@ -303,8 +314,31 @@ func record_member_own_rec(tc: *TypeChecker, prefix: string, value: ExprNode) ->
         } else if me.kind == xk_match() || me.kind == xk_ifexpr() {
             mv: int64 = match_own_of(tc, mid)
             if mv == own_borrow() { map_put((*tc).tuple_member_own, key, own_borrow()) }
+        } else if me.kind == xk_call() {
+            // A string call member keeps the call's borrow for a later destructure
+            if call_member_borrows(tc, me, mid, ty_unknown((*tc).ty)) { map_put((*tc).tuple_member_own, key, own_borrow()) }
         }
     }
+}
+
+// Forgets every member record a name holds, its own key and each name#... below it, so a
+// new binding of the name starts from what its own initializer records. The table is keyed
+// by spelling, so without this a binding of another block or function reads a record a
+// tuple of the same name wrote there
+func drop_member_subtree(tc: *TypeChecker, name: string) -> void {
+    m: *Map<string, int64> = (*tc).tuple_member_own
+    if map_len(m) == 0 { return }
+    pfx: string = member_key_cat(name, "#")
+    keys: *Vector<string> = map_keys(m)
+    for k in keys {
+        if str_eq(k, name) || starts_with(k, pfx) { map_remove(m, k) }
+    }
+}
+
+// Whether a binding of name reads its member records from a source of the same spelling,
+// `pair := pair` in an inner block, whose records must survive until they are copied
+func rebinds_own_name(tc: *TypeChecker, name: string, value: ExprNode) -> bool {
+    return value.kind == xk_ident() && str_eq(ast_name((*tc).ast, value.a), name)
 }
 
 // Records a tuple binding's member ownership so a later destructure propagates a borrow. A
@@ -312,6 +346,7 @@ func record_member_own_rec(tc: *TypeChecker, prefix: string, value: ExprNode) ->
 // the source's recorded subtree so the rebind carries the launder forward.
 func record_tuple_member_own(tc: *TypeChecker, name: string, value: ExprNode) -> void {
     if (*tc).types_only { return }
+    if !rebinds_own_name(tc, name, value) { drop_member_subtree(tc, name) }
     if value.kind == xk_tuple() {
         record_member_own_rec(tc, name, value)
     } else if value.kind == xk_ident() {
@@ -531,6 +566,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         // mirroring the single-binding path.
         mut own_member: int64 = -1
         binder_name: string = ast_name(a, b.name)
+        if !(*tc).types_only && !rebinds_own_name(tc, binder_name, value) { drop_member_subtree(tc, binder_name) }
         if value.kind == xk_tuple() && value.b == stmt.b && !(*tc).types_only {
             member_id: int64 = vec_get((*a).kids, value.a + m)
             mem: ExprNode = vec_get((*a).exprs, member_id)
@@ -549,6 +585,10 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
                 // A nested tuple member records its own subtree under the binder, so a
                 // further destructure of the binder still reaches a buried borrow.
                 record_member_own_rec(tc, binder_name, mem)
+            } else if mem.kind == xk_call() {
+                // A string call member hands the binder the call's own verdict, so
+                // `a, n := (sb_cstr(b), 1)` keeps a borrow of the builder's buffer
+                if call_member_borrows(tc, mem, member_id, tyid) { own_member = own_borrow() }
             }
         } else if value.kind == xk_ident() && !(*tc).types_only {
             // Destructuring a tuple binding by name copies the member's recorded subtree
