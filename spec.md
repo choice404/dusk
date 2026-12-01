@@ -2248,6 +2248,7 @@ See [Source Files](#source-files-directives-imports-exports) for import syntax a
 | std.rand               | xoshiro256** pseudorandom generator, seeded through splitmix64  |
 | std.os                 | the process environment, the command shell, and the errno read  |
 | std.process            | runs a shell command as a child and reads its output back       |
+| std.signal             | signals as values: blocked at the top of main, read from a descriptor or waited for, sent, and the process's disposition for each |
 | std.fs                 | files, directories, and paths over the libc calls               |
 | std.net.addr           | the Addr value: an IPv4, IPv6, or unix domain socket address    |
 | std.net                | blocking TCP and unix stream sockets, half close, options, and the name lookup |
@@ -2300,6 +2301,26 @@ The element contract is the map key contract verbatim: an element is any hashabl
 `parse_iso8601(s)` returns `(Civil, error)` and is the strict inverse of `format_iso8601`. It reads exactly `[-]Y{4,}-MM-DDTHH:MM:SSZ`, at least four ASCII digits of year with an optional leading `-`, two digits for every other field, an uppercase `T` and `Z`, and nothing after the `Z`. It accepts no fractional seconds, no timezone offset, and no lowercase spelling, since those are shapes `format_iso8601` never emits. As an input boundary it validates: the month is 1 to 12, the day is checked by round tripping through `civil_from_days(days_from_civil(y, m, d))` so a leap day is exact with no month length table, the hour is 0 to 23, and the minute and second are 0 to 59, so a literal leap second `:60` is rejected. A structural mismatch returns `iso8601: malformed timestamp` and an out of range field returns `iso8601: field out of range`. The law the roundtrip golden pins is `parse_iso8601(format_iso8601(c)) == c` for every representable `Civil`, negative and wider than four digit years included.
 
 Added in 1.17.2, `format_imf_fixdate(c)` renders the IMF fixdate an HTTP `Date` field carries, `Sun, 06 Nov 1994 08:49:37 GMT`: the three letter day name from `weekday`, the two digit day, the three letter month name, the year padded to four digits, the time as `HH:MM:SS`, and the literal `GMT`, since every `Civil` is UTC. The value is normalized through `unix_from_civil` and `civil_from_unix` first, so the day name, the date, and the time always name one instant, and the result is a fresh heap string the caller frees. The format is defined for the years 0 through 9999; an instant outside them renders a year the IMF fixdate grammar has no place for.
+
+### Signals with `std.signal`
+
+Added in 2.0.0. A program takes a signal as a value rather than in a handler. It blocks the signals it means to take with `signal_block` at the top of `main`, before any thread starts, so every thread inherits the mask, and the kernel queues each blocked signal instead of acting on it. `signal_fd(set)` opens a close on exec, nonblocking descriptor that reads them, `signal_read(s)` takes one off it without waiting, and `signal_wait(set, timeout_ms)` waits for one on the calling thread, each answering a `Maybe<SignalEvent>`, `None` when nothing is pending or the time ran out, beside an error. No handler is installed and no dusk code runs inside one. `signal_send(pid, s)` is `kill(2)` with its pid conventions, and `signal_ignore` and `signal_default` set the whole process's disposition for a signal it has not blocked.
+
+`Signal` names thirty signals, `Hup` through `Sys`, and `Other(number: int64)` carries any other by its platform number. `Other` with a named signal's number is that signal, so `Other(15)` on Linux reads back as `Term`. A `match` over `Signal` is exhaustive, so the variant set is a compatibility promise: a signal added later arrives through `Other`, and a match without it is refused, `non exhaustive match, missing variant 'Other'`.
+
+The rules each answer an error with a sentence of its own:
+
+- `signal_block` is legal only on the main thread while no spawned thread is alive, `block signals at the top of main, before any thread starts; threads inherit the mask`, since a signal sent to the process reaches any thread that has not blocked it.
+- `signal_fd` and `signal_wait` take only signals already blocked on the calling thread, since the kernel acts on an unblocked one before either can see it, and each takes at least one signal.
+- SIGKILL and SIGSTOP are refused to every call but `signal_send`, `SIGKILL cannot be blocked; the kernel always acts on it`. SIGSEGV, SIGBUS, SIGFPE, SIGILL, and SIGTRAP report a fault in the thread that raised it and are refused to a block, a descriptor, a wait, and an ignore.
+- `signal_ignore(Signal.Chld)` is refused, since the kernel would then reap every child before it could be waited for, and `signal_default(Signal.Pipe)` is refused, `SIGPIPE stays ignored; std's write errors (EPIPE) depend on it`.
+- In a `--heap-sites` build run with `DUSK_HEAP_SIGNAL` set, the report signal is refused to every call but `signal_send`, `SIGUSR1 is the heap report signal (DUSK_HEAP_SIGNAL); choose another signal or unset the variable`.
+- `Other` with a number that is no signal here, or one the C library keeps for its threads (32 and 33 under glibc), is refused by its number.
+- A `SignalFd` is a generation checked handle into a runtime table, so a closed one answers `signal descriptor is closed` through every copy, and a second close does nothing.
+
+Every program starts with SIGCHLD at its default. One started with SIGCHLD ignored, or with `SA_NOCLDWAIT` set, has it reset before `main` runs, so the kernel never reaps a child before `run`, `run_capture`, or `proc_open` waits for it. Through 1.17.3 such a program's `run` answered 255 for every command, since the C library's `system` found its child already reaped.
+
+Like every standard library module, `std.signal` reserves its exported names, `Signal`, `SignalEvent`, `SignalFd`, and the ten `signal_` functions, in a program that imports it, directly or through another module, so such a program's own `signal_send` is refused, `duplicate definition of 'signal_send'`. Native targets only: a signal descriptor is `signalfd` on Linux and a kqueue on the BSDs and macOS, where the kqueue branch is written and not yet tested and an event's `pid`, `uid`, `code`, and `status` read 0.
 
 ---
 

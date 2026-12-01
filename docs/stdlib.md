@@ -821,6 +821,76 @@ println(code)  // 0
 
 `proc_open` opens `cmd` through `popen(cmd, "r")`, POSIX shell semantics (`/bin/sh -c`); a failure to open reports `strerror`'s text through the returned `error` and hands back a zeroed `Proc` that is never valid to read from or close. `proc_read_line` reassembles a line across as many internal reads as it takes when a line outruns the 4096 byte read chunk, so no line length silently truncates; a hard read error reports the same `false` as a clean end of stream, since the function carries no error channel of its own. `proc_close` decodes `pclose`'s wait status the way `std.os`'s `run` decodes `system`'s: the low 7 bits name a terminating signal, reported as 128 plus the signal number, and a normal exit reports the shifted down exit code; `pclose` failing outright, a bad handle or a wait failure, reports through the returned `error` instead of a decoded status. `run_capture` is the convenience wrapper over all three: it opens, reads every line into one newline joined string, closes, and hands back the output alongside the decoded exit code, reporting an open failure immediately with a `-1` exit code and no output.
 
+## std.signal
+
+Added in 2.0.0. Signals as values. A program blocks the signals it means to take at the top of `main`, before any thread starts, so every thread inherits the mask. The kernel then queues each one instead of acting on it, and the program reads it from a descriptor with `signal_read` or waits for one with `signal_wait`, as a `SignalEvent` naming the signal and its sender. No handler runs, so no dusk code ever runs inside one. Native targets only.
+
+| Function                                                        | Description                                                         |
+| --------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `signal_block(set: Signal[]) -> error`                          | Blocks every signal of `set` on the calling thread, at the top of `main` before any thread starts. |
+| `signal_unblock(set: Signal[]) -> error`                        | Unblocks every signal of `set` on the calling thread; a pending one is delivered as it unblocks. |
+| `signal_fd(set: Signal[]) -> (SignalFd, error)`                 | Opens a close on exec, nonblocking descriptor that reads the signals of `set`, each already blocked. |
+| `signal_fd_number(s: SignalFd) -> int64`                        | The descriptor number behind `s`, borrowed until the close; -1 once closed. |
+| `signal_fd_close(s: SignalFd) -> void`                          | Closes the descriptor; a second close, through any copy, does nothing. |
+| `signal_read(s: SignalFd) -> (Maybe<SignalEvent>, error)`       | Takes one pending signal without waiting, `None` when nothing is pending. |
+| `signal_wait(set: Signal[], timeout_ms: int64) -> (Maybe<SignalEvent>, error)` | Waits for one signal of `set`, each already blocked: `None` when the time runs out, 0 polls, a negative value waits with no limit. |
+| `signal_send(pid: int64, s: Signal) -> error`                   | Sends `s` with `kill(2)`'s pid conventions: a process, 0 for the caller's group, -1 for every process it may signal, below -1 for the group `-pid`. |
+| `signal_ignore(s: Signal) -> error`                             | Ignores `s` for the whole process.                                  |
+| `signal_default(s: Signal) -> error`                            | Resets `s` to its default action for the whole process.             |
+
+```text
+@import std.signal
+@import std.functional.maybe
+
+func main() -> int32 {
+    be := signal_block([Signal.Term, Signal.Int])
+    if be.exists() {
+        printerr(be.message)
+        return 1
+    }
+    sfd, e := signal_fd([Signal.Term, Signal.Int])
+    if e.exists() {
+        printerr(e.message)
+        return 1
+    }
+    // ... poll signal_fd_number(sfd) beside the program's other descriptors
+    ev, re := signal_read(sfd)
+    re.ignore()
+    match ev {
+        Some(got) => println(got.pid),    // the sender
+        None => println("nothing pending"),
+    }
+    signal_fd_close(sfd)
+    return 0
+}
+```
+
+`Signal` names the classic POSIX and Linux signals, `Hup`, `Int`, `Quit`, `Ill`, `Trap`, `Abrt`, `Bus`, `Fpe`, `Kill`, `Usr1`, `Segv`, `Usr2`, `Pipe`, `Alrm`, `Term`, `Chld`, `Cont`, `Stop`, `Tstp`, `Ttin`, `Ttou`, `Urg`, `Xcpu`, `Xfsz`, `Vtalrm`, `Prof`, `Winch`, `Io`, `Pwr`, and `Sys`, and `Other(number)` carries any other signal by its platform number, a real time signal among them. `Other` with the number of a named signal is that signal, so `Other(15)` on Linux reads back as `Term`. A match over `Signal` is exhaustive, so the variant set is a compatibility promise: a signal added later arrives through `Other`, and a match that leaves `Other` out is refused, `non exhaustive match, missing variant 'Other'`.
+
+A `SignalEvent` carries the `signal`, the sender's `pid` and `uid`, the kernel's `code` (`SI_USER`, 0, for a `kill`), and for SIGCHLD the child's exit `status`. Signals of one kind coalesce while they wait in the queue, so one SIGCHLD can stand for several children; reap until none is left rather than once per event. On the BSDs and macOS the descriptor is a kqueue, written and not yet tested, where `pid`, `uid`, `code`, and `status` read 0.
+
+`signal_block` is refused once a spawned thread is alive, or off the main thread, with `block signals at the top of main, before any thread starts; threads inherit the mask`: a signal sent to the process goes to any thread that has not blocked it, so a block taken after a thread starts leaves that thread open. `signal_fd` and `signal_wait` take only signals already blocked on the calling thread, since the kernel acts on an unblocked one before either can see it, `SIGHUP is not blocked on this thread; block it with signal_block first, or the kernel acts on it before signal_fd can take it`. Read a descriptor on the thread that blocked its set.
+
+A `SignalFd` is a handle into a table in the runtime, not the descriptor number itself, so a copy of one names the same descriptor and a closed one answers `signal descriptor is closed` through every copy, even after another descriptor takes its number. `signal_fd_number` hands the number out for a poll; it stays the signal descriptor's only until `signal_fd_close`.
+
+Some signals are refused by name, each with its own sentence:
+
+| Signal | Refused for | Why |
+| ------ | ----------- | --- |
+| SIGKILL, SIGSTOP | every call but `signal_send` | `SIGKILL cannot be blocked; the kernel always acts on it` |
+| SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP | a block, a descriptor, a wait, an ignore | `SIGSEGV reports a fault in the thread that raised it and cannot be blocked or read as a value` |
+| SIGCHLD | `signal_ignore` | `SIGCHLD cannot be ignored; the kernel would reap every child before it could be waited for` |
+| SIGPIPE | `signal_default` | `SIGPIPE stays ignored; std's write errors (EPIPE) depend on it` |
+| the heap report signal | every call but `signal_send` | `SIGUSR1 is the heap report signal (DUSK_HEAP_SIGNAL); choose another signal or unset the variable`, in a `--heap-sites` build run with the variable set |
+| `Other(32)`, `Other(33)` | every call | `signal 32 belongs to the C library's threads and cannot be used`, under glibc |
+| `Other(0)`, a number past the last signal | every call | `signal 0 is not a signal number on this platform` |
+
+A refused member refuses its whole set, so nothing of the set is blocked. `Pwr` on a platform without SIGPWR answers `SIGPWR does not exist on this platform`.
+
+Every program starts with SIGCHLD at its default. One started with it ignored, as a shell's `trap '' CHLD` leaves it, or with `SA_NOCLDWAIT`, has it reset before `main`, so the kernel never reaps a child before `run`, `run_capture`, or `proc_open` waits for it; through 1.17.3 such a program's `run` answered 255 for every command.
+
+The module's exported names, `Signal`, `SignalEvent`, `SignalFd`, and the ten `signal_` functions, are reserved in every program that imports it, directly or through another module, so a program that imports `std.signal` and defines its own `signal_send` is refused, `duplicate definition of 'signal_send'`. Rename the program's function.
+
 ## std.flags
 
 Added in 1.8.1. A small command line flag parser built as register then parse. A program declares its flags up front, then hands the whole `argv` to `flags_parse`, which fills the flag values and collects the leftover positional words in order. There are no short flags and no grouping: a flag is always its long name matched as `--` followed by the registered name, stored without the dashes. Build a `Flags` on the heap with `alloc(flags_new(...))` and pass it by pointer so registration and parsing persist.
