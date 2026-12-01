@@ -1556,8 +1556,10 @@ The global thread pool behind the `submit` builtin. The pool is a process single
 
 e := pool_start(ncpu())
 e.ignore()
-submit render_tile(0)
-submit render_tile(1)
+se := submit(lambda () -> void {
+    render_tile(0)
+})
+se.ignore()
 pool_shutdown()
 ```
 
