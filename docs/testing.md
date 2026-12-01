@@ -112,14 +112,19 @@ that does not begin with a `test` field are each named with the line they sit on
 | `err_absent` | a substring stderr must not contain; repeatable, used by `check_fail`, `run_raw`, and `build_fail` |
 | `err_eq` | the exact expected stderr |
 | `argv` | the words passed to the compiler in `tool` mode |
-| `code` | the expected exit code in `tool` mode |
+| `code` | the expected exit code in `tool` and `run_raw` mode |
 | `special` | the name of a builtin check for `special` mode |
 | `flags` | build flags placed between the subcommand and the file, split on spaces; `run`, `run_raw`, and `build_fail` only |
+| `env` | one `KEY=VALUE` environment variable set for the command; repeatable; `run`, `run_raw`, `build_fail`, and `tool` only |
 
 The `test` field is required and must be the first field of a record. Depending on
 the mode, `file`, `argv`, or `special` is also required. A `flags` field on a mode
 that builds nothing, `check_fail`, `check_ok`, `tool`, or `special`, is a lint
-error, since the words would have nowhere to go. A field whose empty value
+error, since the words would have nowhere to go. An `env` field is a lint error
+on `check_fail`, `check_ok`, and `special` for the same reason, and its key must
+match `[A-Z_][A-Z0-9_]*`; the value after the `=` is free text, empty included. A
+`code` field is a lint error on any mode but `tool` and `run_raw`, and a `run_raw`
+record with `ok true` may only carry `code 0`, since a clean exit is exit 0. A field whose empty value
 still means something, `out`, `stdin`, and `err_eq`, is distinguished from an
 absent field: an empty `out` expects empty stdout, which is not the same as no
 `out` field at all.
@@ -152,7 +157,7 @@ never inspects stderr, and a check mode never inspects stdout.
 | mode | command | passes when |
 |---|---|---|
 | `run` | `<bin> run <flags> <file> <args>` | exit is 0 and `out` matches when present |
-| `run_raw` | `<bin> run <flags> <file> <args>` | the clean bit matches `ok`, `out` matches when present, every `err_has` is present, no `err_absent` appears, and `err_eq` matches when present |
+| `run_raw` | `<bin> run <flags> <file> <args>` | the clean bit matches `ok`, the exit code matches `code` when present, `out` matches when present, every `err_has` is present, no `err_absent` appears, and `err_eq` matches when present |
 | `check_fail` | `<bin> check <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
 | `check_ok` | `<bin> check <file>` | exit is 0 |
 | `build_fail` | `<bin> build <flags> <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
@@ -169,7 +174,11 @@ A `stdin` field writes its value to a file and redirects it into the command, fo
 any mode. An `args` field appends its words to a `run` command as the program's own
 argv, after the file. A `flags` field places its words before the file, where `run`
 and `build` read their own flags, so a record can build with `--heap-sites` or a
-sanitizer and still hand the program the words after the file.
+sanitizer and still hand the program the words after the file. Each `env` field
+sets one variable through `env(1)` ahead of the compiler, so the compiler and the
+program `run` starts both see it, `DUSK_HEAP_SIGNAL` among them. A `code` field on
+`run_raw` pins the exact status a program that ends on purpose exits with, beside
+the clean bit `ok` already checks.
 
 ## Manifests
 
@@ -177,10 +186,10 @@ sanitizer and still hand the program the words after the file.
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags` field and the specials newer than 1.17.3, `release_out`,
+the `flags` and `env` fields, `code` on `run_raw`, and the specials newer than 1.17.3, `release_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
-`seed_chain_*` families, `link_lib_prebuilt`, and `directive_paths_at_cwd`
-among them. Run it
+`seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
+`declsig_std`, and `wasm_std_symbols` among them. Run it
 the same way:
 
 ```sh
@@ -278,8 +287,8 @@ single run line. The special's name selects its handler.
   writes a path, a source listed twice, a source the directory lacks, and a list
   with no source in it; each build must fail with its own sentence.
   `runtime_sources_lib` builds a library against the extended home and requires
-  the archive's runtime members to follow the list, the seven sources and then the
-  added one.
+  the archive's runtime members to follow the list, every source the home's
+  `runtime/SOURCES` names in its order and then the added one.
 - `seed_chain_lint` runs `tools/seed-chain-lib.sh lint` over `tools/seed-chain`,
   which must pass, and over a chain whose hop is built by the wrong line, which
   must be refused by line.
@@ -322,6 +331,26 @@ single run line. The special's name selects its handler.
   library builds the example from that directory, where an `@csource_at_name.c`
   argument without `./` would be read as a response file, and passes when the
   program prints `47`, the library build exits 0, and the marker script never ran.
+- `std_foreign_cool_only` walks `lib/std` and reads every `foreign "C"` block,
+  and fails on any function whose name is not a `cool_` shim, naming each by file
+  and line. The one allowance is the 22 libm names `std.math` binds directly,
+  `sin` through `fmax`, in `math.dusk` alone. A scan that finds fewer than 50
+  foreign functions fails too, since it then read nothing it was meant to.
+- `declsig_std` prints the IR of `examples/std_every_module.dusk`, which imports
+  every std module that binds C and calls nothing, so the module declares every
+  foreign function std binds. It requires at least 100 `cool_` declarations
+  there, then runs `tools/irlint/irlint.dusk declsig` over the module beside
+  `compiler/rtdecl.dusk` and requires 0 mismatches and 0 undefined names, so a std
+  declaration of a runtime function no program calls yet is still held to the C
+  definition.
+- `wasm_std_symbols` compiles the compiler's own wasm32 IR, `dusk ir
+  --target=wasm32 compiler/dusk.dusk`, to an object, compiles `runtime.c` and
+  `wasm_shim.c`, the two runtime files the playground links, for
+  `wasm32-wasip1`, and requires every `cool_` name the module references
+  (`llvm-nm -u`) to be defined by one of them, listing any that is not. A
+  declaration nothing calls leaves no reference in the object and needs no
+  definition. It needs a wasi sysroot like `wasm_image_guard`, and without one it
+  prints `wasm_std_symbols: skipped, no wasi sysroot at <path>` and passes.
 - The `dawn_*` family drives the dawn package tool against a project, a directory
   holding a `package.dawn` manifest. Each of these builds its own git fixture
   repositories and its own consuming project under `target/testrun/dawn_<name>/`,
@@ -485,9 +514,10 @@ over the compiler's own declaration lists.
 
 `tools/testrun-selftest.sh` proves the runner itself. It builds the runner and
 runs it against `tests/selftest.manifest`, which carries one passing record and one
-deliberately failing record for every mode, plus a pair for the `err_absent`
-assertion and a pair for the `flags` field. The script asserts that the failing set
-is exactly the deliberate one and that the tally is nine passed and nine failed, so
+deliberately failing record for every mode, plus a pair each for the `err_absent`
+assertion, the `flags` field, the `env` field, and `code` on `run_raw`. The script
+asserts that the failing set is exactly the deliberate one and that the tally is
+eleven passed and eleven failed, so
 a green run means the runner accepts a correct expectation and rejects a wrong one
 across every mode.
 

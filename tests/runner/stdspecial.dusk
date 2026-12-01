@@ -1,0 +1,201 @@
+// testrun stdspecial: the specials that hold the standard library's C boundary to
+// the runtime. std_foreign_cool_only walks lib/std and refuses a foreign function
+// whose name is not a cool_ shim, outside the libm names std.math binds on purpose.
+// declsig_std prints the IR of a program that imports every std module and holds
+// each runtime declaration in it to the C definition through irlint. wasm_std_symbols
+// compiles the compiler's own wasm32 IR and the two runtime files the playground
+// links, and requires every cool_ name the module references to be defined there.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.os
+@import exec
+
+// The libm names std.math binds directly, the one allowance the cool_ rule makes
+func math_allowed(name: string) -> bool {
+    names: string[] = ["sin", "cos", "tan", "asin", "acos", "atan", "exp", "log", "log2", "log10", "sqrt", "cbrt", "floor", "ceil", "round", "trunc", "fabs", "atan2", "fmod", "hypot", "fmin", "fmax"]
+    for n in names {
+        if str_eq(n, name) {
+            return true
+        }
+    }
+    return false
+}
+
+// The name a foreign block line declares, or the empty string for a line that
+// declares no function. The line is already trimmed.
+func foreign_name(line: string) -> string {
+    if !starts_with(line, "func ") {
+        return ""
+    }
+    open: int64 = str_find(line, "(")
+    if open < 6 {
+        return ""
+    }
+    return trim(substring(line, 5, open))
+}
+
+// Whether a trimmed line opens a foreign block
+func opens_foreign(line: string) -> bool {
+    return starts_with(line, "foreign \"C\"") && ends_with(line, "{")
+}
+
+// The count of foreign functions one file declares, each one that is not a cool_
+// shim and not an allowed std.math name pushed onto bad as path:line: name
+func scan_file(path: string, bad: *Vector<string>) -> int64 {
+    text, e := read_file(path)
+    if e.exists() {
+        vec_push(bad, f"{path}: could not be read")
+        return 0
+    }
+    is_math: bool = ends_with(path, "/std/math.dusk")
+    lines: *Vector<string> = str_split(text, "\n")
+    mut inside: bool = false
+    mut seen: int64 = 0
+    mut no: int64 = 0
+    for raw in lines {
+        no++
+        line: string = trim(raw)
+        if inside {
+            if str_eq(line, "}") {
+                inside = false
+            } else {
+                name: string = foreign_name(line)
+                if str_len(name) > 0 {
+                    seen++
+                    if !starts_with(name, "cool_") && !(is_math && math_allowed(name)) {
+                        vec_push(bad, f"{path}:{no}: foreign '{name}' is not a cool_ shim")
+                    }
+                }
+            }
+        } else if opens_foreign(line) {
+            inside = true
+        }
+    }
+    return seen
+}
+
+/** Every foreign function under lib/std is a cool_ shim, but the 22 libm names
+ *  std.math binds. A scan that finds fewer than 50 foreign functions fails too,
+ *  since then it read nothing it was meant to.
+ *  @return the empty string on success, else the reason */
+func std_foreign_cool_only() -> string {
+    rc: int64 = run("mkdir -p target/testrun && find lib/std -name '*.dusk' | LC_ALL=C sort > target/testrun/std_files.txt")
+    if rc != 0 {
+        return "could not list lib/std"
+    }
+    files: *Vector<string> = str_split(slurp("target/testrun/std_files.txt"), "\n")
+    bad: *Vector<string> = alloc(vec_new())
+    mut seen: int64 = 0
+    for f in files {
+        if str_len(f) > 0 {
+            seen += scan_file(f, bad)
+        }
+    }
+    if seen < 50 {
+        return f"the scan of lib/std found {seen} foreign functions, fewer than 50, so it read nothing it was meant to"
+    }
+    if vec_len(bad) == 0 {
+        return ""
+    }
+    return f"{vec_len(bad)} std foreign functions are not cool_ shims: " + str_join(bad, "; ")
+}
+
+/** examples/std_every_module.dusk imports every std module that binds C, so its IR
+ *  declares every foreign function std binds; irlint declsig holds each runtime
+ *  declaration in it to the C definition. The IR must declare at least 100 cool_
+ *  functions, so a module list that stops reaching std is seen.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func declsig_std(bin: string) -> string {
+    qbin: string = quote(bin)
+    ir: string = "mkdir -p target/testrun/declsig_std && " + qbin + " ir examples/std_every_module.dusk > target/testrun/declsig_std/std.ll 2> target/testrun/declsig_std/ir_err.txt"
+    rc: int64 = run(ir)
+    if rc != 0 {
+        return "dusk ir examples/std_every_module.dusk failed: " + slurp("target/testrun/declsig_std/ir_err.txt")
+    }
+    count: int64 = run("grep -c '^declare .*@cool_' target/testrun/declsig_std/std.ll > target/testrun/declsig_std/count.txt")
+    declared: int64 = slurp_int("target/testrun/declsig_std/count.txt")
+    if count != 0 || declared < 100 {
+        return f"the std module's IR declares {declared} cool_ functions, fewer than 100"
+    }
+    lint: string = qbin + " run tools/irlint/irlint.dusk declsig runtime compiler/rtdecl.dusk target/testrun/declsig_std/std.ll > target/testrun/declsig_std/out.txt 2> target/testrun/declsig_std/err.txt; echo $? > target/testrun/declsig_std/code.txt"
+    lr: int64 = run(lint)
+    if lr != 0 {
+        return "the harness could not run irlint"
+    }
+    code: int64 = slurp_int("target/testrun/declsig_std/code.txt")
+    err: string = slurp("target/testrun/declsig_std/err.txt")
+    if code != 0 || !str_contains(err, " 0 mismatches, 0 undefined") {
+        return f"irlint declsig over the std module exited {code}: {err}"
+    }
+    return ""
+}
+
+// The script that compiles the compiler's wasm32 IR and the playground's runtime
+// files, and writes each cool_ name the module references and nothing defines to
+// missing.txt and the count of referenced cool_ names to used.txt
+func wasm_symbols_script(qbin: string, sysroot: string) -> string {
+    d: string = "target/testrun/wasm_std"
+    w: string = "--target=wasm32-wasip1 --sysroot=" + quote(sysroot)
+    mut s: string = "mkdir -p " + d + " && " + qbin + " ir --target=wasm32 compiler/dusk.dusk > " + d + "/dusk.ll"
+    s += " && clang " + w + " -O0 -c -x ir " + d + "/dusk.ll -o " + d + "/dusk.o"
+    s += " && clang " + w + " -O2 -c runtime/runtime.c -o " + d + "/rt.o"
+    s += " && clang " + w + " -O2 -c runtime/wasm_shim.c -o " + d + "/shim.o"
+    s += " && llvm-nm --defined-only " + d + "/rt.o " + d + "/shim.o | awk 'NF >= 3 { print $3 }' | LC_ALL=C sort -u > " + d + "/defined.txt"
+    s += " && llvm-nm -u " + d + "/dusk.o | awk '{ print $NF }' | grep '^cool_' | LC_ALL=C sort -u > " + d + "/used.txt"
+    s += " && LC_ALL=C comm -23 " + d + "/used.txt " + d + "/defined.txt > " + d + "/missing.txt"
+    s += " && wc -l < " + d + "/used.txt > " + d + "/used_count.txt"
+    return s
+}
+
+/** Every cool_ name the compiler's own wasm32 module references is defined by the
+ *  two runtime files the playground links, runtime.c and wasm_shim.c. A machine
+ *  without a wasi sysroot skips the check by name and passes. The module must
+ *  reference at least 20 cool_ names, so a compile that dropped them is seen.
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+func wasm_std_symbols(bin: string) -> string {
+    mut sysroot: string = env("WASI_SYSROOT")
+    if str_len(sysroot) == 0 {
+        sysroot = "/usr/share/wasi-sysroot"
+    }
+    if run("test -d " + quote(sysroot)) != 0 {
+        println(f"wasm_std_symbols: skipped, no wasi sysroot at {sysroot}")
+        return ""
+    }
+    qbin: string = quote(bin)
+    rc: int64 = run(wasm_symbols_script(qbin, sysroot) + " 2> target/testrun/wasm_std_err.txt")
+    if rc != 0 {
+        return "could not compile or read the wasm32 module and runtime: " + slurp("target/testrun/wasm_std_err.txt")
+    }
+    used: int64 = slurp_int("target/testrun/wasm_std/used_count.txt")
+    if used < 20 {
+        return f"the compiler's wasm32 module references {used} cool_ names, fewer than 20"
+    }
+    missing: string = trim(slurp("target/testrun/wasm_std/missing.txt"))
+    if str_len(missing) > 0 {
+        return "the compiler's wasm32 module references cool_ names runtime.c and wasm_shim.c do not define: " + replace_all(missing, "\n", ", ")
+    }
+    return ""
+}
+
+/** Whether a special name belongs to this family.
+ *  @param name the record's special
+ *  @return whether run_std_special takes it */
+export func is_std_special(name: string) -> bool {
+    return str_eq(name, "std_foreign_cool_only") || str_eq(name, "declsig_std") || str_eq(name, "wasm_std_symbols")
+}
+
+/** Dispatches one special of this family.
+ *  @param name the record's special
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+export func run_std_special(name: string, bin: string) -> string {
+    if str_eq(name, "std_foreign_cool_only") { return std_foreign_cool_only() }
+    if str_eq(name, "declsig_std") { return declsig_std(bin) }
+    if str_eq(name, "wasm_std_symbols") { return wasm_std_symbols(bin) }
+    return f"unknown special '{name}'"
+}

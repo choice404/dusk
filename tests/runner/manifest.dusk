@@ -41,6 +41,7 @@ export struct Record {
     has_code: bool,
     special: string,
     flags: string,
+    env: *Vector<string>,
     line: int64,
 }
 
@@ -74,6 +75,7 @@ struct BlockState {
     has_code: bool,
     special: string,
     flags: string,
+    env: *Vector<string>,
     valid: bool,
     keys_seen: *Vector<string>,
     start_line: int64,
@@ -190,6 +192,7 @@ func known_key(key: string) -> bool {
     if str_eq(key, "code") { return true }
     if str_eq(key, "special") { return true }
     if str_eq(key, "flags") { return true }
+    if str_eq(key, "env") { return true }
     return false
 }
 
@@ -211,15 +214,56 @@ func takes_flags(mode: string) -> bool {
     return str_eq(mode, "run") || str_eq(mode, "run_raw") || str_eq(mode, "build_fail")
 }
 
+// Whether a mode runs a command an environment variable can reach: the three that
+// build a program and tool, which runs the compiler itself.
+func takes_env(mode: string) -> bool {
+    return takes_flags(mode) || str_eq(mode, "tool")
+}
+
+// Whether a mode compares the exit code against a record's code: tool, and
+// run_raw, whose program may end with a status of its own choosing.
+func takes_code(mode: string) -> bool {
+    return str_eq(mode, "tool") || str_eq(mode, "run_raw")
+}
+
+// Whether c may open an environment variable name: an upper case letter or '_'.
+func env_head(c: char) -> bool {
+    return (c >= 65 && c <= 90) || c == 95
+}
+
+// Whether c may follow in an environment variable name: a head byte or a digit.
+func env_tail(c: char) -> bool {
+    return env_head(c) || (c >= 48 && c <= 57)
+}
+
+// Why an env value is not KEY=VALUE with KEY of the form [A-Z_][A-Z0-9_]*, or the
+// empty string when it is. The value after '=' is free text, empty included.
+func env_problem(v: string) -> string {
+    eq: int64 = str_find(v, "=")
+    if eq < 0 {
+        return "env must be KEY=VALUE"
+    }
+    if eq == 0 || !env_head(v[0]) {
+        return "env key must start with an upper case letter or '_'"
+    }
+    for i in 1..eq {
+        if !env_tail(v[i]) {
+            return "env key may hold only upper case letters, digits, and '_'"
+        }
+    }
+    return ""
+}
+
 func new_block(start_line: int64) -> *BlockState {
     eh: *Vector<string> = alloc(vec_new())
     ea: *Vector<string> = alloc(vec_new())
+    ev: *Vector<string> = alloc(vec_new())
     ks: *Vector<string> = alloc(vec_new())
     return alloc(BlockState {
         name: "", mode: "", file: "", args: "", stdin: "",
         has_stdin: false, out: "", has_out: false, ok: false, has_ok: false,
         err_has: eh, err_absent: ea, err_eq: "", has_err_eq: false, argv: "",
-        code: 0, has_code: false, special: "", flags: "", valid: true,
+        code: 0, has_code: false, special: "", flags: "", env: ev, valid: true,
         keys_seen: ks, start_line: start_line,
     })
 }
@@ -241,7 +285,7 @@ func apply_field(st: *BlockState, key: string, rawval: string, no: int64, errors
         return
     }
     v: string = u.value
-    if !str_eq(key, "err_has") && !str_eq(key, "err_absent") {
+    if !str_eq(key, "err_has") && !str_eq(key, "err_absent") && !str_eq(key, "env") {
         seen: *Vector<string> = (*st).keys_seen
         if vec_has(seen, key) {
             push_err(errors, no, "duplicate field '" + key + "'")
@@ -301,6 +345,17 @@ func apply_field(st: *BlockState, key: string, rawval: string, no: int64, errors
     if str_eq(key, "err_absent") {
         ea: *Vector<string> = (*st).err_absent
         vec_push(ea, v)
+        return
+    }
+    if str_eq(key, "env") {
+        why: string = env_problem(v)
+        if str_len(why) > 0 {
+            push_err(errors, no, why)
+            (*st).valid = false
+            return
+        }
+        ev: *Vector<string> = (*st).env
+        vec_push(ev, v)
         return
     }
     if str_eq(key, "ok") {
@@ -366,6 +421,18 @@ func finalize(st: *BlockState, records: *Vector<Record>, errors: *Vector<string>
         push_err(errors, line, "mode '" + mode + "' takes no 'flags'; only run, run_raw, and build_fail do")
         (*st).valid = false
     }
+    if vec_len((*st).env) > 0 && !takes_env(mode) {
+        push_err(errors, line, "mode '" + mode + "' takes no 'env'; only run, run_raw, build_fail, and tool do")
+        (*st).valid = false
+    }
+    if (*st).has_code && !takes_code(mode) {
+        push_err(errors, line, "mode '" + mode + "' takes no 'code'; only tool and run_raw do")
+        (*st).valid = false
+    }
+    if (*st).has_code && (*st).has_ok && (*st).ok && (*st).code != 0 {
+        push_err(errors, line, "record '" + name + "' expects a clean exit with ok true, so its code must be 0")
+        (*st).valid = false
+    }
     if vec_has(seen, name) {
         push_err(errors, line, "duplicate test name '" + name + "'")
         (*st).valid = false
@@ -382,7 +449,7 @@ func finalize(st: *BlockState, records: *Vector<Record>, errors: *Vector<string>
         err_has: (*st).err_has, err_absent: (*st).err_absent,
         err_eq: (*st).err_eq, has_err_eq: (*st).has_err_eq,
         argv: (*st).argv, code: (*st).code, has_code: (*st).has_code,
-        special: (*st).special, flags: (*st).flags, line: line,
+        special: (*st).special, flags: (*st).flags, env: (*st).env, line: line,
     })
 }
 
