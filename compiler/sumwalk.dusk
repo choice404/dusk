@@ -19,6 +19,7 @@
 @import sumscope
 @import sumquiet
 @import sumtemp
+@import sumbinder
 
 export struct SumCtx {
     t: *SumTables,
@@ -34,6 +35,10 @@ export struct SumCtx {
     env: *Map<string, SumVal>,
     returns_alias: int64,
     reads_through: int64,
+    view_always: bool,
+    // The parameters a view made in this walk may be stored through
+    view_stores: int64,
+    returned_captures: int64,
     sinks: int64,
     collect_sinks: int64,
     flows: int64[64],
@@ -55,6 +60,8 @@ export struct SumCtx {
     // and the walked function's or lambda's declared result, -1 when it has none
     quiet: int64,
     ret_ty: int64,
+    // The walked function's or lambda's body block, -1 until the walk names it
+    body: int64,
 }
 
 /** What a store root's class in the frame relation holds for one walk, worked out once
@@ -84,11 +91,11 @@ export func ctx_new(t: *SumTables, summaries: *Map<string, SummaryHandle>, gens:
         t: t, summaries: summaries, gens: gens, param_index: param_index, dest_mask: 0,
         fn_binds: fn_binds, locals: locals, local_types: local_types, env: env,
         type_bindings: type_bindings, type_depth: 0,
-        returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(),
+        returns_alias: 0, reads_through: 0, view_always: false, view_stores: 0, returned_captures: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(),
         lambda_rets: lambda_rets, lambda_depth: 0, lambda_returns: lret, lambda_sinks: lsink,
         lambda_collect_sinks: lcoll, lambda_capture_flows: lcap, lambda_spans: lspans,
         frame_stores: fs, capture_flows: capture_flows, capture_names: capture_names, outer: outer,
-        retired: retired, lambda_id: -1, related: related, quiet: 0, ret_ty: -1,
+        retired: retired, lambda_id: -1, related: related, quiet: 0, ret_ty: -1, body: -1,
     })
 }
 
@@ -140,6 +147,8 @@ export func ctx_summary(c: *SumCtx) -> SummaryHandle {
         sinks: close_sinks((*c).sinks, fl),
         collect_sinks: close_sinks((*c).collect_sinks, fl),
         flows: fl,
+        view_always: (*c).view_always,
+        view_stores: (*c).view_stores,
     }
 }
 
@@ -236,6 +245,11 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
             // A declared result that holds no reference returns no argument's view
             (*c).returns_alias = (*c).returns_alias | v.origins
             (*c).reads_through = (*c).reads_through | v.reads
+            // A view made inside the body is a borrow at every caller, whatever it views
+            (*c).view_always = (*c).view_always || v.view
+            // A lambda's captures that may come back out, so a captured view marks a call
+            // of the lambda only when the call may return it
+            (*c).returned_captures = (*c).returned_captures | v.captures
         }
     } else if s.kind == sk_defer() || s.kind == sk_expr() {
         sum_eval(c, s.a)
@@ -250,17 +264,15 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
         depth: int64 = (*c).type_depth
         it: SumVal = sum_eval(c, s.b)
         vname: string = ast_name(a, s.a)
-        iterator: TypeNode = vec_get((*a).types, sum_chain_ty(c, s.b))
-        mut element: int64 = (*(*c).t).infer_ty
-        if iterator.kind == tk_array() || iterator.kind == tk_slice() { element = iterator.a }
-        sum_bind_value(c, vname, element, it)
+        iterand_ty: int64 = sum_chain_ty(c, s.b)
+        sum_bind_value(c, vname, sum_for_binder_ty(c, iterand_ty, false), it)
         map_put((*c).locals, vname, 1)
         // `for k, v in m` binds a second name, the interned name plus one in d. Left
         // unbound it read as a free use of whatever the enclosing frame calls v, so a
         // closure that only walks the map was charged with capturing that frame value.
         if s.d != 0 {
             vname2: string = ast_name(a, s.d - 1)
-            sum_bind_value(c, vname2, (*(*c).t).infer_ty, it)
+            sum_bind_value(c, vname2, sum_for_binder_ty(c, iterand_ty, true), it)
             map_put((*c).locals, vname2, 1)
         }
         loop_fixpoint(c, s.c)
@@ -313,6 +325,16 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
     }
 }
 
+// A module function named as a value views no frame, but it carries the view mark when
+// its summary says its result may be a view, so a callee handed it may return one
+func named_fn_value(c: *SumCtx, name: string) -> SumVal {
+    mut v: SumVal = val_none()
+    sums: *Map<string, SummaryHandle> = (*c).summaries
+    if !map_has((*(*c).t).module_fns, name) || !map_has(sums, name) { return v }
+    v.view = unwrap_or(map_get(sums, name), empty_summary()).view_always
+    return v
+}
+
 // A binding annotated with a type that holds no reference keeps none of its value's
 // views, whatever the initializer reached
 func held_value(c: *SumCtx, written: int64, v: SumVal) -> SumVal {
@@ -335,19 +357,19 @@ func sum_stmt_match(c: *SumCtx, s: StmtNode) -> void {
     for i in 0..s.c {
         arm: ArmNode = vec_get((*a).arms, kid(a, s.b, i))
         depth: int64 = (*c).type_depth
-        bind_arm(c, arm.pat, scrut)
+        bind_arm(c, arm.pat, scrut, s.a)
         sum_block(c, arm.body)
         sum_restore_types(c, depth)
     }
 }
 
-func bind_arm(c: *SumCtx, pat_id: int64, scrut: SumVal) -> void {
+func bind_arm(c: *SumCtx, pat_id: int64, scrut: SumVal, subject_id: int64) -> void {
     a: *Ast = (*(*c).t).ast
     p: PatternNode = vec_get((*a).patterns, pat_id)
     if p.kind == pk_variant() {
         for i in 0..p.c {
             name: string = ast_name(a, kid(a, p.b, i))
-            sum_bind_value(c, name, (*(*c).t).infer_ty, scrut)
+            sum_bind_value(c, name, sum_payload_binder_ty(c, subject_id, ast_name(a, p.a), i), scrut)
             map_put((*c).locals, name, 1)
         }
     } else if p.kind == pk_ident() {
@@ -366,8 +388,11 @@ export func sum_eval(c: *SumCtx, id: int64) -> SumVal {
     if id >= vec_len(exprs) { return val_none() }
     e: ExprNode = vec_get(exprs, id)
     if e.kind == xk_ident() {
-        r: Maybe<SumVal> = map_get((*c).env, ast_name(a, e.a))
-        return unwrap_or(r, val_none())
+        match map_get((*c).env, ast_name(a, e.a)) {
+            Some(bound) => { return bound }
+            None => {}
+        }
+        return named_fn_value(c, ast_name(a, e.a))
     }
     if e.kind == xk_unary() {
         operand: SumVal = sum_eval(c, e.b)
@@ -493,7 +518,7 @@ func sum_struct_lit(c: *SumCtx, e: ExprNode) -> SumVal {
 export func member_contrib(t: *SumTables, iv: SumVal, ft: int64, gens: *Map<string, int64>) -> SumVal {
     if ft < 0 { return iv }
     if sum_is_view(t, ft, gens) { return iv }
-    if sum_reaches_managed(t, ft) { return SumVal { origins: iv.origins, reads: iv.reads, captures: iv.captures, frame: false } }
+    if sum_reaches_managed(t, ft) { return SumVal { origins: iv.origins, reads: iv.reads, captures: iv.captures, frame: false, view: iv.view } }
     return val_none()
 }
 
@@ -535,7 +560,7 @@ func sum_eval_match(c: *SumCtx, e: ExprNode) -> SumVal {
     for i in 0..e.c {
         arm: ArmNode = vec_get((*a).arms, kid(a, e.b, i))
         depth: int64 = (*c).type_depth
-        bind_arm(c, arm.pat, scrut)
+        bind_arm(c, arm.pat, scrut, e.a)
         r = val_join(r, sum_block(c, arm.body))
         sum_restore_types(c, depth)
     }
@@ -570,12 +595,18 @@ func loop_state(c: *SumCtx) -> string {
         sb_push_int(b, av.captures)
         sb_push_char(b, 44)
         if av.frame { sb_push_char(b, 49) } else { sb_push_char(b, 48) }
+        if av.view { sb_push_char(b, 118) }
         sb_push_char(b, 59)
     }
     sb_push_char(b, 124)
     sb_push_int(b, (*c).returns_alias)
     sb_push_char(b, 124)
     sb_push_int(b, (*c).reads_through)
+    if (*c).view_always { sb_push_char(b, 118) }
+    sb_push_char(b, 44)
+    sb_push_int(b, (*c).returned_captures)
+    sb_push_char(b, 44)
+    sb_push_int(b, (*c).view_stores)
     sb_push_char(b, 124)
     sb_push_int(b, (*c).sinks)
     sb_push_char(b, 124)

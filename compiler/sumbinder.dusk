@@ -1,0 +1,99 @@
+// sumbinder: The declared types the alias walk gives the binders a loop or a match arm
+// introduces. A binder carries no annotation, so its type is read off what it binds:
+// the element of a vector or a map's key and value for a `for`, the payload of the
+// matched variant for a pattern. A method called on a binder then resolves to its own
+// type's method instead of any method of its name.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+@import sumwalk
+@import sumtype
+@import sumplace
+
+/** The type a `for` binder takes over an iterand: the element of an array or a slice,
+ *  and in the alias walk the element of a `*Vector<T>` or a `*Map<K, V>`'s key or value,
+ *  or the walk's unknown type
+ *  @params c - The walk
+ *  @params iterand_ty - The iterand's type
+ *  @params second - True for the value binder of a map's pair form
+ *  @returns {int64} - The binder's type */
+export func sum_for_binder_ty(c: *SumCtx, iterand_ty: int64, second: bool) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    iterator: TypeNode = vec_get((*a).types, iterand_ty)
+    if (iterator.kind == tk_array() || iterator.kind == tk_slice()) && !second { return iterator.a }
+    if !(*t).alias_mode || iterator.kind != tk_ptr() { return (*t).infer_ty }
+    inner: TypeNode = vec_get((*a).types, iterator.a)
+    if inner.kind != tk_named() { return (*t).infer_ty }
+    name: string = ast_name(a, inner.a)
+    mut at: int64 = -1
+    if str_eq(name, "Vector") && inner.c == 1 && !second { at = 0 }
+    if str_eq(name, "Map") && inner.c == 2 { at = 0 }
+    if str_eq(name, "Map") && inner.c == 2 && second { at = 1 }
+    if at < 0 { return (*t).infer_ty }
+    return known_or_unknown(c, vec_get((*a).kids, inner.b + at))
+}
+
+/** The type a pattern binder takes in the alias walk: the declared type of the matched
+ *  variant's payload at its position, the enum's own type parameter read off the
+ *  subject's type arguments, or the walk's unknown type when the subject's enum or the
+ *  payload is out of reach
+ *  @params c - The walk
+ *  @params subject_id - The matched expression
+ *  @params variant - The pattern's variant name
+ *  @params index - The binder's position in the payload
+ *  @returns {int64} - The binder's type */
+export func sum_payload_binder_ty(c: *SumCtx, subject_id: int64, variant: string, index: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    if !(*t).alias_mode { return (*t).infer_ty }
+    subject: TypeNode = vec_get((*a).types, sum_chain_ty(c, subject_id))
+    if subject.kind != tk_named() || !map_has((*t).enum_idx, ast_name(a, subject.a)) { return (*t).infer_ty }
+    en: EnumNode = vec_get((*a).enums, unwrap_or(map_get((*t).enum_idx, ast_name(a, subject.a)), 0))
+    for k in 0..en.variants_len {
+        vn: VariantNode = vec_get((*a).variants, vec_get((*a).kids, en.variants_off + k))
+        if !str_eq(ast_name(a, vn.name), variant) || index >= vn.fields_len { continue }
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, vn.fields_off + index))
+        return known_or_unknown(c, enum_argument(a, en, subject, field.ty))
+    }
+    return (*t).infer_ty
+}
+
+// A payload typed by one of its enum's own parameters takes the argument the subject's
+// type spells for it; any other payload type stands as declared
+func enum_argument(a: *Ast, en: EnumNode, subject: TypeNode, field_ty: int64) -> int64 {
+    node: TypeNode = vec_get((*a).types, field_ty)
+    if node.kind != tk_named() || node.c != 0 { return field_ty }
+    for g in 0..en.generics_len {
+        if !str_eq(ast_name(a, vec_get((*a).kids, en.generics_off + g)), ast_name(a, node.a)) { continue }
+        if subject.c != en.generics_len { return -1 }
+        return vec_get((*a).kids, subject.b + g)
+    }
+    return field_ty
+}
+
+// A type the walk can resolve a method on: a declared struct or enum, a string, or a
+// scalar, behind any number of pointers. Anything else, a type parameter among them,
+// stays the unknown type
+func known_or_unknown(c: *SumCtx, type_id: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    if type_id < 0 { return (*t).infer_ty }
+    mut inner: int64 = type_id
+    mut node: TypeNode = vec_get((*a).types, inner)
+    while node.kind == tk_ptr() || node.kind == tk_rawptr() {
+        inner = node.a
+        node = vec_get((*a).types, inner)
+    }
+    if node.kind != tk_named() || map_has((*c).gens, ast_name(a, node.a)) { return (*t).infer_ty }
+    name: string = ast_name(a, node.a)
+    isKnown: bool = map_has((*t).struct_idx, name) || map_has((*t).enum_idx, name) || str_eq(name, "string") || sum_scalar_type(t, inner)
+    if !isKnown { return (*t).infer_ty }
+    return type_id
+}

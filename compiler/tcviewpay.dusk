@@ -1,0 +1,116 @@
+// tcviewpay: How far the view mark of a call reaches into what a match takes out of the
+// call's result. A view is a string, so the mark lends a payload binder only when the
+// binder's type can hold a string by value; a pointer payload is the block the callee
+// allocated, and a free of it never releases a string field inside.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+@import tcscope
+@import tcown
+@import tcesctype
+@import summary
+@import sumtype
+
+/** Whether a payload binder of a call's result is out of reach of the call's view mark:
+ *  the call lends nothing past the mark, and the payload's type, read off the callee's
+ *  declared result with its type arguments, holds no string by value
+ *  @params tc - The surface checker
+ *  @params call_id - The scrutinee, a call
+ *  @params variant - The pattern's variant name
+ *  @params index - The binder's position in the payload
+ *  @returns {bool} - True when the binder is the caller's own */
+export func payload_past_view(tc: *TypeChecker, call_id: int64, variant: string, index: int64) -> bool {
+    if (*tc).types_only { return false }
+    a: *Ast = (*tc).ast
+    call: ExprNode = vec_get((*a).exprs, call_id)
+    if call.kind != xk_call() || str_call_alias_verdict(tc, call) != 0 { return false }
+    payload: int64 = call_payload_ast(tc, call_id, variant, index)
+    if payload < 0 { return false }
+    return !holds_text_by_value((*tc).sum_tables, payload, alloc(map_new()))
+}
+
+/** The declared type of one payload of a call's result, read off the named callee's
+ *  declared result with its type arguments, or -1 when the callee is no module function
+ *  or its result names no such variant
+ *  @params tc - The surface checker
+ *  @params call_id - The scrutinee, a call
+ *  @params variant - The pattern's variant name
+ *  @params index - The binder's position in the payload
+ *  @returns {int64} - The payload's AST type, or -1 */
+export func call_payload_ast(tc: *TypeChecker, call_id: int64, variant: string, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    call: ExprNode = vec_get((*a).exprs, call_id)
+    if call.kind != xk_call() { return -1 }
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    if callee.kind != xk_ident() || is_local(tc, ast_name(a, callee.a)) { return -1 }
+    t: *SumTables = (*tc).sum_tables
+    ret: int64 = unwrap_or(map_get((*t).fn_returns, ast_name(a, callee.a)), -1)
+    if ret < 0 { return -1 }
+    return variant_payload_ty(t, ret, variant, index)
+}
+
+// A variant's payload type at one position, its enum's type parameters replaced by the
+// arguments the result type spells, or -1 when the result names no such variant
+func variant_payload_ty(t: *SumTables, ret: int64, variant: string, index: int64) -> int64 {
+    a: *Ast = (*t).ast
+    rn: TypeNode = vec_get((*a).types, ret)
+    if rn.kind != tk_named() || !map_has((*t).enum_idx, ast_name(a, rn.a)) { return -1 }
+    en: EnumNode = vec_get((*a).enums, unwrap_or(map_get((*t).enum_idx, ast_name(a, rn.a)), 0))
+    for k in 0..en.variants_len {
+        vn: VariantNode = vec_get((*a).variants, vec_get((*a).kids, en.variants_off + k))
+        if !str_eq(ast_name(a, vn.name), variant) || index >= vn.fields_len { continue }
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, vn.fields_off + index))
+        subs: *Map<string, int64> = type_substitutions(a, rn, en.generics_off, en.generics_len)
+        return substitute_ast(a, field.ty, subs)
+    }
+    return -1
+}
+
+// Whether a value of a type may hold a string in its own bytes. A pointer holds an
+// address, and a scalar holds none; a name the walk cannot resolve, a type parameter,
+// an interface, a slice, or a function value is taken to hold one
+func holds_text_by_value(t: *SumTables, tyid: int64, seen: *Map<string, int64>) -> bool {
+    a: *Ast = (*t).ast
+    n: TypeNode = vec_get((*a).types, tyid)
+    if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_collector() || n.kind == tk_unit() { return false }
+    if n.kind == tk_array() { return holds_text_by_value(t, n.a, seen) }
+    if n.kind == tk_tuple() {
+        for i in 0..n.b {
+            if holds_text_by_value(t, vec_get((*a).kids, n.a + i), seen) { return true }
+        }
+        return false
+    }
+    if n.kind != tk_named() || sum_scalar_type(t, tyid) { return n.kind != tk_named() }
+    name: string = ast_name(a, n.a)
+    if map_has(seen, name) { return false }
+    map_put(seen, name, 1)
+    if map_has((*t).struct_idx, name) {
+        st: StructNode = vec_get((*a).structs, unwrap_or(map_get((*t).struct_idx, name), 0))
+        return fields_hold_text(t, st.fields_off, st.fields_len, seen)
+    }
+    if map_has((*t).enum_idx, name) {
+        en: EnumNode = vec_get((*a).enums, unwrap_or(map_get((*t).enum_idx, name), 0))
+        for k in 0..en.variants_len {
+            vn: VariantNode = vec_get((*a).variants, vec_get((*a).kids, en.variants_off + k))
+            if fields_hold_text(t, vn.fields_off, vn.fields_len, seen) { return true }
+        }
+        return false
+    }
+    return true
+}
+
+// Whether any field of a run may hold a string by value
+func fields_hold_text(t: *SumTables, off: int64, len: int64, seen: *Map<string, int64>) -> bool {
+    a: *Ast = (*t).ast
+    for i in 0..len {
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, off + i))
+        if holds_text_by_value(t, field.ty, seen) { return true }
+    }
+    return false
+}

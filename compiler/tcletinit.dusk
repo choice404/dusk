@@ -1,0 +1,104 @@
+// tcletinit: What a single binding's initializer earns, judged before the binding enters
+// scope so every name the initializer reads still means what it meant where it is written.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcfit
+@import tcexpr
+@import tciface
+@import tcown
+@import tcstrown
+@import tcesc
+@import tcesccap
+@import tcesc3
+@import tcfor
+@import tccallcheck
+@import tccall
+@import tcescquiet
+@import tczero
+@import tclitconv
+@import tcviewcb
+@import tccharlit
+@import tcborrowty
+
+// The borrow record a single binding takes when no managed rule spoke for it, or -1 for
+// none. A `ref` string borrows, and so does a string bound from a call whose verdict
+// borrows. The rider recovers a generic result's borrow type before consulting both
+// summaries, so a scalar container read never receives a borrow record. A string with no
+// verdict writes an empty record when an outer binding of its name holds one, so a fresh
+// string never reads as the borrow it shadows.
+func str_borrow_record(tc: *TypeChecker, name: string, stmt: StmtNode, value: ExprNode, tyid: int64) -> int64 {
+    if (*tc).types_only { return -1 }
+    mut own: int64 = 0
+    mut resolved: int64 = tyid
+    if value.kind == xk_call() { resolved = borrow_call_ty(tc, value, tyid) }
+    if is_str_ty(tc, resolved) {
+        if (stmt.d & 2) != 0 {
+            own = own_borrow()
+        } else if value.kind == xk_call() {
+            own = str_call_verdict(tc, value)
+        }
+    } else if ty_get((*tc).ty, tyid).kind == tyk_unknown() && value.kind == xk_call() {
+        if !is_scalar_borrow_ty(tc, resolved) {
+            if free_call_arg_aliases(tc, value) || str_call_verdict(tc, value) == own_borrow() { own = own_borrow() }
+        }
+    }
+    if own == 0 && (!is_str_ty(tc, resolved) || own_of(tc, name) == 0) { return -1 }
+    return own
+}
+
+// What a single binding's initializer earns, judged before the binder enters scope: the
+// ownership a managed rule gives it, or else the borrow record a string takes, -1 for
+// none, whether it copies a lambda literal's string parameter, the views it holds, and
+// the function out of sight a fold or reduce initializer calls
+export struct InitVerdict { wants_own: bool, own: int64, is_text: bool, esc: EscPair, callback: int64 }
+
+// The initializer is judged while the scope still holds what it names, so a binder
+// spelled like its callee, one of its arguments, or a function value it hands over
+// reads the binding the initializer means, not itself
+export func judge_single_init(tc: *TypeChecker, stmt: StmtNode, b: BindNode, value: ExprNode, vt: int64, tyid: int64) -> InitVerdict {
+    a: *Ast = (*tc).ast
+    name: string = ast_name(a, b.name)
+    mut esc: EscPair = value_escape(tc, stmt.c)
+    // A binding annotated with a type that holds no reference keeps no view
+    if written_carries_nothing(tc, b.ty) { esc = EscPair { slice: false, closure: false } }
+    // A match or if value bound with an inferred type carries only the surface wildcard
+    // here, so is_managed_ty cannot see it is managed; consult the ownership verdict the
+    // branch walk stored so a borrowed result recorded under the binding rejects a later
+    // free, exactly as an annotated managed binding already does. Without this an inferred
+    // `x := match` or `x := if c { p } else { q }` whose branches borrow launders the borrow
+    // and frees a pointer the subject still owns.
+    mut want_own: bool = is_managed_ty(tc, tyid)
+    branching_value: bool = value.kind == xk_match() || value.kind == xk_ifexpr()
+    if !want_own && branching_value && !(*tc).types_only && match_own_of(tc, stmt.c) >= 0 {
+        want_own = true
+    }
+    // A generic binding whose value is a name that already carries an ownership record
+    // inherits it: `y := x` over a borrowed type-parameter x must keep y a borrow so a
+    // later free(y) rejects the launder, exactly as the concrete `y := x` over a managed
+    // x already does through is_managed_ty. An annotation that names a type parameter is
+    // the same unprovable case. classify_value_own reads own_of(src) below, so a scalar x
+    // with no record adds nothing and a copied owner still faults as a copy.
+    if !want_own && !(*tc).types_only && value.kind == xk_ident() && own_of(tc, ast_name(a, value.a)) != 0 {
+        want_own = true
+    }
+    if !want_own && !(*tc).types_only && is_typaram_ast(tc, b.ty) {
+        want_own = true
+    }
+    if want_own {
+        return InitVerdict { wants_own: true, own: binding_own(tc, stmt, value, vt, tyid), is_text: false, esc: esc, callback: -1 }
+    }
+    isText: bool = !(*tc).types_only && may_be_lambda_text(tc, stmt.c)
+    own: int64 = str_borrow_record(tc, name, stmt, value, tyid)
+    mut callback: int64 = -1
+    if own == own_borrow() { callback = unseen_callback_of(tc, value) }
+    return InitVerdict { wants_own: false, own: own, is_text: isText, esc: esc, callback: callback }
+}

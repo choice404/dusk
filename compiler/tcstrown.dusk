@@ -12,6 +12,11 @@
 @import tcstate
 @import tcscope
 @import tcown
+@import tysigs
+@import tcesc2
+@import sumcall
+@import summary
+@import tcviewcap
 
 // The joined string verdict of a branching expression shares the branch verdict table
 // with the managed verdict, under the expression's negated id, and each branch tail names
@@ -112,6 +117,239 @@ export func str_value_verdict(tc: *TypeChecker, expr_id: int64) -> int64 {
         return unwrap_or(map_get((*tc).match_own, str_join_key(expr_id)), 0)
     }
     return 0
+}
+
+/** Refuses cptr of a string whose joined verdict borrows. cptr hands C the string's own
+ *  bytes with the NUL an owned or a static string keeps just past its length, and a
+ *  borrow, a parameter, a ref binding, or a view str_view, str_from_raw, or sb_cstr made,
+ *  may end with no NUL there. Surface only, the verdict's own pass.
+ *  @params tc - The surface checker
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call passes */
+export func check_cptr_operand(tc: *TypeChecker, arg_off: int64, arg_len: int64) -> void {
+    if (*tc).types_only || arg_len != 1 { return }
+    a: *Ast = (*tc).ast
+    arg_id: int64 = vec_get((*a).kids, arg_off)
+    arg: ExprNode = vec_get((*a).exprs, arg_id)
+    isLambdaText: bool = may_be_lambda_text(tc, arg_id)
+    if !isLambdaText && str_value_verdict(tc, arg_id) != own_borrow() { return }
+    tc_emit(tc, "a string view may not end in a NUL; cbuf(s) copies it into a C string", arg.lo, arg.hi)
+}
+
+/** Records a lambda literal's string parameter in the scope the lambda just opened. A
+ *  lambda's parameter is no borrow record, since a lambda handed each element of a
+ *  container may free it, but its caller may hand it a view all the same, so cptr of it
+ *  is refused as cptr of a function's parameter is. Surface only.
+ *  @params tc - The surface checker, the lambda's scope open
+ *  @params name - The parameter
+ *  @params tyid - Its type */
+export func note_lambda_text_param(tc: *TypeChecker, name: string, tyid: int64) -> void {
+    if (*tc).types_only || !is_str_ty(tc, tyid) { return }
+    depth: int64 = vec_len((*tc).scopes) - 1
+    map_put((*tc).lambda_text_params, lambda_text_key(name, depth), depth)
+}
+
+// A record names one binding, its spelling and the scope that declares it, so a binding
+// of the same name in a sibling scope never reads it; pop_scope drops it with its scope
+func lambda_text_key(name: string, depth: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, name)
+    sb_push_char(b, 35)
+    sb_push_int(b, depth)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+/** Opens a lambda literal's records of its string parameters. The records of every
+ *  enclosing lambda stay visible inside it, and the records leave_lambda_text_params is
+ *  handed back come back as they were, so none outlives the lambda that made it
+ *  @params tc - The surface checker
+ *  @returns {*Map<string, int64>} - The enclosing records */
+export func enter_lambda_text_params(tc: *TypeChecker) -> *Map<string, int64> {
+    saved: *Map<string, int64> = (*tc).lambda_text_params
+    inner: *Map<string, int64> = alloc(map_new())
+    for i in 0..map_len(saved) { map_put(inner, map_key_at(saved, i), map_val_at(saved, i)) }
+    (*tc).lambda_text_params = inner
+    return saved
+}
+
+/** Closes a lambda literal's records of its string parameters
+ *  @params tc - The surface checker
+ *  @params saved - The records enter_lambda_text_params returned */
+export func leave_lambda_text_params(tc: *TypeChecker, saved: *Map<string, int64>) -> void {
+    (*tc).lambda_text_params = saved
+}
+
+// Whether a name is a lambda literal's own string parameter: the nearest binding of the
+// name is the one the lambda's scope declared, not a later binding that shadows it
+func is_lambda_text_param(tc: *TypeChecker, name: string) -> bool {
+    depth: int64 = name_scope_index(tc, name)
+    if depth < 0 { return false }
+    return map_has((*tc).lambda_text_params, lambda_text_key(name, depth))
+}
+
+/** Whether a string valued expression may be a lambda literal's string parameter: the
+ *  parameter, a binding made from one, a branch tail that is one, or a call whose alias
+ *  summary hands back an argument that may be one. Surface only.
+ *  @params tc - The surface checker
+ *  @params expr_id - The expression
+ *  @returns {bool} - True when it may be such a parameter */
+export func may_be_lambda_text(tc: *TypeChecker, expr_id: int64) -> bool {
+    if (*tc).types_only || expr_id < 0 || map_len((*tc).lambda_text_params) == 0 { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind == xk_ident() { return is_lambda_text_param(tc, ast_name(a, e.a)) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) {
+            if may_be_lambda_text(tc, branch_tail_at(a, e, i)) { return true }
+        }
+        return false
+    }
+    if e.kind != xk_call() { return false }
+    ce: CalleeEsc = tc_callee_alias(tc, e.a)
+    if ce.opaque { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    mut shift: int64 = 0
+    if callee.kind == xk_field() { shift = 1 }
+    handed: int64 = ce.sum.returns_alias | ce.sum.reads_through
+    for i in 0..64 {
+        if !ps_has(handed, i) { continue }
+        idx: int64 = i - shift
+        if idx >= e.c { continue }
+        mut arg_id: int64 = callee.a
+        if idx >= 0 { arg_id = vec_get((*a).kids, e.b + idx) }
+        if may_be_lambda_text(tc, arg_id) { return true }
+    }
+    return false
+}
+
+/** Records a string binding made from a lambda literal's string parameter as one, in the
+ *  scope that declares it, so cptr of the copy is refused as cptr of the parameter
+ *  @params tc - The surface checker
+ *  @params name - The binding, declared or assigned
+ *  @params value_id - The value it takes */
+export func note_lambda_text_copy(tc: *TypeChecker, name: string, value_id: int64) -> void {
+    if !may_be_lambda_text(tc, value_id) { return }
+    note_lambda_text_name(tc, name)
+}
+
+/** Records a binding as a copy of a lambda literal's string parameter, its value judged
+ *  before the binding entered scope
+ *  @params tc - The surface checker
+ *  @params name - The binding, declared in the current scope or an enclosing one */
+export func note_lambda_text_name(tc: *TypeChecker, name: string) -> void {
+    depth: int64 = name_scope_index(tc, name)
+    if depth < 0 { return }
+    map_put((*tc).lambda_text_params, lambda_text_key(name, depth), depth)
+}
+
+/** Whether a fold or reduce call hands back a view. The builtin returns what its
+ *  function returns, so a lambda literal, a local bound to one, or a named function whose
+ *  alias summary says its result may be a view made inside it makes the call's result
+ *  one, and so does a function the checker cannot see: one read out of a field, an
+ *  element, or a call, or a local it cannot tie to one function
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True when the result may be a view */
+export func hof_returns_view(tc: *TypeChecker, call: ExprNode) -> bool {
+    fn_id: int64 = hof_callback_at(tc, call)
+    if fn_id < 0 { return false }
+    return unseen_callback_kind(tc, fn_id) > 0 || fn_value_returns_view(tc, fn_id)
+}
+
+/** The function argument of a builtin fold or reduce call, or -1 for any other call
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {int64} - The function argument's expression id, or -1 */
+export func hof_callback_at(tc: *TypeChecker, call: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    if call.kind != xk_call() { return -1 }
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    if callee.kind != xk_ident() { return -1 }
+    name: string = ast_name(a, callee.a)
+    mut fnAt: int64 = -1
+    if str_eq(name, "fold") && call.c == 3 { fnAt = 2 }
+    if str_eq(name, "reduce") && call.c == 2 { fnAt = 1 }
+    if fnAt < 0 || is_local(tc, name) || sig_has_fn((*tc).sigtab, name) { return -1 }
+    return vec_get((*a).kids, call.b + fnAt)
+}
+
+/** Why the checker cannot see which function a function value holds: 1 read out of a
+ *  field, 2 read out of an element, 3 a call's result, 4 a local it cannot tie to one
+ *  lambda literal or one named function, 0 when it can see it
+ *  @params tc - The surface checker
+ *  @params fexpr_id - The function valued expression
+ *  @returns {int64} - The reason, 0 for a function it sees */
+export func unseen_callback_kind(tc: *TypeChecker, fexpr_id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    f: ExprNode = vec_get((*a).exprs, fexpr_id)
+    if f.kind == xk_field() { return 1 }
+    if f.kind == xk_index() { return 2 }
+    if f.kind == xk_call() { return 3 }
+    if f.kind != xk_ident() || !is_local(tc, ast_name(a, f.a)) { return 0 }
+    if tc_callee_alias(tc, fexpr_id).opaque { return 4 }
+    return 0
+}
+
+/** Whether a destructure binder is the value half of a reduce call's result. reduce
+ *  hands back its folded value and an error, and the surface pass may still hold the
+ *  value's type open, so the binder takes the call's string verdict by its position
+ *  @params tc - The surface checker
+ *  @params value - The destructured expression
+ *  @params m - The binder's position
+ *  @returns {bool} - True for the first binder of a builtin reduce call */
+export func is_reduce_value_member(tc: *TypeChecker, value: ExprNode, m: int64) -> bool {
+    if m != 0 || value.kind != xk_call() || value.c != 2 { return false }
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, value.a)
+    if callee.kind != xk_ident() { return false }
+    name: string = ast_name(a, callee.a)
+    return str_eq(name, "reduce") && !is_local(tc, name) && !sig_has_fn((*tc).sigtab, name)
+}
+
+/** Whether a call hands back an argument that is a function value which may return a
+ *  view, the result of calling it. A method summary counts its receiver as index 0
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @params sum - The callee's alias summary
+ *  @returns {bool} - True when the result may be such a view */
+export func returns_view_argument(tc: *TypeChecker, call: ExprNode, sum: SummaryHandle) -> bool {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    mut shift: int64 = 0
+    if callee.kind == xk_field() { shift = 1 }
+    for i in shift..64 {
+        if ps_has(sum.returns_alias, i) && i - shift < call.c {
+            arg_id: int64 = vec_get((*a).kids, call.b + i - shift)
+            arg: ExprNode = vec_get((*a).exprs, arg_id)
+            isFnValue: bool = arg.kind == xk_ident() || arg.kind == xk_lambda()
+            if isFnValue && fn_value_returns_view(tc, arg_id) { return true }
+        }
+    }
+    return false
+}
+
+/** Whether a function value may return a view: a lambda literal, a local bound to one,
+ *  or a named function whose alias summary says its result may be a view made inside
+ *  it. One read out of a field, an element, or a call result may hold any function,
+ *  and is taken to return one. A callee that returns what it calls such a value with
+ *  returns that view
+ *  @params tc - The surface checker
+ *  @params fexpr_id - The function valued expression
+ *  @returns {bool} - True when a call of it may return a view */
+export func fn_value_returns_view(tc: *TypeChecker, fexpr_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    f: ExprNode = vec_get((*a).exprs, fexpr_id)
+    if f.kind == xk_field() || f.kind == xk_index() || f.kind == xk_call() { return true }
+    if f.kind == xk_lambda() {
+        sum: SummaryHandle = checker_literal_alias(tc, fexpr_id, 0)
+        return !sum.empty && sum.view_always
+    }
+    if f.kind != xk_ident() { return false }
+    ce: CalleeEsc = tc_callee_alias(tc, fexpr_id)
+    return !ce.opaque && ce.sum.view_always
 }
 
 /** Demotes a string binding assigned a borrowed value to a borrow for the rest of its

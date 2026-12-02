@@ -1,0 +1,117 @@
+// tcawait: The await an initializer is written with. The operand must be a future, and the
+// value it yields binds one name, a value and its error, or each member of a tuple.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcbin
+@import tcfit
+@import tcexpr
+@import tclet
+@import tccharlit
+@import tciface
+@import tcmatch
+@import tcown
+@import tcstrown
+@import tcplace
+@import tcesc
+@import tcesccap
+@import tcesc3
+@import tcincdec
+@import tcfor
+@import tczero
+@import tcrun
+
+export func infer_await_operand(tc: *TypeChecker, await_expr: ExprNode) -> int64 {
+    ft: int64 = infer_expr(tc, await_expr.a)
+    fn: TyNode = ty_get((*tc).ty, ft)
+    if fn.kind == tyk_future() { return fn.a }
+    if fn.kind == tyk_unknown() { return ft }
+    // On the ground AST mono may leave a future as its mangled Future$T named type
+    // where the operand's type was read from a table the unmangle walk does not
+    // reach, a struct field among them. The future table names its element, so an
+    // await still yields the right type instead of the permissive backstop.
+    if fn.kind == tyk_named() {
+        nm: string = ty_name((*tc).ty, ft)
+        fe: *Map<string, int64> = (*tc).future_elems
+        if map_has(fe, nm) {
+            return unwrap_or(map_get(fe, nm), ty_unknown((*tc).ty))
+        }
+    }
+    if !(*tc).types_only {
+        tc_emit(tc, "the operand of await is not a future", await_expr.lo, await_expr.hi)
+    }
+    return ty_unknown((*tc).ty)
+}
+
+export func future_never_awaited_msg(name: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "the future from '")
+    sb_push(b, name)
+    sb_push(b, "' is never awaited; bind it so it can be awaited or released")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func await_shape_msg(values: int64, n: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "await destructures this future into ")
+    sb_push_int(b, values)
+    sb_push(b, " values, but ")
+    sb_push_int(b, n)
+    sb_push(b, " names are bound")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+export func check_let_await(tc: *TypeChecker, s: StmtNode, value: ExprNode) -> void {
+    a: *Ast = (*tc).ast
+    el: int64 = infer_await_operand(tc, value)
+    nbinds: int64 = s.b
+    en: TyNode = ty_get((*tc).ty, el)
+    if en.kind == tyk_tuple() && nbinds > 1 {
+        if en.len != nbinds {
+            tc_emit(tc, await_shape_msg(en.len, nbinds), value.lo, value.hi)
+        }
+        mut i: int64 = 0
+        while i < en.len && i < nbinds {
+            b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+            declare_await_bind(tc, b, (s.d & 1) != 0, vec_get((*(*tc).ty).kids, en.off + i), value.lo, value.hi)
+            i++
+        }
+        while i < nbinds {
+            b2: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+            reject_enum_name_binding(tc, ast_name(a, b2.name), value.lo, value.hi)
+            declare(tc, ast_name(a, b2.name), ty_unknown((*tc).ty))
+            i++
+        }
+    } else if nbinds == 2 {
+        b0: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a))
+        b1: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + 1))
+        declare_await_bind(tc, b0, (s.d & 1) != 0, el, value.lo, value.hi)
+        declare_await_bind(tc, b1, (s.d & 1) != 0, ty_error((*tc).ty), value.lo, value.hi)
+    } else if nbinds == 1 {
+        b3: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a))
+        declare_await_bind(tc, b3, (s.d & 1) != 0, el, value.lo, value.hi)
+    } else {
+        mut values: int64 = 2
+        if en.kind == tyk_tuple() { values = en.len }
+        tc_emit(tc, await_shape_msg(values, nbinds), value.lo, value.hi)
+        for j in 0..nbinds {
+            bx: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + j))
+            reject_enum_name_binding(tc, ast_name(a, bx.name), value.lo, value.hi)
+            declare(tc, ast_name(a, bx.name), ty_unknown((*tc).ty))
+        }
+    }
+}

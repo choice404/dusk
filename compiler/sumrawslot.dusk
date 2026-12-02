@@ -1,0 +1,99 @@
+// sumrawslot: The stores into a raw pointer's slots a generic buffer makes. A parameter
+// the function stores whole into a slot is an element the buffer holds, not a place the
+// store writes through, so the store into a sibling slot does not reach it.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+@import summary
+@import sumwalk
+@import sumtype
+@import sumscope
+@import tcescrepoint
+@import tcescunify
+@import tcescframe
+@import sumplace
+
+// Whether a store writes an index of a raw pointer, a buffer slot
+export func is_raw_slot(c: *SumCtx, place_id: int64) -> bool {
+    a: *Ast = (*(*c).t).ast
+    place: ExprNode = vec_get((*a).exprs, place_id)
+    if place.kind != xk_index() { return false }
+    base: TypeNode = vec_get((*a).types, sum_chain_ty(c, place.a))
+    return base.kind == tk_rawptr()
+}
+
+export func is_function_type(c: *SumCtx, type_id: int64) -> bool {
+    if type_id < 0 { return false }
+    node: TypeNode = vec_get((*(*(*c).t).ast).types, type_id)
+    return node.kind == tk_func()
+}
+
+// The parameters a direct store into a raw pointer's slot skips: those typed by a bare
+// type parameter that the function itself stores whole into a raw slot of the same
+// class, `(*m).vals[i] = v` beside `(*m).keys[i] = k`. Such a parameter is in the class
+// as an element the buffer holds, and since a generic body cannot index or dereference
+// a value of a bare type parameter, a store into a sibling slot does not write through
+// it, the way `vec_push` and `map_put` record no flow into their element. A parameter
+// the class holds any other way, handed the buffer by a call or a method, stays a
+// destination, and so does every parameter at a call's store edge into a slot, since
+// the callee writes through what the slot holds, and every parameter of a lambda's own
+// walk
+export func raw_element_parameters(c: *SumCtx, relation: *FrameRelation, root: string) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    if (*c).lambda_id >= 0 || (*relation).function_id < 0 { return 0 }
+    node: int64 = relation_root_node(relation, root)
+    if node < 0 { return 0 }
+    function: FuncNode = vec_get((*a).funcs, (*relation).function_id)
+    return block_element_stores(c, relation, function.body, relation_class(relation, node))
+}
+
+func block_element_stores(c: *SumCtx, relation: *FrameRelation, block_id: int64, class: int64) -> int64 {
+    if block_id < 0 { return 0 }
+    a: *Ast = (*(*c).t).ast
+    block: BlockNode = vec_get((*a).blocks, block_id)
+    mut found: int64 = 0
+    for i in 0..block.len {
+        found = found | stmt_element_stores(c, relation, vec_get((*a).kids, block.off + i), class)
+    }
+    return found
+}
+
+// The statement forms that hold blocks are followed; a store inside a lambda body is
+// not, so a parameter stored only there stays a destination
+func stmt_element_stores(c: *SumCtx, relation: *FrameRelation, stmt_id: int64, class: int64) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    s: StmtNode = vec_get((*a).stmts, stmt_id)
+    if s.kind == sk_if() { return block_element_stores(c, relation, s.b, class) | block_element_stores(c, relation, s.c, class) }
+    if s.kind == sk_while() { return block_element_stores(c, relation, s.b, class) }
+    if s.kind == sk_for() { return block_element_stores(c, relation, s.c, class) }
+    if s.kind == sk_match() {
+        mut found: int64 = 0
+        for i in 0..s.c {
+            arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, s.b + i))
+            found = found | block_element_stores(c, relation, arm.body, class)
+        }
+        return found
+    }
+    if s.kind != sk_assign() { return 0 }
+    return element_store(c, relation, s.a, s.b, class)
+}
+
+// The parameter a store `slot[i] = name` in the function's own frame puts whole into
+// a raw slot of the class
+func element_store(c: *SumCtx, relation: *FrameRelation, place_id: int64, value_id: int64, class: int64) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    value: ExprNode = vec_get((*a).exprs, value_id)
+    if value.kind != xk_ident() || !is_raw_slot(c, place_id) { return 0 }
+    name: string = ast_name(a, value.a)
+    index: int64 = unwrap_or(map_get((*c).param_index, name), -1)
+    if index < 0 || !is_bare_type_parameter(c, name) { return 0 }
+    node: int64 = relation_node_of(relation, written_place_root(a, place_id), -1)
+    if node < 0 || relation_class(relation, node) != class { return 0 }
+    return ps_single(index)
+}

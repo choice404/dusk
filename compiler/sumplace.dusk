@@ -19,6 +19,7 @@
 @import tcescrepoint
 @import tcescunify
 @import tcescframe
+@import sumrawslot
 
 // Routes a stored value to its destination. The destination's caller reachability
 // is decided by the root binding's own abstract value, not its name: a parameter
@@ -40,6 +41,11 @@ export func record_store(c: *SumCtx, place_id: int64, src: SumVal, via_call: boo
     targets: int64 = root_targets(c, root)
     env: *Map<string, SumVal> = (*c).env
     srcps: int64 = src.origins | src.reads
+    // A view made in this walk stored into memory a parameter reaches is left there for
+    // the caller, which reads it back through its own argument
+    if src.view && targets != 0 && (via_call || vec_get((*a).exprs, place_id).kind != xk_ident()) {
+        (*c).view_stores = (*c).view_stores | targets
+    }
     if targets != 0 {
         // Every source in srcps reaches every destination in targets, which is one
         // row write per source rather than a scan of the 64 by 64 pairs.
@@ -89,11 +95,12 @@ func root_targets(c: *SumCtx, root: string) -> int64 {
 func record_related_store(c: *SumCtx, place_id: int64, root: string, src: SumVal, via_call: bool, is_unrouted: bool) -> void {
     if !via_call && !is_shared_place(c, place_id) { return }
     sources: int64 = src.origins | src.reads
-    if sources == 0 && !src.frame { return }
+    if sources == 0 && !src.frame && !src.view { return }
     t: *SumTables = (*c).t
     relation: *FrameRelation = memo_relation((*t).relation_memo, t, place_id)
     if !(*relation).found { return }
     if src.frame && !via_call && is_unrouted { record_related_frame_store(c, place_id, root, relation) }
+    if src.view { raise_related_view(c, related_class(c, relation, root)) }
     if sources == 0 { return }
     class: RelatedClass = related_class(c, relation, root)
     mut elements: int64 = 0
@@ -101,6 +108,16 @@ func record_related_store(c: *SumCtx, place_id: int64, root: string, src: SumVal
     route_related_store(c, class, sources, elements)
     if class.outside { (*c).sinks = (*c).sinks | sources }
     if class.returned { (*c).reads_through = (*c).reads_through | sources }
+}
+
+// A view stored through one name of the memory is read back through any other, so every
+// local of the root's class takes the mark
+func raise_related_view(c: *SumCtx, class: RelatedClass) -> void {
+    mut mark: SumVal = val_none()
+    mark.view = true
+    for name in class.names {
+        if map_has((*c).locals, name) { raise_env(c, name, mark) }
+    }
 }
 
 // The class a store root's relation names for this walk. Only the walk's values change
@@ -209,7 +226,7 @@ func is_store_destination(c: *SumCtx, name: string, is_element: bool) -> bool {
     return is_function_type(c, type_id) || type_may_hold_reference(c, type_id)
 }
 
-func is_bare_type_parameter(c: *SumCtx, name: string) -> bool {
+export func is_bare_type_parameter(c: *SumCtx, name: string) -> bool {
     return sum_is_type_parameter(c, sum_parameter_type(c, name))
 }
 
@@ -222,85 +239,6 @@ export func sum_is_type_parameter(c: *SumCtx, type_id: int64) -> bool {
     a: *Ast = (*(*c).t).ast
     node: TypeNode = vec_get((*a).types, type_id)
     return node.kind == tk_named() && node.c == 0 && map_has((*c).gens, ast_name(a, node.a))
-}
-
-// Whether a store writes an index of a raw pointer, a buffer slot
-func is_raw_slot(c: *SumCtx, place_id: int64) -> bool {
-    a: *Ast = (*(*c).t).ast
-    place: ExprNode = vec_get((*a).exprs, place_id)
-    if place.kind != xk_index() { return false }
-    base: TypeNode = vec_get((*a).types, sum_chain_ty(c, place.a))
-    return base.kind == tk_rawptr()
-}
-
-func is_function_type(c: *SumCtx, type_id: int64) -> bool {
-    if type_id < 0 { return false }
-    node: TypeNode = vec_get((*(*(*c).t).ast).types, type_id)
-    return node.kind == tk_func()
-}
-
-// The parameters a direct store into a raw pointer's slot skips: those typed by a bare
-// type parameter that the function itself stores whole into a raw slot of the same
-// class, `(*m).vals[i] = v` beside `(*m).keys[i] = k`. Such a parameter is in the class
-// as an element the buffer holds, and since a generic body cannot index or dereference
-// a value of a bare type parameter, a store into a sibling slot does not write through
-// it, the way `vec_push` and `map_put` record no flow into their element. A parameter
-// the class holds any other way, handed the buffer by a call or a method, stays a
-// destination, and so does every parameter at a call's store edge into a slot, since
-// the callee writes through what the slot holds, and every parameter of a lambda's own
-// walk
-func raw_element_parameters(c: *SumCtx, relation: *FrameRelation, root: string) -> int64 {
-    a: *Ast = (*(*c).t).ast
-    if (*c).lambda_id >= 0 || (*relation).function_id < 0 { return 0 }
-    node: int64 = relation_root_node(relation, root)
-    if node < 0 { return 0 }
-    function: FuncNode = vec_get((*a).funcs, (*relation).function_id)
-    return block_element_stores(c, relation, function.body, relation_class(relation, node))
-}
-
-func block_element_stores(c: *SumCtx, relation: *FrameRelation, block_id: int64, class: int64) -> int64 {
-    if block_id < 0 { return 0 }
-    a: *Ast = (*(*c).t).ast
-    block: BlockNode = vec_get((*a).blocks, block_id)
-    mut found: int64 = 0
-    for i in 0..block.len {
-        found = found | stmt_element_stores(c, relation, vec_get((*a).kids, block.off + i), class)
-    }
-    return found
-}
-
-// The statement forms that hold blocks are followed; a store inside a lambda body is
-// not, so a parameter stored only there stays a destination
-func stmt_element_stores(c: *SumCtx, relation: *FrameRelation, stmt_id: int64, class: int64) -> int64 {
-    a: *Ast = (*(*c).t).ast
-    s: StmtNode = vec_get((*a).stmts, stmt_id)
-    if s.kind == sk_if() { return block_element_stores(c, relation, s.b, class) | block_element_stores(c, relation, s.c, class) }
-    if s.kind == sk_while() { return block_element_stores(c, relation, s.b, class) }
-    if s.kind == sk_for() { return block_element_stores(c, relation, s.c, class) }
-    if s.kind == sk_match() {
-        mut found: int64 = 0
-        for i in 0..s.c {
-            arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, s.b + i))
-            found = found | block_element_stores(c, relation, arm.body, class)
-        }
-        return found
-    }
-    if s.kind != sk_assign() { return 0 }
-    return element_store(c, relation, s.a, s.b, class)
-}
-
-// The parameter a store `slot[i] = name` in the function's own frame puts whole into
-// a raw slot of the class
-func element_store(c: *SumCtx, relation: *FrameRelation, place_id: int64, value_id: int64, class: int64) -> int64 {
-    a: *Ast = (*(*c).t).ast
-    value: ExprNode = vec_get((*a).exprs, value_id)
-    if value.kind != xk_ident() || !is_raw_slot(c, place_id) { return 0 }
-    name: string = ast_name(a, value.a)
-    index: int64 = unwrap_or(map_get((*c).param_index, name), -1)
-    if index < 0 || !is_bare_type_parameter(c, name) { return 0 }
-    node: int64 = relation_node_of(relation, written_place_root(a, place_id), -1)
-    if node < 0 || relation_class(relation, node) != class { return 0 }
-    return ps_single(index)
 }
 
 // The bindings a lambda's walk captures that the destination's class names, each by
@@ -647,6 +585,7 @@ func struct_field_ty(t: *SumTables, sname: string, fname: string) -> int64 {
 // result reads nothing
 export func projection_val(c: *SumCtx, id: int64, base: SumVal) -> SumVal {
     t: *SumTables = (*c).t
+    if is_length_read(c, id) { return val_none() }
     ct: int64 = sum_chain_ty(c, id)
     gens: *Map<string, int64> = sum_projection_gens(c, id)
     is_view: bool = sum_is_view(t, ct, gens)
@@ -670,10 +609,26 @@ export func projection_val(c: *SumCtx, id: int64, base: SumVal) -> SumVal {
         if !sum_names_parameter(c, rroot) && (is_view || view_within(t, ct, gens, alloc(map_new()))) {
             v.origins = v.origins | av.origins
             v.frame = v.frame || av.frame
+            v.view = v.view || av.view
         }
     }
     if !is_view { v.frame = false }
     return v
+}
+
+// Whether a projection reads the length of a string, a slice, or an array, a count that
+// carries nothing of its base. A base the walk cannot type is one of the three unless
+// some struct declares a field named len
+func is_length_read(c: *SumCtx, id: int64) -> bool {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind != xk_field() || !str_eq(ast_name(a, e.b), "len") { return false }
+    bt: int64 = sum_chain_ty(c, e.a)
+    bn: TypeNode = vec_get((*a).types, bt)
+    if bn.kind == tk_slice() || bn.kind == tk_array() { return true }
+    if bn.kind == tk_named() && bn.c == 0 && str_eq(ast_name(a, bn.a), "string") { return true }
+    return bt == (*t).infer_ty && !map_has((*t).field_names, "len")
 }
 
 // The projection_val of a chain whose base no binding names: by value, the chain
@@ -685,10 +640,11 @@ func rootless_projection_val(c: *SumCtx, id: int64, base: SumVal, is_view: bool,
         if !is_view { whole.frame = false }
         return whole
     }
-    mut v: SumVal = SumVal { origins: 0, reads: base.reads, captures: base.captures, frame: false }
+    mut v: SumVal = SumVal { origins: 0, reads: base.reads, captures: base.captures, frame: false, view: false }
     if is_view || view_within((*c).t, ct, gens, alloc(map_new())) {
         v.origins = base.origins
         v.frame = is_view && base.frame
+        v.view = base.view
     }
     return v
 }

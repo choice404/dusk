@@ -19,6 +19,7 @@
 @import sumhof
 @import sumcall
 @import sumquiet
+@import sumviewstore
 
 func build_gens(a: *Ast, off: int64, len: int64) -> *Map<string, int64> {
     g: *Map<string, int64> = alloc(map_new())
@@ -43,6 +44,7 @@ func transfer_func(t: *SumTables, summaries: *Map<string, SummaryHandle>, f: Fun
     fnb: *Map<string, string> = sum_resolvable_fn_binds(t, f.body)
     c: *SumCtx = ctx_new(t, summaries, gens, fnb, lret, lsink, lcoll, lcap, lspans, fs)
     (*c).quiet = quiet
+    (*c).body = f.body
     // An async function's result is the task, which keeps every argument
     if !f.is_async { (*c).ret_ty = f.ret }
     mut idx: int64 = 0
@@ -72,6 +74,8 @@ func throwaway_transfer(t: *SumTables, summaries: *Map<string, SummaryHandle>, f
 func sum_eq(a: SummaryHandle, b: SummaryHandle) -> bool {
     if a.returns_alias != b.returns_alias { return false }
     if a.reads_through != b.reads_through { return false }
+    if a.view_always != b.view_always { return false }
+    if a.view_stores != b.view_stores { return false }
     if a.sinks != b.sinks { return false }
     if a.collect_sinks != b.collect_sinks { return false }
     return flows_eq(a.flows, b.flows)
@@ -127,8 +131,17 @@ func callers_slot(callers: *Map<string, *Vector<string>>, callee: string) -> *Ve
 // callers in a vector appended in the same order the newline-joined string this
 // replaces grew in, so the work queue is fed in the identical order.
 func build_callers(t: *SumTables, funcs: *Map<string, int64>, callers: *Map<string, *Vector<string>>) -> void {
+    build_callers_over(t, (*t).module_fns, funcs, callers)
+}
+
+/** The caller lists of every function in funcs, a callee counted when its name is one
+ *  of mfns
+ *  @params t - The summary tables
+ *  @params mfns - The names a callee may have
+ *  @params funcs - The functions whose bodies are read, by key
+ *  @params callers - Filled with each callee's callers */
+export func build_callers_over(t: *SumTables, mfns: *Map<string, int64>, funcs: *Map<string, int64>, callers: *Map<string, *Vector<string>>) -> void {
     a: *Ast = (*t).ast
-    mfns: *Map<string, int64> = (*t).module_fns
     keys: *Vector<string> = map_keys(funcs)
     for fname in keys {
         f: FuncNode = vec_get((*a).funcs, unwrap_or(map_get(funcs, fname), 0))
@@ -288,9 +301,24 @@ func collect_callees_expr(t: *SumTables, mfns: *Map<string, int64>, id: int64, o
         for i in 0..e.c {
             collect_callees_expr(t, mfns, vec_get((*a).kids, e.b + i), out)
         }
+    } else if e.kind == xk_ident() {
+        // A module function named as a value is read through its summary too, bound to
+        // a local, handed to a higher order call, or stored in a literal, so its growth
+        // re-enqueues the function that names it. A local that shadows the name only
+        // adds a spare edge
+        name: string = ast_name(a, e.a)
+        if map_has(mfns, name) { map_put(out, name, 1) }
     } else if e.kind == xk_unary() {
         collect_callees_expr(t, mfns, e.b, out)
-    } else if e.kind == xk_field() || e.kind == xk_await() {
+    } else if e.kind == xk_field() {
+        // A method named off a value reads the summaries of every method of that name
+        name: string = ast_name(a, e.b)
+        if map_has((*t).method_names, name) {
+            methods: *Vector<string> = unwrap_or(map_get((*t).method_names, name), (*t).lam_used_empty)
+            for method in methods { map_put(out, method, 1) }
+        }
+        collect_callees_expr(t, mfns, e.a, out)
+    } else if e.kind == xk_await() {
         collect_callees_expr(t, mfns, e.a, out)
     } else if e.kind == xk_binary() {
         collect_callees_expr(t, mfns, e.b, out)
@@ -492,9 +520,12 @@ func solve_alias(t: *SumTables, info: EscapeInfo) -> void {
     build_funcs_order(t, funcs, order)
     keep: *Map<string, int64> = alloc(map_new())
     keep_order: *Vector<string> = alloc(vec_new())
+    makers: *Map<string, int64> = view_makers(ta, funcs)
     for name in order {
         id: int64 = unwrap_or(map_get(funcs, name), 0)
-        if alias_wanted(ta, vec_get((*a).funcs, id)) {
+        self_ty: string = unwrap_or(map_get((*t).method_receivers, name), "")
+        isStoring: bool = map_has(makers, name) && view_store_wanted(ta, vec_get((*a).funcs, id), self_ty)
+        if alias_wanted(ta, vec_get((*a).funcs, id)) || isStoring {
             map_put(keep, name, id)
             vec_push(keep_order, name)
         } else {
@@ -513,7 +544,7 @@ func alias_wanted(t: *SumTables, f: FuncNode) -> bool {
 }
 
 func without_return(s: SummaryHandle) -> SummaryHandle {
-    return SummaryHandle { empty: s.empty, returns_alias: 0, reads_through: 0, sinks: s.sinks, collect_sinks: s.collect_sinks, flows: s.flows }
+    return SummaryHandle { empty: s.empty, returns_alias: 0, reads_through: 0, sinks: s.sinks, collect_sinks: s.collect_sinks, flows: s.flows, view_always: false, view_stores: s.view_stores }
 }
 
 func render_mask(m: int64) -> string {
@@ -599,6 +630,11 @@ func render_summary(b: *StringBuilder, sum: SummaryHandle) -> void {
     sb_push(b, render_mask(sum.collect_sinks))
     sb_push(b, " flows=")
     sb_push(b, render_flows(sum.flows))
+    if sum.view_always { sb_push(b, " view_always") }
+    if sum.view_stores != 0 {
+        sb_push(b, " view_stores=")
+        sb_push(b, render_mask(sum.view_stores))
+    }
 }
 
 func sort_spans(v: *Vector<SpanKey>) -> void {

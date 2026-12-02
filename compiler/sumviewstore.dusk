@@ -1,0 +1,109 @@
+// sumviewstore: Where the alias fixpoint looks for a view a function makes and stores
+// through memory its caller handed it. Such a function is walked there even when its
+// result holds no view, so its summary can say which parameters it stores one through,
+// but only when a view builtin is reachable from it at all.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+@import tcescrepoint
+@import sumfix
+
+/** The functions a view builtin's result can reach: each one that calls str_view or
+ *  str_from_raw, and each one that names a function already reached, as a callee or as
+ *  a value. Nothing else can make the view mark, so nothing else can store one.
+ *  @params t - The alias tables
+ *  @params funcs - Every function and method the fixpoint knows, by key
+ *  @returns {*Map<string, int64>} - The reached functions */
+export func view_makers(t: *SumTables, funcs: *Map<string, int64>) -> *Map<string, int64> {
+    names: *Map<string, int64> = alloc(map_new())
+    mfns: *Map<string, int64> = (*t).module_fns
+    for i in 0..map_len(mfns) { map_put(names, map_key_at(mfns, i), 1) }
+    map_put(names, "str_view", 1)
+    map_put(names, "str_from_raw", 1)
+    callers: *Map<string, *Vector<string>> = alloc(map_new())
+    build_callers_over(t, names, funcs, callers)
+    reached: *Map<string, int64> = alloc(map_new())
+    queue: *Vector<string> = alloc(vec_new())
+    vec_push(queue, "str_view")
+    vec_push(queue, "str_from_raw")
+    mut head: int64 = 0
+    while head < vec_len(queue) {
+        callee: string = vec_get(queue, head)
+        head++
+        if !map_has(callers, callee) { continue }
+        list: *Vector<string> = unwrap_or(map_get(callers, callee), (*t).lam_used_empty)
+        for caller in list {
+            if map_has(reached, caller) { continue }
+            map_put(reached, caller, 1)
+            vec_push(queue, caller)
+        }
+    }
+    return reached
+}
+
+/** Whether a function's walk in the alias fixpoint can find a view it makes stored where
+ *  its caller reads it back: it is handed memory, a receiver or a pointer, a slice, an
+ *  interface value, a function value, or a value reaching a managed pointer, through
+ *  which a string can be reached. Such a
+ *  function is walked there even when its result holds no view.
+ *  @params t - The alias tables
+ *  @params f - The function
+ *  @params self_ty - The receiver type of a method, empty for a free function
+ *  @returns {bool} - True when the function may store a view for its caller */
+export func view_store_wanted(t: *SumTables, f: FuncNode, self_ty: string) -> bool {
+    a: *Ast = (*t).ast
+    gens: *Map<string, int64> = alloc(map_new())
+    for i in 0..f.generics_len { map_put(gens, ast_name(a, vec_get((*a).kids, f.generics_off + i)), 1) }
+    if str_len(self_ty) > 0 && text_within_named(t, self_ty, gens, alloc(map_new())) { return true }
+    for i in 0..f.params_len {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, f.params_off + i))
+        node: TypeNode = vec_get((*a).types, p.ty)
+        isMemory: bool = node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() || node.kind == tk_func() || is_iface_type(t, node) || sum_reaches_managed(t, p.ty)
+        if isMemory && text_within(t, p.ty, gens, alloc(map_new())) { return true }
+    }
+    return false
+}
+
+// An interface value holds a pointer to what implements it
+func is_iface_type(t: *SumTables, node: TypeNode) -> bool {
+    return node.kind == tk_named() && map_has((*t).ifaces, ast_name((*t).ast, node.a))
+}
+
+// Whether a value of this type can reach a string, held by value or behind a pointer,
+// however deeply an aggregate buries it. A type parameter, an interface, or an
+// inference hole may be one
+func text_within(t: *SumTables, type_id: int64, gens: *Map<string, int64>, seen: *Map<string, int64>) -> bool {
+    a: *Ast = (*t).ast
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_func() || node.kind == tk_infer() { return true }
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_array() || node.kind == tk_slice() { return text_within(t, node.a, gens, seen) }
+    if node.kind == tk_tuple() {
+        for i in 0..node.b {
+            if text_within(t, vec_get((*a).kids, node.a + i), gens, seen) { return true }
+        }
+        return false
+    }
+    if node.kind != tk_named() { return false }
+    for i in 0..node.c {
+        if text_within(t, vec_get((*a).kids, node.b + i), gens, seen) { return true }
+    }
+    return text_within_named(t, ast_name(a, node.a), gens, seen)
+}
+
+// Whether a named type can reach a string through its own members
+func text_within_named(t: *SumTables, name: string, gens: *Map<string, int64>, seen: *Map<string, int64>) -> bool {
+    if str_eq(name, "string") || map_has(gens, name) || map_has((*t).ifaces, name) { return true }
+    if map_has(seen, name) { return false }
+    map_put(seen, name, 1)
+    no_generics: *Map<string, int64> = alloc(map_new())
+    for member in aggregate_member_types(t, name) {
+        if text_within(t, member, no_generics, seen) { return true }
+    }
+    return false
+}

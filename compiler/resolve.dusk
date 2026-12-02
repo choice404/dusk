@@ -433,19 +433,61 @@ func is_free_builtin_call(r: *Resolver, e: ExprNode) -> bool {
     return !has_local(r, "free")
 }
 
+// A name read as a value. A builtin no local or top level item shadows is not one: only
+// its call lowers, so taking it as a function value would pass here and fail the build
+func use_value_name(r: *Resolver, name: string, lo: int64, hi: int64) -> void {
+    if str_len(name) == 0 || !is_builtin_name(name) || has_local(r, name) || map_has((*r).globals, name) {
+        use_name(r, name, lo, hi)
+        return
+    }
+    emit(r, quoted_msg("", name, " is a builtin, not a value; wrap its call in a lambda"), lo, hi)
+}
+
+// A field read off the last segment of an imported module's path, `hash.mix` after
+// `@import mod.hash`, names the module short, which no name in scope answers; the
+// refusal names the full path. Answers whether it refused
+func short_module_name(r: *Resolver, e: ExprNode) -> bool {
+    a: *Ast = (*r).ast
+    base: ExprNode = vec_get((*a).exprs, e.a)
+    if base.kind != xk_ident() { return false }
+    name: string = ast_name(a, base.a)
+    if has_local(r, name) || map_has((*r).globals, name) || map_has((*r).imports, name) { return false }
+    imps: *Vector<int64> = (*a).imports
+    for i in 0..vec_len(imps) {
+        path: string = ast_name(a, vec_get(imps, i))
+        cut: int64 = str_len(path) - str_len(name) - 1
+        if cut <= 0 || !ends_with(path, name) || path[cut] != 46 { continue }
+        b: *StringBuilder = alloc(sb_new())
+        sb_push(b, quoted_msg("", name, " names no module; an imported module is named by its full path, "))
+        sb_push(b, path)
+        sb_push_char(b, 46)
+        sb_push(b, ast_name(a, e.b))
+        emit(r, substring(sb_cstr(b), 0, sb_size(b)), base.lo, base.hi)
+        sb_free(b)
+        free(b)
+        return true
+    }
+    return false
+}
+
 func resolve_expr(r: *Resolver, id: int64) -> void {
     a: *Ast = (*r).ast
     e: ExprNode = vec_get((*a).exprs, id)
     if e.kind == xk_ident() {
-        use_name(r, ast_name(a, e.a), e.lo, e.hi)
+        use_value_name(r, ast_name(a, e.a), e.lo, e.hi)
     } else if e.kind == xk_unary() {
         resolve_expr(r, e.b)
     } else if e.kind == xk_binary() {
         resolve_expr(r, e.b)
         resolve_expr(r, e.c)
     } else if e.kind == xk_call() {
-        resolve_expr(r, e.a)
         callee: ExprNode = vec_get((*a).exprs, e.a)
+        // The callee is the one place a builtin's bare name is legal
+        if callee.kind == xk_ident() {
+            use_name(r, ast_name(a, callee.a), callee.lo, callee.hi)
+        } else {
+            resolve_expr(r, e.a)
+        }
         mut is_sizeof: bool = false
         if callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "sizeof") {
             is_sizeof = true
@@ -461,7 +503,7 @@ func resolve_expr(r: *Resolver, id: int64) -> void {
             check_free_literal(r, vec_get((*a).kids, e.b))
         }
     } else if e.kind == xk_field() {
-        resolve_expr(r, e.a)
+        if !short_module_name(r, e) { resolve_expr(r, e.a) }
     } else if e.kind == xk_index() {
         resolve_expr(r, e.a)
         resolve_expr(r, e.b)

@@ -1740,6 +1740,40 @@ void cool_cbuf_check(const char *p, int64_t n, const char *loc) {
     cool_nul_check(p, n, loc);
 }
 
+/* The fault of str_from_raw, str_copy_from, and str_adopt handed bytes no string can
+   be made of: a negative count, which names no bytes at all, a count the program wrote
+   unsigned past the largest length, or a count above 0 at a null pointer, which holds
+   none. The lowering branches here only for one of the three. */
+void cool_str_bytes_fault_at(int64_t n, int64_t is_unsigned, const char *loc) {
+    fflush(stdout);
+    if (n < 0 && is_unsigned) {
+        fprintf(stderr, "fatal: a string length cannot exceed %" PRId64 ", got %" PRIu64 " at %s\n", INT64_MAX, (uint64_t)n, loc);
+    } else if (n < 0) {
+        fprintf(stderr, "fatal: a string length cannot be negative, got %" PRId64 " at %s\n", n, loc);
+    } else {
+        fprintf(stderr, "fatal: a null pointer holds no bytes, got a length of %" PRId64 " at %s\n", n, loc);
+    }
+    abort();
+}
+
+/* The check an address sanitized build runs on str_adopt: the adopted buffer must
+   hold its n bytes and a NUL after them, so the read of byte n is where the
+   sanitizer reports a buffer too short, and a byte there that is not 0 is a fault
+   naming the call. The zero string, a null pointer with no bytes, adopts nothing. */
+void cool_adopt_check(const char *p, int64_t n, const char *loc) {
+    if (!p && n == 0) {
+        return;
+    }
+    if (!p) {
+        cool_null_fault_at(loc);
+    }
+    if (p[n] != 0) {
+        fflush(stdout);
+        fprintf(stderr, "fatal: str_adopt takes a buffer with a NUL after its %" PRId64 " bytes at %s\n", n, loc);
+        abort();
+    }
+}
+
 #ifndef PATH_MAX
 #define PATH_MAX 4096
 #endif

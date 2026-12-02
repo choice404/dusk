@@ -46,7 +46,9 @@ export func sum_eval_call(c: *SumCtx, callee_id: int64, arg_off: int64, arg_len:
             return apply_summary(c, call_summary(c, g, arg_off, arg_len, argvals), arg_off, arg_len, argvals, -1)
         }
         if map_has(sums, name) {
-            return apply_summary(c, call_summary(c, name, arg_off, arg_len, argvals), arg_off, arg_len, argvals, -1)
+            applied: SumVal = apply_summary(c, call_summary(c, name, arg_off, arg_len, argvals), arg_off, arg_len, argvals, -1)
+            if is_view_builtin(t, name) { return view_read_of(applied) }
+            return applied
         }
         // A bare constructor call is refused by the call check, which says to write it
         // as 'A.Some', so the bare name is only ever seen on a program that is rejected
@@ -88,20 +90,39 @@ export func sum_eval_call(c: *SumCtx, callee_id: int64, arg_off: int64, arg_len:
     return val_join(passed, callee_value)
 }
 
+// The builtins whose string points into the memory of their first argument, str_view and
+// str_from_raw, when no function of the module takes the name
+func is_view_builtin(t: *SumTables, name: string) -> bool {
+    if !str_eq(name, "str_view") && !str_eq(name, "str_from_raw") { return false }
+    return !map_has((*t).module_fns, name)
+}
+
+// A view builtin's result read back out of its argument: what the argument is or reads
+// joins the result's reads, never its origins, so a function returning the view records
+// reads_through on the parameter it came from, as sb_cstr's field read does. The view
+// mark says the result is a view whatever the argument is, a parameter, a local, or a
+// temporary, so a function that returns it records view_always and every caller holds a
+// borrow, through any number of wrappers and a local bound to a lambda literal alike
+func view_read_of(v: SumVal) -> SumVal {
+    return SumVal { origins: 0, reads: v.origins | v.reads, captures: v.captures, frame: v.frame, view: true }
+}
+
 // A call through a bound function value: it may return whatever its arguments and
-// its captures reach, unless its declared result holds no reference, or the walk is
-// the quiet one and the value is a parameter whose results the summary takes to
-// carry nothing but its arguments
+// its captures reach, and a view when the value is a lambda literal that returns one,
+// unless its declared result holds no reference, or the walk is the quiet one and the
+// value is a parameter whose results the summary takes to carry nothing but its arguments
 func function_value_call(c: *SumCtx, name: string, callee_id: int64, arg_off: int64, arg_len: int64, argvals: *Vector<SumVal>) -> SumVal {
     passed: SumVal = apply_top(c, arg_off, arg_len, argvals, -1)
+    raise_view_stores(c, bound_lambda_view_stores(c, name), arg_off, arg_len, -1)
     if callee_result_carries_nothing(c, callee_id) { return val_none() }
     if is_quiet_callback(c, name) { return passed }
     return val_join(passed, sum_eval(c, callee_id))
 }
 
 // Applies a known callee summary: route each store edge from arg i into arg j's
-// place, join every returned or read-back argument into the result, and thread
-// each sunk argument's provenance into this function's sink set.
+// place, join every returned or read-back argument into the result, mark the result a
+// view when the callee may return one, and thread each sunk argument's provenance into
+// this function's sink set.
 func apply_summary(c: *SumCtx, sum: SummaryHandle, arg_off: int64, arg_len: int64, argvals: *Vector<SumVal>, receiver_id: int64) -> SumVal {
     a: *Ast = (*(*c).t).ast
     mut i: int64 = 0
@@ -120,7 +141,9 @@ func apply_summary(c: *SumCtx, sum: SummaryHandle, arg_off: int64, arg_len: int6
         }
         i++
     }
+    raise_view_stores(c, sum.view_stores, arg_off, arg_len, receiver_id)
     mut r: SumVal = val_none()
+    r.view = sum.view_always
     mut k: int64 = 0
     while k < arg_len && k < 64 {
         if ps_has(sum.returns_alias, k) { r = val_join(r, vec_get(argvals, k)) }
@@ -134,6 +157,48 @@ func apply_summary(c: *SumCtx, sum: SummaryHandle, arg_off: int64, arg_len: int6
         k++
     }
     return r
+}
+
+// The parameters a lambda literal a local of the walked body is bound to once may store
+// a view it made through, read off the literal's memoized transfer
+func bound_lambda_view_stores(c: *SumCtx, name: string) -> int64 {
+    t: *SumTables = (*c).t
+    if !(*t).alias_mode || (*c).body < 0 { return 0 }
+    id: int64 = unwrap_or(map_get(sum_lambda_binds(t, (*c).body), name), -1)
+    if id < 0 { return 0 }
+    if !lambda_transfer_cached(t, id) { fill_lambda_transfer(c, vec_get((*(*t).ast).exprs, id), id) }
+    return unwrap_or(map_get((*t).lam_sum_cache, id), empty_summary()).view_stores
+}
+
+// A callee that stores a view it made through a pointer it is handed leaves the view in
+// what the argument reaches, so the argument's binding carries the mark from the call on,
+// and a parameter passed there is one the caller stores such a view through in turn
+func raise_view_stores(c: *SumCtx, mask: int64, arg_off: int64, arg_len: int64, receiver_id: int64) -> void {
+    if mask == 0 { return }
+    a: *Ast = (*(*c).t).ast
+    mut mark: SumVal = val_none()
+    mark.view = true
+    for j in 0..arg_len {
+        if j >= 64 || !ps_has(mask, j) { continue }
+        raise_view_place(c, summary_arg_id(a, arg_off, j, receiver_id), mark)
+    }
+}
+
+// A struct, tuple, or array literal hands the callee its members, so the binding each
+// member names takes the mark the argument would
+func raise_view_place(c: *SumCtx, place_id: int64, mark: SumVal) -> void {
+    a: *Ast = (*(*c).t).ast
+    if place_id < 0 || operand_holds_no_place(a, place_id) { return }
+    e: ExprNode = vec_get((*a).exprs, place_id)
+    if e.kind == xk_struct_lit() {
+        for k in 1..e.c by 2 { raise_view_place(c, kid(a, e.b, k), mark) }
+        return
+    }
+    if e.kind == xk_tuple() || e.kind == xk_array() {
+        for j in 0..e.b { raise_view_place(c, kid(a, e.a, j), mark) }
+        return
+    }
+    record_store(c, place_id, mark, true)
 }
 
 // The TOP summary of an unknown callee: it may return any argument, store any
@@ -208,9 +273,37 @@ func sum_method_call(c: *SumCtx, callee: ExprNode, arg_off: int64, arg_len: int6
     vec_push(values, receiver)
     for value in argvals { vec_push(values, value) }
     sum: SummaryHandle = method_summary(c, key, callee)
-    // An unresolved method may return, store, or send its receiver like any argument
-    if sum.empty { return apply_top(c, arg_off, arg_len + 1, values, callee.a) }
+    // An unresolved method may return, store, or send its receiver like any argument,
+    // and it may be any method of its name, so it returns a view when one of them may and
+    // leaves one where any of them stores one
+    if sum.empty {
+        mut top: SumVal = apply_top(c, arg_off, arg_len + 1, values, callee.a)
+        top.view = top.view || any_method_view(c, ast_name(a, callee.b))
+        raise_view_stores(c, any_method_view_stores(c, ast_name(a, callee.b)), arg_off, arg_len + 1, callee.a)
+        return top
+    }
     return apply_summary(c, sum, arg_off, arg_len + 1, values, callee.a)
+}
+
+// Whether any method of a name has a summary whose result may be a view
+func any_method_view(c: *SumCtx, name: string) -> bool {
+    t: *SumTables = (*c).t
+    methods: *Vector<string> = unwrap_or(map_get((*t).method_names, name), (*t).lam_used_empty)
+    for key in methods {
+        if unwrap_or(map_get((*c).summaries, key), empty_summary()).view_always { return true }
+    }
+    return false
+}
+
+// The receiver and parameters any method of a name may store a view it made through
+func any_method_view_stores(c: *SumCtx, name: string) -> int64 {
+    t: *SumTables = (*c).t
+    methods: *Vector<string> = unwrap_or(map_get((*t).method_names, name), (*t).lam_used_empty)
+    mut stores: int64 = 0
+    for key in methods {
+        stores = stores | unwrap_or(map_get((*c).summaries, key), empty_summary()).view_stores
+    }
+    return stores
 }
 
 // Whether a method call is one of the error value's own four: the receiver is typed by
@@ -317,8 +410,7 @@ func lb_let(t: *SumTables, s: StmtNode, cand: *Map<string, int64>, pois: *Map<st
     name: string = ast_name(a, bind.name)
     value: ExprNode = vec_get((*a).exprs, s.c)
     bs: SummaryHandle = builtin_summary(name)
-    shadows: bool = map_has((*t).module_fns, name) || !bs.empty
-    if value.kind != xk_lambda() || map_has(cand, name) || map_has(pois, name) || shadows {
+    if value.kind != xk_lambda() || map_has(cand, name) || map_has(pois, name) || !bs.empty {
         lb_poison(name, cand, pois)
         return
     }
@@ -415,25 +507,57 @@ func lb_expr(t: *SumTables, id: int64, cand: *Map<string, int64>, pois: *Map<str
     }
 }
 
-/** The alias summary of a call through a name of the function the checker walks, when
- *  the name is bound once to a lambda literal: the literal's body summarized over its
- *  own parameters with a string and a pointer counted as views, the way the alias
- *  fixpoint summarizes a named function, against its settled tables. A capture is no
- *  parameter, so a view the lambda reads out of one is not in the summary. The empty
- *  sentinel for any other name, which leaves the call opaque.
+/** The id of the lambda literal a local of the function the checker walks is bound to
+ *  once and never rebinds, or -1 for any other name, which leaves the call opaque
  *  @params t - The checker's summary tables
  *  @params name - The called local
+ *  @returns {int64} - The literal's expression id or -1 */
+export func sum_checker_lambda_id(t: *SumTables, name: string) -> int64 {
+    if (*t).checker_body < 0 { return -1 }
+    binds: *Map<string, int64> = sum_lambda_binds(t, (*t).checker_body)
+    return unwrap_or(map_get(binds, name), -1)
+}
+
+/** The names a lambda literal's body uses free, its parameters left out: the candidates
+ *  for its captures, which the checker narrows to the locals in scope
+ *  @params t - The checker's summary tables
+ *  @params id - The lambda literal's expression id
+ *  @returns {*Vector<string>} - The free names, the cache's own vector */
+export func sum_checker_literal_free_names(t: *SumTables, id: int64) -> *Vector<string> {
+    a: *Ast = (*t).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    bound: *Map<string, int64> = alloc(map_new())
+    for p in 0..e.b {
+        pn: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + p))
+        map_put(bound, ast_name(a, pn.name), 1)
+    }
+    return lambda_used_names(t, e, id, bound)
+}
+
+/** The captures a lambda literal's result may be, as its checker alias summary found
+ *  them; empty before that summary is read
+ *  @params t - The checker's summary tables
+ *  @params id - The lambda literal's expression id
+ *  @returns {*Vector<string>} - The returned capture names */
+export func sum_checker_literal_returned(t: *SumTables, id: int64) -> *Vector<string> {
+    return unwrap_or(map_get((*t).lam_retcap_cache, -1 - id), (*t).lam_used_empty)
+}
+
+/** The alias summary of one lambda literal of the function the checker walks, read by
+ *  its expression id: the literal written as a higher order builtin's argument, or the
+ *  one a local is bound to. Its body is summarized over its own parameters with a string
+ *  and a pointer counted as views, against the settled tables, and each captured local
+ *  is seeded as a capture, so the captures its result may be are kept beside the
+ *  summary under the literal's negated id for sum_checker_literal_returned. Memoized on
+ *  the id, which is unique per literal.
+ *  @params t - The checker's summary tables
+ *  @params id - The lambda literal's expression id
  *  @params fn_sums - The alias fixpoint's function summaries
  *  @params method_sums - The alias fixpoint's method summaries
- *  @params gens - The type parameters of the function the call sits in
- *  @returns {SummaryHandle} - The lambda's alias summary, or one with empty set */
-export func sum_checker_lambda_alias(t: *SumTables, name: string, fn_sums: *Map<string, SummaryHandle>, method_sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>) -> SummaryHandle {
-    mut none: SummaryHandle = empty_summary()
-    none.empty = true
-    if (*t).checker_body < 0 { return none }
-    binds: *Map<string, int64> = sum_lambda_binds(t, (*t).checker_body)
-    id: int64 = unwrap_or(map_get(binds, name), -1)
-    if id < 0 { return none }
+ *  @params gens - The type parameters of the function the literal sits in
+ *  @params captured - The free names of the body that are locals where it is written
+ *  @returns {SummaryHandle} - The literal's alias summary */
+export func sum_checker_literal_alias(t: *SumTables, id: int64, fn_sums: *Map<string, SummaryHandle>, method_sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>, captured: *Vector<string>) -> SummaryHandle {
     memo: *Map<int64, SummaryHandle> = (*t).lam_alias_cache
     match map_get(memo, id) {
         Some(found) => { return found }
@@ -443,28 +567,41 @@ export func sum_checker_lambda_alias(t: *SumTables, name: string, fn_sums: *Map<
     for i in 0..map_len(fn_sums) { map_put(sums, map_key_at(fn_sums, i), map_val_at(fn_sums, i)) }
     for j in 0..map_len(method_sums) { map_put(sums, map_key_at(method_sums, j), map_val_at(method_sums, j)) }
     hand_over_owning(t, sums)
-    sum: SummaryHandle = lambda_alias_summary(sum_tables_alias(t), sums, gens, id)
+    sum, returned := lambda_alias_summary(sum_tables_alias(t), sums, gens, id, captured)
     map_put(memo, id, sum)
+    map_put((*t).lam_retcap_cache, -1 - id, returned)
     return sum
 }
 
 // An owning function hands its result over at the call, so a lambda that returns one's
 // result lends nothing through it. A named function has the marker to say so and a lambda
 // has no spelling for it, so the lambda's summary reads each owning callee as one with no
-// edges, vec_take and map_take among them
+// edges, vec_take and map_take among them. A view is a borrow whoever returns it, so an
+// owning callee whose result may be a view keeps that mark. A method keeps its whole
+// summary, the mark with it
 func hand_over_owning(t: *SumTables, sums: *Map<string, SummaryHandle>) -> void {
     a: *Ast = (*t).ast
     items: *Vector<ItemNode> = (*a).items
     for it in items {
         if it.kind != ik_func() { continue }
         function: FuncNode = vec_get((*a).funcs, it.id)
-        if function.owning { map_put(sums, ast_name(a, function.name), empty_summary()) }
+        if function.owning { handed_over(sums, ast_name(a, function.name)) }
     }
 }
 
+// One owning callee's summary with its edges dropped and its view marks kept
+func handed_over(sums: *Map<string, SummaryHandle>, name: string) -> void {
+    old: SummaryHandle = unwrap_or(map_get(sums, name), empty_summary())
+    mut kept: SummaryHandle = empty_summary()
+    kept.view_always = old.view_always
+    kept.view_stores = old.view_stores
+    map_put(sums, name, kept)
+}
+
 // One lambda body walked standalone over alias tables, its parameters seeded the way a
-// function's are; the lambda tables and frame stores it fills are thrown away
-func lambda_alias_summary(ta: *SumTables, sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>, id: int64) -> SummaryHandle {
+// function's are and each captured local as a capture; the lambda tables and frame
+// stores it fills are thrown away, and the captures its result may be come back
+func lambda_alias_summary(ta: *SumTables, sums: *Map<string, SummaryHandle>, gens: *Map<string, int64>, id: int64, captured: *Vector<string>) -> (SummaryHandle, *Vector<string>) {
     a: *Ast = (*ta).ast
     e: ExprNode = vec_get((*a).exprs, id)
     lret: *Map<string, int64> = alloc(map_new())
@@ -474,12 +611,25 @@ func lambda_alias_summary(ta: *SumTables, sums: *Map<string, SummaryHandle>, gen
     lspans: *Vector<SpanKey> = alloc(vec_new())
     fs: *Vector<FlowProv> = alloc(vec_new())
     c: *SumCtx = ctx_new(ta, sums, gens, sum_resolvable_fn_binds(ta, e.d), lret, lsink, lcoll, lcap, lspans, fs)
+    (*c).body = e.d
     (*c).lambda_id = id
     (*c).ret_ty = e.c
     for i in 0..e.b {
         param: ParamNode = vec_get((*a).params, kid(a, e.a, i))
         ctx_bind_param(c, ast_name(a, param.name), param.ty, i)
     }
+    // Each captured local is a binding of an enclosing scope, so a call of one is a
+    // call through a function value and its value carries its capture bit
+    scope: *Map<string, int64> = alloc(map_new())
+    for name in captured {
+        if map_has((*c).env, name) { continue }
+        mut value: SumVal = val_none()
+        value.captures = ps_single(vec_len((*c).capture_names))
+        vec_push((*c).capture_names, name)
+        map_put((*c).env, name, value)
+        map_put(scope, name, 1)
+    }
+    vec_push((*c).outer, scope)
     sum_body(c, e.d)
-    return ctx_summary(c)
+    return (ctx_summary(c), returned_capture_names(c))
 }

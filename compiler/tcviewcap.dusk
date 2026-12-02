@@ -1,0 +1,89 @@
+// tcviewcap: The view mark of what a lambda literal captures, read by the checker. A
+// literal's alias summary is walked over its own parameters, so a view it hands back out
+// of a capture is decided here, against the checker's record of each captured local
+// where the literal is written.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+@import tcscope
+@import summary
+@import sumcall
+
+// How many literals deep a chain of captured lambdas is followed before it is cut off
+func capture_depth_limit() -> int64 { return 8 }
+
+/** Records what a lambda literal captures where it is written: the free names of its
+ *  body that are locals there, and those of them that hold a borrow there. A capture is
+ *  a copy the literal takes when it is made, so a name that is a module function at the
+ *  literal stays one whatever a later call site declares. The first record stands, and
+ *  a verdict asked before the literal is typed takes its record then, in the scope that
+ *  holds the literal. Surface only.
+ *  @params tc - The surface checker, in the scope that holds the literal
+ *  @params id - The lambda literal's expression id */
+export func note_literal_captures(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only || id < 0 || map_has((*tc).literal_captured, id) { return }
+    captured: *Vector<string> = alloc(vec_new())
+    borrowed: *Vector<string> = alloc(vec_new())
+    for n in sum_checker_literal_free_names((*tc).sum_tables, id) {
+        if !is_local(tc, n) { continue }
+        vec_push(captured, n)
+        if own_of(tc, n) == own_borrow() { vec_push(borrowed, n) }
+    }
+    map_put((*tc).literal_captured, id, captured)
+    map_put((*tc).literal_borrowed, id, borrowed)
+}
+
+/** A lambda literal's alias summary for the checker, its captures judged where it is
+ *  written: a captured local the literal's result may be marks the summary a view when
+ *  that local held a borrow there, a view or a borrowed string among them, or is bound
+ *  once to a module function or a lambda literal whose result may be a view. A chain of
+ *  captured literals too deep to follow is taken to return a view
+ *  @params tc - The surface checker
+ *  @params id - The lambda literal's expression id
+ *  @params depth - How many captured literals deep this read is
+ *  @returns {SummaryHandle} - The literal's alias summary, the mark raised when a capture earns it */
+export func checker_literal_alias(tc: *TypeChecker, id: int64, depth: int64) -> SummaryHandle {
+    t: *SumTables = (*tc).sum_tables
+    note_literal_captures(tc, id)
+    none: *Vector<string> = (*t).lam_used_empty
+    captured: *Vector<string> = unwrap_or(map_get((*tc).literal_captured, id), none)
+    borrowed: *Vector<string> = unwrap_or(map_get((*tc).literal_borrowed, id), none)
+    mut sum: SummaryHandle = sum_checker_literal_alias(t, id, (*tc).alias_summaries, (*tc).alias_method_summaries, (*tc).cur_generics, captured)
+    if sum.empty || sum.view_always { return sum }
+    returned: *Vector<string> = sum_checker_literal_returned(t, id)
+    if depth >= capture_depth_limit() {
+        sum.view_always = vec_len(returned) > 0
+        return sum
+    }
+    for n in returned {
+        if captured_returns_view(tc, n, borrowed, depth) {
+            sum.view_always = true
+            return sum
+        }
+    }
+    return sum
+}
+
+// Whether a captured local a lambda may return is a view or calls one: it held a borrow
+// where the literal was written, it is bound to a module function whose summary carries
+// the mark, or it is bound to a lambda literal whose own summary, captures included,
+// carries it
+func captured_returns_view(tc: *TypeChecker, name: string, borrowed: *Vector<string>, depth: int64) -> bool {
+    for b in borrowed {
+        if str_eq(b, name) { return true }
+    }
+    rfb: *Map<string, string> = (*tc).resolvable_fn_binds
+    if map_has(rfb, name) {
+        target: string = unwrap_or(map_get(rfb, name), "")
+        return unwrap_or(map_get((*tc).alias_summaries, target), empty_summary()).view_always
+    }
+    id: int64 = sum_checker_lambda_id((*tc).sum_tables, name)
+    if id < 0 { return false }
+    return checker_literal_alias(tc, id, depth + 1).view_always
+}

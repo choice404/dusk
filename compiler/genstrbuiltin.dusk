@@ -1,0 +1,254 @@
+/** genstrbuiltin: the string builtins, the bridges between a string and raw bytes.
+ *  cptr and str_ptr hand C a string's own bytes, str_view and str_from_raw make a string
+ *  over bytes something else owns, and str_copy_from and str_adopt make a string the
+ *  caller owns. Each reads and builds its string through genstr's helpers, so none of
+ *  them spells the string's layout. A fault a call raises names the statement's line. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genopts
+@import genstate
+@import gencoerce
+@import genstr
+@import genexpr
+
+/** Whether a call name is one of the six string builtins gen_str_builtin lowers.
+ *  @param name the callee's name, already known to be no local
+ *  @return true for cptr, str_ptr, str_view, str_from_raw, str_copy_from, or str_adopt */
+export func is_str_builtin_call(name: string) -> bool {
+    if str_eq(name, "cptr") || str_eq(name, "str_ptr") || str_eq(name, "str_view") { return true }
+    return str_eq(name, "str_from_raw") || str_eq(name, "str_copy_from") || str_eq(name, "str_adopt")
+}
+
+/** Lowers a call of one of the string builtins.
+ *  @param s the function state
+ *  @param name the builtin's name
+ *  @param off the first argument's slot in the kid list
+ *  @param len how many arguments the call passes
+ *  @return the call's value */
+export func gen_str_builtin(s: *GenFuncState, name: string, off: int64, len: int64) -> Val {
+    // The checker counts every argument, so a short call here is a defect upstream
+    if len != gsb_arity(name) {
+        emit_error((*s).module, "internal: a string builtin reached code generation with the wrong argument count")
+        c: *CTyArena = genctx_ctys((*s).ctx)
+        return Val { ty: cty_void(c), op: gs_copy("") }
+    }
+    if str_eq(name, "cptr") { return gsb_cptr(s, off) }
+    if str_eq(name, "str_ptr") { return gsb_str_ptr(s, off) }
+    if str_eq(name, "str_view") { return gsb_view(s, off) }
+    if str_eq(name, "str_from_raw") { return gsb_from_raw(s, off) }
+    if str_eq(name, "str_copy_from") { return gsb_copy_from(s, off) }
+    return gsb_adopt(s, off)
+}
+
+// How many arguments a string builtin takes
+func gsb_arity(name: string) -> int64 {
+    if str_eq(name, "cptr") || str_eq(name, "str_ptr") { return 1 }
+    if str_eq(name, "str_view") { return 3 }
+    return 2
+}
+
+// The value of the argument at index i
+func gsb_arg(s: *GenFuncState, off: int64, i: int64) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    return gen_expr(s, vec_get((*a).kids, off + i))
+}
+
+// A byte offset or a byte count as an i64 operand, and whether the program wrote it
+// unsigned, so a uint64 at or past 2^63 reads as the large count it is, never negative
+struct GsbInt { op: string, isUnsigned: bool }
+
+// The argument at index i as a GsbInt
+func gsb_arg_int(s: *GenFuncState, off: int64, i: int64) -> GsbInt {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gsb_arg(s, off, i)
+    return GsbInt { op: coerce(s, v.ty, v.op, cty_int(c, 64)), isUnsigned: cty_is_unsigned(c, v.ty) }
+}
+
+// The location constant of the statement being lowered, path:line
+func gsb_loc(s: *GenFuncState) -> string {
+    text: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    loc: string = emit_loc((*s).module, text)
+    free(text)
+    return loc
+}
+
+// cptr(s): the string's own bytes as a C string, after the runtime has checked no NUL
+// sits inside its length, since an owned or static string keeps one just past it. The
+// zero string has no bytes and hands C the static empty text, never a null pointer
+func gsb_cptr(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gsb_arg(s, off, 0)
+    data: string = str_data(s, v)
+    len: string = str_len_op(s, v)
+    emit_declare((*s).module, "void @cool_cptr_check(ptr, i64, ptr)")
+    args: string = "ptr " + data + ", i64 " + len + ", ptr " + gsb_loc(s)
+    fb_call((*s).fb, "", "void", "cool_cptr_check", args)
+    empty: string = emit_string_text((*s).module, "").label
+    isNull: string = next_tmp((*s).fb)
+    op2((*s).fb, isNull, "icmp eq", "ptr", data, "null")
+    out: string = next_tmp((*s).fb)
+    fb_select((*s).fb, out, isNull, "ptr", empty, data)
+    free(isNull)
+    free(args)
+    free(len)
+    free(data)
+    return Val { ty: cty_rawptr(c, cty_char(c)), op: out }
+}
+
+// str_ptr(s): the address of the string's first byte, with no promise of a NUL after
+// its length; null for the zero string
+func gsb_str_ptr(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gsb_arg(s, off, 0)
+    return Val { ty: cty_rawptr(c, cty_char(c)), op: str_data(s, v) }
+}
+
+// str_view(s, lo, hi): the bytes lo up to hi of s, no allocation. Both offsets clamp
+// to the string as substring's do: lo below 0 and hi below 0 become 0, hi past the
+// length becomes the length, and lo past hi becomes hi, so the view is empty, never a
+// fault. An unsigned offset is never below 0 and compares unsigned, so a uint64 past
+// 2^63 is past the length too. Each clamp is a select, so no value crosses a label
+func gsb_view(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gsb_arg(s, off, 0)
+    lo: GsbInt = gsb_arg_int(s, off, 1)
+    hi: GsbInt = gsb_arg_int(s, off, 2)
+    data: string = str_data(s, v)
+    len: string = str_len_op(s, v)
+    from0: string = gsb_floor(s, lo)
+    upto0: string = gsb_floor(s, hi)
+    upto: string = gsb_clamp(s, gsb_above(hi), upto0, len, len)
+    from: string = gsb_clamp(s, gsb_above(lo), from0, upto, upto)
+    at: string = next_tmp((*s).fb)
+    // No inbounds: the zero string's data is null, stepped by 0
+    gep: string = at + " = getelementptr i8, ptr " + data + ", i64 " + from
+    line((*s).fb, gep)
+    free(gep)
+    count: string = next_tmp((*s).fb)
+    op2((*s).fb, count, "sub", "i64", upto, from)
+    out: string = str_make(s, at, count)
+    free(count)
+    free(at)
+    free(from)
+    free(upto)
+    free(upto0)
+    free(from0)
+    free(len)
+    free(data)
+    return Val { ty: cty_string(c), op: out }
+}
+
+// An offset with a negative value raised to 0; an unsigned one is never below 0
+func gsb_floor(s: *GenFuncState, v: GsbInt) -> string {
+    if v.isUnsigned { return gs_copy(v.op) }
+    return gsb_clamp(s, "icmp slt", v.op, "0", "0")
+}
+
+// The compare that finds an offset past a bound, unsigned for an unsigned offset
+func gsb_above(v: GsbInt) -> string {
+    if v.isUnsigned { return "icmp ugt" }
+    return "icmp sgt"
+}
+
+// The value, or repl where `value <cmp> bound` holds: one compare and one select
+func gsb_clamp(s: *GenFuncState, cmp: string, value: string, bound: string, repl: string) -> string {
+    test: string = next_tmp((*s).fb)
+    op2((*s).fb, test, cmp, "i64", value, bound)
+    out: string = next_tmp((*s).fb)
+    fb_select((*s).fb, out, test, "i64", repl, value)
+    free(test)
+    return out
+}
+
+// str_from_raw(p, n): a string over the n bytes at p, no allocation and no copy
+func gsb_from_raw(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    p: Val = gsb_arg(s, off, 0)
+    count: GsbInt = gsb_arg_int(s, off, 1)
+    n: string = count.op
+    gsb_guard_len(s, p.op, count)
+    out: string = str_make(s, p.op, n)
+    free(n)
+    return Val { ty: cty_string(c), op: out }
+}
+
+// str_copy_from(p, n): a fresh string holding a copy of the n bytes at p and a NUL
+// after them, the caller's own
+func gsb_copy_from(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    p: Val = gsb_arg(s, off, 0)
+    count: GsbInt = gsb_arg_int(s, off, 1)
+    n: string = count.op
+    gsb_guard_len(s, p.op, count)
+    emit_declare((*s).module, "ptr @cool_str_copy(ptr, i64)")
+    block: string = next_tmp((*s).fb)
+    args: string = "ptr " + p.op + ", i64 " + n
+    fb_call((*s).fb, block, "ptr", "cool_str_copy", args)
+    out: string = str_make(s, block, n)
+    free(args)
+    free(block)
+    free(n)
+    return Val { ty: cty_string(c), op: out }
+}
+
+// str_adopt(p, n): the buffer at p as the caller's own string of n bytes, which a free
+// of the string releases. The buffer must hold a NUL after its n bytes; an address
+// sanitized build checks that byte, and the sanitizer the buffer's size with it
+func gsb_adopt(s: *GenFuncState, off: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    p: Val = gsb_arg(s, off, 0)
+    count: GsbInt = gsb_arg_int(s, off, 1)
+    n: string = count.op
+    gsb_guard_len(s, p.op, count)
+    m: *EmitModule = (*s).module
+    if ((*m).opts.sanitize & san_address()) != 0 {
+        emit_declare(m, "void @cool_adopt_check(ptr, i64, ptr)")
+        args: string = "ptr " + p.op + ", i64 " + n + ", ptr " + gsb_loc(s)
+        fb_call((*s).fb, "", "void", "cool_adopt_check", args)
+        free(args)
+    }
+    out: string = str_make(s, p.op, n)
+    free(n)
+    return Val { ty: cty_string(c), op: out }
+}
+
+// The guard on the bytes a string is made of: a count must lie between 0 and the
+// largest length, and a null pointer holds none, so its largest is 0. One unsigned
+// compare against that bound catches a negative count, a uint64 past 2^63, and a null
+// pointer beside a count above 0, and the runtime names which at the statement's line
+// before any string is made of it
+func gsb_guard_len(s: *GenFuncState, p: string, count: GsbInt) -> void {
+    isNull: string = next_tmp((*s).fb)
+    op2((*s).fb, isNull, "icmp eq", "ptr", p, "null")
+    bound: string = next_tmp((*s).fb)
+    fb_select((*s).fb, bound, isNull, "i64", "0", "9223372036854775807")
+    isBad: string = next_tmp((*s).fb)
+    op2((*s).fb, isBad, "icmp ugt", "i64", count.op, bound)
+    fault: int64 = fresh_label((*s).fb)
+    ok: int64 = fresh_label((*s).fb)
+    faultLabel: string = branch_label(fault)
+    okLabel: string = branch_label(ok)
+    br_cond((*s).fb, isBad, faultLabel, okLabel)
+    place_label((*s).fb, fault)
+    emit_declare((*s).module, "void @cool_str_bytes_fault_at(i64, i64, ptr)")
+    mut unsignedBit: string = "0"
+    if count.isUnsigned { unsignedBit = "1" }
+    args: string = "i64 " + count.op + ", i64 " + unsignedBit + ", ptr " + gsb_loc(s)
+    fb_call((*s).fb, "", "void", "cool_str_bytes_fault_at", args)
+    fb_unreachable((*s).fb)
+    place_label((*s).fb, ok)
+    free(args)
+    free(okLabel)
+    free(faultLabel)
+    free(isBad)
+    free(bound)
+    free(isNull)
+}

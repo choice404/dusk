@@ -185,20 +185,36 @@ export func is_owning_call(tc: *TypeChecker, e: ExprNode) -> bool {
 }
 
 /** The borrow verdict for the string a call hands back: own_borrow() when the result may
- *  be a string some argument still owns, 0 otherwise. An owning callee hands over its
- *  result. A callee with no static summary, a closure value, a function parameter, or
- *  an interface method, answers 0, since nothing says what it returns. Otherwise the
+ *  be a string some argument still owns, 0 otherwise. A view comes first: a direct view
+ *  builtin call, a fold or reduce whose function may return a view, or a callee whose
+ *  alias summary says its result may be a view made inside it, borrows whatever its
+ *  arguments are, an owning callee's included. Past that an owning callee hands over
+ *  its result. A callee with no static summary, a closure value, a function parameter,
+ *  or an interface method, answers 0, since nothing says what it returns. Otherwise the
  *  alias summary decides: a result read back out of an argument borrows, and so does a
- *  result that is an argument which itself borrows, a name with a borrow record or a
- *  call whose own verdict borrows. A method summary counts its receiver as index 0.
+ *  result that is an argument which itself borrows, a name with a borrow record, a call
+ *  whose own verdict borrows, or a function value that may return a view. A method
+ *  summary counts its receiver as index 0.
  *  @param tc the type checker holding the alias summaries and ownership scope
  *  @param call the call expression whose string result is judged
  *  @return own_borrow() or 0 */
 export func str_call_verdict(tc: *TypeChecker, call: ExprNode) -> int64 {
     if (*tc).types_only || call.kind != xk_call() { return 0 }
-    if is_owning_call(tc, call) { return 0 }
+    if is_view_builtin_call(tc, call) || hof_returns_view(tc, call) { return own_borrow() }
     ce: CalleeEsc = tc_callee_alias(tc, call.a)
-    if ce.opaque { return 0 }
+    if !ce.opaque && ce.sum.view_always { return own_borrow() }
+    return str_call_alias_verdict(tc, call)
+}
+
+/** The borrow verdict for a call's string result with the view mark left out: what the
+ *  call lends through its alias edges alone
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {int64} - own_borrow() or 0 */
+export func str_call_alias_verdict(tc: *TypeChecker, call: ExprNode) -> int64 {
+    if (*tc).types_only || call.kind != xk_call() { return 0 }
+    ce: CalleeEsc = tc_callee_alias(tc, call.a)
+    if is_owning_call(tc, call) || ce.opaque { return 0 }
     if ce.sum.reads_through != 0 { return own_borrow() }
     a: *Ast = (*tc).ast
     callee: ExprNode = vec_get((*a).exprs, call.a)
@@ -208,6 +224,38 @@ export func str_call_verdict(tc: *TypeChecker, call: ExprNode) -> int64 {
         if ps_has(ce.sum.returns_alias, i) && arg_borrows(tc, call, callee, i - shift) { return own_borrow() }
     }
     return 0
+}
+
+/** Whether a call is a direct call of a builtin whose string points into memory it does
+ *  not own, str_view into its string and str_from_raw into its buffer. Their result is
+ *  a borrow whatever its argument is, so no free or cptr of it is ever legal. A local
+ *  of the name is the callee instead and answers false.
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True for a direct view builtin call */
+export func is_view_builtin_call(tc: *TypeChecker, call: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    if callee.kind != xk_ident() { return false }
+    name: string = ast_name(a, callee.a)
+    if !str_eq(name, "str_view") && !str_eq(name, "str_from_raw") { return false }
+    return !is_local(tc, name) && !sig_has_fn((*tc).sigtab, name)
+}
+
+/** Whether a call's string result may be a view, a direct view builtin call, a fold or
+ *  reduce whose function may return one, a callee whose alias summary carries
+ *  view_always, or one that hands back a function value argument that may return one,
+ *  so a refusal of its free or move says borrowed string rather than a container's
+ *  element
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True when the result may be a view */
+export func call_returns_view(tc: *TypeChecker, call: ExprNode) -> bool {
+    if (*tc).types_only || call.kind != xk_call() { return false }
+    if is_view_builtin_call(tc, call) || hof_returns_view(tc, call) { return true }
+    ce: CalleeEsc = tc_callee_alias(tc, call.a)
+    if ce.opaque { return false }
+    return ce.sum.view_always || returns_view_argument(tc, call, ce.sum)
 }
 
 /** Whether a match over a call's result hands its payload binders over as their own: the
@@ -241,6 +289,8 @@ func arg_borrows(tc: *TypeChecker, call: ExprNode, callee: ExprNode, idx: int64)
     if idx >= 0 { arg_id = vec_get((*a).kids, call.b + idx) }
     arg: ExprNode = vec_get((*a).exprs, arg_id)
     if arg.kind == xk_ident() && own_of(tc, ast_name(a, arg.a)) == own_borrow() { return true }
+    // A function value the callee calls and hands back the result of may return a view
+    if (arg.kind == xk_ident() || arg.kind == xk_lambda()) && fn_value_returns_view(tc, arg_id) { return true }
     if arg.kind == xk_call() { return str_call_verdict(tc, arg) == own_borrow() }
     if arg.kind == xk_match() || arg.kind == xk_ifexpr() { return str_value_verdict(tc, arg_id) == own_borrow() }
     mut is_place: bool = is_place_expr(tc, arg_id)
@@ -626,6 +676,7 @@ func demote_on_borrow(tc: *TypeChecker, lhs_id: int64, rhs_id: int64, lhs_ty: in
     lhs: ExprNode = vec_get((*a).exprs, lhs_id)
     if lhs.kind != xk_ident() { return }
     isTextLike: bool = is_str_ty(tc, lhs_ty) || ty_get((*tc).ty, lhs_ty).kind == tyk_unknown()
+    if isTextLike { note_lambda_text_copy(tc, ast_name(a, lhs.a), rhs_id) }
     if !isTextLike || str_value_verdict(tc, rhs_id) != own_borrow() { return }
     dname: string = ast_name(a, lhs.a)
     mut noun: string = "value"

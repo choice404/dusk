@@ -1,0 +1,193 @@
+// sumfnbind: The locals a function binds once to a module function. A call of one reads
+// the target's real summary instead of the opaque top, and a name that also names a
+// parameter, a lambda parameter, or a builtin never resolves.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+
+// The names a function binds exactly once by a straight `name := g` to a known
+// module function and never reassigns or rebinds. At a call these resolve to the
+// target's real summary instead of the opaque TOP. A name that also names a
+// parameter, a lambda parameter, or a builtin never resolves: outside the binding's
+// block that name is the other callee, and this table is flat over the whole body. A
+// module function of the name is the callee only where no local of the name is in
+// scope, and every reader asks that first, so `cut := cut` or `cut := mid` resolves.
+export func sum_resolvable_fn_binds(t: *SumTables, body: int64) -> *Map<string, string> {
+    // Memoized on the body id. The walk reads only the AST, never a summary or any
+    // walk state, so one body always yields the same table and the fixpoint's repeated
+    // reanalysis of a function need not rebuild it. Callers only read the result.
+    cache: *Map<int64, *Map<string, string>> = (*t).fn_bind_cache
+    if map_has(cache, body) { return unwrap_or(map_get(cache, body), (*t).fn_bind_empty) }
+    candidate: *Map<string, string> = alloc(map_new())
+    poisoned: *Map<string, int64> = alloc(map_new())
+    fnb_poison_params(t, body, poisoned)
+    fnb_block(t, body, candidate, poisoned)
+    map_put(cache, body, candidate)
+    return candidate
+}
+
+// A parameter keeps its name everywhere outside an inner bind of the same name
+func fnb_poison_params(t: *SumTables, body: int64, pois: *Map<string, int64>) -> void {
+    if !map_has((*t).fn_bodies, body) { return }
+    a: *Ast = (*t).ast
+    owner: FuncNode = vec_get((*a).funcs, unwrap_or(map_get((*t).fn_bodies, body), 0))
+    for i in 0..owner.params_len {
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, owner.params_off + i))
+        map_put(pois, ast_name(a, param.name), 1)
+    }
+}
+
+// A builtin of the same name is the callee wherever the local is out of scope, so
+// binding over one never resolves
+func fnb_shadows_builtin(name: string) -> bool {
+    return !builtin_summary(name).empty
+}
+
+func fnb_poison(name: string, cand: *Map<string, string>, pois: *Map<string, int64>) -> void {
+    map_remove(cand, name).ignore()
+    map_put(pois, name, 1)
+}
+
+func fnb_block(t: *SumTables, bid: int64, cand: *Map<string, string>, pois: *Map<string, int64>) -> void {
+    if bid < 0 { return }
+    a: *Ast = (*t).ast
+    blocks: *Vector<BlockNode> = (*a).blocks
+    if bid >= vec_len(blocks) { return }
+    b: BlockNode = vec_get(blocks, bid)
+    for i in 0..b.len {
+        fnb_stmt(t, vec_get((*a).kids, b.off + i), cand, pois)
+    }
+}
+
+func fnb_stmt(t: *SumTables, sid: int64, cand: *Map<string, string>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    s: StmtNode = vec_get((*a).stmts, sid)
+    if s.kind == sk_let() {
+        fnb_expr(t, s.c, cand, pois)
+        if s.b == 1 {
+            bind: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a))
+            name: string = ast_name(a, bind.name)
+            mfns: *Map<string, int64> = (*t).module_fns
+            val: ExprNode = vec_get((*a).exprs, s.c)
+            mut resolved: bool = false
+            if val.kind == xk_ident() {
+                g: string = ast_name(a, val.a)
+                if map_has(mfns, g) {
+                    if map_has(cand, name) || map_has(pois, name) || fnb_shadows_builtin(name) {
+                        fnb_poison(name, cand, pois)
+                    } else {
+                        map_put(cand, name, g)
+                    }
+                    resolved = true
+                }
+            }
+            if !resolved { fnb_poison(name, cand, pois) }
+        } else {
+            for i in 0..s.b {
+                bind2: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+                fnb_poison(ast_name(a, bind2.name), cand, pois)
+            }
+        }
+    } else if s.kind == sk_assign() {
+        fnb_expr(t, s.a, cand, pois)
+        fnb_expr(t, s.b, cand, pois)
+        lhs: ExprNode = vec_get((*a).exprs, s.a)
+        if lhs.kind == xk_ident() { fnb_poison(ast_name(a, lhs.a), cand, pois) }
+    } else if s.kind == sk_assign_op() {
+        fnb_expr(t, s.b, cand, pois)
+        fnb_expr(t, s.c, cand, pois)
+        lhs2: ExprNode = vec_get((*a).exprs, s.b)
+        if lhs2.kind == xk_ident() { fnb_poison(ast_name(a, lhs2.a), cand, pois) }
+    } else if s.kind == sk_return() || s.kind == sk_defer() || s.kind == sk_expr() {
+        fnb_expr(t, s.a, cand, pois)
+    } else if s.kind == sk_if() {
+        fnb_expr(t, s.a, cand, pois)
+        fnb_block(t, s.b, cand, pois)
+        if s.c >= 0 { fnb_block(t, s.c, cand, pois) }
+    } else if s.kind == sk_while() {
+        fnb_expr(t, s.a, cand, pois)
+        fnb_block(t, s.b, cand, pois)
+    } else if s.kind == sk_for() {
+        fnb_expr(t, s.b, cand, pois)
+        fnb_poison(ast_name(a, s.a), cand, pois)
+        if s.d != 0 { fnb_poison(ast_name(a, s.d - 1), cand, pois) }
+        fnb_block(t, s.c, cand, pois)
+    } else if s.kind == sk_match() {
+        fnb_match(t, s.a, s.b, s.c, cand, pois)
+    }
+}
+
+func fnb_match(t: *SumTables, scrut: int64, arms_off: int64, arms_len: int64, cand: *Map<string, string>, pois: *Map<string, int64>) -> void {
+    a: *Ast = (*t).ast
+    fnb_expr(t, scrut, cand, pois)
+    for i in 0..arms_len {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, arms_off + i))
+        p: PatternNode = vec_get((*a).patterns, arm.pat)
+        if p.kind == pk_variant() {
+            for k in 0..p.c {
+                fnb_poison(ast_name(a, vec_get((*a).kids, p.b + k)), cand, pois)
+            }
+        } else if p.kind == pk_ident() {
+            fnb_poison(ast_name(a, p.a), cand, pois)
+        }
+        fnb_block(t, arm.body, cand, pois)
+    }
+}
+
+func fnb_expr(t: *SumTables, id: int64, cand: *Map<string, string>, pois: *Map<string, int64>) -> void {
+    if id < 0 { return }
+    a: *Ast = (*t).ast
+    exprs: *Vector<ExprNode> = (*a).exprs
+    e: ExprNode = vec_get(exprs, id)
+    if e.kind == xk_call() {
+        fnb_expr(t, e.a, cand, pois)
+        for i in 0..e.c {
+            fnb_expr(t, vec_get((*a).kids, e.b + i), cand, pois)
+        }
+    } else if e.kind == xk_unary() {
+        fnb_expr(t, e.b, cand, pois)
+    } else if e.kind == xk_field() || e.kind == xk_await() {
+        fnb_expr(t, e.a, cand, pois)
+    } else if e.kind == xk_binary() {
+        fnb_expr(t, e.b, cand, pois)
+        fnb_expr(t, e.c, cand, pois)
+    } else if e.kind == xk_index() || e.kind == xk_range() {
+        fnb_expr(t, e.a, cand, pois)
+        fnb_expr(t, e.b, cand, pois)
+    } else if e.kind == xk_tuple() || e.kind == xk_array() || e.kind == xk_fstr() {
+        for j in 0..e.b {
+            fnb_expr(t, vec_get((*a).kids, e.a + j), cand, pois)
+        }
+    } else if e.kind == xk_struct_lit() {
+        for k in 1..e.c by 2 {
+            fnb_expr(t, vec_get((*a).kids, e.b + k), cand, pois)
+        }
+    } else if e.kind == xk_lambda() {
+        for p in 0..e.b {
+            param: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + p))
+            fnb_poison(ast_name(a, param.name), cand, pois)
+        }
+        fnb_block(t, e.d, cand, pois)
+    } else if e.kind == xk_match() {
+        fnb_match(t, e.a, e.b, e.c, cand, pois)
+    } else if e.kind == xk_ifexpr() {
+        fnb_expr(t, e.a, cand, pois)
+        fnb_block(t, e.b, cand, pois)
+        fnb_block(t, e.c, cand, pois)
+    } else if e.kind == xk_incdec() {
+        fnb_expr(t, e.a, cand, pois)
+    } else if e.kind == xk_collect() {
+        fnb_expr(t, e.b, cand, pois)
+    } else if e.kind == xk_do() {
+        for m in 0..e.c {
+            db: DoBindNode = vec_get((*a).do_binds, vec_get((*a).kids, e.b + m))
+            fnb_expr(t, db.expr, cand, pois)
+        }
+    }
+}

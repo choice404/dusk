@@ -24,90 +24,10 @@
 @import tcescquiet
 @import tczero
 @import tclitconv
-
-func lit_hex_val(b: int64) -> int64 {
-    if b >= 48 && b <= 57 { return b - 48 }
-    if b >= 97 && b <= 102 { return b - 87 }
-    if b >= 65 && b <= 70 { return b - 55 }
-    return 0
-}
-
-func utf8_width_of(cp: int64) -> int64 {
-    if cp < 128 { return 1 }
-    if cp < 2048 { return 2 }
-    if cp < 65536 { return 3 }
-    return 4
-}
-
-// The decoded byte length of a string literal body in its canonical interned
-// form, where every non printable scalar sits as a \u{hex} escape and every
-// printable byte sits raw. Mirrors the codegen decoder's walk exactly, so the
-// length the checker approves is the length the initializer copies.
-func str_lit_byte_len(text: string) -> int64 {
-    mut count: int64 = 0
-    mut i: int64 = 0
-    while i < str_len(text) {
-        mut consumed: bool = false
-        if text[i] == 92 && i + 3 < str_len(text) && text[i + 1] == 117 && text[i + 2] == 123 {
-            mut p: int64 = i + 3
-            mut cp: int64 = 0
-            mut scanning: bool = true
-            while scanning {
-                if p >= str_len(text) { scanning = false }
-                else if text[p] == 125 { scanning = false }
-                else {
-                    cp = cp * 16 + lit_hex_val(text[p])
-                    p++
-                }
-            }
-            if p < str_len(text) {
-                count += utf8_width_of(cp)
-                i = p + 1
-                consumed = true
-            }
-        }
-        if !consumed {
-            count++
-            i++
-        }
-    }
-    return count
-}
-
-func char_lit_len_msg(have: int64, want: int64) -> string {
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, "the string literal has ")
-    sb_push_int(b, have)
-    sb_push(b, " byte(s); the annotation says char[")
-    sb_push_int(b, want)
-    sb_push_char(b, 93)
-    out: string = substring(sb_cstr(b), 0, sb_size(b))
-    sb_free(b)
-    free(b)
-    return out
-}
-
-// `s: char[N] = "lit"`: a string literal initializes a char array when its
-// byte length is exactly N, with no NUL appended and no padding. Only a
-// literal converts; a string typed value never does, so the rule lives at the
-// let and assign sites where the expression is in hand, not in the type
-// compatibility relation. Returns true when the target is a char array and
-// the value is a string literal, having emitted the byte count reject on a
-// length mismatch, so the caller skips its generic mismatch error.
-export func check_char_array_lit(tc: *TypeChecker, target: int64, value_id: int64) -> bool {
-    n: TyNode = ty_get((*tc).ty, target)
-    if n.kind != tyk_array() { return false }
-    en: TyNode = ty_get((*tc).ty, n.a)
-    if en.kind != tyk_char() { return false }
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, value_id)
-    if e.kind != xk_str() { return false }
-    have: int64 = str_lit_byte_len(ast_name(a, e.a))
-    if have != n.w {
-        tc_emit(tc, char_lit_len_msg(have, n.w), e.lo, e.hi)
-    }
-    return true
-}
+@import tcviewcb
+@import tccharlit
+@import tcborrowty
+@import tcletinit
 
 func annot_mismatch_msg(name: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -145,11 +65,20 @@ func alloc_annot_ty(tc: *TypeChecker, bind: BindNode, value: ExprNode) -> int64 
 }
 
 func declare_one(tc: *TypeChecker, b: BindNode, tyid: int64, mutable: bool, value_lo: int64, value_hi: int64) -> void {
-    a: *Ast = (*tc).ast
-    name: string = ast_name(a, b.name)
+    name: string = ast_name((*tc).ast, b.name)
+    reject_binder_name(tc, name, tyid, value_lo, value_hi)
+    enter_binder(tc, name, tyid, mutable, value_lo, value_hi)
+}
+
+// The names a binding may not take, judged before it enters scope
+func reject_binder_name(tc: *TypeChecker, name: string, tyid: int64, value_lo: int64, value_hi: int64) -> void {
     reject_alloc_shadow(tc, name, value_lo, value_hi)
     reject_builtin_binding(tc, name, tyid, false, value_lo, value_hi)
     reject_enum_name_binding(tc, name, value_lo, value_hi)
+}
+
+// A binding enters scope: from here on its name reads this binding
+func enter_binder(tc: *TypeChecker, name: string, tyid: int64, mutable: bool, value_lo: int64, value_hi: int64) -> void {
     declare(tc, name, tyid)
     set_esc(tc, name, false, false)
     if mutable { declare_mut(tc, name) }
@@ -254,16 +183,34 @@ func member_key_cat(prefix: string, suffix: string) -> string {
 // inherits the borrow records the source tuple binding held, at every nesting depth. The #
 // separator keeps a prefix from matching a longer sibling name.
 func copy_member_subtree(tc: *TypeChecker, src_prefix: string, dst_prefix: string) -> void {
+    copy_member_subtree_from(tc, (*tc).tuple_member_own, src_prefix, dst_prefix)
+}
+
+// A copy of the records a name holds, its own key and each name#... below it, none for
+// no name
+func member_records_of(tc: *TypeChecker, name: string) -> *Map<string, int64> {
     m: *Map<string, int64> = (*tc).tuple_member_own
-    keys: *Vector<string> = map_keys(m)
+    out: *Map<string, int64> = alloc(map_new())
+    if str_len(name) == 0 { return out }
+    pfx: string = member_key_cat(name, "#")
+    for k in map_keys(m) {
+        if str_eq(k, name) || starts_with(k, pfx) { map_put(out, k, unwrap_or(map_get(m, k), own_borrow())) }
+    }
+    return out
+}
+
+// The same copy, read from the records a destructure saw before its binders wrote any
+func copy_member_subtree_from(tc: *TypeChecker, from: *Map<string, int64>, src_prefix: string, dst_prefix: string) -> void {
+    m: *Map<string, int64> = (*tc).tuple_member_own
+    keys: *Vector<string> = map_keys(from)
     pfx: string = member_key_cat(src_prefix, "#")
     plen: int64 = str_len(src_prefix)
     for k in keys {
         if str_eq(k, src_prefix) {
-            map_put(m, dst_prefix, unwrap_or(map_get(m, k), own_borrow()))
+            map_put(m, dst_prefix, unwrap_or(map_get(from, k), own_borrow()))
         } else if starts_with(k, pfx) {
             rest: string = substring(k, plen, str_len(k))
-            map_put(m, member_key_cat(dst_prefix, rest), unwrap_or(map_get(m, k), own_borrow()))
+            map_put(m, member_key_cat(dst_prefix, rest), unwrap_or(map_get(from, k), own_borrow()))
         }
     }
 }
@@ -395,32 +342,6 @@ func tuple_has_error(tc: *TypeChecker, tyid: int64) -> bool {
     return false
 }
 
-// The borrow record a single binding takes when no managed rule spoke for it. A `ref`
-// string borrows, and so does a string bound from a call whose verdict borrows. The
-// rider recovers a generic result's borrow type before consulting both summaries, so
-// a scalar container read never receives a borrow record. A string with no verdict writes an
-// empty record when an outer binding of its name holds one, so a fresh string never
-// reads as the borrow it shadows.
-func record_str_borrow(tc: *TypeChecker, name: string, stmt: StmtNode, value: ExprNode, tyid: int64) -> void {
-    if (*tc).types_only { return }
-    mut own: int64 = 0
-    mut resolved: int64 = tyid
-    if value.kind == xk_call() { resolved = borrow_call_ty(tc, value, tyid) }
-    if is_str_ty(tc, resolved) {
-        if (stmt.d & 2) != 0 {
-            own = own_borrow()
-        } else if value.kind == xk_call() {
-            own = str_call_verdict(tc, value)
-        }
-    } else if ty_get((*tc).ty, tyid).kind == tyk_unknown() && value.kind == xk_call() {
-        if !is_scalar_borrow_ty(tc, resolved) {
-            if free_call_arg_aliases(tc, value) || str_call_verdict(tc, value) == own_borrow() { own = own_borrow() }
-        }
-    }
-    if own == 0 && (!is_str_ty(tc, resolved) || own_of(tc, name) == 0) { return }
-    declare_own(tc, name, own)
-}
-
 func single_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     a: *Ast = (*tc).ast
     b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a))
@@ -463,49 +384,55 @@ func single_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     } else {
         tyid = harden((*tc).ty, vt)
     }
-    declare_one(tc, b, tyid, (stmt.d & 1) != 0, value.lo, value.hi)
-    if !(*tc).types_only { declare_borrow_ast(tc, ast_name(a, b.name), borrow_ast) }
-    // A match or if value bound with an inferred type carries only the surface wildcard
-    // here, so is_managed_ty cannot see it is managed; consult the ownership verdict the
-    // branch walk stored so a borrowed result recorded under the binding rejects a later
-    // free, exactly as an annotated managed binding already does. Without this an inferred
-    // `x := match` or `x := if c { p } else { q }` whose branches borrow launders the borrow
-    // and frees a pointer the subject still owns.
-    mut want_own: bool = is_managed_ty(tc, tyid)
-    branching_value: bool = value.kind == xk_match() || value.kind == xk_ifexpr()
-    if !want_own && branching_value && !(*tc).types_only && match_own_of(tc, stmt.c) >= 0 {
-        want_own = true
-    }
-    // A generic binding whose value is a name that already carries an ownership record
-    // inherits it: `y := x` over a borrowed type-parameter x must keep y a borrow so a
-    // later free(y) rejects the launder, exactly as the concrete `y := x` over a managed
-    // x already does through is_managed_ty. An annotation that names a type parameter is
-    // the same unprovable case. classify_value_own reads own_of(src) below, so a scalar x
-    // with no record adds nothing and a copied owner still faults as a copy.
-    if !want_own && !(*tc).types_only && value.kind == xk_ident() && own_of(tc, ast_name(a, value.a)) != 0 {
-        want_own = true
-    }
-    if !want_own && !(*tc).types_only && is_typaram_ast(tc, b.ty) {
-        want_own = true
-    }
-    if want_own {
-        declare_own(tc, ast_name(a, b.name), binding_own(tc, stmt, value, vt, tyid))
+    name: string = ast_name(a, b.name)
+    reject_binder_name(tc, name, tyid, value.lo, value.hi)
+    verdict: InitVerdict = judge_single_init(tc, stmt, b, value, vt, tyid)
+    record_tuple_member_own(tc, name, value)
+    enter_binder(tc, name, tyid, (stmt.d & 1) != 0, value.lo, value.hi)
+    if !(*tc).types_only { declare_borrow_ast(tc, name, borrow_ast) }
+    if verdict.wants_own {
+        declare_own(tc, name, verdict.own)
     } else {
-        record_str_borrow(tc, ast_name(a, b.name), stmt, value, tyid)
+        if verdict.is_text { note_lambda_text_name(tc, name) }
+        if verdict.own >= 0 { declare_own(tc, name, verdict.own) }
+        note_unseen_callback(tc, name, verdict.callback)
     }
     record_enum_bind(tc, ast_name(a, b.name), stmt.c, (stmt.d & 1) != 0)
     record_mut_tuple(tc, stmt, b, tyid)
-    record_tuple_member_own(tc, ast_name(a, b.name), value)
     // `ref t := pair` borrows the whole value, members included, so a later destructure
     // of t reads a borrow rather than the owner default.
     if (stmt.d & 2) != 0 { record_ref_member_borrows(tc, ast_name(a, b.name), tyid) }
     link_binding_aliases(tc, ast_name(a, b.name), stmt.c, false)
-    mut esc: EscPair = value_escape(tc, stmt.c)
-    // A binding annotated with a type that holds no reference keeps no view
-    if written_carries_nothing(tc, b.ty) { esc = EscPair { slice: false, closure: false } }
-    set_esc(tc, ast_name(a, b.name), esc.slice, esc.closure)
+    set_esc(tc, ast_name(a, b.name), verdict.esc.slice, verdict.esc.closure)
     record_lambda_let(tc, ast_name(a, b.name), stmt.c)
     record_ptr_borrows(tc, ast_name(a, b.name), stmt.c, tyid)
+}
+
+// Writes the records a destructure's members earned once every member is judged, so
+// no binder's record answers for a name a later member reads. A destructure of a tuple
+// binding copies each member's recorded subtree onto its binder, leaf and nested, read
+// from the records as they stood before any binder took one; a nested tuple literal
+// member records its own subtree under its binder
+func record_destructure_owns(tc: *TypeChecker, stmt: StmtNode, own_writes: *Vector<int64>, tyids: *Vector<int64>) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    value: ExprNode = vec_get((*a).exprs, stmt.c)
+    mut source: string = ""
+    if value.kind == xk_ident() { source = ast_name(a, value.a) }
+    before: *Map<string, int64> = member_records_of(tc, source)
+    for m in 0..stmt.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + m))
+        name: string = ast_name(a, b.name)
+        if !rebinds_own_name(tc, name, value) { drop_member_subtree(tc, name) }
+        if value.kind == xk_tuple() && value.b == stmt.b {
+            mem: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, value.a + m))
+            if mem.kind == xk_tuple() { record_member_own_rec(tc, name, mem) }
+        } else if value.kind == xk_ident() {
+            copy_member_subtree_from(tc, before, tuple_member_key(ast_name(a, value.a), m), name)
+        }
+        if vec_get(own_writes, m) >= 0 { declare_own(tc, name, vec_get(own_writes, m)) }
+        if (stmt.d & 2) != 0 { record_ref_member_borrows(tc, name, vec_get(tyids, m)) }
+    }
 }
 
 func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
@@ -532,6 +459,11 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     // read out of an argument.
     mut call_own: int64 = 0
     if value.kind == xk_call() { call_own = str_call_verdict(tc, value) }
+    // Every member is judged before any binder enters scope, so a binder spelled like a
+    // callee or a name of the value reads the binding the value means
+    tyids: *Vector<int64> = alloc(vec_new())
+    texts: *Vector<bool> = alloc(vec_new())
+    own_writes: *Vector<int64> = alloc(vec_new())
     for m in 0..stmt.b {
         b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + m))
         mut tyid: int64 = vec_get(parts, m)
@@ -557,7 +489,8 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         } else {
             tyid = harden((*tc).ty, tyid)
         }
-        declare_one(tc, b, tyid, (stmt.d & 1) != 0, value.lo, value.hi)
+        reject_binder_name(tc, ast_name(a, b.name), tyid, value.lo, value.hi)
+        vec_push(tyids, tyid)
         // A tuple member that is a branching expression, a match or an if used as a value,
         // takes the ownership verdict its branches agreed on, not an unconditional owner: a
         // borrowed extraction laundered through a destructure keeps its borrow so the freed
@@ -566,7 +499,14 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         // mirroring the single-binding path.
         mut own_member: int64 = -1
         binder_name: string = ast_name(a, b.name)
-        if !(*tc).types_only && !rebinds_own_name(tc, binder_name, value) { drop_member_subtree(tc, binder_name) }
+        // A binder that takes a lambda literal's string parameter is one for cptr
+        mut isText: bool = false
+        if value.kind == xk_tuple() && value.b == stmt.b {
+            isText = may_be_lambda_text(tc, vec_get((*a).kids, value.a + m))
+        } else if value.kind == xk_call() && is_str_ty(tc, tyid) {
+            isText = may_be_lambda_text(tc, stmt.c)
+        }
+        vec_push(texts, isText)
         if value.kind == xk_tuple() && value.b == stmt.b && !(*tc).types_only {
             member_id: int64 = vec_get((*a).kids, value.a + m)
             mem: ExprNode = vec_get((*a).exprs, member_id)
@@ -581,23 +521,15 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
                 // it had; `y, n := (move(x), 1)` is how the ownership comes along.
                 mo: int64 = member_ident_own(tc, ast_name(a, mem.a))
                 if mo != 0 { own_member = mo }
-            } else if mem.kind == xk_tuple() {
-                // A nested tuple member records its own subtree under the binder, so a
-                // further destructure of the binder still reaches a buried borrow.
-                record_member_own_rec(tc, binder_name, mem)
             } else if mem.kind == xk_call() {
                 // A string call member hands the binder the call's own verdict, so
                 // `a, n := (sb_cstr(b), 1)` keeps a borrow of the builder's buffer
                 if call_member_borrows(tc, mem, member_id, tyid) { own_member = own_borrow() }
             }
         } else if value.kind == xk_ident() && !(*tc).types_only {
-            // Destructuring a tuple binding by name copies the member's recorded subtree
-            // onto the binder (leaf and nested), so a borrow laundered through
-            // `pair := (x, 1); y, n := pair` or a deeper nesting still reaches the freed
-            // binder.
-            copy_member_subtree(tc, tuple_member_key(ast_name(a, value.a), m), binder_name)
-            tmo: *Map<string, int64> = (*tc).tuple_member_own
-            if map_has(tmo, binder_name) { own_member = unwrap_or(map_get(tmo, binder_name), -1) }
+            // A borrow laundered through `pair := (x, 1); y, n := pair` reaches the binder
+            // through the leaf the tuple binding recorded for its member
+            own_member = unwrap_or(map_get((*tc).tuple_member_own, tuple_member_key(ast_name(a, value.a), m)), -1)
         }
         // `ref a, b := pair` declares every binder a borrow of what the value already
         // owns, the destructuring reading of the word the single binding honors through
@@ -607,33 +539,49 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         // among them, stays inert exactly as `ref n := 7` does: the borrow is written
         // only where this walk would have written a record anyway.
         if own_member < 0 && call_own != 0 && is_str_ty(tc, tyid) { own_member = call_own }
+        // The value half of a reduce over a function that returns a view is a view, its
+        // type open on the surface or not
+        if own_member < 0 && call_own != 0 && is_reduce_value_member(tc, value, m) { own_member = call_own }
         mut own_tag: int64 = own_member
         if (stmt.d & 2) != 0 {
             if is_borrowable_ty(tc, tyid) || own_member >= 0 { own_tag = own_borrow() }
         }
+        mut own_write: int64 = -1
         if is_managed_ty(tc, tyid) {
-            mut own_v: int64 = own_owner()
-            if own_tag >= 0 { own_v = own_tag }
-            declare_own(tc, ast_name(a, b.name), own_v)
+            own_write = own_owner()
+            if own_tag >= 0 { own_write = own_tag }
         } else if own_tag >= 0 {
-            declare_own(tc, ast_name(a, b.name), own_tag)
+            own_write = own_tag
         } else if is_str_ty(tc, tyid) && own_of(tc, binder_name) != 0 {
             // A fresh string binder shadows the record an outer name of its spelling holds
-            declare_own(tc, binder_name, 0)
+            own_write = 0
         }
-        if (stmt.d & 2) != 0 { record_ref_member_borrows(tc, binder_name, tyid) }
+        vec_push(own_writes, own_write)
     }
-    if value.kind == xk_tuple() && value.b == stmt.b {
+    record_destructure_owns(tc, stmt, own_writes, tyids)
+    isLiteral: bool = value.kind == xk_tuple() && value.b == stmt.b
+    escs: *Vector<EscPair> = alloc(vec_new())
+    mut whole: EscPair = EscPair { slice: false, closure: false }
+    if isLiteral {
+        for e in 0..stmt.b { vec_push(escs, value_escape(tc, vec_get((*a).kids, value.a + e))) }
+    } else {
+        whole = value_escape(tc, stmt.c)
+    }
+    for k in 0..stmt.b {
+        bk: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + k))
+        enter_binder(tc, ast_name(a, bk.name), vec_get(tyids, k), (stmt.d & 1) != 0, value.lo, value.hi)
+        if vec_get(texts, k) { note_lambda_text_name(tc, ast_name(a, bk.name)) }
+    }
+    if isLiteral {
         for n in 0..stmt.b {
             b2: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + n))
             member_id: int64 = vec_get((*a).kids, value.a + n)
-            esc: EscPair = value_escape(tc, member_id)
+            esc: EscPair = vec_get(escs, n)
             set_esc(tc, ast_name(a, b2.name), esc.slice, esc.closure)
             link_binding_aliases(tc, ast_name(a, b2.name), member_id, false)
             record_ptr_borrow_member(tc, ast_name(a, b2.name), member_id)
         }
     } else {
-        whole: EscPair = value_escape(tc, stmt.c)
         for q in 0..stmt.b {
             b3: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + q))
             part: int64 = vec_get(parts, q)

@@ -16,12 +16,15 @@
 @import ast
 @import tcstate
 @import sumflow
+@import resolveexpr
 
 /** The abstract value of a place during the walk: whether it may hold a
  *  frame-local view (frame), which parameters' views it may alias (origins), and
  *  which parameters it was read back through or that it is (reads). origins and
- *  reads use parameter indices; captures uses a separate set of lambda capture indices */
-export struct SumVal { origins: int64, reads: int64, captures: int64, frame: bool }
+ *  reads use parameter indices; captures uses a separate set of lambda capture indices.
+ *  view says it may be a string str_view or str_from_raw made, a view of memory it does
+ *  not own whatever that memory is, a parameter, a local, or a temporary */
+export struct SumVal { origins: int64, reads: int64, captures: int64, frame: bool, view: bool }
 
 /** One unique lambda literal span, kept in recording order (first-wins per span)
  *  so the dump can order lambda lines by (lo, hi) numerically. */
@@ -112,6 +115,9 @@ export struct SumTables {
     checker_body: int64,
     lam_bind_cache: *Map<int64, *Map<string, int64>>,
     lam_alias_cache: *Map<int64, SummaryHandle>,
+    // The captured names a lambda literal's result may be, by expression id, filled
+    // beside its transfer in the summary walk and beside its alias summary for the checker
+    lam_retcap_cache: *Map<int64, *Vector<string>>,
 }
 
 /** Opens a new lambda-summary generation, retiring every cached standalone summary.
@@ -174,26 +180,26 @@ export func ps_has(mask: int64, i: int64) -> bool {
 /** The bottom abstract value: no origins, no reads, and not a frame view, the lattice
  *  identity the dataflow join starts from.
  *  @return an empty SumVal */
-export func val_none() -> SumVal { return SumVal { origins: 0, reads: 0, captures: 0, frame: false } }
+export func val_none() -> SumVal { return SumVal { origins: 0, reads: 0, captures: 0, frame: false, view: false } }
 /** The join of two abstract values, unioning their origins and reads and taking the
- *  frame-view flag if either has it, the merge at a control-flow confluence.
+ *  frame-view and view flags if either has them, the merge at a control-flow confluence.
  *  @param a the first value
  *  @param b the second value
  *  @return the least upper bound of a and b */
 export func val_join(a: SumVal, b: SumVal) -> SumVal {
-    return SumVal { origins: a.origins | b.origins, reads: a.reads | b.reads, captures: a.captures | b.captures, frame: a.frame || b.frame }
+    return SumVal { origins: a.origins | b.origins, reads: a.reads | b.reads, captures: a.captures | b.captures, frame: a.frame || b.frame, view: a.view || b.view }
 }
 
 /** A base summary for a recognized function that neither aliases a parameter nor reads
  *  through one, distinct from not_builtin's empty sentinel by carrying empty false.
  *  @return a real SummaryHandle with no aliasing, reads, sinks, or flows */
 export func empty_summary() -> SummaryHandle {
-    return SummaryHandle { empty: false, returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() }
+    return SummaryHandle { empty: false, returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: false, view_stores: 0 }
 }
 /** A sentinel meaning "not a recognized builtin": the walk falls through to the
  *  summary table, a constructor, a resolvable bind, or the opaque TOP. */
 func not_builtin() -> SummaryHandle {
-    return SummaryHandle { empty: true, returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() }
+    return SummaryHandle { empty: true, returns_alias: 0, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: false, view_stores: 0 }
 }
 
 /** Whether a call operand is a value no stored reference can land in, whatever the
@@ -247,10 +253,10 @@ export func sum_span_key(lo: int64, hi: int64) -> string {
  *  send sink by name and then treats the call as opaque TOP, matching stage0. */
 export func builtin_summary(name: string) -> SummaryHandle {
     if str_eq(name, "move") {
-        return SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() }
+        return SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: false, view_stores: 0 }
     }
     if str_eq(name, "alloc") {
-        return SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() }
+        return SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: false, view_stores: 0 }
     }
     if is_neutral_builtin(name) { return empty_summary() }
     return not_builtin()
@@ -284,6 +290,8 @@ func is_neutral_builtin(name: string) -> bool {
     if str_eq(name, "read_all") { return true }
     if str_eq(name, "parse_float") { return true }
     if str_eq(name, "cstr") { return true }
+    if str_eq(name, "cptr") { return true }
+    if is_string_builtin_name(name) { return true }
     if str_eq(name, "spawn") { return true }
     if str_eq(name, "join") { return true }
     if str_eq(name, "submit") { return true }
@@ -379,7 +387,8 @@ export func sum_tables_new(a: *Ast) -> *SumTables {
     type_param_names: *Map<string, int64> = module_type_params(a)
     lam_bind_cache: *Map<int64, *Map<string, int64>> = alloc(map_new())
     lam_alias_cache: *Map<int64, SummaryHandle> = alloc(map_new())
-    return alloc(SumTables { ast: a, ifaces: ifaces, struct_idx: struct_idx, struct_gens: struct_gens, enum_idx: enum_idx, variant_idx: variant_idx, variant_by_enum: variant_by_enum, module_fns: module_fns, method_funcs: method_funcs, method_receivers: method_receivers, method_names: method_names, fn_returns: fn_returns, variant_gens: variant_gens, fn_bind_cache: fn_bind_cache, fn_bind_empty: fn_bind_empty, fn_bodies: fn_bodies, lam_used_cache: lam_used_cache, lam_used_empty: lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: lam_store_empty, infer_ty: infer_ty, alias_mode: false, byte_ty: infer_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: managed_cache, relation_memo: relation_memo_new(), erased_returns: erased_returns, field_names: field_names, struct_fields: struct_fields, lam_fn_types: lam_fn_types, type_param_names: type_param_names, checker_body: -1, lam_bind_cache: lam_bind_cache, lam_alias_cache: lam_alias_cache })
+    lam_retcap_cache: *Map<int64, *Vector<string>> = alloc(map_new())
+    return alloc(SumTables { ast: a, ifaces: ifaces, struct_idx: struct_idx, struct_gens: struct_gens, enum_idx: enum_idx, variant_idx: variant_idx, variant_by_enum: variant_by_enum, module_fns: module_fns, method_funcs: method_funcs, method_receivers: method_receivers, method_names: method_names, fn_returns: fn_returns, variant_gens: variant_gens, fn_bind_cache: fn_bind_cache, fn_bind_empty: fn_bind_empty, fn_bodies: fn_bodies, lam_used_cache: lam_used_cache, lam_used_empty: lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: lam_store_empty, infer_ty: infer_ty, alias_mode: false, byte_ty: infer_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: managed_cache, relation_memo: relation_memo_new(), erased_returns: erased_returns, field_names: field_names, struct_fields: struct_fields, lam_fn_types: lam_fn_types, type_param_names: type_param_names, checker_body: -1, lam_bind_cache: lam_bind_cache, lam_alias_cache: lam_alias_cache, lam_retcap_cache: lam_retcap_cache })
 }
 
 // The names the module's functions, methods, structs, enums, and interfaces take as
@@ -452,7 +461,8 @@ export func sum_tables_alias(t: *SumTables) -> *SumTables {
     nothing_cache: *Map<int64, bool> = alloc(map_new())
     byte_ty: int64 = ast_type((*t).ast, tk_unit(), 0, 0, 0)
     lam_alias_cache: *Map<int64, SummaryHandle> = alloc(map_new())
-    return alloc(SumTables { ast: (*t).ast, ifaces: (*t).ifaces, struct_idx: (*t).struct_idx, struct_gens: (*t).struct_gens, enum_idx: (*t).enum_idx, variant_idx: (*t).variant_idx, variant_by_enum: (*t).variant_by_enum, module_fns: (*t).module_fns, method_funcs: (*t).method_funcs, method_receivers: (*t).method_receivers, method_names: (*t).method_names, fn_returns: (*t).fn_returns, variant_gens: (*t).variant_gens, fn_bind_cache: (*t).fn_bind_cache, fn_bind_empty: (*t).fn_bind_empty, fn_bodies: (*t).fn_bodies, lam_used_cache: (*t).lam_used_cache, lam_used_empty: (*t).lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: (*t).lam_store_empty, infer_ty: (*t).infer_ty, alias_mode: true, byte_ty: byte_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: (*t).managed_cache, relation_memo: (*t).relation_memo, erased_returns: (*t).erased_returns, field_names: (*t).field_names, struct_fields: (*t).struct_fields, lam_fn_types: (*t).lam_fn_types, type_param_names: (*t).type_param_names, checker_body: -1, lam_bind_cache: (*t).lam_bind_cache, lam_alias_cache: lam_alias_cache })
+    lam_retcap_cache: *Map<int64, *Vector<string>> = alloc(map_new())
+    return alloc(SumTables { ast: (*t).ast, ifaces: (*t).ifaces, struct_idx: (*t).struct_idx, struct_gens: (*t).struct_gens, enum_idx: (*t).enum_idx, variant_idx: (*t).variant_idx, variant_by_enum: (*t).variant_by_enum, module_fns: (*t).module_fns, method_funcs: (*t).method_funcs, method_receivers: (*t).method_receivers, method_names: (*t).method_names, fn_returns: (*t).fn_returns, variant_gens: (*t).variant_gens, fn_bind_cache: (*t).fn_bind_cache, fn_bind_empty: (*t).fn_bind_empty, fn_bodies: (*t).fn_bodies, lam_used_cache: (*t).lam_used_cache, lam_used_empty: (*t).lam_used_empty, lam_cache_gen: 0, lam_sum_gen: lam_sum_gen, lam_sum_cache: lam_sum_cache, lam_caps_cache: lam_caps_cache, lam_store_cache: lam_store_cache, lam_store_empty: (*t).lam_store_empty, infer_ty: (*t).infer_ty, alias_mode: true, byte_ty: byte_ty, view_cache: view_cache, nothing_cache: nothing_cache, managed_cache: (*t).managed_cache, relation_memo: (*t).relation_memo, erased_returns: (*t).erased_returns, field_names: (*t).field_names, struct_fields: (*t).struct_fields, lam_fn_types: (*t).lam_fn_types, type_param_names: (*t).type_param_names, checker_body: -1, lam_bind_cache: (*t).lam_bind_cache, lam_alias_cache: lam_alias_cache, lam_retcap_cache: lam_retcap_cache })
 }
 
 /** The element an index reads under alias_mode, where the ordinary walk answers the
@@ -465,18 +475,28 @@ export func sum_alias_elem(t: *SumTables, n: TypeNode) -> int64 {
     return (*t).infer_ty
 }
 
-/** Seeds the alias summary table before its fixpoint. Two builtins hand back a view of
+/** Seeds the alias summary table before its fixpoint. Four builtins hand back a view of
  *  their first argument once a pointer counts as a view: cstr reads a string straight out
- *  of the bytes it is given, and ptr_add points into the same block. A foreign function
+ *  of the bytes it is given, ptr_add points into the same block, and cptr and str_ptr
+ *  point at a string's own bytes. str_view and str_from_raw read a string out of their
+ *  first argument's memory, the read back sb_cstr earns through its field, so a function
+ *  that returns one lends what its parameter holds, and their result is a view whatever
+ *  the argument is, so the seed carries view_always too. str_copy_from and str_adopt make a
+ *  string of their own and take the neutral builtin summary. A foreign function
  *  gets the opaque callee's summary narrowed by its declared types, since a C function
  *  can store only through a pointer it is handed and return only a pointer it was handed.
  *  The walk asks the summary table before the builtin table and the opaque fallback, so a
  *  seed answers for the call; a module function of the same name replaces it when the
  *  fixpoint seeds its own entry. */
 export func sum_alias_seed(t: *SumTables, sums: *Map<string, SummaryHandle>) -> void {
-    view_of_first: SummaryHandle = SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero() }
+    view_of_first: SummaryHandle = SummaryHandle { empty: false, returns_alias: 1, reads_through: 0, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: false, view_stores: 0 }
     map_put(sums, "cstr", view_of_first)
     map_put(sums, "ptr_add", view_of_first)
+    map_put(sums, "cptr", view_of_first)
+    map_put(sums, "str_ptr", view_of_first)
+    read_of_first: SummaryHandle = SummaryHandle { empty: false, returns_alias: 0, reads_through: 1, sinks: 0, collect_sinks: 0, flows: flows_zero(), view_always: true, view_stores: 0 }
+    map_put(sums, "str_view", read_of_first)
+    map_put(sums, "str_from_raw", read_of_first)
     a: *Ast = (*t).ast
     items: *Vector<ItemNode> = (*a).items
     for it in items {
@@ -509,7 +529,7 @@ func seed_foreign(t: *SumTables, sums: *Map<string, SummaryHandle>, ff: ForeignF
     }
     mut ret: int64 = 0
     if sum_is_view(t, ff.ret, no_gens) { ret = ptrs }
-    map_put(sums, ast_name(a, ff.name), SummaryHandle { empty: false, returns_alias: ret, reads_through: 0, sinks: ps_single(ff.params_len) - 1, collect_sinks: 0, flows: flows })
+    map_put(sums, ast_name(a, ff.name), SummaryHandle { empty: false, returns_alias: ret, reads_through: 0, sinks: ps_single(ff.params_len) - 1, collect_sinks: 0, flows: flows, view_always: false, view_stores: 0 })
 }
 
 export func sum_gens_of(a: *Ast, off: int64, len: int64) -> *Map<string, int64> {
