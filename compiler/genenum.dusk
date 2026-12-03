@@ -5,6 +5,7 @@
 @import std.string
 @import std.vector
 @import ast
+@import litclass
 @import cty
 @import emit
 @import emitfb
@@ -456,12 +457,16 @@ func ge_expr_ty_of(s: *GenFuncState, id: int64, ename: string, pat_id: int64, bo
             return ge_expr_ty(s, e.b, ename, pat_id, body_id, chain)
         }
     }
-    // An arithmetic binary keeps its operands' type; a comparison or a logical operator
-    // yields a bool, which the static walk below already answers.
+    // An arithmetic binary computes at the type gen_binop_ty gives its operands, the one the
+    // value path lowers it at, so a literal class left meeting a narrower or unsigned right
+    // takes the right's type; a comparison or a logical operator yields a bool, which the
+    // static walk below already answers.
     if e.kind == xk_binary() && e.a <= bop_mod() {
         lt: int64 = ge_expr_ty(s, e.b, ename, pat_id, body_id, chain)
+        rt: int64 = ge_expr_ty(s, e.c, ename, pat_id, body_id, chain)
+        if lt >= 0 && rt >= 0 { return gen_binop_ty(c, e.a, literal_class(a, e.b), lt, rt) }
         if lt >= 0 { return lt }
-        return ge_expr_ty(s, e.c, ename, pat_id, body_id, chain)
+        return rt
     }
     t: int64 = gp_lit_ty(s, id)
     if vec_get(cty_nodes(c), t).kind != ctyk_void() { return t }
@@ -559,6 +564,10 @@ func ge_arm_body(s: *GenFuncState, block_id: int64, result_ty: int64, result_slo
             sid: int64 = vec_get((*a).kids, b.off + i)
             st: StmtNode = vec_get((*a).stmts, sid)
             if i + 1 == b.len && st.kind == sk_expr() {
+                // The tail value is a statement of its own for every fault it can raise,
+                // so it stamps its own line rather than the one before it
+                tail: ExprNode = vec_get((*a).exprs, st.a)
+                gs_set_lo(s, tail.lo)
                 // A tail that is itself a match or an if used as a value writes this slot
                 // directly rather than minting one of its own, so a nested form whose
                 // branches all diverge never invents an i64 result to adapt into a slot
@@ -576,6 +585,9 @@ func ge_arm_body(s: *GenFuncState, block_id: int64, result_ty: int64, result_slo
 export func gen_match(s: *GenFuncState, scrut: int64, arms_off: int64, arms_len: int64, result_ty: int64, result_slot: string) -> void {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
+    // The arms stamp their own statements' lines, and a fault the enclosing expression
+    // raises after the match names the enclosing statement's, not the last arm lowered
+    saved_lo: int64 = (*s).cur_lo
     sv: Val = gen_expr(s, scrut)
     slot: string = gen_alloca(s, sv.ty)
     gen_store_slot(s, sv.ty, sv.op, slot)
@@ -677,6 +689,7 @@ export func gen_match(s: *GenFuncState, scrut: int64, arms_off: int64, arms_len:
     }
     place_label((*s).fb, end)
     (*s).terminated = false
+    gs_set_lo(s, saved_lo)
     free(ll)
 }
 
@@ -703,6 +716,9 @@ export func gen_match_expr(s: *GenFuncState, e: ExprNode) -> Val {
  *  @param result_slot the slot each branch's tail stores into, "" when discarding */
 export func gen_ifexpr_into(s: *GenFuncState, cond_id: int64, then_b: int64, else_b: int64, result_ty: int64, result_slot: string) -> void {
     c: *CTyArena = genctx_ctys((*s).ctx)
+    // Either branch stamps its own statements' lines, the one not taken included, so the
+    // enclosing statement's is put back at the join for whatever it lowers after
+    saved_lo: int64 = (*s).cur_lo
     cv: Val = gen_expr(s, cond_id)
     cond: string = coerce(s, cv.ty, cv.op, cty_bool(c))
     then_l: int64 = fresh_label((*s).fb)
@@ -724,6 +740,7 @@ export func gen_ifexpr_into(s: *GenFuncState, cond_id: int64, then_b: int64, els
     if !(*s).terminated { br((*s).fb, endl) }
     place_label((*s).fb, end_l)
     (*s).terminated = false
+    gs_set_lo(s, saved_lo)
 }
 
 /** Lowers an `if` used as a value in value position, sizing the result slot from the

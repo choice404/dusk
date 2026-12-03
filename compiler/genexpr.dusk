@@ -9,6 +9,7 @@
 @import std.string
 @import std.vector
 @import ast
+@import litclass
 @import cty
 @import ctyprobe
 @import emit
@@ -201,6 +202,78 @@ func gx_shift_check(s: *GenFuncState, amount: string, ty: int64) -> void {
     free(ol)
 }
 
+// The divisor an integer literal writes, read the way the coercion to the operand
+// type reads it: the literal's low bits at the operand's width. The first answer is
+// false when the divisor is no literal, a negated literal included as one
+func gx_const_divisor(a: *Ast, rhs: int64, bits: int64) -> (bool, int64) {
+    e: ExprNode = vec_get((*a).exprs, rhs)
+    mut v: int64 = 0
+    if e.kind == xk_int() {
+        v = e.a
+    } else if e.kind == xk_unary() && e.a == uop_neg() {
+        inner: ExprNode = vec_get((*a).exprs, e.b)
+        if inner.kind != xk_int() { return (false, 0) }
+        v = 0 - inner.a
+    } else {
+        return (false, 0)
+    }
+    if bits >= 64 { return (true, v) }
+    return (true, v & ((1 << bits) - 1))
+}
+
+// The lowest value of a signed width, the dividend whose quotient by -1 the width
+// cannot hold, as the decimal constant LLVM reads at that width
+func gx_signed_low_text(bits: int64) -> string {
+    if bits == 8 { return "-128" }
+    if bits == 16 { return "-32768" }
+    if bits == 32 { return "-2147483648" }
+    return "-9223372036854775808"
+}
+
+// Guards an integer division or remainder ahead of the instruction, which LLVM
+// leaves undefined at a zero divisor and, signed, at the lowest value over -1: a
+// zero divisor calls the zero fault and the overflowing pair the overflow fault,
+// each with the statement's location. A literal divisor that is not zero at the
+// operand's width needs no zero test, and one that is not -1 there no overflow
+// test, so a division by a constant such as 10 lowers as it always has. The
+// operation runs at the type gen_binop_ty gives it, the checker's, so one test at
+// that width is the whole story. An operand this does not know how to test is a
+// build error rather than a bare division
+func gx_div_guard(s: *GenFuncState, ty: int64, dividend: string, divisor: string, rhs: int64) -> void {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    kind: int64 = vec_get(cty_nodes(c), ty).kind
+    if kind != ctyk_int() && kind != ctyk_char() {
+        emit_error((*s).module, "integer division over an operand type the division check does not know")
+        return
+    }
+    bits: int64 = cty_int_bits(c, ty)
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 {
+        emit_error((*s).module, "integer division at a width the division check does not know")
+        return
+    }
+    is_signed: bool = !cty_is_unsigned(c, ty)
+    known, v := gx_const_divisor((*(*s).ctx).ast, rhs, bits)
+    mut all_ones: int64 = 0 - 1
+    if bits < 64 { all_ones = (1 << bits) - 1 }
+    needs_zero: bool = !known || v == 0
+    needs_over: bool = is_signed && (!known || v == all_ones)
+    if !needs_zero && !needs_over { return }
+    m: *EmitModule = (*s).module
+    text: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    loc: string = emit_loc(m, text)
+    free(text)
+    ll: string = cty_ll(c, ty)
+    if needs_zero {
+        emit_declare(m, "void @cool_div_zero_fault_at(ptr)")
+        fb_guard_div_zero((*s).fb, ll, divisor, "cool_div_zero_fault_at", loc)
+    }
+    if needs_over {
+        emit_declare(m, "void @cool_div_overflow_fault_at(ptr)")
+        fb_guard_div_overflow((*s).fb, ll, dividend, divisor, gx_signed_low_text(bits), "cool_div_overflow_fault_at", loc)
+    }
+    free(ll)
+}
+
 // `&&` and `||` evaluate the right operand only when the left has not already
 // decided the answer, so a guarded read like `i < n && a[i] == x` cannot
 // fault on the guard's own miss. The result rides a slot rather than a phi,
@@ -225,24 +298,87 @@ func gx_short_circuit(s: *GenFuncState, op: int64, lhs: int64, rhs: int64) -> Va
     return Val { ty: cty_bool(c), op: out }
 }
 
-// Retypes a left operand to the right operand's unsigned type when the pair is an
-// integer meeting an unsigned width. An unsuffixed literal lowers as a signed
-// int64 because nothing at the literal says otherwise, so on the LEFT of an
-// unsigned operand the whole operation would otherwise run signed and 64 bits
-// wide: `5 - u` on a uint32 would answer -5 where the checked type uint32 says
-// 4294967291, and `5 / m` on a uint64 past int64's top would divide by a negative.
-// The checker refuses to mix a real signed integer with a real unsigned one at any
-// width, so an integer-versus-unsigned pair can only be a literal meeting an
-// unsigned value, exactly the case the checker's own result rule (a width 0
-// operand takes the other side's signedness and width) types by the non-literal
-// side. This carries that rule into codegen. Every other pair, including a char or
-// a bool left operand, is returned untouched, so no signed program's lowering moves.
-func gx_lift_to_unsigned(s: *GenFuncState, av: Val, bty: int64) -> Val {
+/** The type a binary operation's left operand takes before the operation. An unsuffixed
+ *  literal lowers as a signed int64 because nothing at the literal says otherwise, while
+ *  the checker types a literal class left operand, a literal or an expression of
+ *  literals alone, by the other side: its signedness and its width, and ranges it there.
+ *  So such a left meeting an unsigned right takes the right's type and one meeting a
+ *  narrower signed right takes the right's width, for every integer operator: `-128 / d`
+ *  over an int8 d divides at int8, `5 - u` over a uint32 answers 4294967291, and
+ *  `1 << n` over an int8 n shifts at int8 with the amount tested there. Whether the left
+ *  is in that class is the syntax's answer, never the widths': a rune lowers as an
+ *  int32 and a slice's length as an int64, and neither is a literal. Every other left
+ *  keeps its own type.
+ *  @param c the ctype arena
+ *  @param op the binary operator
+ *  @param left_lit whether the left operand is in the literal class
+ *  @param lt the left operand's lowered type
+ *  @param rt the right operand's lowered type
+ *  @return the type the left operand is coerced to, the type the operation runs at */
+export func gen_binop_ty(c: *CTyArena, op: int64, left_lit: bool, lt: int64, rt: int64) -> int64 {
+    if !left_lit { return lt }
+    if vec_get(cty_nodes(c), lt).kind != ctyk_int() { return lt }
+    if cty_is_unsigned(c, lt) { return lt }
+    if cty_is_unsigned(c, rt) { return rt }
+    if vec_get(cty_nodes(c), rt).kind != ctyk_int() { return lt }
+    if cty_int_bits(c, rt) >= cty_int_bits(c, lt) { return lt }
+    return rt
+}
+
+// Retypes a left operand to the type gen_binop_ty gives the operation
+func gx_lift_left(s: *GenFuncState, op: int64, left_lit: bool, av: Val, bty: int64) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
-    if !cty_is_unsigned(c, bty) { return av }
-    if cty_is_unsigned(c, av.ty) { return av }
-    if vec_get(cty_nodes(c), av.ty).kind != ctyk_int() { return av }
-    return Val { ty: bty, op: coerce(s, av.ty, av.op, bty) }
+    ty: int64 = gen_binop_ty(c, op, left_lit, av.ty, bty)
+    if ty == av.ty { return av }
+    return Val { ty: ty, op: coerce(s, av.ty, av.op, ty) }
+}
+
+// Whether a lowered type is an integer a comparison can widen, a char included
+func gx_int_like(c: *CTyArena, ty: int64) -> bool {
+    k: int64 = vec_get(cty_nodes(c), ty).kind
+    return k == ctyk_int() || k == ctyk_char()
+}
+
+// Whether a lowered integer widens with zext, a char and an unsigned width
+func gx_zero_extends(c: *CTyArena, ty: int64) -> bool {
+    return cty_is_unsigned(c, ty) || vec_get(cty_nodes(c), ty).kind == ctyk_char()
+}
+
+/** The type a comparison of two real integers of different types runs at, a pair the
+ *  checker lets meet only through a char or a rune, which compare against an integer
+ *  of any width. Both sides keep their values: the wider of two that extend alike, the
+ *  signed side when the unsigned one is narrower, and int64 when the unsigned one is
+ *  as wide but narrower than 64 bits, so `r == n` over a rune and an int64 compares
+ *  the whole n and `c == d` over a char and an int8 reads the char as a byte
+ *  @param c the ctype arena
+ *  @param lt the left operand's lowered type
+ *  @param rt the right operand's lowered type
+ *  @return the type both operands are coerced to */
+export func gen_cmp_ty(c: *CTyArena, lt: int64, rt: int64) -> int64 {
+    if lt == rt { return lt }
+    if !gx_int_like(c, lt) || !gx_int_like(c, rt) { return lt }
+    lb: int64 = cty_int_bits(c, lt)
+    rb: int64 = cty_int_bits(c, rt)
+    lz: bool = gx_zero_extends(c, lt)
+    rz: bool = gx_zero_extends(c, rt)
+    if lz == rz {
+        if lb > rb { return lt }
+        if rb > lb { return rt }
+        // A char and a uint8 compare as the unsigned width, whose predicate is unsigned
+        if vec_get(cty_nodes(c), lt).kind == ctyk_char() { return rt }
+        return lt
+    }
+    mut signed_ty: int64 = lt
+    mut zero_bits: int64 = rb
+    mut zero_ty: int64 = rt
+    if lz {
+        signed_ty = rt
+        zero_bits = lb
+        zero_ty = lt
+    }
+    if zero_bits < cty_int_bits(c, signed_ty) { return signed_ty }
+    if zero_bits < 64 { return cty_int(c, 64) }
+    return zero_ty
 }
 
 // The argument list of a runtime entry over two strings, each as its data pointer
@@ -311,11 +447,17 @@ func gx_str_eq(s: *GenFuncState, op: int64, av: Val, bv: Val) -> Val {
     return Val { ty: cty_bool(c), op: r0 }
 }
 
-func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, rhs: int64) -> Val {
+func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, left_lit: bool, rhs: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     bv: Val = gen_expr(s, rhs)
     c: *CTyArena = genctx_ctys((*s).ctx)
-    av: Val = gx_lift_to_unsigned(s, av0, bv.ty)
+    mut av: Val = gx_lift_left(s, op, left_lit, av0, bv.ty)
+    // Two real integers of different types meet only in a comparison, and there both
+    // keep their values; a literal class side was ranged at the other's type instead
+    if op >= bop_eq() && op <= bop_ge() && !left_lit && !literal_class(a, rhs) {
+        cmp_ty: int64 = gen_cmp_ty(c, av.ty, bv.ty)
+        if cmp_ty != av.ty { av = Val { ty: cmp_ty, op: coerce(s, av.ty, av.op, cmp_ty) } }
+    }
     ty: int64 = av.ty
     if op == bop_pow() && !cty_is_float(c, ty) {
         a64: string = coerce(s, av.ty, av.op, cty_int(c, 64))
@@ -356,6 +498,7 @@ func gx_binary_vals(s: *GenFuncState, op: int64, av0: Val, rhs: int64) -> Val {
     // operand was just coerced to it, so one read serves both sides.
     is_unsigned: bool = cty_is_unsigned(c, ty)
     if op <= bop_mod() {
+        if (op == bop_div() || op == bop_mod()) && !is_float { gx_div_guard(s, ty, av.op, bo, rhs) }
         r: string = gx_op_line(s, gx_arith_opcode(op, is_float, is_unsigned), ty, av.op, bo)
         return Val { ty: ty, op: r }
     }
@@ -587,7 +730,7 @@ func gx_expr(s: *GenFuncState, id: int64) -> Val {
     if e.kind == xk_binary() {
         if e.a == bop_and() || e.a == bop_or() { return gx_short_circuit(s, e.a, e.b, e.c) }
         av: Val = gen_expr(s, e.b)
-        return gx_binary_vals(s, e.a, av, e.c)
+        return gx_binary_vals(s, e.a, av, literal_class(a, e.b), e.c)
     }
     if e.kind == xk_incdec() { return gen_incdec(s, e) }
     if e.kind == xk_call() {
@@ -694,6 +837,13 @@ func gx_expr(s: *GenFuncState, id: int64) -> Val {
     return Val { ty: cty_int(c, 64), op: gs_copy("0") }
 }
 
+/** A binary operation over a left value already in hand, the compound assignment's
+ *  loaded place. A place is never a literal, so it keeps its own type
+ *  @param s the function state
+ *  @param op the binary operator
+ *  @param av the left value
+ *  @param rhs the right operand's expression
+ *  @return the result */
 export func gen_binop_vals(s: *GenFuncState, op: int64, av: Val, rhs: int64) -> Val {
-    return gx_binary_vals(s, op, av, rhs)
+    return gx_binary_vals(s, op, av, false, rhs)
 }

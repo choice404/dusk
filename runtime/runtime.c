@@ -832,6 +832,26 @@ void cool_shift_fault(void) {
     abort();
 }
 
+/* Reports an integer division or remainder by zero. LLVM's sdiv, udiv, srem, and
+   urem are undefined at a zero divisor, a SIGFPE at -O0 and a silently wrong value
+   once the optimizer reasons from it, so codegen tests every divisor that is not a
+   nonzero constant and calls this on a zero. */
+__attribute__((noreturn)) void cool_div_zero_fault_at(const char *loc) {
+    fflush(stdout);
+    fprintf(stderr, "fatal: division by zero at %s\n", loc);
+    abort();
+}
+
+/* Reports a signed division or remainder of the width's lowest value by -1. The
+   quotient is one past the width's highest value, and LLVM leaves both forms
+   undefined there, so codegen tests the pair before every signed division whose
+   divisor is not a constant other than -1 and calls this on a match. */
+__attribute__((noreturn)) void cool_div_overflow_fault_at(const char *loc) {
+    fflush(stdout);
+    fprintf(stderr, "fatal: integer overflow in division at %s\n", loc);
+    abort();
+}
+
 /* The string index bound. s[i] on a string is legal when i is at most the offset
    of the string's first NUL: s[len] reads the NUL, the language's own walk, and
    anything past it faults. Measuring that offset at every index would make a

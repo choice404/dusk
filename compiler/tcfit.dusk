@@ -4,6 +4,7 @@
 
 @import std.string
 @import ast
+@import litclass
 @import ty
 @import tcstate
 @import tcown
@@ -176,19 +177,22 @@ export func check_suffix_value_fits(tc: *TypeChecker, val: int64, w: int64, unsi
 }
 
 // The int64 value of an integer expression written entirely in bare literals, and
-// whether it has one. Codegen computes such an expression at int64 and truncates the
-// result at the store, so the folded value is exactly the value the target width has
-// to hold, and ranging it asks precisely whether that store would truncate.
+// whether it has one. Codegen computes such an expression at int64 and narrows the
+// result to the width it meets, so the folded value is exactly the value that width
+// has to hold, and ranging it asks precisely whether the narrowing would truncate. The
+// shapes folded are the literal class's own (litclass): a literal, a minus or a
+// bitwise not, and a binary over the arithmetic, bitwise, shift, and power operators.
 //
 // A suffixed operand stops the fold. `0u64 - 1u64` computes in its own width, where
 // wrapping to the top of the range is the deliberate spelling of that value, so a fold
 // reading it at int64 would see -1 and refuse a legal wrap. A name, a call, and a cast
 // stop the fold too, since none of them carries a value this pass knows.
 //
-// The two shapes with no int64 answer are left unfolded rather than computed: a zero
-// divisor, and the one signed overflow of int64's low value over -1. Folding either
-// would fault the compiler on a program it is supposed to judge, so both stay with the
-// runtime, which is where codegen already leaves them.
+// The shapes with no int64 answer are left unfolded rather than computed: a zero
+// divisor, the one signed overflow of int64's low value over -1, a shift by a negative
+// amount or by 64 or more, and a negative exponent. Folding any of them would fault the
+// compiler on a program it is supposed to judge, so they stay with the runtime, which
+// faults on each of them where codegen leaves them.
 //
 // The third answer is whether the fold left int64's range. The value stays the wrapped
 // one codegen computes either way, but a caller ranging it has to know the number in
@@ -202,12 +206,14 @@ func bare_const_int(tc: *TypeChecker, expr: int64) -> (bool, int64, bool) {
         return (true, e.a, false)
     }
     if e.kind == xk_unary() {
-        if e.a != uop_neg() { return (false, 0, false) }
+        if !literal_class_unop(e.a) { return (false, 0, false) }
         iok, iv, iover := bare_const_int(tc, e.b)
         if !iok { return (false, 0, false) }
+        if e.a == uop_bitnot() { return (true, iv ^ -1, iover) }
         return (true, 0 - iv, iover || iv == int64_low())
     }
     if e.kind != xk_binary() { return (false, 0, false) }
+    if !literal_class_binop(e.a) { return (false, 0, false) }
     lok, lv, lover := bare_const_int(tc, e.b)
     if !lok { return (false, 0, false) }
     rok, rv, rover := bare_const_int(tc, e.c)
@@ -222,7 +228,43 @@ func bare_const_int(tc: *TypeChecker, expr: int64) -> (bool, int64, bool) {
         if e.a == bop_div() { return (true, lv / rv, over) }
         return (true, lv % rv, over)
     }
-    return (false, 0, false)
+    if e.a == bop_bitand() { return (true, lv & rv, over) }
+    if e.a == bop_bitor() { return (true, lv | rv, over) }
+    if e.a == bop_bitxor() { return (true, lv ^ rv, over) }
+    return fold_shift_pow(e.a, lv, rv, over)
+}
+
+// The fold's shift and power steps, the operators whose right side is a count. A
+// left shift leaves int64 when shifting the result back does not give the operand,
+// which is when a bit the operand had, or its sign, fell off the top; an arithmetic
+// right shift never does. A power multiplies the way the runtime's does, by
+// squaring, and leaves the range when a factor that reaches the result had already
+// left it or the product does.
+func fold_shift_pow(op: int64, lv: int64, rv: int64, over: bool) -> (bool, int64, bool) {
+    if op == bop_shl() || op == bop_shr() {
+        if rv < 0 || rv >= 64 { return (false, 0, false) }
+        if op == bop_shr() { return (true, lv >> rv, over) }
+        shifted: int64 = lv << rv
+        return (true, shifted, over || (shifted >> rv) != lv)
+    }
+    if rv < 0 { return (false, 0, false) }
+    mut result: int64 = 1
+    mut base: int64 = lv
+    mut base_over: bool = false
+    mut exp: int64 = rv
+    mut pover: bool = over
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            pover = pover || base_over || mul_overflows(result, base)
+            result = result * base
+        }
+        exp = exp >> 1
+        if exp > 0 {
+            base_over = base_over || mul_overflows(base, base)
+            base = base * base
+        }
+    }
+    return (true, result, pover)
 }
 
 // int64's low value, spelled as the subtraction because its magnitude is one past
@@ -424,16 +466,30 @@ export func check_int_fits(tc: *TypeChecker, expr: int64, target: int64) -> void
 // unsuffixed literal is width 0 and adopts the other operand's type, so the value it
 // names has to be a value of that type: `-1 + u` over an unsigned u wraps to the top
 // of the range and `300 + b` over an int8 b truncates, both the same silent width bug
-// the annotated forms already refuse. A shift is excluded because its right operand
-// is a bit count rather than a value of the left side's type; check_shift_amount
-// ranges that one against the result width.
+// the annotated forms already refuse. A shift's right operand is a bit count rather
+// than a value of the left side's type, which check_shift_amount ranges against the
+// result width, so only a shift's left is ranged here.
 export func check_operand_lit_fits(tc: *TypeChecker, op: int64, a_expr: int64, b_expr: int64, a_ty: int64, b_ty: int64) -> void {
-    if op == bop_shl() || op == bop_shr() { return }
     na: TyNode = ty_get((*tc).ty, a_ty)
     nb: TyNode = ty_get((*tc).ty, b_ty)
+    if op >= bop_eq() && op <= bop_ge() {
+        check_char_lit_fits(tc, a_expr, na, nb)
+        check_char_lit_fits(tc, b_expr, nb, na)
+    }
     if na.kind != tyk_int() || nb.kind != tyk_int() { return }
     if na.w == 0 && nb.w != 0 { check_lit_fits_target(tc, a_expr, b_ty) }
+    if op == bop_shl() || op == bop_shr() { return }
     if nb.w == 0 && na.w != 0 { check_lit_fits_target(tc, b_expr, a_ty) }
+}
+
+// Ranges a literal compared with a char or a rune at the width the other side is
+// read at, a byte for a char and a signed 32 bit value for a rune. Both compare
+// against an integer of any width, so `r == 4294967393` over a rune would otherwise
+// compare the literal's low 32 bits and answer true for r'a'.
+func check_char_lit_fits(tc: *TypeChecker, lit_expr: int64, lit: TyNode, other: TyNode) -> void {
+    if lit.kind != tyk_int() || lit.w != 0 { return }
+    if other.kind == tyk_char() { check_lit_fits_target(tc, lit_expr, ty_uint((*tc).ty, 8)) }
+    if other.kind == tyk_rune() { check_lit_fits_target(tc, lit_expr, ty_int((*tc).ty, 32)) }
 }
 
 func index_unsigned_msg(rendered: string) -> string {
