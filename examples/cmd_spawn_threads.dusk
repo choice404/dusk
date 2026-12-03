@@ -1,0 +1,122 @@
+@paradigm procedural
+
+@import std.command
+@import std.concurrent.atomic
+@import std.vector
+
+// Spawning and waiting from several threads at once: four threads each start forty
+// children and check every exit code and every output, a fifth reaps orphans the
+// whole time and must find none, since each child std.command started is recorded
+// for its own handle, and two threads wait on one shared child and both see its
+// status. The fork happens under the child table's lock with every signal blocked,
+// so no thread's child inherits another thread's half built state
+
+// Starts sh exiting with code and answers whether the wait saw that code
+func exits_with(code: int64) -> bool {
+    c := cmd_new("sh")
+    cmd_args(c, ["-c", f"exit {code}"])
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        return false
+    }
+    st, we := child_wait(child)
+    child_close(child)
+    return !we.exists() && exit_code(st) == code
+}
+
+// Runs printf with token through cmd_output and answers whether it came back whole
+func echoes(token: string) -> bool {
+    c := cmd_new("printf")
+    cmd_args(c, ["%s", token])
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    ok: bool = !e.exists() && exit_code(st) == 0 && out == token && err == ""
+    free(out)
+    free(err)
+    return ok
+}
+
+func shared_wait() -> void {
+    c := cmd_new("sh")
+    cmd_args(c, ["-c", "sleep 0.2; exit 9"])
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+        return
+    }
+    seen := atomic_new(0)
+    handles: *Vector<thread> = alloc(vec_new())
+    for i in 0..2 {
+        t, te := spawn(lambda () -> void {
+            st, we := child_wait(child)
+            if !we.exists() && exit_code(st) == 9 {
+                atomic_add(seen, 1)
+            }
+        })
+        if te.exists() {
+            printerr(te)
+        }
+        vec_push(handles, t)
+    }
+    for k in 0..vec_len(handles) {
+        je := join(vec_get(handles, k))
+        je.ignore()
+    }
+    child_close(child)
+    println(f"waiters that saw exit 9: {atomic_load(seen)}")
+    atomic_free(seen)
+    vec_free(handles)
+    free(handles)
+}
+
+func main() -> int32 {
+    bad := atomic_new(0)
+    done := atomic_new(0)
+    orphans := atomic_new(0)
+    handles: *Vector<thread> = alloc(vec_new())
+    for w in 0..4 {
+        worker := w
+        t, e := spawn(lambda () -> void {
+            for i in 0..40 {
+                code: int64 = (worker * 40 + i) % 200
+                if !exits_with(code) {
+                    atomic_add(bad, 1)
+                }
+                if !echoes(f"worker {worker} round {i}") {
+                    atomic_add(bad, 1)
+                }
+            }
+            atomic_add(done, 1)
+        })
+        if e.exists() {
+            printerr(e)
+            return 1
+        }
+        vec_push(handles, t)
+    }
+    r, re := spawn(lambda () -> void {
+        while atomic_load(done) < 4 {
+            atomic_add(orphans, reap_orphans())
+        }
+    })
+    if re.exists() {
+        printerr(re)
+        return 1
+    }
+    vec_push(handles, r)
+    for k in 0..vec_len(handles) {
+        je := join(vec_get(handles, k))
+        je.ignore()
+    }
+    println(f"failed checks: {atomic_load(bad)}")
+    println(f"other children reaped: {atomic_load(orphans)}")
+    shared_wait()
+    atomic_free(bad)
+    atomic_free(done)
+    atomic_free(orphans)
+    vec_free(handles)
+    free(handles)
+    return 0
+}

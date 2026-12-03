@@ -837,6 +837,8 @@ Added in 2.0.0. Signals as values. A program blocks the signals it means to take
 | `signal_send(pid: int64, s: Signal) -> error`                   | Sends `s` to the one process `pid` with `kill(2)`; a pid of 0 or below, a group or every process to `kill(2)`, is refused, and so is a pid past the largest process id. |
 | `signal_ignore(s: Signal) -> error`                             | Ignores `s` for the whole process.                                  |
 | `signal_default(s: Signal) -> error`                            | Resets `s` to its default action for the whole process.             |
+| `signal_number(s: Signal) -> int64`                             | The platform's number for `s`, or the number `Other` carries.       |
+| `signal_of(n: int64) -> Signal`                                 | The `Signal` with platform number `n`, a named variant when there is one and `Other(n)` otherwise. |
 
 ```text
 @import std.signal
@@ -895,7 +897,122 @@ A child of `run`, `run_capture`, or `proc_open` inherits the mask of the thread 
 
 A library built with `build --lib` leaves its host's signal policy alone: `signal_block`, `signal_unblock`, `signal_ignore`, and `signal_default` each answer `a library does not change its host's signal policy`, and the runtime it carries never resets the host's SIGCHLD. `signal_fd` and `signal_wait` still read a signal the host blocked on the calling thread. A wasm link of a program that imports `std.signal` fails naming its runtime functions, which the wasm runtime does not define.
 
-The module's exported names, `Signal`, `SignalEvent`, `SignalFd`, and the ten `signal_` functions, are reserved in every program that imports it, directly or through another module, so a program that imports `std.signal` and defines its own `signal_send` is refused, `duplicate definition of 'signal_send'`. Rename the program's function.
+The module's exported names, `Signal`, `SignalEvent`, `SignalFd`, and the twelve `signal_` functions, are reserved in every program that imports it, directly or through another module, so a program that imports `std.signal` and defines its own `signal_send` is refused, `duplicate definition of 'signal_send'`. Rename the program's function. `std.command` imports `std.signal`, so its importers reserve these names too.
+
+## std.command
+
+Added in 2.0.0. A child process started from an argv list, with no shell. A `Command` names the program and builds up what the child starts with, `cmd_spawn` starts it as a `Child` to wait on, signal, and read, `cmd_output` runs it to the end and hands back what it wrote, and `cmd_exec` replaces the calling process with it. No shell reads an argument, so a space, a quote, a `$`, or a `;` in one is a byte like any other. Native targets only.
+
+| Function | Description |
+| -------- | ----------- |
+| `cmd_new(path: string) -> Command` | A command for the program at `path`, with no arguments and this program's environment, directory, and streams. |
+| `cmd_arg(c: Command, a: string) -> void` | Appends one argument. |
+| `cmd_args(c: Command, list: string[]) -> void` | Appends each argument of `list` in order. |
+| `cmd_argv0(c: Command, name: string) -> void` | Sets `argv[0]`, the name the program sees itself started under; the default is `path`. |
+| `cmd_env(c: Command, key: string, value: string) -> void` | Sets a variable in the child's environment, replacing an earlier value. |
+| `cmd_env_remove(c: Command, key: string) -> void` | Leaves a variable out of the child's environment. |
+| `cmd_env_clear(c: Command) -> void` | Starts the child's environment empty; a later `cmd_env` adds to it. |
+| `cmd_dir(c: Command, dir: string) -> void` | Starts the child in `dir`. |
+| `cmd_stdin(c: Command, s: Stdio) -> void` | Where the child's standard input comes from. |
+| `cmd_stdout(c: Command, s: Stdio) -> void` | Where the child's standard output goes. |
+| `cmd_stderr(c: Command, s: Stdio) -> void` | Where the child's standard error goes. |
+| `cmd_keep_fd(c: Command, fd: int64) -> void` | Keeps descriptor `fd`, 3 or above, open in the child under the same number. |
+| `cmd_ignore_signal(c: Command, s: Signal) -> void` | Starts the child with `s` ignored. |
+| `cmd_session(c: Command) -> void` | Starts the child in a new session it leads, with no controlling terminal. |
+| `cmd_group(c: Command, pgid: int64) -> void` | Starts the child in process group `pgid`, or a new group it leads for 0. |
+| `cmd_ids(c: Command, uid: int64, gid: int64) -> void` | Runs the child as `uid` and `gid`, real, effective, and saved ids alike. |
+| `cmd_groups(c: Command, gids: int64[]) -> void` | Sets the child's supplementary groups, an empty list clearing them. |
+| `cmd_umask(c: Command, mask: int64) -> void` | Sets the child's umask, 0 to 511. |
+| `cmd_unshare(c: Command, flags: int64) -> void` | Moves the child into new namespaces, the `CLONE_NEW` flags of `unshare(2)`. Linux only. |
+| `cmd_map_root(c: Command) -> void` | Maps this program's user and group to 0 inside the child's new user namespace. |
+| `cmd_free(c: Command) -> void` | Releases the command through every copy; a second free does nothing. |
+| `cmd_spawn(c: Command) -> (Child, error)` | Starts the child and returns once it runs the program, or failed to. |
+| `cmd_exec(c: Command) -> error` | Replaces this process with the command; it returns only on failure. |
+| `cmd_output(c: Command) -> (string, string, ExitStatus, error)` | Runs the child to its end and returns its stdout, its stderr, and its status. |
+| `child_pid(c: Child) -> int64` | The child's pid, -1 once closed. |
+| `child_stdin_fd(c: Child) -> int64` | The write end of a piped stdin, borrowed, or -1. |
+| `child_stdout_fd(c: Child) -> int64` | The read end of a piped stdout, borrowed, or -1. |
+| `child_stderr_fd(c: Child) -> int64` | The read end of a piped stderr, borrowed, or -1. |
+| `child_close_stdin(c: Child) -> void` | Closes the stdin pipe's write end, so the child reads end of file. |
+| `child_close_stdout(c: Child) -> void` | Closes the stdout pipe's read end. |
+| `child_close_stderr(c: Child) -> void` | Closes the stderr pipe's read end. |
+| `child_wait(c: Child) -> (ExitStatus, error)` | Waits for the child to exit. |
+| `child_try_wait(c: Child) -> (ExitStatus, error)` | The exit if there is one, `Running` otherwise, without waiting. |
+| `child_wait_state(c: Child) -> (ExitStatus, error)` | Waits for the next stop, continue, or exit, for job control. |
+| `child_kill(c: Child, s: Signal) -> error` | Sends `s` to the child. |
+| `child_exit_fd(c: Child) -> (int64, error)` | A descriptor that turns readable when the child exits, its pidfd, borrowed. |
+| `child_close(c: Child) -> void` | Closes the child through every copy; a second close does nothing. |
+| `reap_orphans() -> int64` | Reaps every exited child no handle waited for and counts the ones std.command did not start. |
+| `exit_code(st: ExitStatus) -> int64` | The shell's number for a status: the exit code, 128 plus a signal, or -1. |
+
+```text
+@import std.command
+
+c := cmd_new("git")
+cmd_args(c, ["log", "--oneline", "-n", "3"])
+cmd_dir(c, "/src/project")
+out, err, st, e := cmd_output(c)
+cmd_free(c)
+if e.exists() {
+    printerr(e.message)        // could not start 'git': No such file or directory (exec)
+} else {
+    print(out)
+    println(exit_code(st))     // 0
+}
+free(out)
+free(err)
+```
+
+`Stdio` is `Inherit`, the default, `Null` for the null device, `Pipe` for a new pipe whose other end the `Child` holds, or `Fd(fd)` for one of this program's descriptors, which the child gets as that stream. `ExitStatus` is `Running`, `Exited(code)`, `Signaled(signal, core)`, `Stopped(signal)`, or `Continued`, matched exhaustively, so the variant set is a compatibility promise and a match that leaves one out is refused, `non exhaustive match, missing variant 'Continued'`.
+
+### Finding the program
+
+A path holding a `/` is used as given, relative to the child's directory. Any other name is looked for on the PATH the child will see, the command's own when `cmd_env` sets one, else this program's, else the C library's default; an empty entry is the current directory. Each candidate is tried in turn as `execvp` does: a missing one or a directory in the way moves on, and one that is not executable is remembered, so the error is `Permission denied` when one was found and none ran and `No such file or directory` when none was found at all. A file the kernel cannot execute, a script with no `#!` line among them, is `Exec format error`, and no shell is tried in its place.
+
+### Errors
+
+A builder call never fails on the spot. The first one that cannot be honored is remembered in the command and reported by `cmd_spawn`, `cmd_exec`, or `cmd_output`, so a command is built in a row of plain calls and checked once:
+
+| Refusal | Sentence |
+| ------- | -------- |
+| an empty key, or one holding `=` | `environment key is empty or holds '=' or a NUL byte` |
+| `cmd_keep_fd` below 3 | `cmd_keep_fd takes a descriptor of 3 or above; set 0 to 2 with cmd_stdin, cmd_stdout, cmd_stderr` |
+| `cmd_ignore_signal(Signal.Kill)` | `SIGKILL cannot be ignored; the kernel always acts on it`, and SIGSTOP alike |
+| a signal number the platform lacks, or 32 and 33 under glibc | `signal 99 is not a signal number on this platform`, `signal 33 belongs to the C library's threads and cannot be used` |
+| `cmd_session` with `cmd_group` | `cmd_session and cmd_group cannot both be set; a new session's leader leads its own group` |
+| an id outside 0 to 4294967294, a negative group, a umask past 511 | `id -1 is out of range; user and group ids run from 0 to 4294967294`, and a sentence naming each |
+| `cmd_map_root` without `CLONE_NEWUSER` | `cmd_map_root needs a new user namespace; add CLONE_NEWUSER to cmd_unshare's flags` |
+| a freed command | `command is freed` |
+
+A failure to start names the program, the reason, and the stage it failed at, `could not start 'tool': No such file or directory (exec)`, the stage one of `signals`, `namespaces`, `session`, `descriptors`, `credentials`, `directory`, `exec`, or `fork`. `cmd_new("")` reports `No such file or directory` at stage `exec`. Each string a builder call takes is read up to its first NUL byte. A command is reusable, so each `cmd_spawn` starts another child, and a `Command` is a handle, so a copy names the same command.
+
+### What a child starts with
+
+Every child starts with each signal at the disposition this program started with, ignored if it arrived ignored, under `nohup` say, and the default otherwise, plus the ones `cmd_ignore_signal` names, and an empty signal mask. The runtime's own ignore of SIGPIPE never leaks into a child, so a child writing to a closed pipe dies of SIGPIPE as it would under a shell; one that should ignore it asks with `cmd_ignore_signal(c, Signal.Pipe)`. It starts with descriptors 0, 1, and 2 and the ones `cmd_keep_fd` names, and every other descriptor closed, close on exec or not, through `close_range` and, on a kernel without it, a walk of `/proc/self/fd`; with neither the spawn fails at stage `descriptors`. This program's stdout is flushed first, only stdout, so text printed before a spawn reaches a shared pipe before the child's.
+
+Between the fork and the exec the child runs only system calls, in a fixed order: the signal dispositions, the namespaces, the session or group, the descriptors, the credentials, the umask, the directory, the empty mask, and the exec. The directory change follows the credentials, so a directory the new user may not enter fails at stage `directory`. The fork happens under the child table's lock with every signal blocked, so a spawn from one thread never hands its child another thread's half built state, and the child's exit descriptor is opened before the lock is released.
+
+### Waiting and signalling
+
+A `Child` is a handle into a table in the runtime, which owns the pid, the exit descriptor, and the parent's end of each pipe. A copy names the same child: a status one wait records is answered again through every copy, `child_close` closes them all, a second close does nothing, and every call on a closed child answers `child handle is closed`, never reaching a descriptor or a process someone else now holds. Every reap happens under the table's lock, after an unlocked wait for the exit, so two threads waiting on one child both see its status and a wait never takes another's.
+
+`child_kill` sends through the child's pidfd, which names the process itself, so a signal never reaches another process that took the number after the child was reaped; once the child is waited for, the answer is `No such process`. A child whose status a C library's own wait took first answers `child status was taken outside dusk`, at once and every time. A child closed without a wait is not killed; the runtime reaps it once it exits, at the next `cmd_spawn` or `reap_orphans`, so it never stays a zombie past the next spawn. `reap_orphans` reaps every exited child: one std.command started has its status recorded for its handle, and any other, an orphan adopted as PID 1 or a subreaper, is reaped and counted. That includes a child a C library started and meant to wait for itself, which then loses its status, and a shell `run` in progress on another thread. In a library built with `build --lib` the host's children are the host's, so `reap_orphans` reaps only the children std.command started and answers 0, and a host that ignores SIGCHLD makes every wait answer `child status was taken outside dusk` rather than block, since a library leaves the host's SIGCHLD as it is.
+
+A pidfd needs Linux 5.3. On an older kernel `child_exit_fd` answers `this child has no exit descriptor; pidfd_open needs Linux 5.3 or later`, waits use the pid, and a signal goes to the pid only while the child's status has not been recorded, and only to that one process, never to a group.
+
+### Output
+
+`cmd_output` pipes stdout and stderr whatever `cmd_stdout` and `cmd_stderr` set and reads both together, so a child that fills one pipe while this program waits on the other never stalls. Stdin is the null device unless `cmd_stdin` sets `Inherit` or `Fd`, and a piped stdin is refused, `cmd_output cannot feed a piped stdin; use cmd_spawn and write it`. Output holding a NUL byte answers `output holds a NUL byte` with both strings empty. The call returns once both pipes reach their end, so a grandchild that keeps one open, a daemon the child started, keeps it waiting after the child has exited. If a read fails, the child is killed and waited for before the error returns.
+
+### Replacing the process
+
+`cmd_exec` honors the arguments, `argv0`, the environment, `cmd_keep_fd`, and `cmd_ignore_signal`, and flushes stdout first. Every descriptor not close on exec stays open across it, as exec does. A setting this process could not undo if the exec failed, a stream setting, `cmd_dir`, `cmd_ids`, `cmd_groups`, `cmd_session`, `cmd_group`, `cmd_umask`, `cmd_unshare`, or `cmd_map_root`, is refused by name, `cmd_exec replaces this process and cannot undo cmd_dir if the exec fails; set it in this process first or spawn instead`. A failed exec returns with the signal dispositions, the mask, and the kept descriptors' close on exec flags as they were. The dispositions move to the child's just before the exec, so for that moment SIGPIPE is at its default: exec from a point where no other thread writes to a pipe or a socket, since such a write would end the process instead of answering EPIPE.
+
+### Privilege and namespaces
+
+`cmd_ids` sets all three user and group ids, so the child cannot regain the old ones, and needs privilege, root or `CAP_SETUID` and `CAP_SETGID`. Run as root without `cmd_groups`, the child's supplementary groups are cleared. `cmd_unshare` calls `unshare(2)` in the child, which is a single thread, so a user or PID namespace works even when this program runs threads. As with `unshare(2)`, a new PID namespace takes the child's own children, not the child: the first process it starts is that namespace's PID 1. A kernel without user namespaces, or one that refuses them to this user, answers `Operation not permitted` or `No space left on device` at stage `namespaces`. `cmd_map_root` writes the child's `uid_map` and `gid_map` so it is root inside its namespace and only there, with `setgroups` denied, as an unprivileged map requires.
+
+The module's exported names, `Command`, `Child`, `Stdio`, `ExitStatus`, the `cmd_` and `child_` functions, `reap_orphans`, and `exit_code`, are reserved in every program that imports it, directly or through another module, and since it imports `std.signal`, `std.signal`'s names are reserved with them. Linux is tested; the BSD and macOS branch is written to their manual pages and untested.
 
 ## std.fault
 

@@ -1,0 +1,107 @@
+@paradigm procedural
+
+@import std.command
+@import std.string
+
+// A child starts from the signal dispositions this program started with, not the ones
+// it runs with: the runtime ignores SIGPIPE for itself, and that never leaks into a
+// child, while a SIGPIPE that arrived ignored stays ignored, the way a shell passes
+// it on. cmd_ignore_signal adds to that, and the child's signal mask starts empty.
+// This program runs itself twice through env with every signal at the default, once
+// directly and once through a shell that ignores SIGPIPE, and each run reads its own
+// child's status
+
+// Whether signal n's bit is set in the sixteen hex digits after label in status
+func has_bit(status: string, label: string, n: int64) -> bool {
+    at: int64 = str_find(status, label)
+    if at < 0 {
+        return false
+    }
+    pos: int64 = at + str_len(label) + 15 - (n - 1) / 4
+    digit: string = substring(status, pos, pos + 1)
+    masks: string[] = ["13579bdf", "2367abef", "4567cdef", "89abcdef"]
+    set: bool = str_find(masks[(n - 1) % 4], digit) >= 0
+    free(digit)
+    return set
+}
+
+func word(set: bool) -> string {
+    if set {
+        return "ignored"
+    }
+    return "default"
+}
+
+// The status text of a grep child, with SIGHUP ignored when hup is set
+func child_status(hup: bool) -> string {
+    c := cmd_new("grep")
+    cmd_args(c, ["^Sig", "/proc/self/status"])
+    if hup {
+        cmd_ignore_signal(c, Signal.Hup)
+    }
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    free(err)
+    if e.exists() || exit_code(st) != 0 {
+        println("the status read failed")
+    }
+    return out
+}
+
+// A writer at the default SIGPIPE dies of it once its reader is gone
+func pipe_death() -> void {
+    c := cmd_new("yes")
+    cmd_stdout(c, Stdio.Pipe)
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+        return
+    }
+    child_close_stdout(child)
+    st, we := child_wait(child)
+    we.ignore()
+    println(f"  yes with no reader: shell code {exit_code(st)}")
+    child_close(child)
+}
+
+func child(mode: string) -> int32 {
+    println(f"started with SIGPIPE {mode}:")
+    plain: string = child_status(false)
+    println(f"  child SIGPIPE {word(has_bit(plain, "SigIgn:\t", 13))}, SIGHUP {word(has_bit(plain, "SigIgn:\t", 1))}")
+    println(f"  child mask empty: {str_contains(plain, "SigBlk:\t0000000000000000\n")}")
+    free(plain)
+    asked: string = child_status(true)
+    println(f"  with cmd_ignore_signal: SIGHUP {word(has_bit(asked, "SigIgn:\t", 1))}")
+    free(asked)
+    if mode == "default" {
+        pipe_death()
+    }
+    return 0
+}
+
+func run_self(path: string, args: string[]) -> void {
+    c := cmd_new(path)
+    cmd_args(c, args)
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+        return
+    }
+    st, we := child_wait(child)
+    we.ignore()
+    if exit_code(st) != 0 {
+        println(f"the run failed: {exit_code(st)}")
+    }
+    child_close(child)
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 2 && argv[1] == "child" {
+        return child(argv[2])
+    }
+    run_self("env", ["--default-signal", argv[0], "child", "default"])
+    run_self("env", ["--default-signal", "sh", "-c", "trap '' PIPE; exec \"$0\" child ignored", argv[0]])
+    return 0
+}

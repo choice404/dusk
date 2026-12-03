@@ -2285,6 +2285,7 @@ See [Source Files](#source-files-directives-imports-exports) for import syntax a
 | std.os                 | the process environment, the command shell, and the errno read  |
 | std.process            | runs a shell command as a child and reads its output back       |
 | std.signal             | signals as values: blocked at the top of main, read from a descriptor or waited for, sent, and the process's disposition for each |
+| std.command            | a child process from an argv list with no shell: spawned, waited, signalled, piped, run to its output, or exec'd in place |
 | std.fault              | the fault classes and their exit statuses, fault_raise, and the fault hook a program may claim |
 | std.linux              | the Linux system calls of a PID 1 or a sandbox: mount, reboot, namespaces, the hostname, ioctl, and timer descriptors |
 | std.linuxflags         | the mount, umount, and namespace flag values std.linux takes |
@@ -2368,7 +2369,26 @@ Every program starts with SIGCHLD at its default. One started with SIGCHLD ignor
 
 Two windows stay open for the children `std.os` and `std.process` start. A child of `run`, `run_capture`, or `proc_open` inherits the mask of the thread that starts it, so after `signal_block` the blocked signals stay blocked in the child, and a child started from a pool task begins with every signal but the fault signals blocked; a SIGTERM or a SIGINT does not stop such a child unless it unblocks them itself. And `run` ignores SIGINT and SIGQUIT while its command runs, as `system(3)` does, which discards an instance already queued, so a SIGINT or SIGQUIT the program blocked and has not read yet is lost when `run` starts a command. Both are the behavior today rather than the one intended: a child is meant to start with no signal blocked, and `run` to leave a claimed signal queued.
 
-Like every standard library module, `std.signal` reserves its exported names, `Signal`, `SignalEvent`, `SignalFd`, and the ten `signal_` functions, in a program that imports it, directly or through another module, so such a program's own `signal_send` is refused, `duplicate definition of 'signal_send'`. Native targets only: a signal descriptor is `signalfd` on Linux and a kqueue on the BSDs and macOS, where the kqueue branch is written and not yet tested and an event's `pid`, `uid`, `code`, and `status` read 0. The wasm runtime defines none of the module's C functions, so a wasm link of a program that imports `std.signal` fails naming them.
+`signal_number(s)` is the platform's number for a `Signal`, and `signal_of(n)` the `Signal` a number names, a named variant when there is one and `Other(n)` otherwise.
+
+Like every standard library module, `std.signal` reserves its exported names, `Signal`, `SignalEvent`, `SignalFd`, and the twelve `signal_` functions, in a program that imports it, directly or through another module, so such a program's own `signal_send` is refused, `duplicate definition of 'signal_send'`. Native targets only: a signal descriptor is `signalfd` on Linux and a kqueue on the BSDs and macOS, where the kqueue branch is written and not yet tested and an event's `pid`, `uid`, `code`, and `status` read 0. The wasm runtime defines none of the module's C functions, so a wasm link of a program that imports `std.signal` fails naming them.
+
+### Commands with `std.command`
+
+Added in 2.0.0. A child process starts from an argv list, never through a shell, so no argument is ever split, quoted, or expanded. `cmd_new(path)` makes a `Command`, and the builder calls set what the child starts with: `cmd_arg` and `cmd_args`, `cmd_argv0`, `cmd_env`, `cmd_env_remove`, and `cmd_env_clear`, `cmd_dir`, `cmd_stdin`, `cmd_stdout`, and `cmd_stderr` with a `Stdio` of `Inherit`, `Null`, `Pipe`, or `Fd(fd)`, `cmd_keep_fd`, `cmd_ignore_signal`, `cmd_session` or `cmd_group`, `cmd_ids` and `cmd_groups`, `cmd_umask`, and on Linux `cmd_unshare` and `cmd_map_root`. `cmd_spawn(c)` starts the child and answers a `Child` beside an error, `cmd_output(c)` runs it to its end and answers its stdout, its stderr, and its `ExitStatus`, and `cmd_exec(c)` replaces the calling process, returning only the error of a failed exec. `ExitStatus` is `Running`, `Exited(code)`, `Signaled(signal, core)`, `Stopped(signal)`, or `Continued`, matched exhaustively like `Signal`.
+
+A bare program name is searched on the PATH the child will see, the way `execvp` searches it: a candidate that is missing moves on, one that is not executable is remembered and reported as `Permission denied` when no later one runs, and a file the kernel cannot execute is `Exec format error` with no shell tried in its place. A failure to start names the program, the reason, and the stage, `could not start 'tool': No such file or directory (exec)`. A builder call never fails where it is written; its first refusal is remembered and reported by the call that starts the command, each with its own sentence, `cmd_keep_fd takes a descriptor of 3 or above; set 0 to 2 with cmd_stdin, cmd_stdout, cmd_stderr` among them.
+
+The rules a child starts under:
+
+- Each signal is at the disposition the program started with, plus the ones `cmd_ignore_signal` names, and the signal mask is empty, so the runtime's own ignore of SIGPIPE never reaches a child.
+- Descriptors 0, 1, and 2 and the ones `cmd_keep_fd` names are open; every other descriptor is closed, close on exec or not. Every descriptor the spawn opens in the parent is numbered 3 or above, so a program with a standard stream closed never hands a child one of the spawn's pipes in its place.
+- The program's stdout is flushed before the spawn, so output reaches a shared pipe in program order.
+- Between the fork and the exec the child runs only system calls, never dusk code: the dispositions, the namespaces, the session or group, the descriptors, the credentials, the umask, the directory, the empty mask, and the exec, in that order.
+
+`Command` and `Child` are generation checked handles into runtime tables, so a copy names the same command or child, a second `cmd_free` or `child_close` does nothing, and a call on a closed child answers `child handle is closed`. Every reap happens under the child table's lock. A status is recorded once and answered to every later wait through any copy, a status a C library's own wait took first answers `child status was taken outside dusk` and never blocks, and a child closed without a wait is reaped at the next spawn or `reap_orphans`. `child_kill` sends through the child's pidfd on Linux, so a signal never reaches a process that reused the pid. `cmd_output` reads both pipes together, refuses a piped stdin, and answers `output holds a NUL byte` for output holding one. `cmd_exec` refuses a setting it could not undo after a failed exec, and a failed exec returns with the process as it was.
+
+Importing `std.command` reserves its exported names and, since it imports `std.signal`, that module's names too. Native targets only; Linux is tested, and the BSD and macOS branch is written and not yet tested.
 
 ### Faults with `std.fault`
 

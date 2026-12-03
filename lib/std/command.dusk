@@ -1,0 +1,767 @@
+/** std.command: a child process started from an argv list with no shell. A Command
+ *  names the program and builds up what the child starts with: its arguments,
+ *  verbatim, its environment, its directory, where its standard streams go, the
+ *  descriptors it keeps, the signals it ignores, its session or process group, its
+ *  credentials, its umask, and its namespaces. cmd_spawn starts it as a Child to wait
+ *  on, signal, and read; cmd_output runs it to the end and hands back what it wrote;
+ *  cmd_exec replaces the calling process with it.
+ *
+ *  No shell ever reads an argument, so a space, a quote, or a $ in one is just a
+ *  byte. A program named without a / is looked for on the PATH the child will see,
+ *  the command's own PATH when cmd_env sets one, else this process's; each
+ *  candidate is tried in turn, and a candidate that is not executable is remembered,
+ *  so the error is Permission denied when one was found and No such file or
+ *  directory when none was. A file the kernel cannot execute, a script with no #!
+ *  line among them, is Exec format error; no shell is tried in its place.
+ *
+ *  Builder calls never fail on the spot. The first one that cannot be honored, an
+ *  argument holding a NUL byte or a descriptor below 3 for cmd_keep_fd, is
+ *  remembered and reported by cmd_spawn, cmd_exec, or cmd_output, so a command is
+ *  built in a row of plain calls and checked once. A command is reusable: each
+ *  cmd_spawn starts another child.
+ *
+ *  Command and Child are handles into tables in the C runtime, so a copy names the
+ *  same command or child. child_close closes the child through every copy; a second
+ *  close does nothing, and any other call on a closed child answers child handle is
+ *  closed rather than reaching a descriptor or a process someone else now holds.
+ *
+ *  What every child starts with: each signal at the disposition this program started
+ *  with, ignored if it arrived ignored (under nohup, say) and the default otherwise,
+ *  plus the ones cmd_ignore_signal names, and an empty signal mask, so the runtime's
+ *  own ignore of SIGPIPE never leaks into it; descriptors 0, 1, and 2 and the ones
+ *  cmd_keep_fd names, every other descriptor closed; and stdout of this program
+ *  flushed first, so output reaches a shared pipe in program order. Between the fork
+ *  and the exec the child runs only system calls, never dusk code.
+ *
+ *  Native targets only; Linux is tested, and the BSD and macOS branch is written to
+ *  the man pages and untested. A child's exit descriptor is a pidfd, Linux 5.3 or
+ *  later. Importing std.command imports std.signal, so the names std.signal exports
+ *  are reserved too. */
+
+@paradigm procedural
+
+@import std.os
+@import std.string
+@import std.signal
+
+// The spawn core in the C runtime. Text crosses as a pointer and a byte count and is
+// copied, so a buffer is freed once the call returns. A builder call records its
+// first refusal in the command; cool_cmd_spawn, cool_cmd_exec, and cool_cmd_output
+// answer 0 on success, 1 with an errno and the stage it failed at, 2 with a refusal
+// code and its detail, and cool_cmd_output 3 for a status taken outside dusk. A wait
+// writes three words, the state (0 running, 1 exited, 2 signaled, 3 stopped, 4
+// continued), the exit code or signal number, and the core flag; it answers 0, -2
+// for a status taken outside dusk, -3 for a closed child, or an errno
+foreign "C" {
+    func cool_cmd_new_n(path: *raw char, n: int64) -> int64
+    func cool_cmd_arg_n(h: int64, p: *raw char, n: int64) -> void
+    func cool_cmd_argv0_n(h: int64, p: *raw char, n: int64) -> void
+    func cool_cmd_env_n(h: int64, k: *raw char, kn: int64, v: *raw char, vn: int64) -> void
+    func cool_cmd_env_remove_n(h: int64, k: *raw char, kn: int64) -> void
+    func cool_cmd_env_clear(h: int64) -> void
+    func cool_cmd_dir_n(h: int64, p: *raw char, n: int64) -> void
+    func cool_cmd_stdio(h: int64, which: int64, kind: int64, fd: int64) -> void
+    func cool_cmd_keep_fd(h: int64, fd: int64) -> void
+    func cool_cmd_ignore_signal(h: int64, number: int64) -> void
+    func cool_cmd_session(h: int64) -> void
+    func cool_cmd_group(h: int64, pgid: int64) -> void
+    func cool_cmd_ids(h: int64, uid: int64, gid: int64) -> void
+    func cool_cmd_groups(h: int64, gids: *raw int64, n: int64) -> void
+    func cool_cmd_umask(h: int64, mask: int64) -> void
+    func cool_cmd_unshare(h: int64, flags: int64) -> void
+    func cool_cmd_map_root(h: int64) -> void
+    func cool_cmd_path(h: int64) -> *raw char
+    func cool_cmd_spawn(h: int64, out: *raw int64) -> int64
+    func cool_cmd_exec(h: int64, out: *raw int64) -> int64
+    func cool_cmd_output(h: int64, out: *raw int64, texts: *raw *raw char) -> int64
+    func cool_cmd_free(h: int64) -> void
+    func cool_child_fd(c: int64, which: int64) -> int64
+    func cool_child_close_end(c: int64, which: int64) -> void
+    func cool_child_pid(c: int64) -> int64
+    func cool_child_wait(c: int64, mode: int64, out: *raw int64) -> int64
+    func cool_child_kill(c: int64, number: int64) -> int64
+    func cool_child_close(c: int64) -> void
+    func cool_reap_orphans() -> int64
+}
+
+/** A command to start: a handle into the runtime's command table, built up with the
+ *  cmd_ calls and released with cmd_free. A copy names the same command. */
+export struct Command {
+    h: int64,
+}
+
+/** A started child: a handle into the runtime's child table, which owns its pid, its
+ *  exit descriptor, and the parent's end of each piped stream. Released with
+ *  child_close; a copy names the same child. */
+export struct Child {
+    h: int64,
+}
+
+/** Where one of a child's standard streams goes: this program's own (Inherit), the
+ *  null device (Null), a new pipe whose other end the Child holds (Pipe), or an open
+ *  descriptor of this program (Fd), which the child gets as that stream. */
+export enum Stdio {
+    Inherit,
+    Null,
+    Pipe,
+    Fd(fd: int64),
+}
+
+/** What a child is doing: still running (from child_try_wait), exited with a code,
+ *  ended by a signal (core when it dumped one), or stopped or continued (from
+ *  child_wait_state, for job control). Matching is exhaustive, so the variant set
+ *  is a compatibility promise. */
+export enum ExitStatus {
+    Running,
+    Exited(code: int64),
+    Signaled(signal: Signal, core: bool),
+    Stopped(signal: Signal),
+    Continued,
+}
+
+// Hands the bytes of s to a builder entry that copies them, which is 0 for cmd_arg,
+// 1 for cmd_argv0, 2 for cmd_dir, and 3 for cmd_env_remove
+func cmd_text(h: int64, which: int64, s: string) -> void {
+    buf: *raw char = cbuf(s)
+    n: int64 = str_len(s)
+    if which == 0 {
+        cool_cmd_arg_n(h, buf, n)
+    } else if which == 1 {
+        cool_cmd_argv0_n(h, buf, n)
+    } else if which == 2 {
+        cool_cmd_dir_n(h, buf, n)
+    } else {
+        cool_cmd_env_remove_n(h, buf, n)
+    }
+    free(buf)
+}
+
+/** A new command for the program at path, with no arguments, this program's
+ *  environment, directory, and standard streams, and nothing else set. A path
+ *  holding a / is used as given, relative to the child's directory; any other name
+ *  is looked for on the PATH. An empty path is reported by cmd_spawn as No such file
+ *  or directory.
+ *  @param path the program to run
+ *  @return the command, which cmd_free releases
+ *  @example
+ *  c := cmd_new("ls")
+ *  cmd_arg(c, "-l")
+ *  child, e := cmd_spawn(c)
+ *  cmd_free(c) */
+export func cmd_new(path: string) -> Command {
+    buf: *raw char = cbuf(path)
+    h: int64 = cool_cmd_new_n(buf, str_len(path))
+    free(buf)
+    return Command { h: h }
+}
+
+/** Appends one argument, passed to the program exactly as written.
+ *  @param c the command
+ *  @param a the argument */
+export func cmd_arg(c: Command, a: string) -> void {
+    cmd_text(c.h, 0, a)
+}
+
+/** Appends each argument of list in order.
+ *  @param c the command
+ *  @param list the arguments */
+export func cmd_args(c: Command, list: string[]) -> void {
+    for a in list {
+        cmd_text(c.h, 0, a)
+    }
+}
+
+/** Sets argv[0], the name the program sees itself started under, which is the path
+ *  given to cmd_new otherwise. A shell started as -sh, say, runs as a login shell.
+ *  @param c the command
+ *  @param name the name for argv[0] */
+export func cmd_argv0(c: Command, name: string) -> void {
+    cmd_text(c.h, 1, name)
+}
+
+/** Sets the variable key to value in the child's environment, replacing this
+ *  program's value or an earlier cmd_env of the same key. A key that is empty or
+ *  holds = is reported by cmd_spawn.
+ *  @param c the command
+ *  @param key the variable's name
+ *  @param value its value */
+export func cmd_env(c: Command, key: string, value: string) -> void {
+    kb: *raw char = cbuf(key)
+    vb: *raw char = cbuf(value)
+    cool_cmd_env_n(c.h, kb, str_len(key), vb, str_len(value))
+    free(kb)
+    free(vb)
+}
+
+/** Leaves the variable key out of the child's environment.
+ *  @param c the command
+ *  @param key the variable's name */
+export func cmd_env_remove(c: Command, key: string) -> void {
+    cmd_text(c.h, 3, key)
+}
+
+/** Starts the child's environment empty instead of a copy of this program's, and
+ *  drops every earlier cmd_env and cmd_env_remove; cmd_env calls after it add to the
+ *  empty environment. The PATH search still reads this program's PATH unless cmd_env
+ *  sets one.
+ *  @param c the command */
+export func cmd_env_clear(c: Command) -> void {
+    cool_cmd_env_clear(c.h)
+}
+
+/** Sets the directory the child starts in. The child enters it after any
+ *  credentials change, so it is entered with the child's own permissions, and a
+ *  program path holding a / is read from it.
+ *  @param c the command
+ *  @param dir the directory */
+export func cmd_dir(c: Command, dir: string) -> void {
+    cmd_text(c.h, 2, dir)
+}
+
+// The runtime's code for a Stdio setting
+func cmd_stdio_kind(s: Stdio) -> int64 {
+    match s {
+        Inherit => return 0,
+        Null => return 1,
+        Pipe => return 2,
+        Fd(fd) => return 3,
+    }
+}
+
+// The descriptor a Stdio setting names, -1 for none
+func cmd_stdio_fd(s: Stdio) -> int64 {
+    match s {
+        Fd(fd) => return fd,
+        _ => return -1,
+    }
+}
+
+/** Sets where the child's standard input comes from. With Stdio.Pipe, write to
+ *  child_stdin_fd and close it with child_close_stdin so the child reads its end.
+ *  @param c the command
+ *  @param s the setting */
+export func cmd_stdin(c: Command, s: Stdio) -> void {
+    cool_cmd_stdio(c.h, 0, cmd_stdio_kind(s), cmd_stdio_fd(s))
+}
+
+/** Sets where the child's standard output goes. With Stdio.Pipe, read it from
+ *  child_stdout_fd.
+ *  @param c the command
+ *  @param s the setting */
+export func cmd_stdout(c: Command, s: Stdio) -> void {
+    cool_cmd_stdio(c.h, 1, cmd_stdio_kind(s), cmd_stdio_fd(s))
+}
+
+/** Sets where the child's standard error goes. With Stdio.Pipe, read it from
+ *  child_stderr_fd.
+ *  @param c the command
+ *  @param s the setting */
+export func cmd_stderr(c: Command, s: Stdio) -> void {
+    cool_cmd_stdio(c.h, 2, cmd_stdio_kind(s), cmd_stdio_fd(s))
+}
+
+/** Keeps descriptor fd open in the child under the same number. Every other
+ *  descriptor from 3 up is closed in the child, close on exec or not. fd must be 3
+ *  or above; 0 to 2 are set with cmd_stdin, cmd_stdout, and cmd_stderr.
+ *  @param c the command
+ *  @param fd the descriptor to keep */
+export func cmd_keep_fd(c: Command, fd: int64) -> void {
+    cool_cmd_keep_fd(c.h, fd)
+}
+
+/** Starts the child with s ignored, whatever it was when this program started. A
+ *  child that should ignore SIGPIPE, the way this program does, asks for it here.
+ *  SIGKILL and SIGSTOP cannot be ignored.
+ *  @param c the command
+ *  @param s the signal */
+export func cmd_ignore_signal(c: Command, s: Signal) -> void {
+    cool_cmd_ignore_signal(c.h, signal_number(s))
+}
+
+/** Starts the child in a new session it leads, setsid(2), with no controlling
+ *  terminal. Not with cmd_group, since a session's leader leads its own group.
+ *  @param c the command */
+export func cmd_session(c: Command) -> void {
+    cool_cmd_session(c.h)
+}
+
+/** Starts the child in process group pgid, or in a new group it leads for 0, the
+ *  way a shell starts a job. The group exists by the time cmd_spawn returns.
+ *  @param c the command
+ *  @param pgid the group, or 0 for a new one */
+export func cmd_group(c: Command, pgid: int64) -> void {
+    cool_cmd_group(c.h, pgid)
+}
+
+/** Runs the child as user uid and group gid: real, effective, and saved ids alike,
+ *  so the child cannot regain the old ones. Changing them takes privilege, root or
+ *  CAP_SETUID and CAP_SETGID; a failure stops the spawn. Run as root without
+ *  cmd_groups, the child's supplementary groups are cleared too.
+ *  @param c the command
+ *  @param uid the user id
+ *  @param gid the group id */
+export func cmd_ids(c: Command, uid: int64, gid: int64) -> void {
+    cool_cmd_ids(c.h, uid, gid)
+}
+
+/** Sets the child's supplementary groups to gids, an empty list clearing them.
+ *  @param c the command
+ *  @param gids the group ids */
+export func cmd_groups(c: Command, gids: int64[]) -> void {
+    buf: *raw int64 = alloc_bytes(sizeof(int64) * (gids.len + 1))
+    for i in 0..gids.len {
+        buf[i] = gids[i]
+    }
+    count: int64 = gids.len
+    cool_cmd_groups(c.h, buf, count)
+    free(buf)
+}
+
+/** Sets the child's file mode creation mask, 0 to 511 (octal 0777).
+ *  @param c the command
+ *  @param mask the mask */
+export func cmd_umask(c: Command, mask: int64) -> void {
+    cool_cmd_umask(c.h, mask)
+}
+
+/** Moves the child into new namespaces before it starts, unshare(2) with flags, the
+ *  CLONE_NEW values (CLONE_NEWUSER 268435456, CLONE_NEWUTS 67108864, CLONE_NEWNS
+ *  131072, CLONE_NEWPID 536870912, and the rest). The child is a single thread
+ *  when it calls unshare, so a user or PID namespace works here even when this
+ *  program runs threads. As with unshare(2), a new PID namespace takes the
+ *  program's own children, not the program: the first process it starts is that
+ *  namespace's PID 1. A kernel without user namespaces, or one that refuses them
+ *  to this user, answers EPERM or ENOSPC at stage namespaces. Linux only.
+ *  @param c the command
+ *  @param flags the namespace flags */
+export func cmd_unshare(c: Command, flags: int64) -> void {
+    cool_cmd_unshare(c.h, flags)
+}
+
+/** Inside the child's new user namespace, maps this program's effective user and
+ *  group to 0, so the child is root there and only there; setgroups is denied in
+ *  that namespace, as an unprivileged map requires. Needs CLONE_NEWUSER in
+ *  cmd_unshare's flags.
+ *  @param c the command */
+export func cmd_map_root(c: Command) -> void {
+    cool_cmd_map_root(c.h)
+}
+
+/** Releases the command. Every copy is released with it, a second cmd_free does
+ *  nothing, and a released command is reported by cmd_spawn as command is freed.
+ *  Children already started are not affected.
+ *  @param c the command */
+export func cmd_free(c: Command) -> void {
+    cool_cmd_free(c.h)
+}
+
+// The name of a stage a spawn failed at
+func cmd_stage(stage: int64) -> string {
+    names: string[] = ["spawn", "signals", "namespaces", "session", "descriptors", "credentials", "directory", "exec", "fork", "output"]
+    if stage < 1 || stage > 9 {
+        return names[0]
+    }
+    return names[stage]
+}
+
+// The setting cmd_exec refuses, by the runtime's number
+func cmd_undo_name(which: int64) -> string {
+    names: string[] = ["a setting", "cmd_stdin", "cmd_stdout", "cmd_stderr", "cmd_dir", "cmd_ids", "cmd_groups", "cmd_session", "cmd_group", "cmd_umask", "cmd_unshare", "cmd_map_root"]
+    if which < 1 || which > 11 {
+        return names[0]
+    }
+    return names[which]
+}
+
+// The sentence for a signal refusal
+func cmd_signal_refused(code: int64, n: int64) -> error {
+    if code == 12 && n == signal_number(Signal.Kill) {
+        return error { message: "SIGKILL cannot be ignored; the kernel always acts on it" }
+    }
+    if code == 12 {
+        return error { message: "SIGSTOP cannot be ignored; the kernel always acts on it" }
+    }
+    if code == 11 {
+        return error { message: f"signal {n} belongs to the C library's threads and cannot be used" }
+    }
+    return error { message: f"signal {n} is not a signal number on this platform" }
+}
+
+// The sentence for a refusal the runtime reported, code and detail
+func cmd_refused(code: int64, detail: int64) -> error {
+    if code == 1 {
+        return error { message: "command is freed" }
+    }
+    if code == 2 {
+        return error { message: "out of memory while building the command" }
+    }
+    if code == 3 {
+        return error { message: "the program path holds a NUL byte" }
+    }
+    if code == 4 {
+        return error { message: f"argument {detail} holds a NUL byte" }
+    }
+    if code == 5 {
+        return error { message: "argv0 holds a NUL byte" }
+    }
+    if code == 6 {
+        return error { message: "environment key is empty or holds '=' or a NUL byte" }
+    }
+    if code == 7 {
+        return error { message: "environment value holds a NUL byte" }
+    }
+    if code == 8 {
+        return error { message: "the directory holds a NUL byte" }
+    }
+    if code == 9 {
+        return error { message: "cmd_keep_fd takes a descriptor of 3 or above; set 0 to 2 with cmd_stdin, cmd_stdout, cmd_stderr" }
+    }
+    if code >= 10 && code <= 12 {
+        return cmd_signal_refused(code, detail)
+    }
+    if code == 13 {
+        return error { message: "cmd_session and cmd_group cannot both be set; a new session's leader leads its own group" }
+    }
+    if code == 14 {
+        return error { message: f"id {detail} is out of range; user and group ids run from 0 to 4294967294" }
+    }
+    if code == 15 {
+        return error { message: f"cmd_group takes a group of 0 or above, 0 for a new group the child leads, not {detail}" }
+    }
+    if code == 16 {
+        return error { message: f"cmd_umask takes a mask from 0 to 511 (octal 0777), not {detail}" }
+    }
+    if code == 17 {
+        return error { message: "cmd_map_root needs a new user namespace; add CLONE_NEWUSER to cmd_unshare's flags" }
+    }
+    if code == 18 {
+        return error { message: f"cmd_exec replaces this process and cannot undo {cmd_undo_name(detail)} if the exec fails; set it in this process first or spawn instead" }
+    }
+    if code == 19 {
+        return error { message: "cmd_output cannot feed a piped stdin; use cmd_spawn and write it" }
+    }
+    return error { message: f"the command was refused by the runtime ({code})" }
+}
+
+// The error a spawn, an exec, or an output answered with kind and its two words
+func cmd_failure(c: Command, kind: int64, code: int64, detail: int64) -> error {
+    if kind == 2 {
+        return cmd_refused(code, detail)
+    }
+    if kind == 3 {
+        return error { message: "child status was taken outside dusk" }
+    }
+    path: string = cstr(cool_cmd_path(c.h))
+    why: string = errstr(code)
+    e: error = error { message: f"could not start '{path}': {why} ({cmd_stage(detail)})" }
+    free(path)
+    free(why)
+    return e
+}
+
+/** Starts the command as a child and returns once the child is running the program,
+ *  or has failed to. The failure names the program, the reason, and the stage it
+ *  failed at, could not start 'tool': No such file or directory (exec) say, the
+ *  stage one of signals, namespaces, session, descriptors, credentials, directory,
+ *  exec, or fork; a refused builder call is reported with its own sentence. This
+ *  program's stdout is flushed first.
+ *  @param c the command
+ *  @return the child paired with an error; on failure the Child is closed from the
+ *  start and every call on it answers child handle is closed
+ *  @example
+ *  c := cmd_new("printf")
+ *  cmd_args(c, ["%s|", "a b", "$HOME"])
+ *  child, e := cmd_spawn(c)
+ *  cmd_free(c)
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  st, we := child_wait(child)
+ *  child_close(child) */
+export func cmd_spawn(c: Command) -> (Child, error) {
+    out: *raw int64 = alloc_bytes(sizeof(int64) * 3)
+    kind: int64 = cool_cmd_spawn(c.h, out)
+    h: int64 = out[0]
+    code: int64 = out[1]
+    detail: int64 = out[2]
+    free(out)
+    if kind == 0 {
+        return (Child { h: h }, error {})
+    }
+    return (Child { h: 0 }, cmd_failure(c, kind, code, detail))
+}
+
+/** Replaces this process with the command, execve(2): on success it never returns.
+ *  It honors the arguments, argv0, the environment, cmd_keep_fd, and
+ *  cmd_ignore_signal, and this program's stdout is flushed first. Every descriptor
+ *  not close on exec stays open across it, as exec does. A setting this process
+ *  could not undo if the exec failed, a stream setting, cmd_dir, cmd_ids,
+ *  cmd_groups, cmd_session, cmd_group, cmd_umask, cmd_unshare, or cmd_map_root, is
+ *  refused by name; set it in this process first or spawn instead.
+ *
+ *  Exec from a point where no other thread writes to a pipe or a socket: the signal
+ *  dispositions move to the child's just before the exec, so for that moment
+ *  SIGPIPE is at its default, and another thread's write to a closed pipe or socket
+ *  ends the process instead of answering EPIPE. A failed exec restores the
+ *  dispositions, the mask, and the kept descriptors' close on exec flags.
+ *  @param c the command
+ *  @return the error, the reason the exec failed, since a return means it did */
+export func cmd_exec(c: Command) -> error {
+    out: *raw int64 = alloc_bytes(sizeof(int64) * 3)
+    kind: int64 = cool_cmd_exec(c.h, out)
+    code: int64 = out[1]
+    detail: int64 = out[2]
+    free(out)
+    return cmd_failure(c, kind, code, detail)
+}
+
+// A fresh empty string the caller owns
+func cmd_empty() -> string {
+    return substring("", 0, 0)
+}
+
+// The ExitStatus of the runtime's state, value, and core flag
+func cmd_status(state: int64, value: int64, core: int64) -> ExitStatus {
+    if state == 1 {
+        return ExitStatus.Exited(value)
+    }
+    if state == 2 {
+        return ExitStatus.Signaled(signal_of(value), core != 0)
+    }
+    if state == 3 {
+        return ExitStatus.Stopped(signal_of(value))
+    }
+    if state == 4 {
+        return ExitStatus.Continued
+    }
+    return ExitStatus.Running
+}
+
+/** Runs the command to its end and returns what it wrote: stdout and stderr are
+ *  piped whatever cmd_stdout and cmd_stderr set and read together, so a child that
+ *  fills one pipe while the other is still open never stalls, and stdin is the null
+ *  device unless cmd_stdin sets Inherit or Fd; a piped stdin is refused, since
+ *  nothing would write it. The call returns once both pipes reach their end, so a
+ *  grandchild that keeps one open, a daemon the child started, keeps it waiting after
+ *  the child itself has exited. Output holding a NUL byte answers output holds a NUL
+ *  byte with both strings empty. If reading fails, the child is killed and waited
+ *  for before the error returns.
+ *  @param c the command
+ *  @return stdout and stderr as fresh strings the caller owns and frees, the exit
+ *  status, and an error
+ *  @example
+ *  c := cmd_new("uname")
+ *  cmd_arg(c, "-r")
+ *  out, err, st, e := cmd_output(c)
+ *  cmd_free(c) */
+export func cmd_output(c: Command) -> (string, string, ExitStatus, error) {
+    out: *raw int64 = alloc_bytes(sizeof(int64) * 10)
+    texts: *raw *raw char = alloc_bytes(sizeof(int64) * 2)
+    kind: int64 = cool_cmd_output(c.h, out, texts)
+    if kind != 0 {
+        code: int64 = out[7]
+        detail: int64 = out[8]
+        free(out)
+        free(texts)
+        return (cmd_empty(), cmd_empty(), ExitStatus.Running, cmd_failure(c, kind, code, detail))
+    }
+    so: string = cstr(texts[0])
+    se: string = cstr(texts[1])
+    st: ExitStatus = cmd_status(out[4], out[5], out[6])
+    nul: int64 = out[9]
+    free(out)
+    free(texts)
+    if nul != 0 {
+        return (so, se, st, error { message: "output holds a NUL byte" })
+    }
+    return (so, se, st, error {})
+}
+
+/** The child's process id, or -1 once it is closed.
+ *  @param c the child
+ *  @return the pid */
+export func child_pid(c: Child) -> int64 {
+    return cool_child_pid(c.h)
+}
+
+// A child's descriptor, -1 when it has none or is closed
+func child_fd(c: Child, which: int64) -> int64 {
+    fd: int64 = cool_child_fd(c.h, which)
+    if fd < 0 {
+        return -1
+    }
+    return fd
+}
+
+/** The write end of the child's piped stdin, borrowed until child_close_stdin or
+ *  child_close, or -1 when stdin was not piped or is closed.
+ *  @param c the child
+ *  @return the descriptor */
+export func child_stdin_fd(c: Child) -> int64 {
+    return child_fd(c, 0)
+}
+
+/** The read end of the child's piped stdout, borrowed until child_close_stdout or
+ *  child_close, or -1 when stdout was not piped or is closed.
+ *  @param c the child
+ *  @return the descriptor */
+export func child_stdout_fd(c: Child) -> int64 {
+    return child_fd(c, 1)
+}
+
+/** The read end of the child's piped stderr, borrowed until child_close_stderr or
+ *  child_close, or -1 when stderr was not piped or is closed.
+ *  @param c the child
+ *  @return the descriptor */
+export func child_stderr_fd(c: Child) -> int64 {
+    return child_fd(c, 2)
+}
+
+/** Closes the write end of the child's piped stdin, so the child reads end of file
+ *  there. A second close does nothing.
+ *  @param c the child */
+export func child_close_stdin(c: Child) -> void {
+    cool_child_close_end(c.h, 0)
+}
+
+/** Closes the read end of the child's piped stdout. A second close does nothing.
+ *  @param c the child */
+export func child_close_stdout(c: Child) -> void {
+    cool_child_close_end(c.h, 1)
+}
+
+/** Closes the read end of the child's piped stderr. A second close does nothing.
+ *  @param c the child */
+export func child_close_stderr(c: Child) -> void {
+    cool_child_close_end(c.h, 2)
+}
+
+// The error a wait or a kill answered with rc
+func child_failure(rc: int64) -> error {
+    if rc == -3 {
+        return error { message: "child handle is closed" }
+    }
+    if rc == -2 {
+        return error { message: "child status was taken outside dusk" }
+    }
+    return error { message: errstr(rc) }
+}
+
+// Waits in mode 0 (the exit), 1 (the exit, without waiting), or 2 (any change)
+func child_wait_mode(c: Child, mode: int64) -> (ExitStatus, error) {
+    out: *raw int64 = alloc_bytes(sizeof(int64) * 3)
+    rc: int64 = cool_child_wait(c.h, mode, out)
+    state: int64 = out[0]
+    value: int64 = out[1]
+    core: int64 = out[2]
+    free(out)
+    if rc == 0 {
+        return (cmd_status(state, value, core), error {})
+    }
+    return (ExitStatus.Running, child_failure(rc))
+}
+
+/** Waits for the child to exit and returns how it ended, Exited or Signaled. The
+ *  status is recorded, so every later wait, through any copy, answers it again. A
+ *  status a C library's own wait took first is reported as child status was taken
+ *  outside dusk, never waited for.
+ *  @param c the child
+ *  @return the status paired with an error
+ *  @example
+ *  st, e := child_wait(child)
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  println(exit_code(st)) */
+export func child_wait(c: Child) -> (ExitStatus, error) {
+    return child_wait_mode(c, 0)
+}
+
+/** child_wait without waiting: Running while the child has not exited.
+ *  @param c the child
+ *  @return the status paired with an error */
+export func child_try_wait(c: Child) -> (ExitStatus, error) {
+    return child_wait_mode(c, 1)
+}
+
+/** Waits for the child's next change of state, for job control: Stopped when a
+ *  signal stops it, Continued when SIGCONT resumes it, or the exit. Each stop and
+ *  continue is answered once; an exit is recorded like child_wait's.
+ *  @param c the child
+ *  @return the status paired with an error */
+export func child_wait_state(c: Child) -> (ExitStatus, error) {
+    return child_wait_mode(c, 2)
+}
+
+/** Sends s to the child. On Linux the signal goes through the child's pidfd, which
+ *  names the process itself, so it can never reach another process that took the
+ *  number; once the child has been waited for, the answer is No such process.
+ *  @param c the child
+ *  @param s the signal
+ *  @return an error, or none once the signal is sent */
+export func child_kill(c: Child, s: Signal) -> error {
+    n: int64 = signal_number(s)
+    rc: int64 = cool_child_kill(c.h, n)
+    if rc == 0 {
+        return error {}
+    }
+    if rc == -4 {
+        return error { message: f"signal {n} is not a signal number on this platform" }
+    }
+    if rc == -5 {
+        return error { message: f"signal {n} belongs to the C library's threads and cannot be used" }
+    }
+    return child_failure(rc)
+}
+
+/** A descriptor that becomes readable once the child exits, its pidfd, for a poll
+ *  of the program's own or the event loop's readable. It is borrowed until
+ *  child_close; read the status with child_try_wait once it is readable.
+ *  @param c the child
+ *  @return the descriptor paired with an error, child handle is closed or no
+ *  pidfd on this kernel */
+export func child_exit_fd(c: Child) -> (int64, error) {
+    fd: int64 = cool_child_fd(c.h, 3)
+    if fd == -3 {
+        return (-1, child_failure(fd))
+    }
+    if fd < 0 {
+        return (-1, error { message: "this child has no exit descriptor; pidfd_open needs Linux 5.3 or later" })
+    }
+    return (fd, error {})
+}
+
+/** Closes the child's handle and every copy: the parent's ends of its pipes at once,
+ *  and its exit descriptor once its status is recorded. A child that has not been
+ *  waited for is not killed; the runtime reaps it once it exits, at a later
+ *  cmd_spawn or reap_orphans. A second close does nothing.
+ *  @param c the child */
+export func child_close(c: Child) -> void {
+    cool_child_close(c.h)
+}
+
+/** Reaps every child that has exited without waiting: a child std.command started
+ *  has its status recorded for its handle, and every other one, an orphan
+ *  reparented to this process as PID 1 or a subreaper, is reaped and counted. That
+ *  includes a child a C library started and meant to wait for itself, which then
+ *  loses its status, and a shell run started while this runs. To learn which of
+ *  its own children exited, a supervisor calls child_try_wait on each, or awaits
+ *  readable on each child_exit_fd. In a library built with build --lib the host's
+ *  children are the host's: only the children std.command started are reaped, and
+ *  the answer is 0.
+ *  @return the number of other children reaped */
+export func reap_orphans() -> int64 {
+    return cool_reap_orphans()
+}
+
+/** The shell's number for a status: the code of an exit, 128 plus the signal for a
+ *  signal death, and -1 for Running, Stopped, and Continued.
+ *  @param st the status
+ *  @return the number */
+export func exit_code(st: ExitStatus) -> int64 {
+    match st {
+        Exited(code) => return code,
+        Signaled(s, core) => return 128 + signal_number(s),
+        _ => return -1,
+    }
+}

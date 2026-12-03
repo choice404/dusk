@@ -1,0 +1,190 @@
+@paradigm procedural
+
+@import std.command
+@import std.concurrent.thread
+@import std.fs
+@import std.string
+
+// Reaping from every side. A child whose status a C library's own wait took is
+// reported as taken outside dusk, at once and every time, never waited for. A child
+// closed without a wait leaves no zombie, since every spawn sweeps the closed ones
+// that have exited. An orphan adopted as a subreaper is reaped and counted by
+// reap_orphans, while a child std.command started is recorded for its own handle
+
+@csource "cmd_reap.c"
+
+foreign "C" {
+    func reap_fixture_wait_any() -> int64
+    func reap_fixture_subreaper() -> int64
+    func cool_proc_id() -> int64
+}
+
+func spawn_or_report(c: Command) -> (Child, bool) {
+    child, e := cmd_spawn(c)
+    if e.exists() {
+        println(e.message)
+        return (child, false)
+    }
+    return (child, true)
+}
+
+func taken_outside() -> void {
+    c := cmd_new("true")
+    child, ok := spawn_or_report(c)
+    cmd_free(c)
+    if !ok {
+        return
+    }
+    pid: int64 = reap_fixture_wait_any()
+    println(f"the outside wait took the child: {pid == child_pid(child)}")
+    for i in 0..2 {
+        st, e := child_wait(child)
+        if e.exists() {
+            println(f"wait: {e.message}")
+        }
+        if exit_code(st) != -1 {
+            println("a status appeared")
+        }
+    }
+    st2, e2 := child_try_wait(child)
+    if e2.exists() {
+        println(f"try wait: {e2.message}")
+    }
+    println(f"shell code {exit_code(st2)}")
+    ke := child_kill(child, Signal.Term)
+    if ke.exists() {
+        println(f"kill: {ke.message}")
+    }
+    child_close(child)
+}
+
+// How many children the main thread has, zombies included, read straight from the
+// kernel so that no spawn sweeps them first
+func children() -> int64 {
+    me: int64 = cool_proc_id()
+    fd, oe := open_file(f"/proc/{me}/task/{me}/children", o_rdonly(), 0)
+    if oe.exists() {
+        println(oe.message)
+        return -1
+    }
+    buf: *raw char = alloc_bytes(4097)
+    got, re := read_bytes(fd, buf, 4096)
+    re.ignore()
+    ce := close_file(fd)
+    ce.ignore()
+    mut n: int64 = 0
+    for i in 0..got {
+        if buf[i] != ' ' && buf[i] != '\n' && (i == 0 || buf[i - 1] == ' ') {
+            n++
+        }
+    }
+    free(buf)
+    return n
+}
+
+// Whether the process pid is a zombie, by the state letter in its stat line
+func is_zombie(pid: int64) -> bool {
+    fd, oe := open_file(f"/proc/{pid}/stat", o_rdonly(), 0)
+    if oe.exists() {
+        return false
+    }
+    buf: *raw char = alloc_bytes(1025)
+    got, re := read_bytes(fd, buf, 1024)
+    re.ignore()
+    ce := close_file(fd)
+    ce.ignore()
+    mut state: char = 0
+    for i in 1..got {
+        if buf[i - 1] == ')' && buf[i] == ' ' && i + 1 < got {
+            state = buf[i + 1]
+        }
+    }
+    free(buf)
+    return state == 'Z'
+}
+
+// Children closed while still running become zombies when they exit; the next spawn
+// sweeps them
+func forgotten() -> void {
+    pids: *raw int64 = alloc_bytes(sizeof(int64) * 5)
+    for i in 0..5 {
+        pids[i] = -1
+        c := cmd_new("sleep")
+        cmd_arg(c, "0.3")
+        child, ok := spawn_or_report(c)
+        cmd_free(c)
+        if ok {
+            pids[i] = child_pid(child)
+            child_close(child)
+        }
+    }
+    // Wait for all five to exit and stay behind as zombies
+    mut tries: int64 = 0
+    mut zombies: int64 = 0
+    while zombies < 5 && tries < 1000 {
+        sleep_ms(10)
+        tries++
+        zombies = 0
+        for i in 0..5 {
+            if is_zombie(pids[i]) {
+                zombies++
+            }
+        }
+    }
+    free(pids)
+    println(f"zombies after closing five running children: {children()}")
+    c := cmd_new("true")
+    child, ok := spawn_or_report(c)
+    cmd_free(c)
+    if ok {
+        st, e := child_wait(child)
+        e.ignore()
+        child_close(child)
+        println(f"children after the next spawn and its wait: {children()} (exit {exit_code(st)})")
+    }
+}
+
+func orphans() -> void {
+    if reap_fixture_subreaper() != 0 {
+        println("no subreaper")
+        return
+    }
+    c := cmd_new("sh")
+    cmd_args(c, ["-c", "sleep 0.1 & exit 0"])
+    child, ok := spawn_or_report(c)
+    cmd_free(c)
+    if !ok {
+        return
+    }
+    st, e := child_wait(child)
+    e.ignore()
+    println(f"the shell exited {exit_code(st)}, leaving its sleep to this process")
+    mut reaped: int64 = 0
+    mut tries: int64 = 0
+    while reaped == 0 && tries < 500 {
+        reaped = reaped + reap_orphans()
+        sleep_ms(10)
+        tries++
+    }
+    println(f"orphans reaped: {reaped}")
+    k := cmd_new("true")
+    own, kok := spawn_or_report(k)
+    cmd_free(k)
+    if !kok {
+        return
+    }
+    sleep_ms(100)
+    println(f"orphans reaped with an own child exited: {reap_orphans()}")
+    ost, oe := child_try_wait(own)
+    oe.ignore()
+    println(f"the own child's status kept for its handle: exit {exit_code(ost)}")
+    child_close(own)
+    child_close(child)
+}
+
+func main() -> int32 {
+    taken_outside()
+    forgotten()
+    orphans()
+    return 0
+}

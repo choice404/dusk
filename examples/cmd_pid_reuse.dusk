@@ -1,0 +1,171 @@
+@paradigm procedural
+
+@import std.command
+
+// A reused pid never reaches the wrong process. This program runs itself in a new
+// user and PID namespace, and that run starts it once more as the namespace's PID 1,
+// which may choose the next pid there. It hands a dead child's pid to a new one: a
+// signal to the dead child answers No such process and leaves the new one alone,
+// and an orphan reap attributes the new one's exit to the new handle, never to the
+// old one whose status a C library's wait took. A kernel or a policy that refuses an
+// unprivileged user namespace, EPERM or ENOSPC, skips the run; any check that fails
+// exits 1
+
+@csource "cmd_pid_reuse.c"
+
+foreign "C" {
+    func pid_reuse_wait_any() -> int64
+    func pid_reuse_set_last(pid: int64) -> int64
+    func pid_reuse_wait_readable(fd: int64) -> int64
+}
+
+// CLONE_NEWUSER | CLONE_NEWPID
+func namespaces() -> int64 {
+    return 268435456 + 536870912
+}
+
+func fail(why: string) -> int32 {
+    println(f"failed: {why}")
+    return 1
+}
+
+func start(path: string, args: string[]) -> (Child, bool) {
+    c := cmd_new(path)
+    cmd_args(c, args)
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+        return (child, false)
+    }
+    return (child, true)
+}
+
+// A waited child's pid handed to a running one
+func signal_after_reuse() -> int32 {
+    a, aok := start("true", [])
+    if !aok {
+        return fail("the first spawn")
+    }
+    ast, ae := child_wait(a)
+    ae.ignore()
+    pid: int64 = child_pid(a)
+    if pid_reuse_set_last(pid - 1) != 0 {
+        return fail("ns_last_pid could not be written")
+    }
+    b, bok := start("sleep", ["30"])
+    if !bok {
+        return fail("the second spawn")
+    }
+    if child_pid(b) != pid {
+        return fail(f"the pid was not reused: {pid} then {child_pid(b)}")
+    }
+    ke := child_kill(a, Signal.Term)
+    if !ke.exists() {
+        return fail("a signal reached the dead child's pid")
+    }
+    println(f"signal to the dead child: {ke.message}")
+    bst, be := child_try_wait(b)
+    be.ignore()
+    if exit_code(bst) != -1 {
+        return fail("the new child was hit")
+    }
+    println(f"the new child holding its pid still runs, the dead one stays exit {exit_code(ast)}")
+    te := child_kill(b, Signal.Term)
+    te.ignore()
+    fst, fe := child_wait(b)
+    fe.ignore()
+    println(f"the new child ended by its own signal: shell code {exit_code(fst)}")
+    child_close(a)
+    child_close(b)
+    return 0
+}
+
+// A child whose status was taken outside, its pid handed to the next child
+func reap_after_reuse() -> int32 {
+    c, cok := start("true", [])
+    if !cok {
+        return fail("the third spawn")
+    }
+    pid: int64 = child_pid(c)
+    if pid_reuse_wait_any() != pid {
+        return fail("the outside wait took another child")
+    }
+    if pid_reuse_set_last(pid - 1) != 0 {
+        return fail("ns_last_pid could not be written again")
+    }
+    d, dok := start("sh", ["-c", "exit 7"])
+    if !dok {
+        return fail("the fourth spawn")
+    }
+    if child_pid(d) != pid {
+        return fail("the pid was not reused the second time")
+    }
+    // The exit descriptor turns readable once the child is a zombie
+    xfd, xe := child_exit_fd(d)
+    if xe.exists() || pid_reuse_wait_readable(xfd) != 1 {
+        return fail("the new child's exit was not seen")
+    }
+    println(f"other children reaped: {reap_orphans()}")
+    dst, de := child_try_wait(d)
+    de.ignore()
+    if exit_code(dst) != 7 {
+        return fail(f"the new child's exit went elsewhere: {exit_code(dst)}")
+    }
+    println(f"the reap recorded the new child's exit {exit_code(dst)} for its own handle")
+    cst, ce := child_wait(c)
+    if !ce.exists() {
+        return fail(f"the old child answered a status: {exit_code(cst)}")
+    }
+    println(f"the old child: {ce.message}")
+    child_close(c)
+    child_close(d)
+    return 0
+}
+
+func inside() -> int32 {
+    rc: int32 = signal_after_reuse()
+    if rc != 0 {
+        return rc
+    }
+    return reap_after_reuse()
+}
+
+// Starts this program again as the first process of the new PID namespace
+func middle(self: string) -> int32 {
+    child, ok := start(self, ["inside"])
+    if !ok {
+        return 1
+    }
+    st, we := child_wait(child)
+    we.ignore()
+    child_close(child)
+    return int32(exit_code(st))
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 && argv[1] == "inside" {
+        return inside()
+    }
+    if argc > 1 && argv[1] == "middle" {
+        return middle(argv[0])
+    }
+    c := cmd_new(argv[0])
+    cmd_arg(c, "middle")
+    cmd_unshare(c, namespaces())
+    cmd_map_root(c)
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        if e.message == f"could not start '{argv[0]}': Operation not permitted (namespaces)" || e.message == f"could not start '{argv[0]}': No space left on device (namespaces)" {
+            println(f"skipped: {e.message}")
+            return 0
+        }
+        println(e.message)
+        return 1
+    }
+    st, we := child_wait(child)
+    we.ignore()
+    child_close(child)
+    return int32(exit_code(st))
+}
