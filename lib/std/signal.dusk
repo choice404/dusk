@@ -3,8 +3,15 @@
  *  then queues each one instead of acting on it, and the program reads it from a
  *  descriptor with signal_read or waits for one with signal_wait, as a SignalEvent
  *  naming the signal and its sender. No handler runs and no dusk code ever runs inside
- *  one. signal_send sends a signal, and signal_ignore and signal_default set what the
- *  whole process does with one it has not blocked.
+ *  one. signal_send sends a signal to one process, and signal_ignore and
+ *  signal_default set what the whole process does with one it has not blocked.
+ *
+ *  The runtime's own threads, the pool's workers, the reactor, the helper threads of a
+ *  channel receive and a name lookup, and the report thread of a --heap-sites build,
+ *  start with every signal but the fault signals blocked, so none of them takes a
+ *  signal sent to the process and a block holds however many of them already run.
+ *  Only a thread the program spawned keeps the mask it started with, so signal_block
+ *  is refused once one is alive.
  *
  *  A few signals are refused by name, each with its own sentence: SIGKILL and SIGSTOP,
  *  which no process can block or catch; SIGSEGV, SIGBUS, SIGFPE, SIGILL, and SIGTRAP,
@@ -13,10 +20,30 @@
  *  kernel reap every child before it is waited for; and resetting SIGPIPE, which std's
  *  write errors depend on staying ignored.
  *
+ *  Two things a program that blocks signals should know about the children std.os and
+ *  std.process start. A child of run, run_capture, or proc_open inherits the mask of
+ *  the thread that starts it, so after signal_block the blocked signals stay blocked in
+ *  the child too, and a child started from a pool task starts with every signal but the
+ *  fault signals blocked; a SIGTERM or a SIGINT does not stop such a child unless it
+ *  unblocks them itself. And run ignores SIGINT and SIGQUIT while its command runs, as
+ *  system(3) does, which discards one already queued, so a SIGINT or SIGQUIT the program
+ *  blocked and has not yet read is lost when run starts a command.
+ *
  *  Every program also starts with SIGCHLD at its default: a program started with it
- *  ignored, or with SA_NOCLDWAIT, has it reset before main, so its children stay
- *  waitable. Native targets only; a signal descriptor is signalfd on Linux and a kqueue
- *  on the BSDs and macOS, where an event names its signal and reads 0 for the rest.
+ *  ignored has it reset before main, so its children stay waitable. exec clears
+ *  SA_NOCLDWAIT on Linux, so a program can only meet that flag when C code of its own
+ *  sets it first, a constructor with a priority below 101, and that is reset too.
+ *
+ *  A library built with build --lib leaves its host's signal policy alone:
+ *  signal_block, signal_unblock, signal_ignore, and signal_default each answer a
+ *  library does not change its host's signal policy, and the runtime it carries never
+ *  resets the host's SIGCHLD. signal_fd and signal_wait still read a signal the host
+ *  blocked on the calling thread.
+ *
+ *  Native targets only: a signal descriptor is signalfd on Linux and a kqueue on the
+ *  BSDs and macOS, where an event names its signal and reads 0 for the rest, and the
+ *  wasm runtime defines none of the C functions below, so a wasm link of a program
+ *  that imports this module fails naming them.
  *
  *  Every exported name carries the signal_ prefix or names a type of this module, since
  *  an exported std name is reserved in every program that imports it. */
@@ -32,8 +59,9 @@
 // no usable signal. cool_sig_refusal judges one signal for a purpose: 0 to block or
 // unblock, 1 to read from a descriptor or wait for, which also needs it blocked on the
 // calling thread, 2 to ignore, 3 to reset, 4 to send. The rest answer 0 or a refusal
-// code, a handle, or -1 with errno, and the five words of an event are the number, the
-// sender's pid and uid, the code, and the status
+// code, a handle, or -1 with errno; cool_sig_send answers 12 for a pid no pid_t holds.
+// The five words of an event are the number, the sender's pid and uid, the code, and
+// the status
 foreign "C" {
     func cool_sig_number(index: int64) -> int64
     func cool_sig_index(number: int64) -> int64
@@ -164,7 +192,7 @@ func sig_of(n: int64) -> Signal {
 }
 
 // How a sentence names s: SIGTERM for a named signal, or one Other names, and signal
-// 37 for any other number
+// 37 for any other number, a fresh string the caller frees
 func sig_label(s: Signal) -> string {
     mut i: int64 = sig_index(s)
     n: int64 = sig_number(s)
@@ -175,29 +203,36 @@ func sig_label(s: Signal) -> string {
         return f"signal {n}"
     }
     names: string[] = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE", "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU", "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS"]
-    return names[i]
+    return f"{names[i]}"
+}
+
+// The sentence for a refusal that names s by label, a fresh string
+func sig_refusal_text(label: string, code: int64, purpose: int64, call: string) -> string {
+    if code == 2 && purpose <= 1 {
+        return f"{label} cannot be blocked; the kernel always acts on it"
+    }
+    if code == 2 {
+        return f"{label} cannot be ignored or reset; the kernel always acts on it"
+    }
+    if code == 3 {
+        return f"{label} is the heap report signal (DUSK_HEAP_SIGNAL); choose another signal or unset the variable"
+    }
+    if code == 6 && purpose <= 1 {
+        return f"{label} reports a fault in the thread that raised it and cannot be blocked or read as a value"
+    }
+    if code == 6 {
+        return f"{label} reports a fault in the thread that raised it and cannot be ignored"
+    }
+    if code == 11 {
+        return f"{label} is not blocked on this thread; block it with signal_block first, or the kernel acts on it before {call} can take it"
+    }
+    return f"{call} cannot take {label}"
 }
 
 // The sentence for a refusal the runtime answered for s, read for purpose by call
 func sig_refused(s: Signal, n: int64, code: int64, purpose: int64, call: string) -> error {
-    label: string = sig_label(s)
-    if code == 2 && purpose <= 1 {
-        return error { message: f"{label} cannot be blocked; the kernel always acts on it" }
-    }
-    if code == 2 {
-        return error { message: f"{label} cannot be ignored or reset; the kernel always acts on it" }
-    }
-    if code == 3 {
-        return error { message: f"{label} is the heap report signal (DUSK_HEAP_SIGNAL); choose another signal or unset the variable" }
-    }
     if code == 5 {
         return error { message: f"signal {n} is not a signal number on this platform" }
-    }
-    if code == 6 && purpose <= 1 {
-        return error { message: f"{label} reports a fault in the thread that raised it and cannot be blocked or read as a value" }
-    }
-    if code == 6 {
-        return error { message: f"{label} reports a fault in the thread that raised it and cannot be ignored" }
     }
     if code == 7 {
         return error { message: "SIGCHLD cannot be ignored; the kernel would reap every child before it could be waited for" }
@@ -208,17 +243,20 @@ func sig_refused(s: Signal, n: int64, code: int64, purpose: int64, call: string)
     if code == 9 {
         return error { message: f"signal {n} belongs to the C library's threads and cannot be used" }
     }
-    if code == 11 {
-        return error { message: f"{label} is not blocked on this thread; block it with signal_block first, or the kernel acts on it before {call} can take it" }
-    }
-    return error { message: f"{call} cannot take {label}" }
+    label: string = sig_label(s)
+    text: string = sig_refusal_text(label, code, purpose, call)
+    free(label)
+    return error { message: text }
 }
 
 // The refusal of s for purpose, or no error when s can serve it
 func sig_check_one(s: Signal, purpose: int64, call: string) -> error {
     n: int64 = sig_number(s)
     if n == 0 && sig_index(s) >= 0 {
-        return error { message: f"{sig_label(s)} does not exist on this platform" }
+        label: string = sig_label(s)
+        text: string = f"{label} does not exist on this platform"
+        free(label)
+        return error { message: text }
     }
     code: int64 = cool_sig_refusal(n, purpose)
     if code == 0 {
@@ -294,8 +332,11 @@ func sig_mask(set: Signal[], how: int64, call: string) -> error {
  *  signal sent to the process goes to any thread that has not blocked it, so a block
  *  taken later would leave the earlier threads open. Called from another thread, or
  *  once a spawned thread is alive, it is refused with block signals at the top of main,
- *  before any thread starts; threads inherit the mask. The signals blocked here are the
- *  program's claimed set.
+ *  before any thread starts; threads inherit the mask. The runtime's own threads, a
+ *  pool's workers and the reactor among them, block every signal but the fault
+ *  signals from the start, so they never stand in the way. In a library it is refused
+ *  with a library does not change its host's signal policy. The signals blocked here
+ *  are the program's claimed set.
  *  @param set the signals to block
  *  @return an error naming the first signal of set that cannot be blocked, the
  *  sentence above, or the OS failure; on an error nothing was blocked
@@ -311,8 +352,9 @@ export func signal_block(set: Signal[]) -> error {
 
 /** Unblocks every signal of set on the calling thread, so the kernel acts on each one
  *  again with its disposition, the default or ignored. A signal already pending is
- *  delivered as it unblocks. Legal on any thread at any time; on the main thread it
- *  also takes the signals out of the claimed set.
+ *  delivered as it unblocks. Legal on any thread at any time, but refused in a
+ *  library, like signal_block; on the main thread it also takes the signals out of the
+ *  claimed set.
  *  @param set the signals to unblock
  *  @return an error naming the first signal of set that cannot be named here, or the
  *  OS failure */
@@ -454,14 +496,18 @@ export func signal_wait(set: Signal[], timeout_ms: int64) -> (Maybe<SignalEvent>
     return (sig_none(), sig_set_refused(rc, "signal_wait"))
 }
 
-/** Sends s to pid with kill(2)'s conventions: a pid above 0 is that process, 0 every
- *  process in the caller's process group, -1 every process the caller may signal but
- *  init and itself, and below -1 every process in the group -pid. Any signal may be
- *  sent, SIGKILL and SIGSTOP included.
- *  @param pid the process, or the group, to signal
+/** Sends s to one process, pid, with kill(2). Any signal may be sent, SIGKILL and
+ *  SIGSTOP included. kill(2) reads a pid of 0 as the caller's process group and a
+ *  negative one as another group or as every process the caller may signal;
+ *  signal_send sends to one process only and refuses those with pid 0 names a
+ *  process group or every process; signal_send signals one process, a pid above 0.
+ *  A pid past the largest process id, which kill(2) would take cut to 32 bits and so
+ *  as another process or a broadcast, is refused with pid 4294967296 is not a
+ *  process id on this platform.
+ *  @param pid the process to signal, above 0
  *  @param s the signal to send
- *  @return an error, the OS failure, No such process or Operation not permitted
- *  among them, or no error once the signal is sent
+ *  @return an error, one of the two sentences above or the OS failure, No such
+ *  process or Operation not permitted among them, or no error once the signal is sent
  *  @example
  *  e := signal_send(child_pid, Signal.Term)
  *  e.ignore() */
@@ -470,6 +516,9 @@ export func signal_send(pid: int64, s: Signal) -> error {
     if ce.exists() {
         return ce
     }
+    if pid <= 0 {
+        return error { message: f"pid {pid} names a process group or every process; signal_send signals one process, a pid above 0" }
+    }
     rc: int64 = cool_sig_send(pid, sig_number(s))
     code: int64 = os_errno()
     if rc == 0 {
@@ -477,6 +526,9 @@ export func signal_send(pid: int64, s: Signal) -> error {
     }
     if rc < 0 {
         return error { message: errstr(code) }
+    }
+    if rc == 12 {
+        return error { message: f"pid {pid} is not a process id on this platform" }
     }
     return sig_refused(s, sig_number(s), rc, 4, "signal_send")
 }
@@ -505,7 +557,8 @@ func sig_disposition(s: Signal, ignore: int64, call: string) -> error {
 /** Ignores s for the whole process, every thread, until signal_default resets it. A
  *  signal ignored when a child starts stays ignored in the child. SIGCHLD is refused,
  *  since the kernel would then reap every child before it could be waited for, and so
- *  are SIGKILL, SIGSTOP, the fault signals, and the heap report signal.
+ *  are SIGKILL, SIGSTOP, the fault signals, and the heap report signal. In a library
+ *  every signal is refused, since a library does not change its host's signal policy.
  *  @param s the signal to ignore
  *  @return an error naming why s cannot be ignored, or the OS failure */
 export func signal_ignore(s: Signal) -> error {
@@ -514,7 +567,8 @@ export func signal_ignore(s: Signal) -> error {
 
 /** Resets s to its default action for the whole process. SIGPIPE is refused, since
  *  std's write errors, EPIPE on a closed pipe or socket, depend on it staying ignored,
- *  and so are SIGKILL, SIGSTOP, and the heap report signal.
+ *  and so are SIGKILL, SIGSTOP, and the heap report signal. In a library every signal
+ *  is refused, as signal_ignore refuses it.
  *  @param s the signal to reset
  *  @return an error naming why s cannot be reset, or the OS failure */
 export func signal_default(s: Signal) -> error {

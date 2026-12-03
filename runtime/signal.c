@@ -57,6 +57,7 @@ extern int64_t cool_live_threads(void);
 #define COOL_SIG_PIPE 8        /* defaulting SIGPIPE */
 #define COOL_SIG_RESERVED 9    /* a number the C library keeps for its threads */
 #define COOL_SIG_UNBLOCKED 11  /* a descriptor or wait signal not blocked on this thread */
+#define COOL_SIG_PID 12        /* a pid no pid_t holds, which kill(2) would read as another */
 
 /* The uses cool_sig_refusal judges a signal for. */
 #define COOL_SIG_USE_MASK 0    /* a member of a set signal_block or signal_unblock takes */
@@ -420,17 +421,32 @@ static void cool_sig_fill(int64_t *out5, int64_t number, int64_t pid, int64_t ui
 #ifdef COOL_SIG_KQUEUE
 /* Takes one pending signal of set off the calling thread's queue, so a signal the
    kqueue reported does not stay pending and reach the program once it is
-   unblocked. Only a signal still pending is taken, so this never waits. */
-static void cool_sig_consume(const sigset_t *set, int sig) {
+   unblocked. Only a signal still pending is taken, so this never waits. 1 when one
+   was taken, 0 when sig is not in set or no longer pending. */
+static int cool_sig_consume(const sigset_t *set, int sig) {
     sigset_t pend;
     if (sigpending(&pend) != 0 || sigismember(&pend, sig) != 1 || sigismember(set, sig) != 1) {
-        return;
+        return 0;
     }
     sigset_t one;
     sigemptyset(&one);
     sigaddset(&one, sig);
     int got = 0;
-    sigwait(&one, &got);
+    return sigwait(&one, &got) == 0;
+}
+
+/* The lowest signal of set pending for the calling thread, or 0 for none. */
+static int cool_sig_first_pending(const sigset_t *set) {
+    sigset_t pend;
+    if (sigpending(&pend) != 0) {
+        return 0;
+    }
+    for (int s = 1; s < NSIG; s++) {
+        if (sigismember(set, s) == 1 && sigismember(&pend, s) == 1) {
+            return s;
+        }
+    }
+    return 0;
 }
 #endif
 
@@ -467,25 +483,37 @@ int64_t cool_sig_read(int64_t h, int64_t *out5) {
     cool_sig_fill(out5, si.ssi_signo, si.ssi_pid, si.ssi_uid, si.ssi_code, si.ssi_status);
     return 1;
 #elif defined(COOL_SIG_KQUEUE)
-    struct kevent ev;
-    struct timespec zero = { 0, 0 };
-    int got;
-    do {
-        got = kevent(e->fd, NULL, 0, &ev, 1, &zero);
-    } while (got < 0 && errno == EINTR);
-    int saved = errno;
+    // A signal already pending when the filter was added never fires it, so the
+    // queue is read first, as cool_sig_wait reads it. Such a signal does not make
+    // the descriptor readable either; only a read finds it. An event the kqueue then
+    // reports for a signal no longer pending, one a read here already took, is
+    // skipped. Written to the man pages and untested, like the rest of this branch.
     sigset_t set = e->set;
-    cool_ht_unlock(&cool_sigfd_tab);
-    if (got < 0) {
-        errno = saved;
-        return -1;
+    int first = cool_sig_first_pending(&set);
+    if (first != 0 && cool_sig_consume(&set, first)) {
+        cool_ht_unlock(&cool_sigfd_tab);
+        cool_sig_fill(out5, first, 0, 0, 0, 0);
+        return 1;
     }
-    if (got == 0) {
-        return 0;
+    struct timespec zero = { 0, 0 };
+    for (;;) {
+        struct kevent ev;
+        int got;
+        do {
+            got = kevent(e->fd, NULL, 0, &ev, 1, &zero);
+        } while (got < 0 && errno == EINTR);
+        if (got <= 0) {
+            int saved = errno;
+            cool_ht_unlock(&cool_sigfd_tab);
+            errno = saved;
+            return got < 0 ? -1 : 0;
+        }
+        if (cool_sig_consume(&set, (int)ev.ident)) {
+            cool_ht_unlock(&cool_sigfd_tab);
+            cool_sig_fill(out5, (int64_t)ev.ident, 0, 0, 0, 0);
+            return 1;
+        }
     }
-    cool_sig_consume(&set, (int)ev.ident);
-    cool_sig_fill(out5, (int64_t)ev.ident, 0, 0, 0, 0);
-    return 1;
 #else
     (void)out5;
     cool_ht_unlock(&cool_sigfd_tab);
@@ -505,6 +533,33 @@ void cool_sig_fd_close(int64_t h) {
     }
     cool_ht_unlock(&cool_sigfd_tab);
 }
+
+#if defined(COOL_SIG_SIGNALFD)
+/* Whether a waited signal's pid and uid name a sender, in exactly the cases signalfd
+   reads them: a kill(2), a tgkill(2), a sigqueue(3), a message queue's or an AIO
+   completion's notice, and a SIGCHLD from a child. Everywhere else the siginfo union
+   holds other words there, a band and a descriptor for SIGIO, a timer's id and
+   overrun for a timer, so a wait answers 0 for them as a read does. */
+static int cool_sig_names_sender(const siginfo_t *info) {
+    int code = info->si_code;
+    if (info->si_signo == SIGCHLD && code >= CLD_EXITED && code <= CLD_CONTINUED) {
+        return 1;
+    }
+    if (code == SI_USER) {
+        return 1;
+    }
+    return code < 0 && code != SI_TIMER && code != SI_SIGIO;
+}
+
+/* Whether a waited signal carries a child's status: a SIGCHLD from a child. */
+static int cool_sig_has_status(const siginfo_t *info) {
+    return info->si_signo == SIGCHLD && info->si_code >= CLD_EXITED && info->si_code <= CLD_CONTINUED;
+}
+#endif
+
+/* The longest wait a timeout asks for, 2^53 milliseconds, about 285 thousand years; a
+   longer one waits this long, so the deadline arithmetic below never overflows. */
+#define COOL_SIG_WAIT_MAX_MS ((int64_t)1 << 53)
 
 /* Milliseconds from now on the monotonic clock to deadline, 0 once it has passed. */
 static int64_t cool_sig_left_ms(const struct timespec *deadline) {
@@ -526,6 +581,9 @@ int64_t cool_sig_wait(const int64_t *nums, int64_t n, int64_t timeout_ms, int64_
     }
     if (r != COOL_SIG_OK || n == 0) {
         return -3;
+    }
+    if (timeout_ms > COOL_SIG_WAIT_MAX_MS) {
+        timeout_ms = COOL_SIG_WAIT_MAX_MS;
     }
     struct timespec deadline;
     clock_gettime(CLOCK_MONOTONIC, &deadline);
@@ -555,7 +613,8 @@ int64_t cool_sig_wait(const int64_t *nums, int64_t n, int64_t timeout_ms, int64_
     if (got < 0) {
         return errno == EAGAIN ? 0 : -1;
     }
-    cool_sig_fill(out5, info.si_signo, info.si_pid, info.si_uid, info.si_code, info.si_status);
+    int sender = cool_sig_names_sender(&info);
+    cool_sig_fill(out5, info.si_signo, sender ? info.si_pid : 0, sender ? info.si_uid : 0, info.si_code, cool_sig_has_status(&info) ? info.si_status : 0);
     return 1;
 #elif defined(COOL_SIG_KQUEUE)
     int kq = kqueue();
@@ -616,11 +675,20 @@ int64_t cool_sig_wait(const int64_t *nums, int64_t n, int64_t timeout_ms, int64_
 }
 
 /** Sends the signal numbered number to pid with kill(2)'s pid conventions. 0 on
- *  success, a refusal code for no signal number, or -1 with errno. */
+ *  success, a refusal code for no signal number, COOL_SIG_PID for a pid outside
+ *  INT32_MIN + 1 to INT32_MAX, or -1 with errno. kill(2) takes a 32 bit pid_t, so a
+ *  wider pid would reach it cut to its low word, another process or a broadcast:
+ *  2^32 is the caller's group and 2^32 - 1 every process the caller may signal. The
+ *  smallest int32 is refused too, since its negation, the group it names, has no
+ *  int32. std.signal sends only to one process and refuses a pid of 0 or below
+ *  before it calls this. */
 int64_t cool_sig_send(int64_t pid, int64_t number) {
     int64_t r = cool_sig_refusal(number, COOL_SIG_USE_SEND);
     if (r != COOL_SIG_OK) {
         return r;
+    }
+    if (pid < (int64_t)INT32_MIN + 1 || pid > (int64_t)INT32_MAX) {
+        return COOL_SIG_PID;
     }
     if (kill((pid_t)pid, (int)number) != 0) {
         return -1;

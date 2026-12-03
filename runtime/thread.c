@@ -13,6 +13,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "thread_mask.h"
+
 extern void *cool_handle_alloc(int64_t size);
 extern void cool_handle_free(void *p);
 extern int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t n);
@@ -47,9 +49,23 @@ static void *cool_thread_tramp(void *arg) {
     free(arg);
     t.fn(t.env);
     free(t.env);
+    // Blocked before the count drops, so a signal_block that reads the count as zero
+    // never meets this thread still alive with the program's mask open
+    sigset_t done;
+    cool_async_signals(&done);
+    pthread_sigmask(SIG_BLOCK, &done, NULL);
     __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();
     return NULL;
+}
+
+/* The function a spawned or submitted body's word names. Codegen hands the entry a
+   function symbol as a plain pointer; the copy reads it back as a function pointer
+   without the object to function pointer cast ISO C leaves undefined. */
+static void (*cool_body_fn(void *fn))(void *) {
+    void (*body)(void *);
+    memcpy(&body, &fn, sizeof body);
+    return body;
 }
 
 /* A spawned or submitted body that is no function. Codegen hands these entries
@@ -75,7 +91,7 @@ void *cool_thread_spawn(void *fn, void *env) {
         free(env);
         return NULL;
     }
-    task->fn = (void (*)(void *))fn;
+    task->fn = cool_body_fn(fn);
     task->env = env;
     pthread_t *rec = (pthread_t *)cool_handle_alloc((int64_t)sizeof(pthread_t));
     if (!rec) {
@@ -417,7 +433,7 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
     // recvs in flight; a refused create takes it right back.
     __atomic_fetch_add(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     pthread_t t;
-    if (pthread_create(&t, NULL, cool_chan_recv_bridge_main, b) != 0) {
+    if (cool_thread_create_masked(&t, NULL, cool_chan_recv_bridge_main, b) != 0) {
         __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
         void *zero = calloc(1, (size_t)elem_size);
         if (!zero) {
@@ -498,7 +514,7 @@ void *cool_net_resolve_future(void *host, int64_t port) {
     // resolutions in flight; a refused create takes it right back.
     __atomic_fetch_add(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     pthread_t thread;
-    if (pthread_create(&thread, NULL, cool_net_resolve_bridge_main, bridge) != 0) {
+    if (cool_thread_create_masked(&thread, NULL, cool_net_resolve_bridge_main, bridge) != 0) {
         __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
         void *zero = calloc(1, 32);
         if (!zero) {
@@ -735,7 +751,7 @@ int64_t cool_pool_start(int64_t workers) {
     p->nworkers = 0;
     p->running = 1;
     for (int64_t i = 0; i < workers; i++) {
-        if (pthread_create(&p->workers[i], NULL, cool_pool_worker, NULL) != 0) {
+        if (cool_thread_create_masked(&p->workers[i], NULL, cool_pool_worker, NULL) != 0) {
             // Unwind to pristine: stop the workers that did start, then clear
             // the shutting flag, so a transient thread limit does not poison
             // the pool for the rest of the process and a retry can start it.
@@ -780,7 +796,7 @@ int64_t cool_pool_submit(void *fn, void *env) {
     if (!t) {
         cool_thread_fatal("fatal: out of memory\n");
     }
-    t->fn = (void (*)(void *))fn;
+    t->fn = cool_body_fn(fn);
     t->env = env;
     t->next = NULL;
     if (p->tail) {

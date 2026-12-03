@@ -57,6 +57,7 @@
 #include <unistd.h>
 
 #include "reactor_poller.h"
+#include "thread_mask.h"
 
 extern void *cool_future_new(int64_t elem_size);
 extern int64_t cool_future_gen(void *f);
@@ -261,9 +262,10 @@ static void *cool_reactor_main(void *arg) {
    frees out from under, stranding the new reactor thread on a closed poller.
    The refusal (returned as 1) is the pool_start precedent. Any failure unwinds
    the poller to pristine and returns 1, the pool_start unwind shape.
-   The thread is created with bare pthread_create, NOT cool_thread_spawn, so it
-   never raises the live-thread gauge; otherwise the deadlock gate could never
-   fire while the reactor idles. */
+   The thread is created through cool_thread_create_masked, NOT cool_thread_spawn,
+   so it never raises the live-thread gauge, otherwise the deadlock gate could never
+   fire while the reactor idles, and it starts with every asynchronous signal
+   blocked, so a signal the program blocked is never acted on here. */
 int64_t cool_reactor_start(void) {
     cool_reactor *r = &cool_the_reactor;
     pthread_mutex_lock(&r->mu);
@@ -278,7 +280,7 @@ int64_t cool_reactor_start(void) {
     r->running = 1;
     r->stopping = 0;
     r->stopped = 0;
-    if (pthread_create(&r->thread, NULL, cool_reactor_main, NULL) != 0) {
+    if (cool_thread_create_masked(&r->thread, NULL, cool_reactor_main, NULL) != 0) {
         cool_poller_destroy(&r->poller);
         r->running = 0;
         pthread_mutex_unlock(&r->mu);
@@ -1205,7 +1207,7 @@ int64_t cool_net_resolve(void *host, int64_t port, void *recs, int64_t cap) {
         cool_net_rec record;
         cool_net_fill(&record, entry->ai_addr, entry->ai_addrlen);
         record.port = port;
-        memcpy((uint8_t *)recs + count * sizeof(record), &record, sizeof(record));
+        memcpy((uint8_t *)recs + (size_t)count * sizeof(record), &record, sizeof(record));
         count++;
     }
     freeaddrinfo(results);

@@ -1,0 +1,83 @@
+@paradigm procedural
+
+@import std.signal
+@import std.process
+@import std.string
+@import std.concurrent.thread
+@import std.functional.maybe
+
+// The program's own pid, until std names one
+foreign "C" {
+    func getpid() -> int32
+}
+
+// Reads the blocked mask of every thread of this process, one SigBlk line each, and
+// says whether the main thread blocks SIGTERM alone and every other thread, at least
+// least_others of them, every signal but the fault signals. SIGKILL, SIGSTOP, and the
+// C library's 32 and 33 never show as blocked, which leaves fffffffe7ffbfa07
+func report_masks(least_others: int64) -> void {
+    masks, code, re := run_capture("grep -h SigBlk /proc/$PPID/task/*/status")
+    if re.exists() || code != 0 {
+        println("the task status read failed")
+        return
+    }
+    mut alone: int64 = 0
+    mut full: int64 = 0
+    mut threads: int64 = 0
+    mut start: int64 = 0
+    n: int64 = str_len(masks)
+    for i in 0..n + 1 {
+        if i == n || masks[i] == 10 {
+            line: string = substring(masks, start, i)
+            if str_len(line) > 0 {
+                threads++
+            }
+            if line == "SigBlk:\t0000000000004000" {
+                alone++
+            }
+            if line == "SigBlk:\tfffffffe7ffbfa07" {
+                full++
+            }
+            free(line)
+            start = i + 1
+        }
+    }
+    free(masks)
+    if alone == 1 && full == threads - 1 && full >= least_others {
+        println("main blocks SIGTERM alone, every other thread every signal but the fault signals")
+        return
+    }
+    println(f"masks: {alone} blocking SIGTERM alone, {full} blocking all but the faults, of {threads} threads")
+}
+
+// Built with --heap-sites and run with DUSK_HEAP_SIGNAL=USR2, the report thread
+// starts before main with every signal but the fault signals blocked, so a block at
+// the top of main holds for it too: SIGTERM is queued for the wait. The report
+// signal still reaches its handler on the main thread and wakes the report
+func main() -> int32 {
+    be := signal_block([Signal.Term])
+    if be.exists() {
+        println(be.message)
+        return 1
+    }
+    println("signal_block(Term) accepted at the top of main")
+    report_masks(1)
+    se := signal_send(int64(getpid()), Signal.Term)
+    if se.exists() {
+        println(se.message)
+    }
+    ev, we := signal_wait([Signal.Term], 1000)
+    we.ignore()
+    match ev {
+        Some(got) => println("SIGTERM was queued and read as a value"),
+        None => println("nothing arrived"),
+    }
+    // The report signal may be sent, though not blocked or read
+    ue := signal_send(int64(getpid()), Signal.Usr2)
+    if ue.exists() {
+        println(ue.message)
+    }
+    // Time for the report thread to answer the byte the handler wrote
+    sleep_ms(500)
+    return 0
+}

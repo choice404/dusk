@@ -122,9 +122,12 @@ the mode, `file`, `argv`, or `special` is also required. A `flags` field on a mo
 that builds nothing, `check_fail`, `check_ok`, `tool`, or `special`, is a lint
 error, since the words would have nowhere to go. An `env` field is a lint error
 on `check_fail`, `check_ok`, and `special` for the same reason, and its key must
-match `[A-Z_][A-Z0-9_]*`; the value after the `=` is free text, empty included. A
-`code` field is a lint error on any mode but `tool` and `run_raw`, and a `run_raw`
-record with `ok true` may only carry `code 0`, since a clean exit is exit 0. A field whose empty value
+match `[A-Z_][A-Z0-9_]*`; the value after the `=` is free text, empty included. One
+record may set a key once, since a second would silently replace the first. A
+`code` field is a lint error on any mode but `tool` and `run_raw`, a `code` outside
+0 to 255 is one, since no exit status takes it, and a record with `ok true` may only
+carry `code 0` while one with `ok false` may not carry it, since a clean exit is
+exit 0. A field whose empty value
 still means something, `out`, `stdin`, and `err_eq`, is distinguished from an
 absent field: an empty `out` expects empty stdout, which is not the same as no
 `out` field at all.
@@ -175,8 +178,10 @@ any mode. An `args` field appends its words to a `run` command as the program's 
 argv, after the file. A `flags` field places its words before the file, where `run`
 and `build` read their own flags, so a record can build with `--heap-sites` or a
 sanitizer and still hand the program the words after the file. Each `env` field
-sets one variable through `env(1)` ahead of the compiler, so the compiler and the
-program `run` starts both see it, `DUSK_HEAP_SIGNAL` among them. A `code` field on
+sets one variable as a shell assignment ahead of `timeout`, `KEY='VALUE'`, so the
+compiler and the program `run` starts both see it, `DUSK_HEAP_SIGNAL` among them,
+and a compiler path holding `=` stays the command where `env(1)` would read it as
+one more assignment. A `code` field on
 `run_raw` pins the exact status a program that ends on purpose exits with, beside
 the clean bit `ok` already checks.
 
@@ -186,7 +191,7 @@ the clean bit `ok` already checks.
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags` and `env` fields, `code` on `run_raw`, and the specials newer than 1.17.3, `release_out`,
+the `flags` and `env` fields, `code` on `run_raw`, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
 `declsig_std`, and `wasm_std_symbols` among them. Run it
@@ -259,6 +264,10 @@ single run line. The special's name selects its handler.
   with no arguments, and compares its stdout with the record's `out`, the general
   form of `release_collector` for any program whose output the optimizer could
   change.
+- `lib_host_out` builds the record's `file` with `build --lib`, compiles the C host
+  its `args` names against the archive and the generated header, runs the host with
+  no arguments, and passes when it exits 0 and its stdout is the record's `out`, the
+  general form of `embed_c_lib`.
 - `symbols_internal` builds the record's `file` and a baseline program that
   defines `main` alone, lists both binaries' defined external symbols with
   `llvm-nm --defined-only --extern-only`, and passes when `main` is an external

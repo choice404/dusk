@@ -14,7 +14,10 @@
      DUSK_HEAP_SIGNAL=USR1 a signal, by name or number, that prints a report; off
                            unless set. A signal that cannot be caught or that a
                            fault raises is refused by name. The handler wakes a
-                           report thread through a pipe, and no signal mask changes
+                           report thread through a pipe; the thread starts with
+                           every asynchronous signal blocked, so the handler runs
+                           on a program thread and the program's own mask is not
+                           changed
 
    The report holds the heap lock while it prints, so a report written into a pipe
    nobody reads stalls every allocation. A fault aborts and prints no report. */
@@ -23,6 +26,8 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <unistd.h>
+
+#include "thread_mask.h"
 
 static int64_t cool_report_depth = COOL_SITE_CHAIN;
 
@@ -240,7 +245,8 @@ static void cool_heap_exit_report(void) {
 
 /* The report signal's pipe. The handler only writes one byte to it, which is async
    signal safe, and the report thread reads it and prints, so no report code runs in
-   signal context. No signal mask is touched, so a child process inherits none, and a
+   signal context. The program's own mask is not touched, so a child process inherits
+   none from the report, and a
    caught signal's disposition resets to the default at exec. Both ends close at
    exec, and the write end never blocks, so a burst of signals with the pipe full
    folds into the reports already pending. */
@@ -365,7 +371,7 @@ static void cool_heap_signal_start(const char *spec) {
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t t;
-    int started = pthread_create(&t, &attr, cool_heap_signal_loop, NULL) == 0;
+    int started = cool_thread_create_masked(&t, &attr, cool_heap_signal_loop, NULL) == 0;
     pthread_attr_destroy(&attr);
     if (!started) {
         fputs("dusk heap: could not start the report signal thread\n", stderr);

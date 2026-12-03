@@ -1,0 +1,82 @@
+@paradigm procedural
+
+@import std.signal
+@import std.concurrent.pool
+@import std.process
+@import std.string
+@import std.functional.maybe
+
+// The program's own pid, until std names one
+foreign "C" {
+    func getpid() -> int32
+}
+
+// Reads the blocked mask of every thread of this process, one SigBlk line each, and
+// says whether the main thread blocks SIGTERM alone and every other thread, at least
+// least_others of them, every signal but the fault signals. SIGKILL, SIGSTOP, and the
+// C library's 32 and 33 never show as blocked, which leaves fffffffe7ffbfa07
+func report_masks(least_others: int64) -> void {
+    masks, code, re := run_capture("grep -h SigBlk /proc/$PPID/task/*/status")
+    if re.exists() || code != 0 {
+        println("the task status read failed")
+        return
+    }
+    mut alone: int64 = 0
+    mut full: int64 = 0
+    mut threads: int64 = 0
+    mut start: int64 = 0
+    n: int64 = str_len(masks)
+    for i in 0..n + 1 {
+        if i == n || masks[i] == 10 {
+            line: string = substring(masks, start, i)
+            if str_len(line) > 0 {
+                threads++
+            }
+            if line == "SigBlk:\t0000000000004000" {
+                alone++
+            }
+            if line == "SigBlk:\tfffffffe7ffbfa07" {
+                full++
+            }
+            free(line)
+            start = i + 1
+        }
+    }
+    free(masks)
+    if alone == 1 && full == threads - 1 && full >= least_others {
+        println("main blocks SIGTERM alone, every other thread every signal but the fault signals")
+        return
+    }
+    println(f"masks: {alone} blocking SIGTERM alone, {full} blocking all but the faults, of {threads} threads")
+}
+
+// The pool's workers start with every signal but the fault signals blocked, so a
+// block taken after pool_start holds: SIGTERM sent to the process is queued for the
+// main thread's wait rather than acted on by a worker
+func main() -> int32 {
+    pe := pool_start(2)
+    if pe.exists() {
+        println(pe.message)
+        return 1
+    }
+    be := signal_block([Signal.Term])
+    if be.exists() {
+        println(be.message)
+        pool_shutdown()
+        return 1
+    }
+    println("signal_block(Term) accepted with two pool workers alive")
+    report_masks(2)
+    se := signal_send(int64(getpid()), Signal.Term)
+    if se.exists() {
+        println(se.message)
+    }
+    ev, we := signal_wait([Signal.Term], 1000)
+    we.ignore()
+    match ev {
+        Some(got) => println("SIGTERM was queued and read as a value"),
+        None => println("nothing arrived"),
+    }
+    pool_shutdown()
+    return 0
+}
