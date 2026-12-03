@@ -1,0 +1,654 @@
+/** tcarrview: an array value that lands where a slice is expected. The lowering copies
+ *  the array to a slot of the current frame and slices the slot, whatever the array
+ *  is: a local, a call result, a branch, or a field read through a pointer. The slice
+ *  is a view of the frame like a slice of a local array, so a binding may hold it for
+ *  the frame while a return, a store the frame does not outlive, or a callee that keeps
+ *  it is refused by the rules that refuse the range spelling. A value that is no place
+ *  is also a temporary: the slot is written again each time the expression runs. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tciface
+@import tcplace
+@import tctemp
+@import tcesc4
+@import tcesc
+@import tcesctype
+@import summary
+@import sumview
+@import viewgen
+@import tcviewinst
+@import tcown
+
+/** The array view kinds: no array lands where a slice is expected */
+export func view_none() -> int64 { return 0 }
+
+/** An array lands where a slice is expected, at the value or in a member of it */
+export func view_array() -> int64 { return 1 }
+
+/** The slot expects a slice and the value is no place no declaration types, so it may
+ *  be an array the lowering copies to the frame */
+export func view_untyped() -> int64 { return 2 }
+
+/** How a value lands in a slot: an array where the slot expects a slice, at the value or
+ *  in a member of a tuple or an array, whether the value is a literal written member by
+ *  member or a value whose type holds the array. A value no declaration types counts as
+ *  one when the slot expects a slice, as the base of a range slice does, unless what
+ *  builds it, or the type its binding's initializer writes, says it holds no array.
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression
+ *  @params value_ty - The value's inferred type, or ty_unknown to read its declarations
+ *  @params slot_ty - The type the slot declares
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func array_view_kind(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_ty: int64) -> int64 {
+    if (*tc).types_only || value_id < 0 { return view_none() }
+    slot: TyNode = ty_get((*tc).ty, slot_ty)
+    if slot.kind != tyk_slice() && slot.kind != tyk_tuple() && slot.kind != tyk_array() { return view_none() }
+    found: int64 = landing_now(tc, value_id, value_ty, slot_ty, slot)
+    if slot.kind != tyk_slice() { return found }
+    // A branch's tail, or a member of a literal one, may read a name its branch declared,
+    // so what it recorded inside the branch, where the name was in scope, counts too
+    recorded: int64 = tail_view_kind(tc, value_id)
+    if recorded > found { return recorded }
+    return found
+}
+
+// How a value lands in a slot, read where the value is judged
+func landing_now(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_ty: int64, slot: TyNode) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    // A literal lands member by member, each member against its own slot
+    if slot.kind == tyk_tuple() && e.kind == xk_tuple() { return members_view_kind(tc, e.a, e.b, slot) }
+    if slot.kind == tyk_array() && e.kind == xk_array() { return elements_view_kind(tc, e.a, e.b, slot.a) }
+    mut held: int64 = value_ty
+    if ty_get((*tc).ty, held).kind == tyk_unknown() { held = temp_base_ty(tc, value_id) }
+    if typed_view_lands(tc, held, slot_ty) { return view_array() }
+    // A branch lands what its tails land
+    if e.kind == xk_ifexpr() || e.kind == xk_match() { return tails_view_kind(tc, e, slot_ty) }
+    if slot.kind != tyk_slice() || ty_get((*tc).ty, held).kind != tyk_unknown() { return view_none() }
+    if is_place_expr(tc, value_id) { return place_view_kind(tc, value_id) }
+    return built_view_kind(tc, value_id, slot_ty)
+}
+
+// The strongest kind any tail of an if or a match lands with
+func tails_view_kind(tc: *TypeChecker, e: ExprNode, slot_ty: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    mut kind: int64 = view_none()
+    for i in 0..branch_count(a, e) {
+        found: int64 = array_view_kind(tc, branch_tail_at(a, e, i), ty_unknown((*tc).ty), slot_ty)
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+/** How a branch tail lands where a slice is expected, judged inside its branch while the
+ *  names the branch declares are in scope
+ *  @params tc - The surface checker, inside the branch
+ *  @params tail_id - The branch's tail expression
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func landing_in_branch(tc: *TypeChecker, tail_id: int64) -> int64 {
+    return array_view_kind(tc, tail_id, ty_unknown((*tc).ty), ty_slice((*tc).ty, ty_unknown((*tc).ty)))
+}
+
+// How a place nothing types lands where a slice is expected, read off the type its
+// declaration or its initializer writes: a slice or anything that is no array lands
+// none, and an array, a type parameter, or nothing written may be the array. A name no
+// live scope declares is a branch's own binder, read in the value of an if or a match
+// after the branch closed, and is not judged here
+func place_view_kind(tc: *TypeChecker, value_id: int64) -> int64 {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, value_id)
+    if e.kind == xk_ident() && !is_local(tc, ast_name((*tc).ast, e.a)) { return view_none() }
+    if e.kind == xk_ident() && holds_no_array(tc, ast_name((*tc).ast, e.a)) { return view_none() }
+    written: int64 = escape_receiver_ast(tc, value_id)
+    if written < 0 { return view_untyped() }
+    node: TypeNode = vec_get((*(*tc).ast).types, written)
+    if node.kind == tk_array() { return view_array() }
+    if node.kind == tk_infer() || is_type_parameter(tc, written) { return view_untyped() }
+    return view_none()
+}
+
+/** Records that a binding the surface cannot type holds no array when what builds its
+ *  value says so, a builtin's fresh slice or another such binding
+ *  @params tc - The surface checker
+ *  @params name - The binding, just declared
+ *  @params value_id - Its initializer
+ *  @params tyid - Its type */
+export func note_open_binding(tc: *TypeChecker, name: string, value_id: int64, tyid: int64) -> void {
+    if (*tc).types_only || value_id < 0 || ty_get((*tc).ty, tyid).kind != tyk_unknown() { return }
+    if landing_in_branch(tc, value_id) == view_none() { declare_no_array(tc, name) }
+}
+
+/** Records that a destructure binder the surface cannot type holds no array when the
+ *  member it reads, by the declarations the value reaches, holds none
+ *  @params tc - The surface checker
+ *  @params name - The binder, just declared
+ *  @params value_id - The destructured value
+ *  @params index - The binder's position
+ *  @params tyid - The binder's type */
+export func note_open_member(tc: *TypeChecker, name: string, value_id: int64, index: int64, tyid: int64) -> void {
+    if (*tc).types_only || value_id < 0 || ty_get((*tc).ty, tyid).kind != tyk_unknown() { return }
+    member: int64 = declared_member_ty(tc, value_id, index, tyid)
+    if ty_get((*tc).ty, member).kind == tyk_unknown() || type_holds_array(tc, member) { return }
+    declare_no_array(tc, name)
+}
+
+/** The type one member of a destructured value holds: the type the surface gives it, or
+ *  when it gives none, the member the value's declarations write
+ *  @params tc - The surface checker
+ *  @params value_id - The destructured value
+ *  @params index - The member's position
+ *  @params member_ty - The member's type from the value's surface type
+ *  @returns {int64} - The member's type, ty_unknown when nothing declares it */
+export func declared_member_ty(tc: *TypeChecker, value_id: int64, index: int64, member_ty: int64) -> int64 {
+    if ty_get((*tc).ty, member_ty).kind != tyk_unknown() || value_id < 0 { return member_ty }
+    whole: TyNode = ty_get((*tc).ty, temp_base_ty(tc, value_id))
+    if whole.kind != tyk_tuple() || index < 0 || index >= whole.len { return member_ty }
+    return vec_get((*(*tc).ty).kids, whole.off + index)
+}
+
+// Whether a type holds an array a slot could take as a slice: an array, or a tuple with
+// one among its members
+func type_holds_array(tc: *TypeChecker, type_id: int64) -> bool {
+    node: TyNode = ty_get((*tc).ty, type_id)
+    if node.kind == tyk_array() { return true }
+    if node.kind != tyk_tuple() { return false }
+    for i in 0..node.len {
+        if type_holds_array(tc, vec_get((*(*tc).ty).kids, node.off + i)) { return true }
+    }
+    return false
+}
+
+/** How an assigned value lands in a binding the surface cannot type that was known to
+ *  hold no array: a value that may hold one forgets that, and an array lands as a view
+ *  of the frame, the slice it becomes where the binding holds a slice
+ *  @params tc - The surface checker
+ *  @params name - The assigned binding
+ *  @params value_id - The assigned value
+ *  @params value_ty - The value's type
+ *  @params slot_ty - The binding's type
+ *  @returns {int64} - view_array when an array lands, else view_none */
+export func open_assign_view(tc: *TypeChecker, name: string, value_id: int64, value_ty: int64, slot_ty: int64) -> int64 {
+    if (*tc).types_only || ty_get((*tc).ty, slot_ty).kind != tyk_unknown() || !holds_no_array(tc, name) { return view_none() }
+    kind: int64 = array_view_kind(tc, value_id, value_ty, ty_slice((*tc).ty, ty_unknown((*tc).ty)))
+    if kind == view_none() { return view_none() }
+    forget_no_array(tc, name)
+    if kind == view_array() { return view_array() }
+    return view_none()
+}
+
+// Whether a written type is a bare type parameter of the function being checked
+func is_type_parameter(tc: *TypeChecker, written: int64) -> bool {
+    if written < 0 { return false }
+    node: TypeNode = vec_get((*(*tc).ast).types, written)
+    return node.kind == tk_named() && node.c == 0 && map_has((*tc).cur_generics, ast_name((*tc).ast, node.a))
+}
+
+// How a call no declaration types lands, read off what builds its result: fold and a
+// generic function whose result is its own type parameter yield what their callback
+// returns, and any other builtin a value with no array in it. view_untyped when
+// nothing says
+func built_view_kind(tc: *TypeChecker, value_id: int64, slot_ty: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_call() { return view_untyped() }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return view_untyped() }
+    name: string = ast_name(a, callee.a)
+    if is_local(tc, name) { return view_untyped() }
+    mut result: int64 = ty_unknown((*tc).ty)
+    if sig_has_fn((*tc).sigtab, name) {
+        result = generic_callback_ty(tc, name, e)
+    } else {
+        shape: int64 = builtin_result_shape(name, e.c)
+        if shape == builtin_plain() { return view_none() }
+        if shape != builtin_callback() { return view_untyped() }
+        result = callback_ty(tc, vec_get((*a).kids, e.b + 2))
+    }
+    if ty_get((*tc).ty, result).kind == tyk_unknown() { return view_untyped() }
+    if typed_view_lands(tc, result, slot_ty) { return view_array() }
+    return view_none()
+}
+
+// A generic function's result when it is its own type parameter that a callback
+// parameter returns: the callback argument's result, or unknown
+func generic_callback_ty(tc: *TypeChecker, name: string, call: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    unknown: int64 = ty_unknown((*tc).ty)
+    function_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).module_fns, name), -1)
+    if function_id < 0 { return unknown }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if function.generics_len == 0 || function.ret < 0 { return unknown }
+    result: TypeNode = vec_get((*a).types, function.ret)
+    if result.kind != tk_named() || result.c != 0 { return unknown }
+    for i in 0..function.params_len {
+        if i >= call.c { break }
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        if !returns_named(a, param.ty, result.a) { continue }
+        found: int64 = callback_ty(tc, vec_get((*a).kids, call.b + i))
+        if ty_get((*tc).ty, found).kind != tyk_unknown() { return found }
+    }
+    return unknown
+}
+
+// The result of a callback argument: a lambda's declared result, or the result of the
+// function type its value holds, or unknown
+func callback_ty(tc: *TypeChecker, arg_id: int64) -> int64 {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, arg_id)
+    if e.kind == xk_lambda() {
+        if e.c < 0 { return ty_unknown((*tc).ty) }
+        return tc_type(tc, e.c)
+    }
+    node: TyNode = ty_get((*tc).ty, temp_base_ty(tc, arg_id))
+    if node.kind == tyk_func() { return node.a }
+    return ty_unknown((*tc).ty)
+}
+
+// The strongest kind any member of a tuple literal lands with against its slot member
+func members_view_kind(tc: *TypeChecker, off: int64, len: int64, slot: TyNode) -> int64 {
+    mut kind: int64 = view_none()
+    for i in 0..len {
+        if i >= slot.len { break }
+        member: int64 = vec_get((*(*tc).ast).kids, off + i)
+        found: int64 = array_view_kind(tc, member, ty_unknown((*tc).ty), vec_get((*(*tc).ty).kids, slot.off + i))
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+// The strongest kind any element of an array literal lands with against the element slot
+func elements_view_kind(tc: *TypeChecker, off: int64, len: int64, element_slot: int64) -> int64 {
+    mut kind: int64 = view_none()
+    for i in 0..len {
+        found: int64 = array_view_kind(tc, vec_get((*(*tc).ast).kids, off + i), ty_unknown((*tc).ty), element_slot)
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+/** Whether a value of one type held in a slot of another copies an array to the frame:
+ *  an array where the slot expects a slice, at the top, in a tuple member, or in an
+ *  array element
+ *  @params tc - The surface checker
+ *  @params held - The value's type
+ *  @params slot_ty - The slot's type
+ *  @returns {bool} - True when some array lands where a slice is expected */
+export func typed_view_lands(tc: *TypeChecker, held: int64, slot_ty: int64) -> bool {
+    value: TyNode = ty_get((*tc).ty, held)
+    slot: TyNode = ty_get((*tc).ty, slot_ty)
+    if slot.kind == tyk_slice() { return value.kind == tyk_array() }
+    if slot.kind == tyk_array() && value.kind == tyk_array() { return typed_view_lands(tc, value.a, slot.a) }
+    if slot.kind != tyk_tuple() || value.kind != tyk_tuple() || value.len != slot.len { return false }
+    for i in 0..slot.len {
+        if typed_view_lands(tc, vec_get((*(*tc).ty).kids, value.off + i), vec_get((*(*tc).ty).kids, slot.off + i)) { return true }
+    }
+    return false
+}
+
+/** The type a callee declares for one of its written arguments, read off its
+ *  declaration before the call's arguments are inferred: a module function's parameter,
+ *  a function value's, a method's by its receiver's type, or a function typed field's.
+ *  A generic function's parameter takes the type parameters the other written
+ *  arguments bind, and the argument itself binds any the others leave. A parameter
+ *  that stays open, a builtin, and anything no declaration names stay unknown, so no
+ *  array is taken to land where nothing says a slice is expected.
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first written argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position, the receiver not counted
+ *  @returns {int64} - The parameter's type, or ty_unknown */
+export func callee_param_ty(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    if callee.kind == xk_ident() {
+        name: string = ast_name(a, callee.a)
+        if is_local(tc, name) || !sig_has_fn((*tc).sigtab, name) { return function_param_ty(tc, lookup(tc, name), index) }
+        function_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).module_fns, name), -1)
+        if function_id >= 0 && vec_get((*a).funcs, function_id).generics_len > 0 {
+            return generic_param_ty(tc, vec_get((*a).funcs, function_id), arg_off, arg_len, index)
+        }
+        return sig_ty_at((*tc).sigtab, sig_fn((*tc).sigtab, name).params, index)
+    }
+    if callee.kind != xk_field() { return function_param_ty(tc, temp_base_ty(tc, callee_id), index) }
+    mut receiver: string = recv_type_name_deep(tc, callee.a)
+    base: ExprNode = vec_get((*a).exprs, callee.a)
+    // A name an interface types answers by the interface its declaration names, and any
+    // other receiver by the type its declarations give it, a field's or a call's
+    if str_len(receiver) == 0 && base.kind == xk_ident() { receiver = iface_bind_name(tc, ast_name(a, base.a)) }
+    if str_len(receiver) == 0 { receiver = method_receiver_name(tc, callee.a) }
+    if str_len(receiver) == 0 { return ty_unknown((*tc).ty) }
+    key: string = sig_pair_key(receiver, ast_name(a, callee.b))
+    params: *Map<string, TyList> = (*tc).method_params
+    if map_has(params, key) { return sig_ty_at((*tc).sigtab, unwrap_or(map_get(params, key), empty_tylist()), index) }
+    iface_params: *Map<string, TyList> = (*tc).iface_method_params
+    if map_has(iface_params, key) { return sig_ty_at((*tc).sigtab, unwrap_or(map_get(iface_params, key), empty_tylist()), index) }
+    field: int64 = chain_field_ty(tc, named_receiver(tc, temp_base_ty(tc, callee.a)), ast_name(a, callee.b))
+    return function_param_ty(tc, field, index)
+}
+
+// The written type a module function or a method declares for one written argument,
+// a generic one's type parameters bound by the call, or -1 for any other callee
+func callee_param_written(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    t: *SumTables = (*tc).sum_tables
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    mut function_id: int64 = -1
+    if callee.kind == xk_ident() {
+        name: string = ast_name(a, callee.a)
+        if is_local(tc, name) { return -1 }
+        function_id = unwrap_or(map_get((*t).module_fns, name), -1)
+    } else if callee.kind == xk_field() {
+        receiver: string = recv_type_name_deep(tc, callee.a)
+        if str_len(receiver) == 0 { return -1 }
+        function_id = unwrap_or(map_get((*t).method_funcs, sum_variant_key(receiver, ast_name(a, callee.b))), -1)
+    }
+    if function_id < 0 || index < 0 || index >= arg_len { return -1 }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if index >= function.params_len { return -1 }
+    if function.generics_len == 0 { return vec_get((*a).params, vec_get((*a).kids, function.params_off + index)).ty }
+    actuals: *Vector<int64> = alloc(vec_new())
+    for j in 0..arg_len {
+        vec_push(actuals, escape_receiver_ast(tc, vec_get((*a).kids, arg_off + j)))
+    }
+    return bound_param_written(a, function, actuals, index)
+}
+
+// A generic function's parameter as the call binds it, read only for an argument that
+// may hold an array, the one value a bound slice parameter copies into the frame
+func generic_param_ty(tc: *TypeChecker, function: FuncNode, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    unknown: int64 = ty_unknown((*tc).ty)
+    if index < 0 || index >= arg_len || !param_may_take_array(a, function, index) { return unknown }
+    arg_id: int64 = vec_get((*a).kids, arg_off + index)
+    held: TyNode = ty_get((*tc).ty, temp_base_ty(tc, arg_id))
+    // A place nothing types, or a literal built member by member, may hold the array too
+    arg_kind: int64 = vec_get((*a).exprs, arg_id).kind
+    is_literal: bool = arg_kind == xk_tuple() || arg_kind == xk_array()
+    is_open: bool = held.kind == tyk_unknown() && (is_literal || is_place_expr(tc, arg_id))
+    // A branch may hold the array in a tail its declared type does not read
+    is_branch: bool = arg_kind == xk_ifexpr() || arg_kind == xk_match()
+    if held.kind != tyk_array() && held.kind != tyk_tuple() && !is_open && !is_branch { return unknown }
+    actuals: *Vector<int64> = alloc(vec_new())
+    for j in 0..arg_len {
+        vec_push(actuals, escape_receiver_ast(tc, vec_get((*a).kids, arg_off + j)))
+    }
+    written: int64 = bound_param_written(a, function, actuals, index)
+    if written < 0 { return unknown }
+    return tc_type(tc, written)
+}
+
+// A function type's parameter, unknown for anything else
+func function_param_ty(tc: *TypeChecker, type_id: int64, index: int64) -> int64 {
+    node: TyNode = ty_get((*tc).ty, type_id)
+    if node.kind != tyk_func() || index < 0 || index >= node.len { return ty_unknown((*tc).ty) }
+    return vec_get((*(*tc).ty).kids, node.off + index)
+}
+
+// The named type under any pointers, so a field function is read off its struct
+func named_receiver(tc: *TypeChecker, type_id: int64) -> int64 {
+    mut current: int64 = type_id
+    mut node: TyNode = ty_get((*tc).ty, current)
+    while node.kind == tyk_ptr() || node.kind == tyk_rawptr() {
+        current = node.a
+        node = ty_get((*tc).ty, current)
+    }
+    return current
+}
+
+/** How one written argument of a call lands in the parameter its callee declares
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position, the receiver not counted
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func arg_view_kind(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    if (*tc).types_only || index < 0 || index >= arg_len { return view_none() }
+    arg_id: int64 = vec_get((*(*tc).ast).kids, arg_off + index)
+    arg: ExprNode = vec_get((*(*tc).ast).exprs, arg_id)
+    if never_array(arg) { return view_none() }
+    // A name lands an array only when its type holds one
+    if arg.kind == xk_ident() {
+        held: int64 = ty_get((*tc).ty, lookup(tc, ast_name((*tc).ast, arg.a))).kind
+        if held != tyk_array() && held != tyk_tuple() && held != tyk_unknown() { return view_none() }
+    }
+    slot: int64 = callee_param_ty(tc, callee_id, arg_off, arg_len, index)
+    kind: int64 = array_view_kind(tc, arg_id, ty_unknown((*tc).ty), slot)
+    if kind != view_none() || !instance_shape(tc, arg_id) { return kind }
+    return instance_view_kind(tc, arg_id, callee_param_written(tc, callee_id, arg_off, arg_len, index))
+}
+
+/** How a value lands in a binding its annotation types: an array where the annotation
+ *  expects a slice, an array a generic instance's written field takes as one, or an
+ *  array an alloc copies into an object the annotation points at as a slice
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression
+ *  @params value_ty - The value's inferred type
+ *  @params slot_ty - The annotation's type
+ *  @params slot_written - The annotation as written
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func binding_view_kind(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_ty: int64, slot_written: int64) -> int64 {
+    kind: int64 = array_view_kind(tc, value_id, value_ty, slot_ty)
+    if kind != view_none() { return kind }
+    instance: int64 = instance_view_kind(tc, value_id, slot_written)
+    if instance != view_none() { return instance }
+    return alloc_view_kind(tc, value_id, slot_ty)
+}
+
+/** How the value an alloc call copies to the heap lands in the object a pointer slot
+ *  expects: an array where the object is a slice is a copy in this frame first, so the
+ *  object holds a view of the frame
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression, an alloc call or anything else
+ *  @params slot_ty - The type the slot declares
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func alloc_view_kind(tc: *TypeChecker, value_id: int64, slot_ty: int64) -> int64 {
+    if (*tc).types_only || value_id < 0 { return view_none() }
+    slot: TyNode = ty_get((*tc).ty, slot_ty)
+    if slot.kind != tyk_ptr() { return view_none() }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_call() || e.c != 1 { return view_none() }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() || !str_eq(ast_name(a, callee.a), "alloc") { return view_none() }
+    if is_local(tc, "alloc") || sig_has_fn((*tc).sigtab, "alloc") { return view_none() }
+    return array_view_kind(tc, vec_get((*a).kids, e.b), ty_unknown((*tc).ty), slot.a)
+}
+
+/** Whether a value lands as a temporary array view: an array copied to the frame where
+ *  a slice is expected from a value that is no place, which the lowering writes again
+ *  each time the expression runs. A place nothing types is a view of the frame that
+ *  lasts the frame, as a named local array is
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression
+ *  @params kind - How the value lands, from array_view_kind
+ *  @returns {bool} - True for a temporary */
+export func is_temporary_view(tc: *TypeChecker, value_id: int64, kind: int64) -> bool {
+    if kind == view_none() { return false }
+    return !is_place_expr(tc, value_id)
+}
+
+/** The refusal for a slice an array converted where it is written escapes through
+ *  @returns {string} - The diagnostic text */
+export func conversion_escape_msg() -> string {
+    return "an array converted to a slice here is copied into this frame, and the slice escapes it; copy the elements to the heap"
+}
+
+/** The refusal for an array view nothing types where a slice would dangle
+ *  @returns {string} - The diagnostic text */
+export func untyped_view_msg() -> string {
+    return "this value has no type the checker can read here, so it may be an array copied into the current frame to make the slice; bind it to a name with a written type, or copy it to the heap"
+}
+
+/** The refusal for a value with no readable type where a slice would dangle, naming a
+ *  type parameter when the value's declaration writes one
+ *  @params tc - The surface checker
+ *  @params value_id - The refused value
+ *  @returns {string} - The diagnostic text */
+export func untyped_view_refusal(tc: *TypeChecker, value_id: int64) -> string {
+    if value_id < 0 || !is_type_parameter(tc, escape_receiver_ast(tc, value_id)) { return untyped_view_msg() }
+    return "a value whose type is a type parameter is not a slice; an array standing for it would be copied into the current frame to make one, so take a slice where a slice is expected"
+}
+
+/** Refuses a container, a field, or a callee keeping a temporary array view, naming the
+ *  missing type when nothing types the value, and the copy a literal makes of a named
+ *  array when the members that convert already have names
+ *  @params tc - The surface checker
+ *  @params value_id - The value the store or the call keeps
+ *  @params kind - How the value lands, from array_view_kind
+ *  @params lo - The span start of the store or the call
+ *  @params hi - The span end of the store or the call */
+export func refuse_kept_view(tc: *TypeChecker, value_id: int64, kind: int64, lo: int64, hi: int64) -> void {
+    if kind == view_untyped() {
+        tc_emit(tc, untyped_view_refusal(tc, value_id), lo, hi)
+        return
+    }
+    if kind == view_array() && converts_named_only(tc, value_id) && holds_named_array(tc, value_id) {
+        tc_emit(tc, named_member_msg(tc), lo, hi)
+        return
+    }
+    refuse_kept_temporary(tc, value_id, lo, hi)
+}
+
+// Whether a tuple or an array literal holds no array but those its named members hold,
+// so the copy the conversion makes is the only temporary and a name would not help
+func converts_named_only(tc: *TypeChecker, value_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_tuple() && e.kind != xk_array() { return false }
+    for i in 0..e.b {
+        member: int64 = vec_get((*a).kids, e.a + i)
+        kind: int64 = vec_get((*a).exprs, member).kind
+        if kind == xk_tuple() || kind == xk_array() {
+            if !converts_named_only(tc, member) { return false }
+        } else if !is_place_expr(tc, member) && type_holds_array(tc, temp_base_ty(tc, member)) {
+            return false
+        }
+    }
+    return true
+}
+
+// Whether a tuple or an array literal has a member that is a named array, at any depth
+// of nested literals, so a member rather than the literal itself is what converts
+func holds_named_array(tc: *TypeChecker, value_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    for i in 0..e.b {
+        member: int64 = vec_get((*a).kids, e.a + i)
+        kind: int64 = vec_get((*a).exprs, member).kind
+        if kind == xk_tuple() || kind == xk_array() {
+            if holds_named_array(tc, member) { return true }
+        } else if is_place_expr(tc, member) && type_holds_array(tc, temp_base_ty(tc, member)) {
+            return true
+        }
+    }
+    return false
+}
+
+// The refusal for a literal whose named array member a container or a field would keep
+// as a slice of the copy the conversion makes
+func named_member_msg(tc: *TypeChecker) -> string {
+    if (*tc).loop_depth > 0 {
+        return "a container or a field cannot keep a member that holds an array as a slice, since the conversion copies the array into this frame and each pass of the loop overwrites the copy; copy the elements to the heap"
+    }
+    return "a container or a field cannot keep a member that holds an array as a slice, since the conversion copies the array into this frame and the next run of this statement overwrites the copy; copy the elements to the heap"
+}
+
+/** How a member a destructure reads off a whole value lands in its binder: an array
+ *  where the binder's annotation expects a slice, or a member nothing types read off a
+ *  value that is no place
+ *  @params tc - The surface checker
+ *  @params value_id - The destructured value
+ *  @params member_ty - The member's type, from the value's tuple type
+ *  @params slot_ty - The binder's annotated type
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func member_view_kind(tc: *TypeChecker, value_id: int64, member_ty: int64, slot_ty: int64) -> int64 {
+    if (*tc).types_only { return view_none() }
+    if typed_view_lands(tc, member_ty, slot_ty) { return view_array() }
+    if ty_get((*tc).ty, slot_ty).kind != tyk_slice() || ty_get((*tc).ty, member_ty).kind != tyk_unknown() { return view_none() }
+    if is_place_expr(tc, value_id) { return view_none() }
+    return view_untyped()
+}
+
+// Whether a value is a one argument call of a callee spelled alloc, cheap to ask first
+func is_alloc_shape(tc: *TypeChecker, value_id: int64) -> bool {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, value_id)
+    if e.kind != xk_call() || e.c != 1 { return false }
+    callee: ExprNode = vec_get((*(*tc).ast).exprs, e.a)
+    return callee.kind == xk_ident() && str_eq(ast_name((*tc).ast, callee.a), "alloc")
+}
+
+/** The escape one written argument carries into its callee: its own value's, and a view
+ *  of the frame when it lands as an array where the parameter expects a slice, or as an
+ *  array an alloc copies where the parameter points at a slice
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position, the receiver not counted
+ *  @returns {EscPair} - The argument's escape */
+export func call_arg_escape(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> EscPair {
+    arg_id: int64 = vec_get((*(*tc).ast).kids, arg_off + index)
+    own: EscPair = value_escape(tc, arg_id)
+    mut is_view: bool = arg_view_kind(tc, callee_id, arg_off, arg_len, index) != view_none()
+    if !is_view && is_alloc_shape(tc, arg_id) {
+        is_view = alloc_view_kind(tc, arg_id, callee_param_ty(tc, callee_id, arg_off, arg_len, index)) != view_none()
+    }
+    if !is_view { return own }
+    return EscPair { slice: true, closure: own.closure }
+}
+
+/** The escape a call operand carries, where a method's receiver is operand 0 and its
+ *  written arguments follow
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first written argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The operand's position
+ *  @params receiver - The receiver expression, or -1 for a call with none
+ *  @returns {EscPair} - The operand's escape */
+export func call_operand_escape(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64, receiver: int64) -> EscPair {
+    if receiver < 0 { return call_arg_escape(tc, callee_id, arg_off, arg_len, index) }
+    if index == 0 { return value_escape(tc, receiver) }
+    return call_arg_escape(tc, callee_id, arg_off, arg_len, index - 1)
+}
+
+/** Whether a written argument is a temporary a callee must not keep: a slice of a
+ *  temporary array, or an array that is no place landing where a slice is expected
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position
+ *  @returns {bool} - True for a temporary */
+export func call_arg_temporary(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> bool {
+    arg_id: int64 = vec_get((*(*tc).ast).kids, arg_off + index)
+    if holds_temporary_slice(tc, arg_id) { return true }
+    return is_temporary_view(tc, arg_id, arg_view_kind(tc, callee_id, arg_off, arg_len, index))
+}
+
+/** Refuses a callee keeping a temporary argument, in the voice of what makes it one
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position
+ *  @params lo - The span start of the call
+ *  @params hi - The span end of the call */
+export func refuse_kept_arg(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, index: int64, lo: int64, hi: int64) -> void {
+    arg_id: int64 = vec_get((*(*tc).ast).kids, arg_off + index)
+    if holds_temporary_slice(tc, arg_id) {
+        refuse_kept_temporary(tc, arg_id, lo, hi)
+        return
+    }
+    refuse_kept_view(tc, arg_id, arg_view_kind(tc, callee_id, arg_off, arg_len, index), lo, hi)
+}

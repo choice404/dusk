@@ -1,0 +1,198 @@
+/** tcloopview: a view of a slot a loop pass writes, kept past the pass. An array that
+ *  lands where a slice is expected is copied into one slot of the frame, and every pass
+ *  of a loop writes that same slot again, so a slice of it that a binding, a container,
+ *  or a field declared outside the loop keeps reads the last pass's elements. A loop
+ *  marks the scope it starts in with a record no name spells, and a binding the loop
+ *  declares that holds such a view is marked beside its own record, keyed by the name
+ *  and '#pass'. A range over a temporary array, or over an array the loop body declares,
+ *  views a slot every pass writes again too. Surface only, like every ownership
+ *  record. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcown
+@import tcstrown
+@import tcesc3
+@import tcarrview
+@import tciface
+@import tcplace
+@import tcesc
+
+// The key the scope a loop starts in carries, which no name spells
+func loop_key() -> string { return "#loop" }
+
+// The record of a binding that holds a view of a slot this pass writes
+func pass_key(name: string) -> string { return name + "#pass" }
+
+// The record of a loop's binder that holds a copy of an array each pass makes
+func each_key(name: string) -> string { return name + "#each" }
+
+/** Marks the scope the loop about to be checked starts in
+ *  @params tc - The surface checker */
+export func enter_loop(tc: *TypeChecker) -> void {
+    if (*tc).types_only { return }
+    declare_own(tc, loop_key(), 1)
+}
+
+/** Drops the mark of the loop just checked
+ *  @params tc - The surface checker, back in the scope the loop started in */
+export func leave_loop(tc: *TypeChecker) -> void {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    if (*tc).types_only || vec_len(owns) == 0 { return }
+    map_remove(vec_get(owns, vec_len(owns) - 1), loop_key())
+}
+
+// The index of the scope the innermost loop being checked starts in, or -1
+func loop_start(tc: *TypeChecker) -> int64 {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    mut i: int64 = vec_len(owns) - 1
+    while i >= 0 {
+        if map_has(vec_get(owns, i), loop_key()) { return i }
+        i--
+    }
+    return -1
+}
+
+// Whether a name is declared outside the innermost loop being checked
+func outside_loop(tc: *TypeChecker, name: string) -> bool {
+    if (*tc).loop_depth == 0 { return false }
+    start: int64 = loop_start(tc)
+    index: int64 = name_scope_index(tc, name)
+    return start >= 0 && index >= 0 && index <= start
+}
+
+// Whether a value holds a view of a slot this pass writes: a binding that holds one, a
+// range over one or over an array the loop body declares, a field that carries a view
+// read off one, a branch with one in a tail, or a literal with one among its members or
+// with an array a member converts. A call's result is not followed
+func names_pass_view(tc: *TypeChecker, value_id: int64) -> bool {
+    if value_id < 0 { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_index() {
+        if vec_get((*a).exprs, e.b).kind != xk_range() { return false }
+        return slices_pass_array(tc, value_id, e) || names_pass_view(tc, e.a)
+    }
+    if e.kind == xk_field() { return may_carry_view(tc, chain_ty(tc, value_id)) && names_pass_view(tc, e.a) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) {
+            if names_pass_view(tc, branch_tail_at(a, e, i)) { return true }
+        }
+        return false
+    }
+    if e.kind == xk_tuple() || e.kind == xk_array() { return members_pass_view(tc, e.a, e.b, 1) }
+    if e.kind == xk_struct_lit() { return literal_converts(tc, value_id) || members_pass_view(tc, e.b + 1, e.c, 2) }
+    if e.kind == xk_call() { return literal_converts(tc, value_id) }
+    if e.kind != xk_ident() { return false }
+    name: string = ast_name(a, e.a)
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) { return false }
+    return map_has(vec_get((*tc).owns, index), pass_key(name))
+}
+
+// Whether any member of a literal holds a view of a slot this pass writes, the members
+// read every step kids apart from the first
+func members_pass_view(tc: *TypeChecker, off: int64, len: int64, step: int64) -> bool {
+    mut i: int64 = 0
+    while i < len {
+        if names_pass_view(tc, vec_get((*(*tc).ast).kids, off + i)) { return true }
+        i += step
+    }
+    return false
+}
+
+// Whether a value of a type may carry a view, a type the surface cannot read among them
+func may_carry_view(tc: *TypeChecker, type_id: int64) -> bool {
+    return ty_get((*tc).ty, type_id).kind == tyk_unknown() || member_carries_view(tc, type_id)
+}
+
+// Whether an index is a range over a temporary array, a named array the innermost
+// loop's body declares, or the innermost loop's binder holding a copy of an array
+func slices_pass_array(tc: *TypeChecker, value_id: int64, e: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    if slices_temporary(tc, value_id) { return loop_start(tc) >= 0 }
+    base: ExprNode = vec_get((*a).exprs, e.a)
+    if base.kind != xk_ident() { return false }
+    if ty_get((*tc).ty, chain_ty(tc, e.a)).kind != tyk_array() { return false }
+    start: int64 = loop_start(tc)
+    name: string = ast_name(a, base.a)
+    index: int64 = name_scope_index(tc, name)
+    if start < 0 || index < start { return false }
+    return index > start || map_has(vec_get((*tc).owns, index), each_key(name))
+}
+
+/** Marks a loop's binder that holds a copy of an array the loop makes each pass, so a
+ *  range over it views a slot every pass writes again
+ *  @params tc - The surface checker, in the binder's scope
+ *  @params name - The binder
+ *  @params elem - The binder's type */
+export func note_each_binder(tc: *TypeChecker, name: string, elem: int64) -> void {
+    if (*tc).types_only || ty_get((*tc).ty, elem).kind != tyk_array() { return }
+    declare_own(tc, each_key(name), 1)
+}
+
+/** Records whether a destructure binder inside a loop holds a view of a slot the pass
+ *  writes: its member lands as one, or the whole value holds one and the member's type
+ *  may carry it
+ *  @params tc - The surface checker
+ *  @params name - The binder
+ *  @params value_id - The destructured value, or the member a literal writes
+ *  @params view_kind - How the member lands in the binder
+ *  @params member_ty - The member's type */
+export func note_member_pass_view(tc: *TypeChecker, name: string, value_id: int64, view_kind: int64, member_ty: int64) -> void {
+    if view_kind == view_none() && !may_carry_view(tc, member_ty) {
+        note_pass_view(tc, name, -1, view_none())
+        return
+    }
+    note_pass_view(tc, name, value_id, view_kind)
+}
+
+/** Records whether a binding inside a loop holds a view of a slot the pass writes: an
+ *  array converted where its slice is expected, or another binding that holds one
+ *  @params tc - The surface checker
+ *  @params name - The binding
+ *  @params value_id - Its value
+ *  @params view_kind - How the value lands in the binding, from array_view_kind */
+export func note_pass_view(tc: *TypeChecker, name: string, value_id: int64, view_kind: int64) -> void {
+    if (*tc).types_only || (*tc).loop_depth == 0 { return }
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) || index <= loop_start(tc) { return }
+    scope: *Map<string, int64> = vec_get((*tc).owns, index)
+    if view_kind != view_none() || names_pass_view(tc, value_id) {
+        map_put(scope, pass_key(name), 1)
+        return
+    }
+    if map_has(scope, pass_key(name)) { map_remove(scope, pass_key(name)) }
+}
+
+/** Whether a value keeps a view of a slot this pass of the loop writes in a place the
+ *  loop does not declare: an array converted where a slice is expected, a range over a
+ *  temporary array or an array the loop body declares, or a binding that holds one,
+ *  landing in a binding, a container, or a field rooted at a local declared outside the
+ *  loop. A parameter's place is the escape rules' to judge
+ *  @params tc - The surface checker
+ *  @params value_id - The kept value
+ *  @params view_kind - How the value lands, from array_view_kind
+ *  @params root - The binding the place is rooted at, or empty
+ *  @returns {bool} - True when the place would keep the last pass's elements */
+export func carries_past_pass(tc: *TypeChecker, value_id: int64, view_kind: int64, root: string) -> bool {
+    if (*tc).types_only || (*tc).loop_depth == 0 || str_len(root) == 0 { return false }
+    if view_kind == view_none() && !names_pass_view(tc, value_id) { return false }
+    return outside_loop(tc, root) && param_alias_of(tc, root) < 0
+}
+
+/** Refuses a view of a slot a loop pass writes kept past the pass
+ *  @params tc - The surface checker
+ *  @params lo - The span start of the store, the assignment, or the call
+ *  @params hi - The span end */
+export func refuse_loop_carry(tc: *TypeChecker, lo: int64, hi: int64) -> void {
+    tc_emit(tc, "a slice of an array this loop makes views one slot of the frame that every pass writes again, so what is declared outside the loop would keep the last pass's elements; keep the slice inside the loop, or copy the elements to the heap", lo, hi)
+}

@@ -21,11 +21,13 @@
 @import tcesccap
 @import tcesc2
 @import tcesc4
+@import tcarrview
 @import tcescreach
 @import tcescunify
 @import sumfix
 @import summary
 @import sumflow
+@import tcloopview
 
 // The full and collect sink sets a lambda literal at the given span carries.
 func lambda_sink_bind_of(tc: *TypeChecker, key: string) -> LambdaSinkBind {
@@ -670,20 +672,29 @@ export func check_method_call_escape(tc: *TypeChecker, callee_id: int64, arg_off
     for i in 0..arg_len {
         vec_push(eff, vec_get((*a).kids, arg_off + i))
     }
-    method_check_sinks(tc, rm.mname, rm.sum, eff, lo, hi)
-    method_apply_flows(tc, rm.sum, eff, lo, hi)
+    // Each operand's array view against the parameter it lands in; the receiver lands in none
+    views: *Vector<int64> = alloc(vec_new())
+    vec_push(views, view_none())
+    for k in 0..arg_len {
+        vec_push(views, arg_view_kind(tc, callee_id, arg_off, arg_len, k))
+    }
+    method_check_sinks(tc, rm.mname, rm.sum, eff, views, lo, hi)
+    method_apply_flows(tc, rm.sum, eff, views, lo, hi)
 }
 
-func method_check_sinks(tc: *TypeChecker, mname: string, sum: SummaryHandle, eff: *Vector<int64>, lo: int64, hi: int64) -> void {
+export func method_check_sinks(tc: *TypeChecker, mname: string, sum: SummaryHandle, eff: *Vector<int64>, views: *Vector<int64>, lo: int64, hi: int64) -> void {
     fp: *Map<string, FlowProv> = (*tc).flow_prov
     mut j: int64 = 0
     while j < vec_len(eff) && j < 64 {
         if ps_has(sum.sinks, j) {
             arg_id: int64 = vec_get(eff, j)
             root: string = send_value_root(tc, arg_id)
+            view: int64 = vec_get(views, j)
             if holds_temporary_slice(tc, arg_id) {
                 refuse_kept_temporary(tc, arg_id, lo, hi)
-            } else if str_len(root) > 0 && (is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
+            } else if is_temporary_view(tc, arg_id, view) {
+                refuse_kept_view(tc, arg_id, view, lo, hi)
+            } else if str_len(root) > 0 && (view != view_none() || is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
                 prov: FlowProv = unwrap_or(map_get(fp, root), no_flow_prov())
                 emit_sink_reject(tc, mname, root, ps_has(sum.collect_sinks, j), prov, lo, hi)
             }
@@ -692,11 +703,12 @@ func method_check_sinks(tc: *TypeChecker, mname: string, sum: SummaryHandle, eff
     }
 }
 
-func method_apply_flows(tc: *TypeChecker, sum: SummaryHandle, eff: *Vector<int64>, lo: int64, hi: int64) -> void {
+export func method_apply_flows(tc: *TypeChecker, sum: SummaryHandle, eff: *Vector<int64>, views: *Vector<int64>, lo: int64, hi: int64) -> void {
     n: int64 = vec_len(eff)
     src: *Vector<EscPair> = alloc(vec_new())
     for s in 0..n {
-        vec_push(src, value_escape(tc, vec_get(eff, s)))
+        own: EscPair = value_escape(tc, vec_get(eff, s))
+        if vec_get(views, s) == view_none() { vec_push(src, own) } else { vec_push(src, EscPair { slice: true, closure: own.closure }) }
     }
     for x in 0..n {
         for y in 0..n {
@@ -707,11 +719,15 @@ func method_apply_flows(tc: *TypeChecker, sum: SummaryHandle, eff: *Vector<int64
     while x < n && x < 64 {
         src_esc: EscPair = vec_get(src, x)
         if src_esc.slice || src_esc.closure {
-            is_temporary: bool = holds_temporary_slice(tc, vec_get(eff, x))
+            is_range_temporary: bool = holds_temporary_slice(tc, vec_get(eff, x))
+            is_temporary: bool = is_range_temporary || is_temporary_view(tc, vec_get(eff, x), vec_get(views, x))
             mut y: int64 = 0
             while y < n && y < 64 {
                 if flow_has(sum.flows, x, y) && is_temporary && destination_keeps_view(tc, vec_get(eff, y)) {
-                    refuse_kept_temporary(tc, vec_get(eff, x), lo, hi)
+                    if is_range_temporary { refuse_kept_temporary(tc, vec_get(eff, x), lo, hi) } else { refuse_kept_view(tc, vec_get(eff, x), vec_get(views, x), lo, hi) }
+                    y = n
+                } else if flow_has(sum.flows, x, y) && destination_keeps_view(tc, vec_get(eff, y)) && carries_past_pass(tc, vec_get(eff, x), vec_get(views, x), send_value_root(tc, vec_get(eff, y))) {
+                    refuse_loop_carry(tc, lo, hi)
                     y = n
                 } else if flow_has(sum.flows, x, y) {
                     route_method_flow_edge(tc, x, y, src_esc, vec_get(eff, y), lo, hi)

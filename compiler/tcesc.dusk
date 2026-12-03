@@ -16,6 +16,8 @@
 @import tcesc3
 @import tcesctype
 @import tcescquiet
+@import tcarrview
+@import tcviewinst
 
 export struct EscPair { slice: bool, closure: bool }
 
@@ -251,7 +253,38 @@ func struct_field_ty(tc: *TypeChecker, sname: string, fname: string) -> int64 {
     return f.ty
 }
 
+/** Whether a struct literal or an enum constructor takes an array as a slice in one of
+ *  its fields, a copy the conversion makes in this frame
+ *  @params tc - The surface checker
+ *  @params expr_id - The value
+ *  @returns {bool} - True when a field converts an array */
+export func literal_converts(tc: *TypeChecker, expr_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    unknown: int64 = ty_unknown((*tc).ty)
+    if e.kind == xk_struct_lit() {
+        sname: string = ast_name(a, e.a)
+        for j in 0..e.c by 2 {
+            field_ty: int64 = struct_field_ty(tc, sname, ast_name(a, vec_get((*a).kids, e.b + j)))
+            if array_view_kind(tc, vec_get((*a).kids, e.b + j + 1), unknown, field_ty) != view_none() { return true }
+        }
+        return instance_view_kind(tc, expr_id, -1) != view_none()
+    }
+    if e.kind != xk_call() { return false }
+    vname: string = variant_name(tc, e.a)
+    if str_len(vname) == 0 || variant_payload_opaque(tc, ctor_enum_name(tc, e.a), vname) { return false }
+    vs: VariantSig = ctor_variant_sig(tc, e.a, vname)
+    for i in 0..e.c {
+        if i >= vs.len { break }
+        payload_ty: int64 = sig_ty_at((*tc).sigtab, TyList { off: vs.off, len: vs.len }, i)
+        if array_view_kind(tc, vec_get((*a).kids, e.b + i), unknown, payload_ty) != view_none() { return true }
+    }
+    return instance_ctor_view(tc, e)
+}
+
 func field_kind_escape(tc: *TypeChecker, expr_id: int64, fty: int64) -> EscPair {
+    // An array the field or payload takes as a slice is a copy in this frame
+    if array_view_kind(tc, expr_id, ty_unknown((*tc).ty), fty) != view_none() { return esc_or(value_escape(tc, expr_id), esc_pair(true, false)) }
     fn: TyNode = ty_get((*tc).ty, fty)
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, expr_id)
@@ -420,6 +453,8 @@ func value_escape_call(tc: *TypeChecker, e: ExprNode) -> EscPair {
             out = esc_or(out, field_kind_escape(tc, vec_get((*a).kids, e.b + i), sig_ty_at((*tc).sigtab, TyList { off: vs.off, len: vs.len }, i)))
             i++
         }
+        // A payload a declaration writes as a generic instance takes an array as a slice there
+        if instance_ctor_view(tc, e) { out.slice = true }
         return out
     }
     // S4: the call-result escape follows the callee's summary (returns_alias and
@@ -455,11 +490,76 @@ func value_escape_match(tc: *TypeChecker, e: ExprNode) -> EscPair {
                 tail: ExprNode = vec_get((*a).exprs, st.a)
                 mut projects: bool = false
                 if tail.kind == xk_ident() { projects = pat_binds_name(tc, arm.pat, ast_name(a, tail.a)) }
-                if projects { out = esc_or(out, scrut) } else { out = esc_or(out, value_escape(tc, st.a)) }
+                if projects { out = esc_or(out, scrut) } else { out = esc_or(out, tail_escape(tc, st.a)) }
             }
         }
     }
     return out
+}
+
+// A branch tail's record holds its slice escape in bit 1 and its closure escape in bit
+// 2, then in the next two bits how it lands where a slice is expected, a view kind; the
+// bits above those are free for what a later record needs. A member of a literal tail
+// records its view kind the same way, its escape bits left as they were
+func tail_kind_unit() -> int64 { return 4 }
+
+/** Records a branch tail's escape, and how it and the members of a literal it is land
+ *  where a slice is expected, while the names its branch declares are in scope
+ *  @params tc - The surface checker, inside the branch
+ *  @params tail_id - The branch's tail expression */
+export func note_tail_escape(tc: *TypeChecker, tail_id: int64) -> void {
+    if (*tc).types_only || tail_id < 0 { return }
+    esc: EscPair = value_escape(tc, tail_id)
+    mut bits: int64 = landing_in_branch(tc, tail_id) * tail_kind_unit()
+    if esc.slice { bits = bits + 1 }
+    if esc.closure { bits = bits + 2 }
+    map_put((*tc).tail_escapes, tail_id, bits)
+    note_member_landings(tc, tail_id)
+}
+
+// Records how each member of a literal lands where a slice is expected, nested literals
+// and a struct literal's field values included
+func note_member_landings(tc: *TypeChecker, literal_id: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, literal_id)
+    mut off: int64 = e.a
+    mut len: int64 = e.b
+    mut step: int64 = 1
+    if e.kind == xk_struct_lit() {
+        off = e.b + 1
+        len = e.c
+        step = 2
+    } else if e.kind != xk_tuple() && e.kind != xk_array() {
+        return
+    }
+    mut i: int64 = 0
+    while i < len {
+        member: int64 = vec_get((*a).kids, off + i)
+        prior: int64 = unwrap_or(map_get((*tc).tail_escapes, member), 0)
+        kind: int64 = landing_in_branch(tc, member)
+        map_put((*tc).tail_escapes, member, prior % tail_kind_unit() + kind * tail_kind_unit() + prior / 16 * 16)
+        note_member_landings(tc, member)
+        i += step
+    }
+}
+
+/** How a branch tail landed where a slice is expected, as its branch recorded it
+ *  @params tc - The surface checker
+ *  @params tail_id - The branch's tail expression
+ *  @returns {int64} - The view kind, view_none when nothing was recorded */
+export func tail_view_kind(tc: *TypeChecker, tail_id: int64) -> int64 {
+    if !map_has((*tc).tail_escapes, tail_id) { return view_none() }
+    bits: int64 = unwrap_or(map_get((*tc).tail_escapes, tail_id), 0)
+    return (bits / tail_kind_unit()) % 4
+}
+
+// A branch tail's escape: what it recorded inside its branch, joined with what it reads
+// now, since a name the branch declared is out of scope once the branch closed
+func tail_escape(tc: *TypeChecker, tail_id: int64) -> EscPair {
+    now: EscPair = value_escape(tc, tail_id)
+    if !map_has((*tc).tail_escapes, tail_id) { return now }
+    bits: int64 = unwrap_or(map_get((*tc).tail_escapes, tail_id), 0)
+    return EscPair { slice: now.slice || (bits & 1) != 0, closure: now.closure || (bits & 2) != 0 }
 }
 
 // The escape of an if used as a value: the join of its two branch tails, since the value
@@ -472,7 +572,7 @@ func value_escape_ifexpr(tc: *TypeChecker, e: ExprNode) -> EscPair {
     mut i: int64 = 0
     while i < branch_count(a, e) {
         tail: int64 = branch_tail_at(a, e, i)
-        if tail >= 0 { out = esc_or(out, value_escape(tc, tail)) }
+        if tail >= 0 { out = esc_or(out, tail_escape(tc, tail)) }
         i++
     }
     return out
@@ -521,6 +621,8 @@ export func value_escape(tc: *TypeChecker, expr_id: int64) -> EscPair {
             val: int64 = vec_get((*a).kids, e.b + j + 1)
             out2 = esc_or(out2, field_kind_escape(tc, val, struct_field_ty(tc, sname, fname)))
         }
+        // A field a declaration writes as a generic instance takes an array as a slice there
+        if instance_view_kind(tc, expr_id, -1) != view_none() { out2.slice = true }
         return out2
     }
     if e.kind == xk_call() { return value_escape_call(tc, e) }
@@ -566,13 +668,26 @@ func escape_walk(tc: *TypeChecker, expr_id: int64, declared: int64, inferred: in
     dn: TyNode = ty_get((*tc).ty, declared)
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, expr_id)
+    // An array the result takes as a slice is a copy in this frame; a literal is judged
+    // member by member below
+    if e.kind != xk_tuple() && e.kind != xk_array() {
+        view: int64 = array_view_kind(tc, expr_id, inferred, declared)
+        if view == view_untyped() {
+            tc_emit(tc, untyped_view_refusal(tc, expr_id), e.lo, e.hi)
+            return
+        }
+        if view == view_array() {
+            report_slice_escape_as(tc, expr_id, !is_place_expr(tc, expr_id) || literal_converts(tc, expr_id))
+            return
+        }
+    }
     if dn.kind == tyk_slice() {
         if slice_escapes(tc, expr_id, inferred) { report_slice_escape(tc, expr_id) }
     } else if dn.kind == tyk_func() {
         if expr_is_local_closure(tc, expr_id) { report_closure_escape(tc, expr_id) }
     } else if dn.kind == tyk_ptr() {
         esc: EscPair = value_escape(tc, expr_id)
-        if esc.slice || esc.closure { report_ptr_return_escape(tc, expr_id) }
+        if esc.slice || esc.closure || alloc_view_kind(tc, expr_id, declared) != view_none() { report_ptr_return_escape(tc, expr_id) }
     } else if dn.kind == tyk_tuple() {
         if e.kind == xk_tuple() {
             inf: TyNode = ty_get((*tc).ty, inferred)
@@ -612,5 +727,13 @@ export func check_escape(tc: *TypeChecker, expr_id: int64, inferred: int64) -> v
     // A declared result that holds no reference returns no view, whatever its value
     // was computed from
     if written_carries_nothing(tc, (*tc).cur_ret_ast) { return }
+    // An array the declared result's generic instance takes as a slice is a copy in
+    // this frame, which the checker's own types cannot see
+    view: int64 = instance_view_kind(tc, expr_id, (*tc).cur_ret_ast)
+    if view != view_none() {
+        e: ExprNode = vec_get((*(*tc).ast).exprs, expr_id)
+        if view == view_untyped() { tc_emit(tc, untyped_view_refusal(tc, expr_id), e.lo, e.hi) } else { report_slice_escape(tc, expr_id) }
+        return
+    }
     escape_walk(tc, expr_id, (*tc).cur_ret, inferred)
 }

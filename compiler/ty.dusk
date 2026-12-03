@@ -381,7 +381,43 @@ export func lower(t: *TyArena, a: *Ast, id: int64, gens: *Map<string, int64>) ->
 }
 
 export func compat(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true)
+    return compat_in(t, a, b, true, views_here())
+}
+
+/** Whether two types would agree if an array and a slice converted anywhere inside them,
+ *  so a site that refuses a pair compat refuses can name the position as the reason
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {bool} - True when only a nested array and slice keep the two apart */
+export func compat_views_anywhere(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true, views_anywhere())
+}
+
+// Where an array and a slice convert into each other. The conversion copies a whole
+// value: the value itself, each member of a tuple, and each element of an array copied
+// whole, at the top of an array that lands as a slice too, since the lowering copies the
+// array into the frame element by element. A slice's elements, a pointee, and what a
+// collector or a future holds are read where they lie, so an array there never becomes
+// a slice and may not stand for one. A slice may still stand for an array there, since
+// an array literal's type reads as a slice of its elements, so `alloc([1, 2, 3])` and a
+// nested literal are arrays the surface pass types as slices. A function's parameters
+// and result hold no literal and convert nothing, so there neither stands for the other
+func views_nested() -> int64 { return 0 }
+func views_here() -> int64 { return 1 }
+func views_anywhere() -> int64 { return 2 }
+func views_sealed() -> int64 { return 3 }
+
+// The conversion rule one level down, inside something read where it lies
+func views_inside(views: int64) -> int64 {
+    if views == views_anywhere() || views == views_sealed() { return views }
+    return views_nested()
+}
+
+// The conversion rule inside a function type's parameters and result
+func views_in_function(views: int64) -> int64 {
+    if views == views_anywhere() { return views }
+    return views_sealed()
 }
 
 // A char or a rune converts to an integer, and an integer to either, only as a value:
@@ -398,7 +434,7 @@ func scalar_char_compat(na: TyNode, nb: TyNode, is_value: bool) -> bool {
     return nb.w == 0
 }
 
-func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool) -> bool {
+func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) -> bool {
     if a == b { return true }
     na: TyNode = ty_get(t, a)
     nb: TyNode = ty_get(t, b)
@@ -417,17 +453,22 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool) -> bool {
     if na.kind == tyk_int() && nb.kind == tyk_char() { return scalar_char_compat(na, nb, is_value) }
     if na.kind == tyk_rune() && nb.kind == tyk_int() { return scalar_char_compat(na, nb, is_value) }
     if na.kind == tyk_int() && nb.kind == tyk_rune() { return scalar_char_compat(na, nb, is_value) }
-    if na.kind == tyk_slice() && nb.kind == tyk_array() { return compat_in(t, na.a, nb.a, false) }
-    if na.kind == tyk_array() && nb.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false) }
-    if na.kind == tyk_slice() && nb.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false) }
-    if na.kind == tyk_array() && nb.kind == tyk_array() && na.w == nb.w { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_slice() && nb.kind == tyk_array() {
+        is_converted: bool = views == views_here() || views == views_anywhere()
+        return is_converted && compat_in(t, na.a, nb.a, false, views)
+    }
+    if na.kind == tyk_array() && nb.kind == tyk_slice() {
+        return views != views_sealed() && compat_in(t, na.a, nb.a, false, views_inside(views))
+    }
+    if na.kind == tyk_slice() && nb.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
+    if na.kind == tyk_array() && nb.kind == tyk_array() && na.w == nb.w { return compat_in(t, na.a, nb.a, false, views) }
     if na.kind == tyk_ptr() && nb.kind == tyk_ptr() {
         ia: TyNode = ty_get(t, na.a)
         ib: TyNode = ty_get(t, nb.a)
         if ia.kind == tyk_unit() || ib.kind == tyk_unit() { return true }
-        return compat_in(t, na.a, nb.a, false)
+        return compat_in(t, na.a, nb.a, false, views_inside(views))
     }
-    if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
     if na.kind == tyk_ptr() && nb.kind == tyk_rawptr() {
         ia2: TyNode = ty_get(t, na.a)
         return ia2.kind == tyk_unit()
@@ -436,24 +477,24 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool) -> bool {
         ia3: TyNode = ty_get(t, na.a)
         ib3: TyNode = ty_get(t, nb.a)
         if ia3.kind == tyk_unknown() || ib3.kind == tyk_unknown() { return true }
-        return compat_in(t, na.a, nb.a, false)
+        return compat_in(t, na.a, nb.a, false, views_inside(views))
     }
-    if na.kind == tyk_collector() && nb.kind == tyk_collector() { return compat_in(t, na.a, nb.a, false) }
+    if na.kind == tyk_collector() && nb.kind == tyk_collector() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
     if (na.kind == tyk_func() || na.kind == tyk_slice()) && nb.kind == tyk_collector() {
         inner: TyNode = ty_get(t, nb.a)
-        if inner.kind == tyk_func() || inner.kind == tyk_slice() { return compat_in(t, a, nb.a, is_value) }
+        if inner.kind == tyk_func() || inner.kind == tyk_slice() { return compat_in(t, a, nb.a, is_value, views) }
     }
     if na.kind == tyk_tuple() && nb.kind == tyk_tuple() && na.len == nb.len {
         for i in 0..na.len {
-            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value) { return false }
+            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value, views) { return false }
         }
         return true
     }
     if na.kind == tyk_func() && nb.kind == tyk_func() && na.len == nb.len {
         for j in 0..na.len {
-            if !compat_in(t, vec_get((*t).kids, na.off + j), vec_get((*t).kids, nb.off + j), false) { return false }
+            if !compat_in(t, vec_get((*t).kids, na.off + j), vec_get((*t).kids, nb.off + j), false, views_in_function(views)) { return false }
         }
-        return compat_in(t, na.a, nb.a, false)
+        return compat_in(t, na.a, nb.a, false, views_in_function(views))
     }
     return false
 }

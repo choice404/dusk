@@ -28,6 +28,12 @@
 @import tcfor
 @import tczero
 @import tcrun
+@import tcarrview
+@import tcviewinst
+@import tcesctype
+@import tctuple
+@import tcbranch
+@import tcloopview
 
 func cannot_iterate_msg(rendered: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -267,7 +273,7 @@ func check_return_value(tc: *TypeChecker, expr_id: int64) -> void {
             }
         }
         if !handled {
-            tc_emit(tc, "return type does not match the function's return type", e.lo, e.hi)
+            tc_emit(tc, mismatch_or_nested_view(tc, (*tc).cur_ret, t, expr_id, "return type does not match the function's return type"), e.lo, e.hi)
         }
     }
     check_int_fits(tc, expr_id, (*tc).cur_ret)
@@ -275,71 +281,6 @@ func check_return_value(tc: *TypeChecker, expr_id: int64) -> void {
     mark_errs_in(tc, expr_id)
 }
 
-func branch_block(tc: *TypeChecker, block_id: int64) -> void {
-    saved: *Vector<*Map<string, int64>> = clone_owns(tc)
-    (*tc).branch_depth++
-    check_block(tc, block_id)
-    (*tc).branch_depth--
-    // A body that ends by returning never reaches what follows it, so its borrows stay
-    // inside; one that breaks or continues reaches the code after the loop and carries them
-    if !block_returns((*tc).ast, block_id) { keep_str_borrows(tc, saved) }
-    restore_owns(tc, saved)
-}
-
-/** Checks a loop body to a fixpoint: the body is walked until the escape snapshot and the
- *  count of borrow records both stop moving, so a value that becomes a view, or a name
- *  that takes a borrow another name carried in, on a later iteration is judged as one
- *  on every iteration. The walks that search for the fixpoint are suppressed and the
- *  final walk is the one that emits. Shared with the counted loop in tcfor, which
- *  opens its own binder scope around this call the way the container loop does.
- *  @param tc the checker, whose loop_depth this raises for the body's break and continue
- *  @param block_id the loop body block */
-export func loop_body_fixpoint(tc: *TypeChecker, block_id: int64) -> void {
-    (*tc).loop_depth++
-    (*tc).suppress++
-    mut prev: string = esc_snapshot(tc)
-    mut prevBorrows: int64 = borrow_record_count(tc)
-    mut i: int64 = 0
-    mut done: bool = false
-    while i < 64 && !done {
-        branch_block(tc, block_id)
-        now: string = esc_snapshot(tc)
-        nowBorrows: int64 = borrow_record_count(tc)
-        if str_eq(now, prev) && nowBorrows == prevBorrows {
-            done = true
-        } else {
-            prev = now
-            prevBorrows = nowBorrows
-        }
-        i++
-    }
-    (*tc).suppress--
-    branch_block(tc, block_id)
-    (*tc).loop_depth--
-}
-
-func check_match_stmt(tc: *TypeChecker, scrut: int64, off: int64, len: int64) -> void {
-    st: int64 = infer_expr(tc, scrut)
-    scrut_esc: EscPair = value_escape(tc, scrut)
-    a: *Ast = (*tc).ast
-    (*tc).branch_depth++
-    for i in 0..len {
-        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
-        push_scope(tc)
-        bind_match_arm(tc, arm.pat, st, scrut)
-        bind_match_arm_escape(tc, arm.pat, st, scrut, scrut_esc)
-        check_block_no_scope(tc, arm.body)
-        pop_scope(tc)
-    }
-    (*tc).branch_depth--
-    check_match_scrutinee(tc, st, scrut, off, len)
-}
-
-// A `for` whose head is anything but a counted range: an array, a slice, a string, or
-// one of the two std containers the pre-mono rewrite lowers. A range head is the
-// counted loop, whose whole judgment lives in tcfor and runs before any inference on
-// the subject, so a bad bound earns the loop head's own message rather than the index
-// rules' complaint about a range nobody wrote inside brackets.
 func check_for_stmt(tc: *TypeChecker, id: int64, s: StmtNode) -> void {
     a: *Ast = (*tc).ast
     subject: ExprNode = vec_get((*a).exprs, s.b)
@@ -440,6 +381,10 @@ func check_for_stmt(tc: *TypeChecker, id: int64, s: StmtNode) -> void {
     if key_ast >= 0 { declare_binding_ast(tc, ast_name(a, s.a), key_ast) }
     set_esc(tc, ast_name(a, s.a), false, false)
     if is_container || is_managed_ty(tc, elem) { declare_own(tc, ast_name(a, s.a), own_borrow()) }
+    // A tuple the binder reads lends its members, which the iterand still owns, and an
+    // array the binder reads is a copy each pass writes again
+    note_tuple_binder(tc, ast_name(a, s.a), elem, false)
+    note_each_binder(tc, ast_name(a, s.a), elem)
     // The optional second binder is the map-pair form's value, typed V when the
     // iterand's AST type is known and a borrow for the same reason the key is:
     // map_val_at hands back a view the map still owns. It is only reachable
@@ -477,8 +422,8 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
         if !is_place_expr(tc, s.a) {
             tc_emit(tc, assign_place_msg(tc, s.a), lhs.lo, lhs.hi)
         }
-        if !compat((*tc).ty, lt, rt) && !check_char_array_lit(tc, lt, s.b) && !literal_members_convert(tc, lt, s.b) {
-            tc_emit(tc, "assignment type mismatch", lhs.lo, lhs.hi)
+        if !compat((*tc).ty, lt, rt) && !check_char_array_lit(tc, lt, s.b) && !literal_members_convert(tc, lt, s.b) && !literal_target_takes(tc, lt, rt, s.a) {
+            tc_emit(tc, mismatch_or_nested_view(tc, lt, rt, s.b, "assignment type mismatch"), lhs.lo, lhs.hi)
         }
         check_int_fits(tc, s.b, lt)
         if lhs.kind == xk_ident() {
@@ -493,7 +438,15 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
         if lhs.kind == xk_ident() {
             dst: string = ast_name(a, lhs.a)
             esc: EscPair = value_escape(tc, s.b)
-            assign_esc(tc, dst, esc.slice, esc.closure)
+            // An array the target takes as a slice is a copy in this frame, viewed there
+            mut view_kind: int64 = array_view_kind(tc, s.b, rt, lt)
+            if view_kind == view_none() { view_kind = alloc_view_kind(tc, s.b, lt) }
+            if view_kind == view_none() && instance_shape(tc, s.b) { view_kind = instance_view_kind(tc, s.b, binding_ast_of(tc, dst)) }
+            if view_kind == view_none() { view_kind = open_assign_view(tc, dst, s.b, rt, lt) }
+            if carries_past_pass(tc, s.b, view_kind, dst) { refuse_loop_carry(tc, lhs.lo, lhs.hi) }
+            note_pass_view(tc, dst, s.b, view_kind)
+            assign_esc(tc, dst, esc.slice || view_kind != view_none(), esc.closure)
+            note_tuple_assign(tc, dst, s.b, lt)
             record_lambda_assign(tc, dst, s.b)
             if links_as_alias(tc, lt) || links_as_alias(tc, chain_ty(tc, s.b)) {
                 link_binding_aliases(tc, dst, s.b, true)
@@ -502,10 +455,21 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
             // A store rooted at a parameter is the summary's to report, by the parameter
             root: string = store_root(tc, s.a)
             is_local_root: bool = str_len(root) > 0 && param_alias_of(tc, root) < 0
+            mut view: int64 = array_view_kind(tc, s.b, rt, lt)
+            if view == view_none() && instance_shape(tc, s.b) { view = instance_view_kind(tc, s.b, escape_receiver_ast(tc, s.a)) }
             if (str_len(root) == 0 || is_local_root) && holds_temporary_slice(tc, s.b) {
                 refuse_kept_temporary(tc, s.b, lhs.lo, lhs.hi)
+            } else if (str_len(root) == 0 || is_local_root) && is_temporary_view(tc, s.b, view) {
+                refuse_kept_view(tc, s.b, view, lhs.lo, lhs.hi)
+            } else if carries_past_pass(tc, s.b, view, root) {
+                refuse_loop_carry(tc, lhs.lo, lhs.hi)
+            } else if !is_local_root && view == view_untyped() {
+                // The summary cannot type this value either, so the store through a
+                // parameter is judged here
+                refuse_kept_view(tc, s.b, view, lhs.lo, lhs.hi)
             } else if is_local_root {
-                esc2: EscPair = value_escape(tc, s.b)
+                own: EscPair = value_escape(tc, s.b)
+                esc2: EscPair = EscPair { slice: own.slice || view != view_none() || alloc_view_kind(tc, s.b, lt) != view_none(), closure: own.closure }
                 if esc2.slice || esc2.closure { raise_store_class(tc, s.a, root, esc2) }
             }
         }
@@ -534,7 +498,7 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
         if s.a == bop_pow() { check_pow_exponent(tc, lt2, rt2, s.c, lhs2.lo, lhs2.hi) }
         if s.a == bop_div() || s.a == bop_mod() { check_divisor(tc, s.a, s.c, lt2, lhs2.lo, lhs2.hi) }
         if !compat((*tc).ty, result, lt2) {
-            tc_emit(tc, "assignment type mismatch", lhs2.lo, lhs2.hi)
+            tc_emit(tc, mismatch_or_nested_view(tc, result, lt2, -1, "assignment type mismatch"), lhs2.lo, lhs2.hi)
         }
         check_int_fits(tc, s.c, lt2)
         check_assign_target(tc, s.b)
@@ -568,8 +532,7 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
         if cn.kind != tyk_bool() && cn.kind != tyk_unknown() {
             tc_emit(tc, "if condition must be a bool", cond.lo, cond.hi)
         }
-        branch_block(tc, s.b)
-        if s.c >= 0 { branch_block(tc, s.c) }
+        check_if_paths(tc, s.b, s.c)
     } else if s.kind == sk_break() {
         if (*tc).loop_depth == 0 {
             tc_emit(tc, "break is only legal inside a loop", s.a, s.b)
@@ -624,7 +587,7 @@ export func check_block_no_scope(tc: *TypeChecker, block_id: int64) -> void {
     }
 }
 
-func check_block(tc: *TypeChecker, block_id: int64) -> void {
+export func check_block(tc: *TypeChecker, block_id: int64) -> void {
     push_scope(tc)
     check_block_no_scope(tc, block_id)
     pop_scope(tc)

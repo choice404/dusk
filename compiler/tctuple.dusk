@@ -1,0 +1,398 @@
+/** tctuple: who owns what a tuple binding holds. A tuple bound from a value no place
+ *  holds, a call's result or a literal, owns its managed members, and the first
+ *  destructure of it hands them to its binders and takes them out of the tuple, so a
+ *  second destructure only borrows. A tuple read out of a place, a parameter, a field,
+ *  an element, a dereference, or another binding, owns nothing: the place still does,
+ *  so every binder of it borrows. A move of a tuple binding hands over what the binding
+ *  held and takes it out, and a lambda's capture only borrows. The record sits beside
+ *  the binding's own ownership record, keyed by the name and a '#', so a branch
+ *  restores it the way it restores a move. Surface only, like every ownership record. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcplace
+@import tcown
+@import tcstrown
+@import tctemp
+
+// Why a binder borrows what a destructure handed it: an earlier destructure took the
+// tuple's members, the tuple binding only borrows them, a place holds the tuple, a
+// lambda borrows its capture, or a move took the members
+func borrow_taken() -> int64 { return 1 }
+func borrow_binding() -> int64 { return 2 }
+func borrow_place() -> int64 { return 3 }
+func borrow_captured() -> int64 { return 4 }
+func borrow_moved() -> int64 { return 5 }
+
+// The record a move leaves on a tuple binding whose members it took, beside the
+// own_moved a destructure leaves
+func taken_by_move() -> int64 { return 4 }
+
+// The key a lambda body's scope carries, which no name spells
+func closure_key() -> string { return "#closure" }
+
+// The ownership record of a tuple binding's members, beside its own record
+func whole_key(name: string) -> string { return name + "#" }
+
+// The record of why a binder borrows, beside its own record
+func origin_key(name: string) -> string { return name + "#of" }
+
+/** Records whether a tuple binding owns its managed members: one bound from a value no
+ *  place holds owns them, one bound from a move holds what the moved binding held and
+ *  takes it, and one bound from a place or with `ref` borrows them
+ *  @params tc - The surface checker
+ *  @params name - The binding's name
+ *  @params value_id - The initializer
+ *  @params tyid - The binding's type
+ *  @params is_ref - Whether the binding is written with `ref` */
+export func note_tuple_binding(tc: *TypeChecker, name: string, value_id: int64, tyid: int64, is_ref: bool) -> void {
+    if (*tc).types_only || !may_hold_tuple(tc, value_id, tyid) { return }
+    if is_ref {
+        declare_own(tc, whole_key(name), own_borrow())
+        return
+    }
+    declare_own(tc, whole_key(name), hand_over(tc, value_id))
+}
+
+// Whether a binding may hold a tuple: its type is one, or the surface cannot read its
+// type, as for a method's result, a generic call's, or a branch used as a value. Only a
+// destructure reads the record, and only a tuple destructures
+func may_hold_tuple(tc: *TypeChecker, value_id: int64, tyid: int64) -> bool {
+    kind: int64 = ty_get((*tc).ty, tyid).kind
+    return kind == tyk_tuple() || (kind == tyk_unknown() && value_id >= 0)
+}
+
+// What a tuple value hands the binding it lands in, owner or borrow, taking a moved
+// binding's members when the move hands them over
+func hand_over(tc: *TypeChecker, value_id: int64) -> int64 {
+    if !tuple_value_owns(tc, value_id) { return own_borrow() }
+    take_moved_tuple(tc, value_id)
+    return own_owner()
+}
+
+/** Whether a tuple value hands its members over: a call's result, a literal, an awaited
+ *  task, or any other value no place holds, and a branch only when every arm does. A
+ *  move of a tuple binding hands over what the binding held. A name and a dereference
+ *  only lend them, and so does a field or an element of anything but a call's result,
+ *  since a literal read that way may copy a tuple a place holds
+ *  @params tc - The surface checker
+ *  @params value_id - The value
+ *  @returns {bool} - True when the value's members are its own to hand over */
+export func tuple_value_owns(tc: *TypeChecker, value_id: int64) -> bool {
+    if value_id < 0 { return true }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) {
+            if !tuple_value_owns(tc, branch_tail_at(a, e, i)) { return false }
+        }
+        return true
+    }
+    moved: string = moved_tuple_name(tc, value_id)
+    if str_len(moved) > 0 { return tuple_state(tc, moved) == own_owner() }
+    if e.kind == xk_unary() && e.a == uop_deref() { return false }
+    if (e.kind == xk_field() || e.kind == xk_index()) && vec_get((*a).exprs, e.a).kind != xk_call() { return false }
+    return !is_place_expr(tc, value_id)
+}
+
+// The tuple binding a `move(name)` call moves, or the empty string for any other value
+func moved_tuple_name(tc: *TypeChecker, value_id: int64) -> string {
+    if value_id < 0 { return "" }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_call() || e.c != 1 { return "" }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() || !str_eq(ast_name(a, callee.a), "move") || is_local(tc, "move") { return "" }
+    arg: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, e.b))
+    if arg.kind != xk_ident() { return "" }
+    name: string = ast_name(a, arg.a)
+    if ty_get((*tc).ty, lookup(tc, name)).kind != tyk_tuple() { return "" }
+    return name
+}
+
+// Takes the members of the tuple binding a value moves when the binding owns them, in
+// every arm of a branch
+func take_moved_tuple(tc: *TypeChecker, value_id: int64) -> void {
+    if value_id < 0 { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) { take_moved_tuple(tc, branch_tail_at(a, e, i)) }
+        return
+    }
+    moved: string = moved_tuple_name(tc, value_id)
+    if str_len(moved) == 0 || tuple_state(tc, moved) != own_owner() { return }
+    map_put(declaring_owns(tc, moved), whole_key(moved), taken_by_move())
+}
+
+// How a tuple binding holds its members: own_owner, own_borrow, own_moved after a
+// destructure took them, or taken_by_move. A binding with no record, a parameter or a
+// loop binder, borrows, and so does a capture inside a lambda. A name the surface
+// cannot type and nothing recorded answers 0
+func tuple_state(tc: *TypeChecker, name: string) -> int64 {
+    scope: *Map<string, int64> = declaring_owns(tc, name)
+    key: string = whole_key(name)
+    is_recorded: bool = map_has(scope, key)
+    kind: int64 = ty_get((*tc).ty, lookup(tc, name)).kind
+    is_tuple: bool = kind == tyk_tuple()
+    if (is_tuple || is_recorded || kind == tyk_unknown()) && is_captured(tc, name) { return own_borrow() }
+    if is_recorded { return unwrap_or(map_get(scope, key), 0) }
+    if is_tuple { return own_borrow() }
+    return 0
+}
+
+// Whether a name is declared outside the lambda whose body is being checked
+func is_captured(tc: *TypeChecker, name: string) -> bool {
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 { return false }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in index + 1..vec_len(owns) {
+        if map_has(vec_get(owns, i), closure_key()) { return true }
+    }
+    return false
+}
+
+/** Marks the scope a lambda body opens, so a tuple it captures only lends its members
+ *  @params tc - The surface checker, the lambda's scope just pushed */
+export func mark_closure_scope(tc: *TypeChecker) -> void {
+    declare_own(tc, closure_key(), 0)
+}
+
+/** Whether a tuple literal's member lends what it holds rather than handing it over: a
+ *  tuple a place holds, or a move of a tuple binding that only borrows. A move that
+ *  hands the members over takes them out of the moved binding
+ *  @params tc - The surface checker
+ *  @params member_id - The literal's member
+ *  @returns {bool} - True when the member's binder must borrow */
+export func tuple_member_lends(tc: *TypeChecker, member_id: int64) -> bool {
+    if (*tc).types_only || member_id < 0 { return false }
+    if ty_get((*tc).ty, temp_base_ty(tc, member_id)).kind != tyk_tuple() { return false }
+    return hand_over(tc, member_id) == own_borrow()
+}
+
+/** Records whether a tuple binder of a destructure owns its own members, which it does
+ *  only when the destructure handed it ownership
+ *  @params tc - The surface checker
+ *  @params name - The binder's name
+ *  @params tyid - The binder's type
+ *  @params is_owned - Whether the destructure hands its binders ownership */
+export func note_tuple_binder(tc: *TypeChecker, name: string, tyid: int64, is_owned: bool) -> void {
+    kind: int64 = ty_get((*tc).ty, tyid).kind
+    if (*tc).types_only || (kind != tyk_tuple() && kind != tyk_unknown()) { return }
+    if is_owned {
+        declare_own(tc, whole_key(name), own_owner())
+        return
+    }
+    declare_own(tc, whole_key(name), own_borrow())
+}
+
+/** Records a tuple binding's new value on assignment, in the scope that declares it
+ *  @params tc - The surface checker
+ *  @params name - The assigned binding
+ *  @params value_id - The assigned value
+ *  @params tyid - The binding's type */
+export func note_tuple_assign(tc: *TypeChecker, name: string, value_id: int64, tyid: int64) -> void {
+    if (*tc).types_only || ty_get((*tc).ty, tyid).kind != tyk_tuple() { return }
+    map_put(declaring_owns(tc, name), whole_key(name), hand_over(tc, value_id))
+}
+
+// The ownership scope that declares a name, or a fresh empty one when no scope does
+func declaring_owns(tc: *TypeChecker, name: string) -> *Map<string, int64> {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len(owns) { return alloc(map_new()) }
+    return vec_get(owns, index)
+}
+
+/** Decides whether a destructure hands its binders ownership of the members, and takes
+ *  them out of the tuple when it does: a value no place holds always hands them over, a
+ *  tuple binding that owns its members hands them over once, a move hands over what the
+ *  moved binding held, and everything else, a parameter, a binding that borrows, one
+ *  already destructured or moved, a lambda's capture, a branch that may yield a place,
+ *  or a field, element, or dereference, only lends them. A binding whose type is not
+ *  yet a tuple keeps the answer it always had
+ *  @params tc - The surface checker
+ *  @params value_id - The destructured value
+ *  @returns {int64} - 0 when the binders own their members, or why they borrow */
+export func take_tuple_members(tc: *TypeChecker, value_id: int64) -> int64 {
+    if (*tc).types_only || value_id < 0 { return 0 }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    moved: string = moved_tuple_name(tc, value_id)
+    if str_len(moved) > 0 { return take_binding(tc, moved) }
+    if e.kind != xk_ident() {
+        if !tuple_value_owns(tc, value_id) { return borrow_place() }
+        take_moved_tuple(tc, value_id)
+        return 0
+    }
+    return take_binding(tc, ast_name(a, e.a))
+}
+
+// Takes a tuple binding's members for a destructure or a move when it owns them, or
+// says why the binders only borrow
+func take_binding(tc: *TypeChecker, name: string) -> int64 {
+    state: int64 = tuple_state(tc, name)
+    // A name nothing recorded and the surface cannot type is a tuple, since it
+    // destructures, so its first destructure takes the members once
+    if state == 0 {
+        map_put(declaring_owns(tc, name), whole_key(name), own_moved())
+        return 0
+    }
+    if state == own_moved() { return borrow_taken() }
+    if state == taken_by_move() { return borrow_moved() }
+    if state != own_owner() {
+        if is_captured(tc, name) { return borrow_captured() }
+        return borrow_binding()
+    }
+    map_put(declaring_owns(tc, name), whole_key(name), own_moved())
+    return 0
+}
+
+/** Records why a destructure binder borrows, so freeing or moving it names the tuple
+ *  @params tc - The surface checker
+ *  @params binder - The binder's name
+ *  @params value_id - The destructured value
+ *  @params why - The reason take_tuple_members gave */
+export func note_tuple_origin(tc: *TypeChecker, binder: string, value_id: int64, why: int64) -> void {
+    if (*tc).types_only || value_id < 0 { return }
+    if why == 0 {
+        // A binder no tuple lends clears what an earlier binder of its name left here
+        owns: *Vector<*Map<string, int64>> = (*tc).owns
+        if vec_len(owns) == 0 { return }
+        if map_has(vec_get(owns, vec_len(owns) - 1), origin_key(binder)) { declare_own(tc, origin_key(binder), 0) }
+        return
+    }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    mut source: int64 = -1
+    if e.kind == xk_ident() { source = e.a }
+    if str_len(moved_tuple_name(tc, value_id)) > 0 { source = vec_get((*a).exprs, vec_get((*a).kids, e.b)).a }
+    // Offset past the ownership tags, so no count of borrow records reads it as one
+    declare_own(tc, origin_key(binder), (source + 2) * 8 + why)
+}
+
+/** The refusal for freeing or moving a binder that borrows a tuple's member, naming the
+ *  tuple, or the empty string for any other binding
+ *  @params tc - The surface checker
+ *  @params name - The freed or moved binding
+ *  @params verb - What the refused call does, "free" or "move"
+ *  @params noun - What the binding holds, "pointer" or "string"
+ *  @returns {string} - The sentence, or the empty string */
+export func tuple_borrow_msg(tc: *TypeChecker, name: string, verb: string, noun: string) -> string {
+    if (*tc).types_only { return "" }
+    scope: *Map<string, int64> = declaring_owns(tc, name)
+    code: int64 = unwrap_or(map_get(scope, origin_key(name)), 0)
+    if code < 8 { return "" }
+    why: int64 = code % 8
+    head: string = "cannot " + verb + " a borrowed " + noun + "; "
+    mut tail: string = "frees it"
+    if !str_eq(verb, "free") { tail = "can move it" }
+    if why == borrow_place() || code / 8 < 2 { return head + "the destructured tuple is still held by a place, so only that place's owner " + tail }
+    source: string = "'" + ast_name((*tc).ast, code / 8 - 2) + "'"
+    if why == borrow_taken() { return head + "an earlier destructure of " + source + " took its members, so only that destructure's binder " + tail }
+    if why == borrow_moved() { return head + source + " was moved, which took its members, so only a destructure of the value it moved to " + tail }
+    if why == borrow_captured() { return head + "this lambda captures " + source + ", which only borrows its members, so only their owner outside the lambda " + tail }
+    return head + source + " only borrows its members, so only their owner " + tail
+}
+
+// Whether an ownership record is a tuple binding's record of its members
+/** Whether a key is a tuple binding's member record
+ *  @params key - An ownership record's key
+ *  @returns {bool} - True for a name followed by '#' */
+export func is_whole_key(key: string) -> bool {
+    width: int64 = str_len(key)
+    return width > 1 && key[width - 1] == '#'
+}
+
+/** Whether any scope holds a tuple binding's member record, so a branch has records to
+ *  start from and to join
+ *  @params tc - The surface checker
+ *  @returns {bool} - True when some tuple binding records its members */
+export func has_tuple_records(tc: *TypeChecker) -> bool {
+    if (*tc).types_only { return false }
+    for scope in (*tc).owns {
+        for j in 0..map_len(scope) {
+            if is_whole_key(map_key_at(scope, j)) { return true }
+        }
+    }
+    return false
+}
+
+/** The tuple member records of every scope, so a branch can start from them and the
+ *  join can collect what each branch left
+ *  @params tc - The surface checker
+ *  @returns {*Vector<*Map<string, int64>>} - One map per scope, the member records alone */
+export func tuple_records(tc: *TypeChecker) -> *Vector<*Map<string, int64>> {
+    out: *Vector<*Map<string, int64>> = alloc(vec_new())
+    if (*tc).types_only || !has_tuple_records(tc) { return out }
+    for scope in (*tc).owns {
+        records: *Map<string, int64> = alloc(map_new())
+        for j in 0..map_len(scope) {
+            key: string = map_key_at(scope, j)
+            if is_whole_key(key) { map_put(records, key, map_val_at(scope, j)) }
+        }
+        vec_push(out, records)
+    }
+    return out
+}
+
+/** Puts saved tuple member records back, so the next branch starts where the first did,
+ *  and drops a record a path wrote that the saved records never held
+ *  @params tc - The surface checker
+ *  @params records - Records tuple_records took */
+export func reset_tuple_records(tc: *TypeChecker, records: *Vector<*Map<string, int64>>) -> void {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in 0..vec_len(records) {
+        if i >= vec_len(owns) { return }
+        saved: *Map<string, int64> = vec_get(records, i)
+        scope: *Map<string, int64> = vec_get(owns, i)
+        drop_unsaved(scope, saved)
+        for j in 0..map_len(saved) { map_put(scope, map_key_at(saved, j), map_val_at(saved, j)) }
+    }
+}
+
+// Drops the member records a scope holds that the saved records do not
+func drop_unsaved(scope: *Map<string, int64>, saved: *Map<string, int64>) -> void {
+    mut stale: int64 = 0
+    for j in 0..map_len(scope) {
+        key: string = map_key_at(scope, j)
+        if is_whole_key(key) && !map_has(saved, key) { stale++ }
+    }
+    if stale == 0 { return }
+    keys: *Vector<string> = alloc(vec_new())
+    for k in 0..map_len(scope) {
+        key2: string = map_key_at(scope, k)
+        if is_whole_key(key2) && !map_has(saved, key2) { vec_push(keys, key2) }
+    }
+    for key3 in keys { map_remove(scope, key3) }
+}
+
+/** Carries the tuple member records a branch or a loop body took past the end of it,
+ *  the way a moved binding stays moved: the body restores the records it started from,
+ *  and the path through it took the members
+ *  @params tc - The surface checker, its records as the body left them
+ *  @params saved - The records the body started from, about to be restored */
+export func keep_tuple_takes(tc: *TypeChecker, saved: *Vector<*Map<string, int64>>) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in 0..vec_len(saved) {
+        if i >= vec_len(owns) { return }
+        before: *Map<string, int64> = vec_get(saved, i)
+        now: *Map<string, int64> = vec_get(owns, i)
+        for j in 0..map_len(now) {
+            key: string = map_key_at(now, j)
+            if !is_whole_key(key) || map_val_at(now, j) == own_owner() { continue }
+            // A record the body wrote for a name the surface cannot type is its first take
+            is_untaken: bool = !map_has(before, key) && ty_get((*tc).ty, lookup(tc, substring(key, 0, str_len(key) - 1))).kind != tyk_tuple()
+            if is_untaken || unwrap_or(map_get(before, key), 0) == own_owner() { map_put(before, key, map_val_at(now, j)) }
+        }
+    }
+}

@@ -17,6 +17,9 @@
 @import tcown
 @import tcexpr
 @import tcexprprep
+@import tctuple
+@import tctuplepath
+@import tclitconv
 
 // The ownership one branch tail contributes to a managed-pointer if expression. Parallel
 // to arm_own_value with the pattern cases dropped, since an if binds no payload: a name
@@ -128,9 +131,15 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     mut any_managed: bool = false
     mut ref_ty: int64 = -1
     mut disagreed: bool = false
+    agreement: *BranchTypes = branch_types_new()
+    // Each branch starts from the tuple records the if did, and a tuple a path took is taken
+    is_tracked: bool = has_tuple_records(tc)
+    entry: *Vector<*Map<string, int64>> = branch_entry(tc, is_tracked)
+    mut join: PathJoin = no_paths(entry)
     mut i: int64 = 0
     while i < branch_count(a, e) {
         blk: int64 = branch_block_at(a, e, i)
+        if is_tracked && i > 0 { reset_tuple_records(tc, entry) }
         push_scope(tc)
         // A branch whose tail is itself a branching expression must run its own ownership
         // judgment inside a managed context, or it records nothing and a borrow laundered
@@ -172,12 +181,13 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
             if (*tc).types_only {
                 atn: TyNode = ty_get((*tc).ty, at)
                 if atn.kind != tyk_unknown() && !disagreed {
-                    if ref_ty < 0 {
-                        ref_ty = at
-                    } else if !compat((*tc).ty, ref_ty, at) {
+                    agreed: int64 = join_branch_type(tc, agreement, ref_ty, tail_id, at)
+                    if agreed < 0 {
                         tailx: ExprNode = vec_get((*a).exprs, tail_id)
                         tc_emit(tc, "the branches of an if expression must agree on type", tailx.lo, tailx.hi)
                         disagreed = true
+                    } else {
+                        ref_ty = agreed
                     }
                 }
             } else {
@@ -185,17 +195,27 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
                 vec_push(own_vals, branch_own_value(tc, tail_id, at))
                 vec_push(copy_faults, branch_copy_fault(tc, tail_id))
                 vec_push(own_tails, tail_id)
+                note_tail_escape(tc, tail_id)
             }
         }
         pop_scope(tc)
+        if is_tracked { join = arm_path(tc, blk, entry, join) }
         i++
     }
+    if is_tracked { settle_paths(tc, entry, join) }
     (*tc).branch_depth--
     check_branch_lambdas(tc, e)
     if !(*tc).types_only && (ctx == 1 || any_managed) {
         finalize_result_own(tc, id, own_vals, copy_faults, own_tails, "the branches of an if expression must agree on ownership of its result")
     }
     if (*tc).types_only && !disagreed && ref_ty >= 0 {
+        // A branch whose array literal the agreed array would not fit disagrees
+        short: int64 = branch_short_literal(tc, agreement, ref_ty)
+        if short >= 0 {
+            shortx: ExprNode = vec_get((*a).exprs, short)
+            tc_emit(tc, "the branches of an if expression must agree on type", shortx.lo, shortx.hi)
+            return ty_unknown((*tc).ty)
+        }
         // A literal branch adapts to whatever width the branches agreed on, so the
         // agreement alone would let `y := if c { a } else { 300 }` over an int8 a store a
         // truncated 44 through the slot the first branch sized. Ranging the literal tails

@@ -19,6 +19,8 @@
 @import tcscope
 @import tciface
 @import tcesc
+@import tcarrview
+@import tcloopview
 @import summary
 @import sumflow
 @import sumcall
@@ -125,7 +127,7 @@ export func call_result_escape(tc: *TypeChecker, callee_id: int64, arg_off: int6
     mut out: EscPair = esc_none()
     for index in 0..count {
         if ce.opaque || ps_has(ce.sum.returns_alias | ce.sum.reads_through, index) {
-            out = esc_or(out, value_escape(tc, result_arg_id(tc, arg_off, index, receiver)))
+            out = esc_or(out, call_operand_escape(tc, callee_id, arg_off, arg_len, index, receiver))
         }
     }
     return out
@@ -174,7 +176,7 @@ export func call_frame_origin(tc: *TypeChecker, e: ExprNode) -> FrameOrigin {
     if receiver >= 0 { count++ }
     for index in 0..count {
         if ce.opaque || ps_has(ce.sum.returns_alias | ce.sum.reads_through, index) {
-            esc: EscPair = value_escape(tc, result_arg_id(tc, e.b, index, receiver))
+            esc: EscPair = call_operand_escape(tc, e.a, e.b, e.c, index, receiver)
             if esc.slice || esc.closure { return FrameOrigin { has: true, lo: e.lo, hi: e.hi, idx: index } }
         }
     }
@@ -321,6 +323,15 @@ func call_return_view_msg(n: int64) -> string {
 // message when a call stored a frame view into the returned local, else the
 // intraprocedural message existing tests depend on.
 export func report_slice_escape(tc: *TypeChecker, expr_id: int64) -> void {
+    report_slice_escape_as(tc, expr_id, literal_converts(tc, expr_id))
+}
+
+/** The frame escape diagnostic for a returned slice, naming a conversion where the
+ *  value itself converts an array, when no call or store explains the view
+ *  @params tc - The surface checker
+ *  @params expr_id - The returned value
+ *  @params is_conversion - Whether an array converts to the slice where it is written */
+export func report_slice_escape_as(tc: *TypeChecker, expr_id: int64, is_conversion: bool) -> void {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, expr_id)
     fo: FrameOrigin = maybe_call_origin(tc, expr_id)
@@ -340,6 +351,10 @@ export func report_slice_escape(tc: *TypeChecker, expr_id: int64) -> void {
     }
     if slices_untyped_base(tc, expr_id) {
         tc_emit(tc, untyped_base_msg(), e.lo, e.hi)
+        return
+    }
+    if is_conversion {
+        tc_emit(tc, conversion_escape_msg(), e.lo, e.hi)
         return
     }
     tc_emit(tc, "a slice into a local array escapes its frame; put the backing on the heap", e.lo, e.hi)
@@ -390,6 +405,7 @@ export func send_value_root(tc: *TypeChecker, expr_id: int64) -> string {
 // leaf channel send for a direct chan_send in the sending frame.
 export func enforce_call_escape(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
     if (*tc).types_only { return }
+    first: int64 = vec_len((*tc).errors)
     // The checks between the two only report and raise escape flags, and tc_call_esc
     // reads none of them, so the relation the sink check read is the one routing needs
     read: CallEscRead = check_call_sinks(tc, callee_id, arg_off, arg_len, lo, hi)
@@ -402,6 +418,8 @@ export func enforce_call_escape(tc: *TypeChecker, callee_id: int64, arg_off: int
     check_deep_method_escape(tc, callee_id, arg_off, arg_len, lo, hi)
     check_chan_send_flow(tc, callee_id, arg_off, arg_len)
     record_call_receiver_type(tc, callee_id, arg_off, arg_len, lo, hi)
+    // The checks above judge one call, so the call's span says each sentence once
+    drop_repeats_at(tc, first, lo, hi)
 }
 
 func has_method_summary(tc: *TypeChecker, callee_id: int64) -> bool {
@@ -485,7 +503,8 @@ func check_opaque_call_send(tc: *TypeChecker, callee_id: int64, arg_off: int64, 
     receiver: int64 = opaque_method_receiver(tc, callee_id)
     if receiver >= 0 { vec_push(operands, receiver) }
     for i in 0..arg_len { vec_push(operands, vec_get((*a).kids, arg_off + i)) }
-    for arg_id in operands {
+    for slot in 0..vec_len(operands) {
+        arg_id: int64 = vec_get(operands, slot)
         root: string = send_value_root(tc, arg_id)
         mut handled: bool = false
         if str_len(root) > 0 {
@@ -495,14 +514,21 @@ func check_opaque_call_send(tc: *TypeChecker, callee_id: int64, arg_off: int64, 
             }
         }
         if !handled {
-            esc: EscPair = value_escape(tc, arg_id)
+            mut esc: EscPair = value_escape(tc, arg_id)
+            written: int64 = slot - vec_len(operands) + arg_len
+            if written >= 0 { esc = call_arg_escape(tc, callee_id, arg_off, arg_len, written) }
             if esc.slice {
-                tc_emit(tc, "this call may store a view of the current frame beyond it; put the backing on the heap", lo, hi)
+                tc_emit(tc, opaque_store_msg(), lo, hi)
             } else if esc.closure {
                 tc_emit(tc, "this call may store a closure that captures the current frame beyond it; put the captured backing on the heap", lo, hi)
             }
         }
     }
+}
+
+// The refusal of an opaque callee that may keep a view of the frame
+func opaque_store_msg() -> string {
+    return "this call may store a view of the current frame beyond it; put the backing on the heap"
 }
 
 func emit_opaque_send(tc: *TypeChecker, root: string, prov: FlowProv, lo: int64, hi: int64) -> void {
@@ -557,9 +583,10 @@ func check_call_sinks(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_le
         if ps_has(sum.sinks, j) {
             arg_id: int64 = vec_get((*a).kids, arg_off + j)
             root: string = send_value_root(tc, arg_id)
-            if holds_temporary_slice(tc, arg_id) {
-                refuse_kept_temporary(tc, arg_id, lo, hi)
-            } else if str_len(root) > 0 && (is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
+            is_view: bool = arg_view_kind(tc, callee_id, arg_off, arg_len, j) != view_none()
+            if call_arg_temporary(tc, callee_id, arg_off, arg_len, j) {
+                refuse_kept_arg(tc, callee_id, arg_off, arg_len, j, lo, hi)
+            } else if str_len(root) > 0 && (is_view || is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
                 prov: FlowProv = unwrap_or(map_get(fp, root), no_flow_prov())
                 emit_sink_reject(tc, cname, root, ps_has(sum.collect_sinks, j), prov, lo, hi)
             }
@@ -588,7 +615,8 @@ func check_lambda_call_sinks(tc: *TypeChecker, callee_id: int64, arg_off: int64,
         if ps_has(sinks, j) {
             arg_id: int64 = vec_get((*a).kids, arg_off + j)
             root: string = send_value_root(tc, arg_id)
-            if str_len(root) > 0 && (is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
+            is_view: bool = arg_view_kind(tc, callee_id, arg_off, arg_len, j) != view_none()
+            if str_len(root) > 0 && (is_view || is_esc_slice(tc, root) || is_esc_closure(tc, root)) {
                 prov: FlowProv = unwrap_or(map_get(fp, root), no_flow_prov())
                 emit_sink_reject(tc, cname, root, ps_has(collect, j), prov, lo, hi)
             }
@@ -658,7 +686,7 @@ func apply_call_flows(tc: *TypeChecker, read: CallEscRead, callee_id: int64, arg
     // reads x back into y sees x clean at both edges).
     src: *Vector<EscPair> = alloc(vec_new())
     for s in 0..arg_len {
-        vec_push(src, value_escape(tc, vec_get((*a).kids, arg_off + s)))
+        vec_push(src, call_arg_escape(tc, callee_id, arg_off, arg_len, s))
     }
     if !ce.opaque { link_call_store_aliases(tc, ce.sum, arg_off, arg_len) }
     mut x: int64 = 0
@@ -667,7 +695,9 @@ func apply_call_flows(tc: *TypeChecker, read: CallEscRead, callee_id: int64, arg
         if src_esc.slice || src_esc.closure {
             // A slice of a temporary array is refused once at the first place the callee
             // keeps it whose type can hold a view, rather than flagging the destination
-            is_temporary: bool = holds_temporary_slice(tc, vec_get((*a).kids, arg_off + x))
+            is_temporary: bool = call_arg_temporary(tc, callee_id, arg_off, arg_len, x)
+            mut src_view: int64 = view_none()
+            if (*tc).loop_depth > 0 { src_view = arg_view_kind(tc, callee_id, arg_off, arg_len, x) }
             mut y: int64 = 0
             while y < arg_len && y < 64 {
                 mut edge: bool = false
@@ -679,7 +709,11 @@ func apply_call_flows(tc: *TypeChecker, read: CallEscRead, callee_id: int64, arg
                 destination_id: int64 = vec_get((*a).kids, arg_off + y)
                 if edge && destination_holds_no_place(tc, destination_id) { edge = false }
                 if edge && is_temporary && destination_keeps_view(tc, destination_id) {
-                    refuse_kept_temporary(tc, vec_get((*a).kids, arg_off + x), lo, hi)
+                    refuse_kept_arg(tc, callee_id, arg_off, arg_len, x, lo, hi)
+                    y = arg_len
+                    edge = false
+                } else if edge && destination_keeps_view(tc, destination_id) && carries_past_pass(tc, vec_get((*a).kids, arg_off + x), src_view, send_value_root(tc, destination_id)) {
+                    refuse_loop_carry(tc, lo, hi)
                     y = arg_len
                     edge = false
                 }

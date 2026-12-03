@@ -28,6 +28,10 @@
 @import tccharlit
 @import tcborrowty
 @import tcletinit
+@import tcarrview
+@import tcviewinst
+@import tctuple
+@import tcloopview
 
 func annot_mismatch_msg(name: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -254,6 +258,9 @@ func record_member_own_rec(tc: *TypeChecker, prefix: string, value: ExprNode) ->
         key: string = tuple_member_key(prefix, i)
         if me.kind == xk_tuple() {
             record_member_own_rec(tc, key, me)
+        } else if tuple_member_lends(tc, mid) {
+            // A tuple member a place holds lends its members to whatever takes it back out
+            map_put((*tc).tuple_member_own, key, own_borrow())
         } else if me.kind == xk_ident() {
             if member_ident_own(tc, ast_name(a, me.a)) == own_borrow() {
                 map_put((*tc).tuple_member_own, key, own_borrow())
@@ -361,8 +368,8 @@ func single_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         // caret sits on the bound the source holds and the sentence is the loop head's.
         if (stmt.d & let_range_bound()) != 0 {
             judge_range_bound(tc, stmt.c, vt)
-        } else if !compat((*tc).ty, lt, vt) && !check_char_array_lit(tc, lt, stmt.c) && !literal_members_convert(tc, lt, stmt.c) {
-            tc_emit(tc, annot_mismatch_msg(ast_name(a, b.name)), value.lo, value.hi)
+        } else if !compat((*tc).ty, lt, vt) && !check_char_array_lit(tc, lt, stmt.c) && !literal_members_convert(tc, lt, stmt.c) && !annotated_alloc_converts(tc, lt, stmt.c) {
+            tc_emit(tc, mismatch_or_nested_view(tc, lt, vt, stmt.c, annot_mismatch_msg(ast_name(a, b.name))), value.lo, value.hi)
         }
         check_lit_fits_target(tc, stmt.c, lt)
         tyid = lt
@@ -387,7 +394,12 @@ func single_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     name: string = ast_name(a, b.name)
     reject_binder_name(tc, name, tyid, value.lo, value.hi)
     verdict: InitVerdict = judge_single_init(tc, stmt, b, value, vt, tyid)
+    mut bind_view: int64 = view_none()
+    if b.ty >= 0 { bind_view = binding_view_kind(tc, stmt.c, vt, tyid, b.ty) }
     record_tuple_member_own(tc, name, value)
+    note_tuple_binding(tc, name, stmt.c, tyid, (stmt.d & 2) != 0)
+    note_open_binding(tc, name, stmt.c, tyid)
+    note_literal_binding(tc, name, stmt.c, b.ty, tyid)
     enter_binder(tc, name, tyid, (stmt.d & 1) != 0, value.lo, value.hi)
     if !(*tc).types_only { declare_borrow_ast(tc, name, borrow_ast) }
     if verdict.wants_own {
@@ -403,7 +415,12 @@ func single_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     // of t reads a borrow rather than the owner default.
     if (stmt.d & 2) != 0 { record_ref_member_borrows(tc, ast_name(a, b.name), tyid) }
     link_binding_aliases(tc, ast_name(a, b.name), stmt.c, false)
-    set_esc(tc, ast_name(a, b.name), verdict.esc.slice, verdict.esc.closure)
+    // An array the annotation takes as a slice is a copy in this frame, viewed there,
+    // unless the annotation holds no reference
+    mut esc: EscPair = verdict.esc
+    if bind_view != view_none() && !written_carries_nothing(tc, b.ty) { esc = EscPair { slice: true, closure: esc.closure } }
+    note_pass_view(tc, name, stmt.c, bind_view)
+    set_esc(tc, name, esc.slice, esc.closure)
     record_lambda_let(tc, ast_name(a, b.name), stmt.c)
     record_ptr_borrows(tc, ast_name(a, b.name), stmt.c, tyid)
 }
@@ -435,6 +452,20 @@ func record_destructure_owns(tc: *TypeChecker, stmt: StmtNode, own_writes: *Vect
     }
 }
 
+// How one member of a destructure lands in its binder, judged before any binder enters
+// scope: an array the binder's annotation takes as a slice is a copy in this frame
+func destructure_member_view(tc: *TypeChecker, stmt: StmtNode, parts: *Vector<int64>, is_literal: bool, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + index))
+    if b.ty < 0 { return view_none() }
+    slot: int64 = tc_type(tc, b.ty)
+    if is_literal {
+        value: ExprNode = vec_get((*a).exprs, stmt.c)
+        return array_view_kind(tc, vec_get((*a).kids, value.a + index), ty_unknown((*tc).ty), slot)
+    }
+    return member_view_kind(tc, stmt.c, declared_member_ty(tc, stmt.c, index, vec_get(parts, index)), slot)
+}
+
 func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     a: *Ast = (*tc).ast
     value: ExprNode = vec_get((*a).exprs, stmt.c)
@@ -464,6 +495,10 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     tyids: *Vector<int64> = alloc(vec_new())
     texts: *Vector<bool> = alloc(vec_new())
     own_writes: *Vector<int64> = alloc(vec_new())
+    // A destructure of a place lends its members, unless it is the first of a tuple
+    // binding that owns them, which hands them over and leaves the tuple lending
+    mut borrow_why: int64 = 0
+    if (stmt.d & 2) == 0 { borrow_why = take_tuple_members(tc, stmt.c) }
     for m in 0..stmt.b {
         b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + m))
         mut tyid: int64 = vec_get(parts, m)
@@ -475,7 +510,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
             // member as the annotated type.
             pn: TyNode = ty_get((*tc).ty, tyid)
             if pn.kind != tyk_unknown() && !compat((*tc).ty, lt, tyid) {
-                tc_emit(tc, annot_mismatch_msg(ast_name(a, b.name)), value.lo, value.hi)
+                tc_emit(tc, mismatch_or_nested_view(tc, lt, tyid, -1, annot_mismatch_msg(ast_name(a, b.name))), value.lo, value.hi)
             }
             // A tuple literal member is written straight into this binder, so it
             // ranges against the binder's annotation exactly as `n: uint8 = 256`
@@ -491,6 +526,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         }
         reject_binder_name(tc, ast_name(a, b.name), tyid, value.lo, value.hi)
         vec_push(tyids, tyid)
+        note_open_member(tc, ast_name(a, b.name), stmt.c, m, tyid)
         // A tuple member that is a branching expression, a match or an if used as a value,
         // takes the ownership verdict its branches agreed on, not an unconditional owner: a
         // borrowed extraction laundered through a destructure keeps its borrow so the freed
@@ -498,6 +534,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         // enters the ownership record even when is_managed_ty cannot see the part is managed,
         // mirroring the single-binding path.
         mut own_member: int64 = -1
+        mut member_lends: bool = false
         binder_name: string = ast_name(a, b.name)
         // A binder that takes a lambda literal's string parameter is one for cptr
         mut isText: bool = false
@@ -510,6 +547,8 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         if value.kind == xk_tuple() && value.b == stmt.b && !(*tc).types_only {
             member_id: int64 = vec_get((*a).kids, value.a + m)
             mem: ExprNode = vec_get((*a).exprs, member_id)
+            // A tuple member a place holds lends its members to the binder
+            member_lends = mem.kind != xk_tuple() && tuple_member_lends(tc, member_id)
             if mem.kind == xk_match() || mem.kind == xk_ifexpr() {
                 mv: int64 = match_own_of(tc, member_id)
                 if mv >= 0 { own_member = mv }
@@ -545,7 +584,17 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         mut own_tag: int64 = own_member
         if (stmt.d & 2) != 0 {
             if is_borrowable_ty(tc, tyid) || own_member >= 0 { own_tag = own_borrow() }
+        } else if borrow_why != 0 && (is_borrowable_ty(tc, tyid) || own_member >= 0 || ty_get((*tc).ty, tyid).kind == tyk_unknown()) {
+            // A member some other rule already lends keeps that rule's refusal
+            mut why: int64 = 0
+            if own_member != own_borrow() { why = borrow_why }
+            note_tuple_origin(tc, binder_name, stmt.c, why)
+            own_tag = own_borrow()
+        } else {
+            note_tuple_origin(tc, binder_name, stmt.c, 0)
         }
+        is_handed: bool = borrow_why == 0 && (stmt.d & 2) == 0 && !member_lends && own_member != own_borrow()
+        note_tuple_binder(tc, binder_name, tyid, is_handed)
         mut own_write: int64 = -1
         if is_managed_ty(tc, tyid) {
             own_write = own_owner()
@@ -567,6 +616,8 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     } else {
         whole = value_escape(tc, stmt.c)
     }
+    views: *Vector<int64> = alloc(vec_new())
+    for v in 0..stmt.b { vec_push(views, destructure_member_view(tc, stmt, parts, isLiteral, v)) }
     for k in 0..stmt.b {
         bk: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + k))
         enter_binder(tc, ast_name(a, bk.name), vec_get(tyids, k), (stmt.d & 1) != 0, value.lo, value.hi)
@@ -577,7 +628,9 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
             b2: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + n))
             member_id: int64 = vec_get((*a).kids, value.a + n)
             esc: EscPair = vec_get(escs, n)
-            set_esc(tc, ast_name(a, b2.name), esc.slice, esc.closure)
+            member_view: int64 = vec_get(views, n)
+            set_esc(tc, ast_name(a, b2.name), esc.slice || member_view != view_none(), esc.closure)
+            note_pass_view(tc, ast_name(a, b2.name), member_id, member_view)
             link_binding_aliases(tc, ast_name(a, b2.name), member_id, false)
             record_ptr_borrow_member(tc, ast_name(a, b2.name), member_id)
         }
@@ -588,6 +641,12 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
             if (whole.slice || whole.closure) && member_carries_view(tc, part) {
                 set_esc(tc, ast_name(a, b3.name), whole.slice, whole.closure)
             }
+            // A member array the binder's annotation takes as a slice is a copy in this frame
+            member_view: int64 = vec_get(views, q)
+            if member_view != view_none() {
+                set_esc(tc, ast_name(a, b3.name), true, whole.closure && member_carries_view(tc, part))
+            }
+            note_member_pass_view(tc, ast_name(a, b3.name), stmt.c, member_view, part)
             if links_as_alias(tc, part) {
                 link_binding_aliases(tc, ast_name(a, b3.name), stmt.c, false)
             }

@@ -1,0 +1,154 @@
+/** tcviewinst: an array that lands as a slice inside a generic instance. A struct
+ *  literal or an enum constructor whose field is typed by a type parameter takes its
+ *  instance from where it lands, so `w: Wrap<int64[]> = Wrap { v: mk(1) }` copies the
+ *  array into the current frame and the field holds a view of it. The surface pass
+ *  erases the instance's arguments from the checker's types, so the walk reads the
+ *  written slot instead: a binding's annotation, the declared result, a parameter, or
+ *  a field a declaration writes with its own arguments. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcown
+@import tcarrview
+@import summary
+@import viewgen
+
+/** How a value lands in a written slot through a generic instance: view_array or
+ *  view_untyped when some array reaches a field a type parameter types as a slice,
+ *  view_none otherwise. Only a path through a replaced type parameter counts, since
+ *  every other path is judged by the checker's own types
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression
+ *  @params slot_id - The written slot, or -1 when the value lands where nothing is written
+ *  @returns {int64} - view_array, view_untyped, or view_none */
+export func instance_view_kind(tc: *TypeChecker, value_id: int64, slot_id: int64) -> int64 {
+    if (*tc).types_only { return view_none() }
+    return instance_walk(tc, value_id, slot_id, false, 0)
+}
+
+/** Whether an enum constructor lands an array in a payload field its declaration writes
+ *  as a generic instance whose type parameter is a slice there
+ *  @params tc - The surface checker
+ *  @params e - The constructor call
+ *  @returns {bool} - True when the payload holds a view of the frame */
+export func instance_ctor_view(tc: *TypeChecker, e: ExprNode) -> bool {
+    if (*tc).types_only { return false }
+    return ctor_walk(tc, e, -1, false, 0) != view_none()
+}
+
+/** Whether a value has a shape the instance walk reads: a struct literal, a call, a
+ *  branch, a tuple, or an array literal
+ *  @params tc - The surface checker
+ *  @params value_id - The value expression
+ *  @returns {bool} - True when instance_view_kind may find a view */
+export func instance_shape(tc: *TypeChecker, value_id: int64) -> bool {
+    if value_id < 0 { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    // A call counts only in an enum constructor's shape, a variant selected off a name
+    if e.kind == xk_call() {
+        callee: ExprNode = vec_get((*a).exprs, e.a)
+        return callee.kind == xk_field() && vec_get((*a).exprs, callee.a).kind == xk_ident()
+    }
+    if e.kind == xk_struct_lit() || e.kind == xk_tuple() || e.kind == xk_array() { return true }
+    return e.kind == xk_ifexpr() || e.kind == xk_match()
+}
+
+func instance_walk(tc: *TypeChecker, value_id: int64, slot_id: int64, is_bound: bool, depth: int64) -> int64 {
+    if value_id < 0 || depth > 32 { return view_none() }
+    if is_bound && slot_id >= 0 {
+        found: int64 = array_view_kind(tc, value_id, ty_unknown((*tc).ty), tc_type(tc, slot_id))
+        if found != view_none() { return found }
+    }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_struct_lit() { return struct_walk(tc, e, slot_id, is_bound, depth) }
+    if e.kind == xk_call() { return ctor_walk(tc, e, slot_id, is_bound, depth) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        mut kind: int64 = view_none()
+        for i in 0..branch_count(a, e) {
+            found2: int64 = instance_walk(tc, branch_tail_at(a, e, i), slot_id, is_bound, depth + 1)
+            if found2 > kind { kind = found2 }
+        }
+        return kind
+    }
+    if slot_id < 0 { return view_none() }
+    slot: TypeNode = vec_get((*a).types, slot_id)
+    if e.kind == xk_tuple() && slot.kind == tk_tuple() { return range_walk(tc, e.a, e.b, slot.a, slot.b, is_bound, depth) }
+    if e.kind == xk_array() && slot.kind == tk_array() {
+        mut kind2: int64 = view_none()
+        for j in 0..e.b {
+            found3: int64 = instance_walk(tc, vec_get((*a).kids, e.a + j), slot.a, is_bound, depth + 1)
+            if found3 > kind2 { kind2 = found3 }
+        }
+        return kind2
+    }
+    return view_none()
+}
+
+// The strongest kind any member of a tuple literal lands with against its written slot
+func range_walk(tc: *TypeChecker, off: int64, len: int64, slot_off: int64, slot_len: int64, is_bound: bool, depth: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    mut kind: int64 = view_none()
+    for i in 0..len {
+        if i >= slot_len { break }
+        found: int64 = instance_walk(tc, vec_get((*a).kids, off + i), vec_get((*a).kids, slot_off + i), is_bound, depth + 1)
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+// A struct literal's fields against the slots its instance gives them; a slot naming
+// another type leaves the literal to its own declaration
+func struct_walk(tc: *TypeChecker, e: ExprNode, slot_id: int64, is_bound: bool, depth: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).struct_idx, ast_name(a, e.a)), -1)
+    if index < 0 { return view_none() }
+    record: StructNode = vec_get((*a).structs, index)
+    instance: int64 = same_name_slot(a, slot_id, e.a)
+    mut kind: int64 = view_none()
+    for j in 0..e.c by 2 {
+        member: MemberSlot = struct_field_slot(a, record, instance, vec_get((*a).kids, e.b + j))
+        if member.ty < 0 { continue }
+        found: int64 = instance_walk(tc, vec_get((*a).kids, e.b + j + 1), member.ty, is_bound || member.is_bound, depth + 1)
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+// An enum constructor's payload against the slots its instance gives it
+func ctor_walk(tc: *TypeChecker, e: ExprNode, slot_id: int64, is_bound: bool, depth: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_field() { return view_none() }
+    base: ExprNode = vec_get((*a).exprs, callee.a)
+    if base.kind != xk_ident() || is_local(tc, ast_name(a, base.a)) { return view_none() }
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, ast_name(a, base.a)), -1)
+    if index < 0 { return view_none() }
+    enumeration: EnumNode = vec_get((*a).enums, index)
+    instance: int64 = same_name_slot(a, slot_id, base.a)
+    mut kind: int64 = view_none()
+    for i in 0..e.c {
+        member: MemberSlot = variant_field_slot(a, enumeration, instance, callee.b, i)
+        if member.ty < 0 { continue }
+        found: int64 = instance_walk(tc, vec_get((*a).kids, e.b + i), member.ty, is_bound || member.is_bound, depth + 1)
+        if found > kind { kind = found }
+    }
+    return kind
+}
+
+// The written slot when it names the declaration the value builds, or -1
+func same_name_slot(a: *Ast, slot_id: int64, name: int64) -> int64 {
+    if slot_id < 0 { return -1 }
+    slot: TypeNode = vec_get((*a).types, slot_id)
+    if slot.kind != tk_named() || slot.a != name { return -1 }
+    return slot_id
+}

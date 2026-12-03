@@ -1,0 +1,177 @@
+/** tcbranch: the statements that split the walk into paths, an if and its else, a
+ *  match's arms, and a loop body walked to a fixpoint. Each path starts from the
+ *  ownership records the statement started with, and what a path leaves reaches the code
+ *  after the statement by the rules of the record: a borrow carries, a tuple's members a
+ *  path took are taken past it, and a path that returns carries nothing. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcbin
+@import tcfit
+@import tcexpr
+@import tclet
+@import tciface
+@import tcmatch
+@import tcown
+@import tcstrown
+@import tcplace
+@import tcesc
+@import tcesccap
+@import tcesc3
+@import tcincdec
+@import tcfor
+@import tczero
+@import tcrun
+@import tcarrview
+@import tcviewinst
+@import tcesctype
+@import tctuple
+@import tctuplepath
+@import tcloopview
+@import tcstmt
+
+/** Checks a block as one path the walk may take, restoring the ownership records it
+ *  started from after it. A body that ends by returning never reaches what follows it,
+ *  so its borrows stay inside; one that breaks or continues reaches the code after the
+ *  loop and carries them. A tuple it takes is taken after it, except a take on a path
+ *  that breaks, which waits for the loop's end
+ *  @params tc - The surface checker
+ *  @params block_id - The block */
+export func branch_block(tc: *TypeChecker, block_id: int64) -> void {
+    saved: *Vector<*Map<string, int64>> = clone_owns(tc)
+    (*tc).branch_depth++
+    check_block(tc, block_id)
+    (*tc).branch_depth--
+    a: *Ast = (*tc).ast
+    keep_exit_takes(tc, saved)
+    if !block_returns(a, block_id) {
+        keep_str_borrows(tc, saved)
+        if block_breaks(a, block_id) { stash_exit_takes(tc, saved, saved) } else { keep_tuple_takes(tc, saved) }
+    }
+    restore_owns(tc, saved)
+}
+
+// Checks one path of an if and its else from the records the branch started with, and
+// joins the tuple records it leaves into those of the paths before it
+func branch_path(tc: *TypeChecker, block_id: int64, join: PathJoin) -> PathJoin {
+    saved: *Vector<*Map<string, int64>> = clone_owns(tc)
+    (*tc).branch_depth++
+    check_block(tc, block_id)
+    (*tc).branch_depth--
+    a: *Ast = (*tc).ast
+    keep_exit_takes(tc, saved)
+    mut out: PathJoin = join
+    if !block_returns(a, block_id) {
+        keep_str_borrows(tc, saved)
+        if block_breaks(a, block_id) { stash_exit_takes(tc, saved, saved) } else { out = join_path(tc, join) }
+    }
+    restore_owns(tc, saved)
+    return out
+}
+
+/** Checks an if statement's branches: with an else and a tuple record to keep, each
+ *  branch starts where the if did and the records after it are the join of the branches
+ *  that reach past it
+ *  @params tc - The surface checker
+ *  @params then_id - The then block
+ *  @params else_id - The else block, or -1 */
+export func check_if_paths(tc: *TypeChecker, then_id: int64, else_id: int64) -> void {
+    if else_id < 0 || !has_tuple_records(tc) {
+        branch_block(tc, then_id)
+        if else_id >= 0 { branch_block(tc, else_id) }
+        return
+    }
+    entry: *Vector<*Map<string, int64>> = tuple_records(tc)
+    mut join: PathJoin = no_paths(entry)
+    join = branch_path(tc, then_id, join)
+    join = branch_path(tc, else_id, join)
+    settle_paths(tc, entry, join)
+}
+
+/** Checks a loop body to a fixpoint: the body is walked until the escape snapshot and the
+ *  count of borrow records both stop moving, so a value that becomes a view, or a name
+ *  that takes a borrow another name carried in, on a later iteration is judged as one
+ *  on every iteration. The walks that search for the fixpoint are suppressed and the
+ *  final walk is the one that emits. Shared with the counted loop in tcfor, which
+ *  opens its own binder scope around this call the way the container loop does.
+ *  @param tc the checker, whose loop_depth this raises for the body's break and continue
+ *  @param block_id the loop body block */
+export func loop_body_fixpoint(tc: *TypeChecker, block_id: int64) -> void {
+    enter_loop(tc)
+    (*tc).loop_depth++
+    (*tc).suppress++
+    mut prev: string = esc_snapshot(tc)
+    mut prevBorrows: int64 = borrow_record_count(tc)
+    mut i: int64 = 0
+    mut done: bool = false
+    while i < 64 && !done {
+        branch_block(tc, block_id)
+        now: string = esc_snapshot(tc)
+        nowBorrows: int64 = borrow_record_count(tc)
+        if str_eq(now, prev) && nowBorrows == prevBorrows {
+            done = true
+        } else {
+            prev = now
+            prevBorrows = nowBorrows
+        }
+        i++
+    }
+    (*tc).suppress--
+    branch_block(tc, block_id)
+    settle_exit_takes(tc)
+    (*tc).loop_depth--
+    leave_loop(tc)
+}
+
+// Checks one arm of a match statement in a scope of its own
+func check_match_arm(tc: *TypeChecker, arm: ArmNode, st: int64, scrut: int64, scrut_esc: EscPair) -> void {
+    push_scope(tc)
+    bind_match_arm(tc, arm.pat, st, scrut)
+    bind_match_arm_escape(tc, arm.pat, st, scrut, scrut_esc)
+    check_block_no_scope(tc, arm.body)
+    pop_scope(tc)
+}
+
+/** Checks a match statement, each arm from the records the match started with
+ *  @params tc - The surface checker
+ *  @params scrut - The scrutinee
+ *  @params off - The first arm's slot in the kid list
+ *  @params len - How many arms the match has */
+export func check_match_stmt(tc: *TypeChecker, scrut: int64, off: int64, len: int64) -> void {
+    st: int64 = infer_expr(tc, scrut)
+    scrut_esc: EscPair = value_escape(tc, scrut)
+    a: *Ast = (*tc).ast
+    (*tc).branch_depth++
+    if has_tuple_records(tc) {
+        // Each arm starts from the tuple records the match did, and a tuple an arm took is taken
+        entry: *Vector<*Map<string, int64>> = tuple_records(tc)
+        mut join: PathJoin = no_paths(entry)
+        for i in 0..len {
+            reset_tuple_records(tc, entry)
+            arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
+            check_match_arm(tc, arm, st, scrut, scrut_esc)
+            join = arm_path(tc, arm.body, entry, join)
+        }
+        settle_paths(tc, entry, join)
+    } else {
+        for j in 0..len {
+            check_match_arm(tc, vec_get((*a).arms, vec_get((*a).kids, off + j)), st, scrut, scrut_esc)
+        }
+    }
+    (*tc).branch_depth--
+    check_match_scrutinee(tc, st, scrut, off, len)
+}
+
+// A `for` whose head is anything but a counted range: an array, a slice, a string, or
+// one of the two std containers the pre-mono rewrite lowers. A range head is the
+// counted loop, whose whole judgment lives in tcfor and runs before any inference on
+// the subject, so a bad bound earns the loop head's own message rather than the index
+// rules' complaint about a range nobody wrote inside brackets.

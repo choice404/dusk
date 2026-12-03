@@ -20,6 +20,7 @@
 @import sumquiet
 @import sumtemp
 @import sumbinder
+@import sumview
 
 export struct SumCtx {
     t: *SumTables,
@@ -220,7 +221,7 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
     if s.kind == sk_let() {
         sum_let(c, s)
     } else if s.kind == sk_assign() {
-        rv: SumVal = sum_eval(c, s.b)
+        rv: SumVal = landed_value(c, s.b, sum_chain_ty(c, s.a), sum_eval(c, s.b))
         lhs: ExprNode = vec_get((*a).exprs, s.a)
         if lhs.kind == xk_ident() {
             raise_env(c, ast_name(a, lhs.a), rv)
@@ -282,19 +283,41 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
     }
 }
 
+// The written type one binder of an await takes: the whole value for a single binder,
+// a member of an awaited tuple, or the value beside the error, or -1
+func awaited_member(a: *Ast, awaited: int64, index: int64, count: int64) -> int64 {
+    if awaited < 0 { return -1 }
+    if count == 1 { return awaited }
+    node: TypeNode = vec_get((*a).types, awaited)
+    if node.kind == tk_tuple() {
+        if index < node.b { return vec_get((*a).kids, node.a + index) }
+        return -1
+    }
+    if index == 0 { return awaited }
+    return -1
+}
+
 func sum_let(c: *SumCtx, s: StmtNode) -> void {
     a: *Ast = (*(*c).t).ast
     val: ExprNode = vec_get((*a).exprs, s.c)
     if val.kind == xk_await() {
         sum_eval(c, val.a)
+        awaited: int64 = sum_temp_base_ty(c, val.a)
         for i in 0..s.b {
-            note_local(c, vec_get((*a).binds, kid(a, s.a, i)))
+            mut bound: BindNode = vec_get((*a).binds, kid(a, s.a, i))
+            written: int64 = bound.ty
+            // Each binder holds the awaited value or its member, an array copied here if
+            // the binder takes it as a slice
+            member: int64 = awaited_member(a, awaited, i, s.b)
+            if written < 0 { bound.ty = member }
+            note_local(c, bound)
+            if member >= 0 && written >= 0 && sum_written_lands(a, member, written) { raise_env(c, ast_name(a, bound.name), val_landed(val_none())) }
         }
         return
     }
     if s.b == 1 {
-        v: SumVal = sum_eval(c, s.c)
         mut b: BindNode = vec_get((*a).binds, kid(a, s.a, 0))
+        v: SumVal = landed_value(c, s.c, b.ty, sum_eval(c, s.c))
         written: int64 = b.ty
         mut inferred: int64 = b.ty
         if b.ty < 0 { inferred = sum_chain_ty(c, s.c) }
@@ -305,8 +328,8 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
     }
     if val.kind == xk_tuple() && val.b == s.b {
         for i in 0..s.b {
-            mv: SumVal = sum_eval(c, kid(a, val.a, i))
             mut b: BindNode = vec_get((*a).binds, kid(a, s.a, i))
+            mv: SumVal = landed_value(c, kid(a, val.a, i), b.ty, sum_eval(c, kid(a, val.a, i)))
             written: int64 = b.ty
             if b.ty < 0 { b.ty = sum_chain_ty(c, kid(a, val.a, i)) }
             note_local(c, b)
@@ -319,9 +342,11 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
     for j in 0..s.b {
         mut b2: BindNode = vec_get((*a).binds, kid(a, s.a, j))
         written: int64 = b2.ty
-        if b2.ty < 0 && tuple.kind == tk_tuple() && j < tuple.b { b2.ty = kid(a, tuple.a, j) }
+        mut member: int64 = -1
+        if tuple.kind == tk_tuple() && j < tuple.b { member = kid(a, tuple.a, j) }
+        if b2.ty < 0 { b2.ty = member }
         note_local(c, b2)
-        raise_env(c, ast_name(a, b2.name), held_value(c, written, v2))
+        raise_env(c, ast_name(a, b2.name), held_value(c, written, landed_member(c, s.c, member, written, v2)))
     }
 }
 
@@ -357,19 +382,33 @@ func sum_stmt_match(c: *SumCtx, s: StmtNode) -> void {
     for i in 0..s.c {
         arm: ArmNode = vec_get((*a).arms, kid(a, s.b, i))
         depth: int64 = (*c).type_depth
-        bind_arm(c, arm.pat, scrut, s.a)
+        bind_arm(c, arm.pat, s.a, scrut)
         sum_block(c, arm.body)
         sum_restore_types(c, depth)
     }
 }
 
-func bind_arm(c: *SumCtx, pat_id: int64, scrut: SumVal, subject_id: int64) -> void {
+// The type a match payload binder holds: in the alias walk the payload type a method
+// resolves on when there is one, and otherwise the type the variant writes for it under
+// the subject's instance, so an array it holds is a copy in this frame
+func arm_binder_ty(c: *SumCtx, subject_id: int64, variant_name: int64, index: int64) -> int64 {
+    t: *SumTables = (*c).t
+    if (*t).alias_mode {
+        resolved: int64 = sum_payload_binder_ty(c, subject_id, ast_name((*t).ast, variant_name), index)
+        if resolved != (*t).infer_ty { return resolved }
+    }
+    return payload_written(c, subject_id, variant_name, index)
+}
+
+// Binds a match arm's names to the subject's value; a payload binder holds the type
+// arm_binder_ty reads for it
+func bind_arm(c: *SumCtx, pat_id: int64, subject_id: int64, scrut: SumVal) -> void {
     a: *Ast = (*(*c).t).ast
     p: PatternNode = vec_get((*a).patterns, pat_id)
     if p.kind == pk_variant() {
         for i in 0..p.c {
             name: string = ast_name(a, kid(a, p.b, i))
-            sum_bind_value(c, name, sum_payload_binder_ty(c, subject_id, ast_name(a, p.a), i), scrut)
+            sum_bind_value(c, name, arm_binder_ty(c, subject_id, p.a, i), scrut)
             map_put((*c).locals, name, 1)
         }
     } else if p.kind == pk_ident() {
@@ -439,8 +478,9 @@ export func sum_eval(c: *SumCtx, id: int64) -> SumVal {
             sum_eval(c, e.b)
             mut viewed: SumVal = sum_eval(c, e.a)
             // A slice of a temporary array views the slot the lowering spilled the base
-            // to, a view of this frame like a slice of a local array
-            if sum_slices_temporary(c, e.a) { viewed.frame = true }
+            // to, a view of this frame like a slice of a local array, and a slice of an
+            // array the frame holds by value views the frame whatever bound the array
+            if sum_slices_temporary(c, e.a) || sum_frame_array(c, e.a) { viewed.frame = true }
             return viewed
         }
         sum_eval(c, e.b)
@@ -502,8 +542,9 @@ func sum_struct_lit(c: *SumCtx, e: ExprNode) -> SumVal {
     for j in 0..e.c by 2 {
         fname: string = ast_name(a, kid(a, e.b, j))
         init: int64 = kid(a, e.b, j + 1)
-        iv: SumVal = sum_eval(c, init)
-        v = val_join(v, member_contrib(t, iv, struct_field_ty_id(c, sname, fname), gens))
+        field: int64 = struct_field_ty_id(c, sname, fname)
+        iv: SumVal = landed_value(c, init, field, sum_eval(c, init))
+        v = val_join(v, member_contrib(t, iv, field, gens))
     }
     return v
 }
@@ -560,7 +601,7 @@ func sum_eval_match(c: *SumCtx, e: ExprNode) -> SumVal {
     for i in 0..e.c {
         arm: ArmNode = vec_get((*a).arms, kid(a, e.b, i))
         depth: int64 = (*c).type_depth
-        bind_arm(c, arm.pat, scrut, e.a)
+        bind_arm(c, arm.pat, e.a, scrut)
         r = val_join(r, sum_block(c, arm.body))
         sum_restore_types(c, depth)
     }
@@ -709,29 +750,6 @@ func sum_struct_gens(c: *SumCtx, name: string) -> *Map<string, int64> {
 // Intermediate places are visited for effects only, so a field read classifies
 // its final value once instead of recursively classifying every enclosing struct;
 // the value the chain bottoms out at comes back for a chain no binding roots
-// Whether a range slice's base is an array no binding holds: a call result, a literal,
-// or a member or array element of one. An element of a slice or a pointer is held by
-// the storage behind it, so a chain through one is no temporary. A base no binding
-// holds whose type no declaration gives counts as one, since a slice that might view
-// the frame is refused rather than left to dangle
-func sum_slices_temporary(c: *SumCtx, base_id: int64) -> bool {
-    if sum_temp_kind(c, base_id) == 0 { return false }
-    return sum_rvalue_chain(c, base_id)
-}
-
-func sum_rvalue_chain(c: *SumCtx, id: int64) -> bool {
-    a: *Ast = (*(*c).t).ast
-    e: ExprNode = vec_get((*a).exprs, id)
-    if e.kind == xk_ident() { return false }
-    if e.kind == xk_unary() && e.a == uop_deref() { return false }
-    if e.kind == xk_field() { return sum_rvalue_chain(c, e.a) }
-    if e.kind != xk_index() { return true }
-    idx: ExprNode = vec_get((*a).exprs, e.b)
-    if idx.kind == xk_range() { return false }
-    if sum_temp_kind(c, e.a) == 0 { return false }
-    return sum_rvalue_chain(c, e.a)
-}
-
 func sum_eval_place_base(c: *SumCtx, id: int64) -> SumVal {
     if id < 0 { return val_none() }
     e: ExprNode = vec_get((*(*(*c).t).ast).exprs, id)

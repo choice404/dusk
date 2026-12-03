@@ -9,6 +9,7 @@
 @import ty
 @import tysigs
 @import tcstate
+@import temparm
 @import tcscope
 @import tcbin
 @import tcfit
@@ -27,6 +28,9 @@
 @import tcincdec
 @import tcsizeof
 @import tczero
+@import tctuple
+@import tctuplepath
+@import tclitconv
 
 func arm_diverges(a: *Ast, block_id: int64) -> bool {
     return block_diverges(a, block_id)
@@ -90,6 +94,7 @@ func walk_match_expr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     if !(*tc).types_only { subj_own = match_subject_own(tc, e.a) }
     mut ref_ty: int64 = -1
     mut disagreed: bool = false
+    agreement: *BranchTypes = branch_types_new()
     // Ownership judgments are collected per value-yielding arm with the arm scope live,
     // then finalized after the loop once the match is confirmed managed: the copy fault
     // and the aggregate verdict emit only for a managed-pointer match, so a scalar match
@@ -105,8 +110,13 @@ func walk_match_expr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     // *c { Has(p) => p }` over a borrowed generic subject records no verdict, and the
     // free/return check downstream reads the owner default and launders the borrow.
     mut any_unprovable: bool = false
+    // Each arm starts from the tuple records the match did, and a tuple a path took is taken
+    is_tracked: bool = has_tuple_records(tc)
+    entry: *Vector<*Map<string, int64>> = branch_entry(tc, is_tracked)
+    mut join: PathJoin = no_paths(entry)
     for i in 0..e.c {
         arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        if is_tracked && i > 0 { reset_tuple_records(tc, entry) }
         push_scope(tc)
         bind_match_arm(tc, arm.pat, st, e.a)
         bind_match_arm_escape(tc, arm.pat, st, e.a, scrut_esc)
@@ -145,12 +155,13 @@ func walk_match_expr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
             if (*tc).types_only {
                 atn: TyNode = ty_get((*tc).ty, at)
                 if atn.kind != tyk_unknown() && !disagreed {
-                    if ref_ty < 0 {
-                        ref_ty = at
-                    } else if !compat((*tc).ty, ref_ty, at) {
+                    agreed: int64 = join_branch_type(tc, agreement, ref_ty, tail_id, at)
+                    if agreed < 0 {
                         tailx: ExprNode = vec_get((*a).exprs, tail_id)
                         tc_emit(tc, "the arms of a match expression must agree on type", tailx.lo, tailx.hi)
                         disagreed = true
+                    } else {
+                        ref_ty = agreed
                     }
                 }
             } else {
@@ -159,10 +170,13 @@ func walk_match_expr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
                 vec_push(own_vals, arm_own_value(tc, arm.pat, tail_id, subj_own, at))
                 vec_push(copy_faults, arm_copy_fault(tc, arm.pat, tail_id, subj_own))
                 vec_push(own_tails, tail_id)
+                note_tail_escape(tc, tail_id)
             }
         }
         pop_scope(tc)
+        if is_tracked { join = arm_path(tc, arm.body, entry, join) }
     }
+    if is_tracked { settle_paths(tc, entry, join) }
     (*tc).branch_depth--
     check_match_arm_lambdas(tc, e)
     check_match_scrutinee(tc, st, e.a, e.b, e.c)
@@ -176,6 +190,13 @@ func walk_match_expr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     // match, or a ground match whose arms disagreed, stays unknown so the disagreement is
     // reported once and nothing downstream cascades on it.
     if (*tc).types_only && !disagreed && ref_ty >= 0 {
+        // An arm whose array literal the agreed array would not fit disagrees
+        short: int64 = branch_short_literal(tc, agreement, ref_ty)
+        if short >= 0 {
+            shortx: ExprNode = vec_get((*a).exprs, short)
+            tc_emit(tc, "the arms of a match expression must agree on type", shortx.lo, shortx.hi)
+            return ty_unknown((*tc).ty)
+        }
         check_branch_lit_fits(tc, e, ref_ty)
         return ref_ty
     }
@@ -430,11 +451,15 @@ func infer_expr_inner(tc: *TypeChecker, id: int64) -> int64 {
     if e.kind == xk_call() {
         if is_sizeof_call(tc, e) { return infer_sizeof_call(tc, id, e) }
         if is_zero_call(tc, e) { return infer_zero_call(tc, id, e) }
-        enforce_call_escape(tc, e.a, e.b, e.c, e.lo, e.hi)
+        // A branch among the arguments whose tail reads a name only its branch declares
+        // is judged by what the branch records as it is walked, so that call waits
+        is_after: bool = !(*tc).types_only && args_read_branch_names(a, e)
+        if !is_after { enforce_call_escape(tc, e.a, e.b, e.c, e.lo, e.hi) }
         // The ground pass resolves what the call inference leaves open, a method's or a
         // function typed field's return or a higher order builtin's result, and keeps
         // the answer for a call that takes this one as its receiver or operand
         inferred: int64 = infer_call(tc, e.a, e.b, e.c)
+        if is_after { enforce_call_escape(tc, e.a, e.b, e.c, e.lo, e.hi) }
         return ground_call_result(tc, e, inferred)
     }
     if e.kind == xk_field() {
@@ -641,7 +666,7 @@ func infer_expr_inner(tc: *TypeChecker, id: int64) -> int64 {
         actual: int64 = infer_expr(tc, e.b)
         arg: ExprNode = vec_get((*a).exprs, e.b)
         if !compat((*tc).ty, inner, actual) {
-            tc_emit(tc, "the collected value's type does not match the collector element type", arg.lo, arg.hi)
+            tc_emit(tc, mismatch_or_nested_view(tc, inner, actual, e.b, "the collected value's type does not match the collector element type"), arg.lo, arg.hi)
         }
         check_lit_fits_target(tc, e.b, inner)
         check_collect_mint(tc, e, inner)

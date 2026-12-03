@@ -1,0 +1,218 @@
+/** tctuplepath: the tuple member records across the paths a branch splits into. Each
+ *  path of an if and its else, of a match's arms, or of an if or a match used as a value
+ *  starts from the records the branch started with, and past the branch a binding owns
+ *  its members only when every path that reaches there left it owning them. A path that
+ *  returns reaches nothing after the branch. A path that breaks out of its loop reaches
+ *  only the code after the loop, so what it took waits in an exit record beside the
+ *  binding's own, keyed by the name and '#exit', until the loop the break leaves ends. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tcown
+@import tctuple
+@import tcrun
+
+/** The join of the tuple records the paths through a branch left, empty until a path
+ *  that reaches past the branch arrives */
+export struct PathJoin {
+    reached: bool,
+    records: *Vector<*Map<string, int64>>,
+}
+
+/** The join before any path arrives, holding the records the branch started with
+ *  @params entry - The records the branch started with
+ *  @returns {PathJoin} - A join no path reached */
+export func no_paths(entry: *Vector<*Map<string, int64>>) -> PathJoin {
+    return PathJoin { reached: false, records: entry }
+}
+
+/** The records a branch starts with when it keeps tuple records, else the live scopes,
+ *  which a branch that keeps none never reads
+ *  @params tc - The surface checker
+ *  @params is_tracked - Whether the branch keeps tuple records
+ *  @returns {*Vector<*Map<string, int64>>} - The records */
+export func branch_entry(tc: *TypeChecker, is_tracked: bool) -> *Vector<*Map<string, int64>> {
+    if is_tracked { return tuple_records(tc) }
+    return (*tc).owns
+}
+
+/** Folds the tuple records the current path left into the join of the paths before it:
+ *  a binding owns its members only when every path left it owning them, and a record one
+ *  path lacks reads as the state no record gives
+ *  @params tc - The surface checker, its records as the path left them
+ *  @params into - The join so far
+ *  @returns {PathJoin} - The join with this path in it */
+export func join_path(tc: *TypeChecker, into: PathJoin) -> PathJoin {
+    now: *Vector<*Map<string, int64>> = tuple_records(tc)
+    if !into.reached { return PathJoin { reached: true, records: now } }
+    out: *Vector<*Map<string, int64>> = alloc(vec_new())
+    mut width: int64 = vec_len(into.records)
+    if vec_len(now) > width { width = vec_len(now) }
+    for i in 0..width {
+        left: *Map<string, int64> = scope_records(into.records, i)
+        right: *Map<string, int64> = scope_records(now, i)
+        merged: *Map<string, int64> = alloc(map_new())
+        meet_into(tc, merged, left, right)
+        meet_into(tc, merged, right, left)
+        vec_push(out, merged)
+    }
+    return PathJoin { reached: true, records: out }
+}
+
+// One scope's records, or none past the scopes the list holds
+func scope_records(records: *Vector<*Map<string, int64>>, index: int64) -> *Map<string, int64> {
+    if index < vec_len(records) { return vec_get(records, index) }
+    return alloc(map_new())
+}
+
+// Writes the meet of each record one path holds with the other path's into the merge,
+// skipping a record the merge already holds
+func meet_into(tc: *TypeChecker, merged: *Map<string, int64>, from: *Map<string, int64>, other: *Map<string, int64>) -> void {
+    for j in 0..map_len(from) {
+        key: string = map_key_at(from, j)
+        if map_has(merged, key) { continue }
+        mine: int64 = map_val_at(from, j)
+        mut theirs: int64 = own_owner()
+        if map_has(other, key) { theirs = unwrap_or(map_get(other, key), own_owner()) } else { theirs = unrecorded_state(tc, key) }
+        if mine == own_owner() { map_put(merged, key, theirs) } else { map_put(merged, key, mine) }
+    }
+}
+
+// The state a binding holds its members in with no record: a tuple typed name borrows,
+// and a name the surface cannot type takes its members at its first destructure
+func unrecorded_state(tc: *TypeChecker, key: string) -> int64 {
+    name: string = substring(key, 0, str_len(key) - 1)
+    if ty_get((*tc).ty, lookup(tc, name)).kind == tyk_tuple() { return own_borrow() }
+    return own_owner()
+}
+
+/** Puts the records past a branch: the join of the paths that reached past it, or the
+ *  records the branch started with when none did
+ *  @params tc - The surface checker
+ *  @params entry - The records the branch started with
+ *  @params join - The join of the paths */
+export func settle_paths(tc: *TypeChecker, entry: *Vector<*Map<string, int64>>, join: PathJoin) -> void {
+    if join.reached {
+        reset_tuple_records(tc, join.records)
+        return
+    }
+    reset_tuple_records(tc, entry)
+}
+
+/** Ends one arm of a branch that does not restore the records itself: an arm that
+ *  returns joins nothing, one that breaks out of its loop leaves what it took for the
+ *  loop's end, and any other joins its records into the paths before it
+ *  @params tc - The surface checker, its records as the arm left them
+ *  @params block_id - The arm's block
+ *  @params entry - The records the branch started with
+ *  @params join - The join so far
+ *  @returns {PathJoin} - The join with this arm in it */
+export func arm_path(tc: *TypeChecker, block_id: int64, entry: *Vector<*Map<string, int64>>, join: PathJoin) -> PathJoin {
+    a: *Ast = (*tc).ast
+    if block_returns(a, block_id) { return join }
+    if block_breaks(a, block_id) {
+        stash_exit_takes(tc, entry, (*tc).owns)
+        return join
+    }
+    return join_path(tc, join)
+}
+
+/** Whether a block leaves its loop by a break before it ends or returns
+ *  @params a - The syntax tree
+ *  @params block_id - The block
+ *  @returns {bool} - True when the block's last reachable statement is a break */
+export func block_breaks(a: *Ast, block_id: int64) -> bool {
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    for i in 0..b.len {
+        kind: int64 = vec_get((*a).stmts, vec_get((*a).kids, b.off + i)).kind
+        if kind == sk_break() { return true }
+        if kind == sk_return() || kind == sk_continue() { return false }
+    }
+    return false
+}
+
+/** Leaves what a path took before it breaks out of its loop in exit records, so the
+ *  code after the loop sees the take and the rest of the loop body does not
+ *  @params tc - The surface checker, its records as the path left them
+ *  @params before - The records the path started from
+ *  @params into - The scopes the exit records go to */
+export func stash_exit_takes(tc: *TypeChecker, before: *Vector<*Map<string, int64>>, into: *Vector<*Map<string, int64>>) -> void {
+    depth: int64 = (*tc).loop_depth
+    if (*tc).types_only || depth == 0 { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in 0..vec_len(owns) {
+        if i >= vec_len(before) || i >= vec_len(into) { return }
+        now: *Map<string, int64> = vec_get(owns, i)
+        was: *Map<string, int64> = vec_get(before, i)
+        for j in 0..map_len(now) {
+            key: string = map_key_at(now, j)
+            state: int64 = map_val_at(now, j)
+            if !is_whole_key(key) || state == own_owner() { continue }
+            mut prior: int64 = own_owner()
+            if map_has(was, key) { prior = unwrap_or(map_get(was, key), own_owner()) } else { prior = unrecorded_state(tc, key) }
+            if prior == own_owner() { map_put(vec_get(into, i), key + "exit", depth * 8 + state) }
+        }
+    }
+}
+
+/** Carries the exit records a body left past the end of it, whatever path it took
+ *  @params tc - The surface checker, its records as the body left them
+ *  @params saved - The records the body started from, about to be restored */
+export func keep_exit_takes(tc: *TypeChecker, saved: *Vector<*Map<string, int64>>) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in 0..vec_len(saved) {
+        if i >= vec_len(owns) { return }
+        now: *Map<string, int64> = vec_get(owns, i)
+        for j in 0..map_len(now) {
+            key: string = map_key_at(now, j)
+            if is_exit_key(key) { map_put(vec_get(saved, i), key, map_val_at(now, j)) }
+        }
+    }
+}
+
+/** Applies the takes a path left in exit records once the loop it broke out of ends
+ *  @params tc - The surface checker, still at the loop's depth */
+export func settle_exit_takes(tc: *TypeChecker) -> void {
+    if (*tc).types_only { return }
+    depth: int64 = (*tc).loop_depth
+    for scope in (*tc).owns {
+        mut pending: int64 = 0
+        for j in 0..map_len(scope) {
+            if is_exit_key(map_key_at(scope, j)) && map_val_at(scope, j) / 8 == depth { pending++ }
+        }
+        if pending > 0 { settle_scope_exits(tc, scope, depth) }
+    }
+}
+
+// Applies one scope's exit records for a loop depth and drops them
+func settle_scope_exits(tc: *TypeChecker, scope: *Map<string, int64>, depth: int64) -> void {
+    keys: *Vector<string> = alloc(vec_new())
+    for j in 0..map_len(scope) {
+        key: string = map_key_at(scope, j)
+        if is_exit_key(key) && map_val_at(scope, j) / 8 == depth { vec_push(keys, key) }
+    }
+    for key in keys {
+        state: int64 = unwrap_or(map_get(scope, key), 0) % 8
+        whole: string = substring(key, 0, str_len(key) - 4)
+        mut current: int64 = own_owner()
+        if map_has(scope, whole) { current = unwrap_or(map_get(scope, whole), own_owner()) } else { current = unrecorded_state(tc, whole) }
+        if current == own_owner() { map_put(scope, whole, state) }
+        map_remove(scope, key)
+    }
+}
+
+// Whether a key is an exit record, a member record's key with 'exit' after it
+func is_exit_key(key: string) -> bool {
+    width: int64 = str_len(key)
+    if width < 6 { return false }
+    return key[width - 5] == '#' && key[width - 4] == 'e' && key[width - 3] == 'x' && key[width - 2] == 'i' && key[width - 1] == 't'
+}

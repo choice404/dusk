@@ -1,0 +1,280 @@
+/** viewgen: the written type a generic function's parameter takes at one call. The
+ *  call binds the function's own type parameters through its other written arguments,
+ *  so `vec_push(v, mk(1))` with `v: *Vector<int64[]>` takes its second argument as an
+ *  `int64[]`, and an array argument there is copied into the current frame to make
+ *  the slice. The summary walk and the checker each read an argument's written type
+ *  their own way and hand the list here. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+
+/** Whether an expression's shape never holds an array, so no slice slot it lands in
+ *  copies one into the frame: a scalar or string literal, an operator other than a
+ *  dereference, a lambda, an f-string, an increment, or a sizeof
+ *  @params e - The expression
+ *  @returns {bool} - True when the value cannot be an array */
+export func never_array(e: ExprNode) -> bool {
+    if e.kind <= xk_bool() { return true }
+    if e.kind == xk_unary() { return e.a != uop_deref() }
+    return e.kind == xk_binary() || e.kind == xk_lambda() || e.kind == xk_fstr() || e.kind == xk_incdec() || e.kind == xk_sizeof_type()
+}
+
+/** Whether a written type holds a slice an array could land in, at the top or inside a
+ *  tuple or a fixed array
+ *  @params a - The AST holding the type
+ *  @params type_id - The written type
+ *  @returns {bool} - True when a slice is reachable without a pointer or a declaration */
+export func written_holds_slice(a: *Ast, type_id: int64) -> bool {
+    if type_id < 0 { return false }
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_slice() { return true }
+    if node.kind == tk_array() { return written_holds_slice(a, node.a) }
+    if node.kind != tk_tuple() { return false }
+    for i in 0..node.b {
+        if written_holds_slice(a, vec_get((*a).kids, node.a + i)) { return true }
+    }
+    return false
+}
+
+/** A declaration's own type parameters, a range of name ids in the kid list */
+export struct Generics { off: int64, len: int64 }
+
+// Whether a name is one of a declaration's own type parameters
+func names_parameter(a: *Ast, name: int64, function: Generics) -> bool {
+    for i in 0..function.len {
+        if vec_get((*a).kids, function.off + i) == name { return true }
+    }
+    return false
+}
+
+/** Whether a written type names one of a declaration's own type parameters anywhere
+ *  @params a - The AST holding the type
+ *  @params type_id - The written type
+ *  @params function - The type parameters that count
+ *  @returns {bool} - True when the type stays open until a use binds them */
+export func mentions_type_parameter(a: *Ast, type_id: int64, function: Generics) -> bool {
+    if type_id < 0 || function.len == 0 { return false }
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_named() {
+        if node.c == 0 { return names_parameter(a, node.a, function) }
+        return any_mentions(a, node.b, node.c, function)
+    }
+    if node.kind == tk_tuple() { return any_mentions(a, node.a, node.b, function) }
+    if node.kind == tk_func() { return any_mentions(a, node.a, node.b, function) || mentions_type_parameter(a, node.c, function) }
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() || node.kind == tk_array() || node.kind == tk_collector() {
+        return mentions_type_parameter(a, node.a, function)
+    }
+    return false
+}
+
+// Whether any written type in a kid range names one of the type parameters
+func any_mentions(a: *Ast, offset: int64, count: int64, function: Generics) -> bool {
+    for i in 0..count {
+        if mentions_type_parameter(a, vec_get((*a).kids, offset + i), function) { return true }
+    }
+    return false
+}
+
+/** Whether a parameter's written type may take an array argument as a slice once its
+ *  type parameters are bound: a type parameter or a slice at the top, or inside a
+ *  tuple or a fixed array. Behind a pointer or a named instance an argument is never
+ *  an array
+ *  @params a - The AST holding the type
+ *  @params type_id - The parameter's written type
+ *  @params function - The declaration's type parameters
+ *  @returns {bool} - True when an array argument may land as a slice */
+export func may_take_array(a: *Ast, type_id: int64, function: Generics) -> bool {
+    if type_id < 0 { return false }
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_slice() { return true }
+    if node.kind == tk_named() { return node.c == 0 && names_parameter(a, node.a, function) }
+    if node.kind == tk_array() { return may_take_array(a, node.a, function) }
+    if node.kind != tk_tuple() { return false }
+    for i in 0..node.b {
+        if may_take_array(a, vec_get((*a).kids, node.a + i), function) { return true }
+    }
+    return false
+}
+
+/** Whether a generic function's parameter may take an array argument as a slice
+ *  @params a - The AST
+ *  @params function - The declaration
+ *  @params index - The parameter's position
+ *  @returns {bool} - True when the parameter's written type may bind to a slice */
+export func param_may_take_array(a: *Ast, function: FuncNode, index: int64) -> bool {
+    if index < 0 || index >= function.params_len { return false }
+    written: int64 = vec_get((*a).params, vec_get((*a).kids, function.params_off + index)).ty
+    return may_take_array(a, written, Generics { off: function.generics_off, len: function.generics_len })
+}
+
+// Binds the type parameters a pattern names to the parts of a written type that fill
+// them. A parameter bound twice keeps a slice over anything else, the reading that
+// copies an array argument into the frame, and a fallback binding fills only what
+// nothing bound before it. A slice in the pattern binds through an array, the way the
+// argument converts
+func bind_written(a: *Ast, pattern_id: int64, actual_id: int64, function: Generics, bound: *Map<string, int64>, is_fallback: bool) -> void {
+    if pattern_id < 0 || actual_id < 0 { return }
+    pattern: TypeNode = vec_get((*a).types, pattern_id)
+    actual: TypeNode = vec_get((*a).types, actual_id)
+    if actual.kind == tk_infer() { return }
+    if pattern.kind == tk_named() && pattern.c == 0 && names_parameter(a, pattern.a, function) {
+        key: string = ast_name(a, pattern.a)
+        earlier: int64 = unwrap_or(map_get(bound, key), -1)
+        if earlier >= 0 && (is_fallback || vec_get((*a).types, earlier).kind == tk_slice()) { return }
+        map_put(bound, key, actual_id)
+        return
+    }
+    if pattern.kind == tk_slice() && actual.kind == tk_array() {
+        bind_written(a, pattern.a, actual.a, function, bound, is_fallback)
+        return
+    }
+    if pattern.kind != actual.kind { return }
+    if pattern.kind == tk_ptr() || pattern.kind == tk_rawptr() || pattern.kind == tk_slice() || pattern.kind == tk_array() || pattern.kind == tk_collector() {
+        bind_written(a, pattern.a, actual.a, function, bound, is_fallback)
+    } else if pattern.kind == tk_named() && pattern.a == actual.a && pattern.c == actual.c {
+        bind_kids(a, pattern.b, actual.b, pattern.c, function, bound, is_fallback)
+    } else if pattern.kind == tk_tuple() && pattern.b == actual.b {
+        bind_kids(a, pattern.a, actual.a, pattern.b, function, bound, is_fallback)
+    }
+}
+
+// Binds a kid range of a pattern against the same range of a written type
+func bind_kids(a: *Ast, pattern_off: int64, actual_off: int64, count: int64, function: Generics, bound: *Map<string, int64>, is_fallback: bool) -> void {
+    for i in 0..count {
+        bind_written(a, vec_get((*a).kids, pattern_off + i), vec_get((*a).kids, actual_off + i), function, bound, is_fallback)
+    }
+}
+
+// Collects the names of the type parameters a written type names
+func collect_parameters(a: *Ast, type_id: int64, function: Generics, out: *Map<string, int64>) -> void {
+    if type_id < 0 { return }
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_named() && node.c == 0 {
+        if names_parameter(a, node.a, function) { map_put(out, ast_name(a, node.a), 1) }
+        return
+    }
+    if node.kind == tk_named() || node.kind == tk_tuple() || node.kind == tk_func() {
+        mut offset: int64 = node.a
+        mut count: int64 = node.b
+        if node.kind == tk_named() { offset = node.b; count = node.c }
+        for i in 0..count { collect_parameters(a, vec_get((*a).kids, offset + i), function, out) }
+        if node.kind == tk_func() { collect_parameters(a, node.c, function, out) }
+        return
+    }
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() || node.kind == tk_array() || node.kind == tk_collector() {
+        collect_parameters(a, node.a, function, out)
+    }
+}
+
+// A written type with every bound type parameter replaced by what it was bound to
+func substitute_written(a: *Ast, type_id: int64, bound: *Map<string, int64>) -> int64 {
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_named() && node.c == 0 { return unwrap_or(map_get(bound, ast_name(a, node.a)), type_id) }
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() || node.kind == tk_array() || node.kind == tk_collector() {
+        return ast_type(a, node.kind, substitute_written(a, node.a, bound), node.b, node.c)
+    }
+    if node.kind == tk_named() { return ast_type(a, node.kind, node.a, substitute_kids(a, node.b, node.c, bound), node.c) }
+    if node.kind == tk_tuple() { return ast_type(a, node.kind, substitute_kids(a, node.a, node.b, bound), node.b, node.c) }
+    return type_id
+}
+
+// The offset of a fresh kid range holding a range's written types, substituted
+func substitute_kids(a: *Ast, offset: int64, count: int64, bound: *Map<string, int64>) -> int64 {
+    parts: *Vector<int64> = alloc(vec_new())
+    for i in 0..count { vec_push(parts, substitute_written(a, vec_get((*a).kids, offset + i), bound)) }
+    fresh, length := ast_kids(a, parts)
+    length.ignore()
+    return fresh
+}
+
+/** The written type one parameter of a generic function takes at a call, its type
+ *  parameters bound by the other written arguments first and by this argument for any
+ *  no other parameter names, so `x: T` alone lands as the argument itself
+ *  @params a - The AST holding the callee
+ *  @params function - The callee's declaration
+ *  @params actuals - Each written argument's written type in order, -1 where none is read
+ *  @params index - The parameter's position
+ *  @returns {int64} - The bound written type, or -1 when a type parameter stays open,
+ *  as one another argument binds when that argument's type cannot be read */
+export func bound_param_written(a: *Ast, function: FuncNode, actuals: *Vector<int64>, index: int64) -> int64 {
+    if index < 0 || index >= function.params_len || index >= vec_len(actuals) { return -1 }
+    generics: Generics = Generics { off: function.generics_off, len: function.generics_len }
+    written: int64 = vec_get((*a).params, vec_get((*a).kids, function.params_off + index)).ty
+    if !mentions_type_parameter(a, written, generics) { return written }
+    bound: *Map<string, int64> = alloc(map_new())
+    unread: *Map<string, int64> = alloc(map_new())
+    for j in 0..function.params_len {
+        if j == index || j >= vec_len(actuals) { continue }
+        other: int64 = vec_get((*a).params, vec_get((*a).kids, function.params_off + j)).ty
+        if vec_get(actuals, j) < 0 {
+            collect_parameters(a, other, generics, unread)
+        } else {
+            bind_written(a, other, vec_get(actuals, j), generics, bound, false)
+        }
+    }
+    // A type parameter another argument should bind but whose type cannot be read is open
+    own: *Map<string, int64> = alloc(map_new())
+    collect_parameters(a, written, generics, own)
+    for name in map_keys(own) {
+        if map_has(unread, name) && !map_has(bound, name) { return -1 }
+    }
+    bind_written(a, written, vec_get(actuals, index), generics, bound, true)
+    result: int64 = substitute_written(a, written, bound)
+    if mentions_type_parameter(a, result, generics) { return -1 }
+    return result
+}
+
+/** A member's written type under a written instance of its declaration, and whether a
+ *  type parameter of the declaration was replaced to reach it */
+export struct MemberSlot { ty: int64, is_bound: bool }
+
+// A member's written type with the declaration's type parameters replaced by the
+// arguments a written instance names, left as declared when the instance names none
+func member_slot(a: *Ast, generics: Generics, slot_id: int64, written: int64) -> MemberSlot {
+    if slot_id < 0 || generics.len == 0 { return MemberSlot { ty: written, is_bound: false } }
+    slot: TypeNode = vec_get((*a).types, slot_id)
+    if slot.kind != tk_named() || slot.c != generics.len { return MemberSlot { ty: written, is_bound: false } }
+    bound: *Map<string, int64> = alloc(map_new())
+    for i in 0..generics.len {
+        map_put(bound, ast_name(a, vec_get((*a).kids, generics.off + i)), vec_get((*a).kids, slot.b + i))
+    }
+    return MemberSlot { ty: substitute_written(a, written, bound), is_bound: mentions_type_parameter(a, written, generics) }
+}
+
+/** The written type a struct literal's field takes under a written instance type
+ *  @params a - The AST
+ *  @params record - The struct's declaration
+ *  @params slot_id - The written instance type the literal lands in, or -1
+ *  @params field_name - The field's name id
+ *  @returns {MemberSlot} - The field's slot, a type of -1 for a field it does not declare */
+export func struct_field_slot(a: *Ast, record: StructNode, slot_id: int64, field_name: int64) -> MemberSlot {
+    for i in 0..record.fields_len {
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, record.fields_off + i))
+        if field.name == field_name {
+            return member_slot(a, Generics { off: record.generics_off, len: record.generics_len }, slot_id, field.ty)
+        }
+    }
+    return MemberSlot { ty: -1, is_bound: false }
+}
+
+/** The written type an enum constructor's payload field takes under a written instance
+ *  @params a - The AST
+ *  @params enumeration - The enum's declaration
+ *  @params slot_id - The written instance type the value lands in, or -1
+ *  @params variant_name - The variant's name id
+ *  @params index - The payload field's position
+ *  @returns {MemberSlot} - The field's slot, a type of -1 when the variant has no such field */
+export func variant_field_slot(a: *Ast, enumeration: EnumNode, slot_id: int64, variant_name: int64, index: int64) -> MemberSlot {
+    for i in 0..enumeration.variants_len {
+        variant: VariantNode = vec_get((*a).variants, vec_get((*a).kids, enumeration.variants_off + i))
+        if variant.name != variant_name || index < 0 || index >= variant.fields_len { continue }
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, variant.fields_off + index))
+        return member_slot(a, Generics { off: enumeration.generics_off, len: enumeration.generics_len }, slot_id, field.ty)
+    }
+    return MemberSlot { ty: -1, is_bound: false }
+}

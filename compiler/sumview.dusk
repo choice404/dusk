@@ -1,0 +1,365 @@
+/** sumview: an array value that lands where a slot's written type expects a slice, for
+ *  the summary walk. The lowering copies the array to a slot of the current frame and
+ *  slices it there, so the slot holds a view of the frame whatever the array was: a
+ *  call's result, a branch, a local, or a field read through a pointer. A value that is
+ *  no place and that no declaration types counts too, unless what builds it says it
+ *  holds no array. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import summary
+@import sumplace
+@import sumtype
+@import sumscope
+@import sumtemp
+@import tempdecl
+@import resolveexpr
+@import tcown
+@import viewgen
+
+/** A builtin result with no array anywhere in it, map's and filter's fresh slice among
+ *  them */
+export func builtin_plain() -> int64 { return 0 }
+
+/** A builtin result that is what its callback returns, fold's */
+export func builtin_callback() -> int64 { return 1 }
+
+/** A builtin result its operands choose, which may be anything */
+export func builtin_open() -> int64 { return 2 }
+
+/** What a builtin's result may hold, read off its name and its argument count
+ *  @params name - The callee's name, no local binding and no declared function
+ *  @params arg_len - How many arguments the call writes
+ *  @returns {int64} - builtin_plain, builtin_callback, or builtin_open, which a name no
+ *  builtin spells answers too */
+export func builtin_result_shape(name: string, arg_len: int64) -> int64 {
+    if !is_builtin_name(name) { return builtin_open() }
+    if str_eq(name, "fold") && arg_len == 3 { return builtin_callback() }
+    if str_eq(name, "fold") || str_eq(name, "reduce") || str_eq(name, "zero") || str_eq(name, "move") { return builtin_open() }
+    if str_eq(name, "join") || str_eq(name, "async_run") { return builtin_open() }
+    return builtin_plain()
+}
+
+// A value as its slot holds it: an array landing where the slot's written type expects
+// a slice is a copy the frame holds, so the slot views the frame
+export func landed_value(c: *SumCtx, value_id: int64, slot: int64, v: SumVal) -> SumVal {
+    if !sum_lands_view(c, value_id, slot) { return v }
+    return val_landed(v)
+}
+
+// A member a destructure reads off a whole value as its annotated binder holds it: an
+// array member landing where the binder expects a slice, or a member no declaration
+// types read off a value that is no place
+export func landed_member(c: *SumCtx, value_id: int64, member: int64, slot: int64, v: SumVal) -> SumVal {
+    if slot < 0 || vec_get((*(*(*c).t).ast).types, slot).kind != tk_slice() { return v }
+    mut lands: bool = member >= 0 && sum_written_lands((*(*c).t).ast, member, slot)
+    if !lands && member < 0 { lands = sum_rvalue_chain(c, value_id) }
+    if !lands { return v }
+    return val_landed(v)
+}
+
+/** The written type a match payload binder holds: the variant's field under the
+ *  subject's written instance, or the inference placeholder when nothing names it
+ *  @params c - The current summary walk
+ *  @params subject_id - The match subject
+ *  @params variant_name - The pattern's variant name id
+ *  @params index - The binder's position in the payload
+ *  @returns {int64} - The binder's written type */
+export func payload_written(c: *SumCtx, subject_id: int64, variant_name: int64, index: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    unknown: int64 = (*t).infer_ty
+    subject: int64 = sum_temp_base_ty(c, subject_id)
+    if subject < 0 { return unknown }
+    node: TypeNode = vec_get((*a).types, subject)
+    if node.kind != tk_named() { return unknown }
+    enum_index: int64 = unwrap_or(map_get((*t).enum_idx, ast_name(a, node.a)), -1)
+    if enum_index < 0 { return unknown }
+    enumeration: EnumNode = vec_get((*a).enums, enum_index)
+    if enumeration.generics_len > 0 && node.c != enumeration.generics_len { return unknown }
+    slot: MemberSlot = variant_field_slot(a, enumeration, subject, variant_name, index)
+    if slot.ty < 0 { return unknown }
+    return slot.ty
+}
+
+/** A value that views the current frame, with everything else it carries kept as it was
+ *  @params v - The value
+ *  @returns {SumVal} - The same value marked as a view of the frame */
+export func val_landed(v: SumVal) -> SumVal {
+    mut landed: SumVal = v
+    landed.frame = true
+    return landed
+}
+
+/** Whether a value lands as an array copied to the frame where a slot's written type
+ *  expects a slice: at the value or in a member of a tuple or an array, whether the
+ *  value is a literal written member by member or one whose written type holds the
+ *  array. A value that is no place and that no declaration types counts too, as the
+ *  base of a range slice does
+ *  @params c - The current summary walk
+ *  @params value_id - The value expression
+ *  @params slot - The slot's written type, or -1 when it has none
+ *  @returns {bool} - True when the value lands as a view of the frame */
+export func sum_lands_view(c: *SumCtx, value_id: int64, slot: int64) -> bool {
+    if slot < 0 || value_id < 0 { return false }
+    a: *Ast = (*(*c).t).ast
+    slot_node: TypeNode = vec_get((*a).types, slot)
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if slot_node.kind == tk_tuple() && e.kind == xk_tuple() {
+        for i in 0..e.b {
+            if i < slot_node.b && sum_lands_view(c, vec_get((*a).kids, e.a + i), vec_get((*a).kids, slot_node.a + i)) { return true }
+        }
+        return false
+    }
+    if slot_node.kind == tk_array() && e.kind == xk_array() {
+        for j in 0..e.b {
+            if sum_lands_view(c, vec_get((*a).kids, e.a + j), slot_node.a) { return true }
+        }
+        return false
+    }
+    // An alloc's value lands in the object a pointer slot points at
+    if slot_node.kind == tk_ptr() && e.kind == xk_call() && e.c == 1 && is_fresh_base(c, value_id) {
+        return sum_lands_view(c, vec_get((*a).kids, e.b), slot_node.a)
+    }
+    // Only a slot that holds a slice takes an array by its own type
+    if never_array(e) { return false }
+    if !written_holds_slice(a, slot) { return sum_instance_lands(c, value_id, slot, false, 0) }
+    held: int64 = sum_temp_base_ty(c, value_id)
+    if held >= 0 && sum_written_lands(a, held, slot) { return true }
+    if sum_instance_lands(c, value_id, slot, false, 0) { return true }
+    if slot_node.kind != tk_slice() || sum_temp_kind(c, value_id) != 2 { return false }
+    if !sum_rvalue_chain(c, value_id) { return false }
+    return built_lands(c, value_id, slot) != 0
+}
+
+// Whether a struct literal, an enum constructor, or a branch of either lands an array
+// where a field a type parameter types is a slice under the written instance. Only a
+// path through a replaced type parameter counts here; the rest is judged above
+func sum_instance_lands(c: *SumCtx, value_id: int64, slot: int64, is_bound: bool, depth: int64) -> bool {
+    if value_id < 0 || depth > 32 { return false }
+    if is_bound && slot >= 0 && sum_lands_view(c, value_id, slot) { return true }
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) {
+            if sum_instance_lands(c, branch_tail_at(a, e, i), slot, is_bound, depth + 1) { return true }
+        }
+        return false
+    }
+    if e.kind == xk_struct_lit() {
+        index: int64 = unwrap_or(map_get((*t).struct_idx, ast_name(a, e.a)), -1)
+        if index < 0 { return false }
+        record: StructNode = vec_get((*a).structs, index)
+        for j in 0..e.c by 2 {
+            member: MemberSlot = struct_field_slot(a, record, named_slot(a, slot, e.a), vec_get((*a).kids, e.b + j))
+            if member.ty >= 0 && sum_instance_lands(c, vec_get((*a).kids, e.b + j + 1), member.ty, is_bound || member.is_bound, depth + 1) { return true }
+        }
+        return false
+    }
+    if e.kind != xk_call() { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_field() { return false }
+    base: ExprNode = vec_get((*a).exprs, callee.a)
+    if base.kind != xk_ident() || sum_name_bound(c, ast_name(a, base.a)) { return false }
+    enum_index: int64 = unwrap_or(map_get((*t).enum_idx, ast_name(a, base.a)), -1)
+    if enum_index < 0 { return false }
+    enumeration: EnumNode = vec_get((*a).enums, enum_index)
+    for i in 0..e.c {
+        member2: MemberSlot = variant_field_slot(a, enumeration, named_slot(a, slot, base.a), callee.b, i)
+        if member2.ty >= 0 && sum_instance_lands(c, vec_get((*a).kids, e.b + i), member2.ty, is_bound || member2.is_bound, depth + 1) { return true }
+    }
+    return false
+}
+
+// The written slot when it names the declaration a value builds, or -1
+func named_slot(a: *Ast, slot: int64, name: int64) -> int64 {
+    if slot < 0 { return -1 }
+    node: TypeNode = vec_get((*a).types, slot)
+    if node.kind != tk_named() || node.a != name { return -1 }
+    return slot
+}
+
+// Whether a call no declaration types lands as an array, read off what builds its
+// result: fold and a generic function whose result is its own type parameter yield
+// what their callback returns, and any other builtin a value with no array in it. 1
+// when it lands, 0 when it cannot, 2 when nothing says
+func built_lands(c: *SumCtx, value_id: int64, slot: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_call() { return 2 }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return 2 }
+    name: string = ast_name(a, callee.a)
+    if sum_name_bound(c, name) { return 2 }
+    mut result: int64 = -1
+    if map_has((*t).module_fns, name) {
+        result = generic_callback_written(c, name, e)
+    } else {
+        shape: int64 = builtin_result_shape(name, e.c)
+        if shape == builtin_plain() { return 0 }
+        if shape != builtin_callback() { return 2 }
+        result = callback_written(c, vec_get((*a).kids, e.b + 2))
+    }
+    if result < 0 || vec_get((*a).types, result).kind == tk_infer() || spells_type_parameter(t, result) { return 2 }
+    if sum_written_lands(a, result, slot) { return 1 }
+    return 0
+}
+
+// A generic function's result when it is its own type parameter that a callback
+// parameter returns: the callback argument's written result, or -1
+func generic_callback_written(c: *SumCtx, name: string, call: ExprNode) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    function_id: int64 = unwrap_or(map_get((*t).module_fns, name), -1)
+    if function_id < 0 { return -1 }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if function.generics_len == 0 || function.ret < 0 { return -1 }
+    result: TypeNode = vec_get((*a).types, function.ret)
+    if result.kind != tk_named() || result.c != 0 { return -1 }
+    for i in 0..function.params_len {
+        if i >= call.c { break }
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        if !returns_named(a, param.ty, result.a) { continue }
+        found: int64 = callback_written(c, vec_get((*a).kids, call.b + i))
+        if found >= 0 { return found }
+    }
+    return -1
+}
+
+/** Whether a written type is a function type whose result is a bare name
+ *  @params a - The AST holding the type
+ *  @params type_id - The written type
+ *  @params name - The name's interned id
+ *  @returns {bool} - True for a function type returning exactly that name */
+export func returns_named(a: *Ast, type_id: int64, name: int64) -> bool {
+    if type_id < 0 { return false }
+    pattern: TypeNode = vec_get((*a).types, type_id)
+    if pattern.kind != tk_func() || pattern.c < 0 { return false }
+    result: TypeNode = vec_get((*a).types, pattern.c)
+    return result.kind == tk_named() && result.c == 0 && result.a == name
+}
+
+// The written result of a callback argument: a lambda's declared result, or the result
+// of the function type its value is written with, or -1
+func callback_written(c: *SumCtx, arg_id: int64) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    e: ExprNode = vec_get((*a).exprs, arg_id)
+    if e.kind == xk_lambda() { return e.c }
+    held: int64 = sum_temp_base_ty(c, arg_id)
+    if held < 0 { return -1 }
+    node: TypeNode = vec_get((*a).types, held)
+    if node.kind == tk_func() { return node.c }
+    return -1
+}
+
+/** Whether a value of one written type in a slot of another copies an array to the
+ *  frame: an array where the slot expects a slice, at the top, in a tuple member, or
+ *  in an array element
+ *  @params a - The AST holding both types
+ *  @params held - The value's written type
+ *  @params slot - The slot's written type
+ *  @returns {bool} - True when some array lands where a slice is expected */
+export func sum_written_lands(a: *Ast, held: int64, slot: int64) -> bool {
+    if held < 0 || slot < 0 { return false }
+    value: TypeNode = vec_get((*a).types, held)
+    slot_node: TypeNode = vec_get((*a).types, slot)
+    if slot_node.kind == tk_slice() { return value.kind == tk_array() }
+    if slot_node.kind == tk_array() && value.kind == tk_array() { return sum_written_lands(a, value.a, slot_node.a) }
+    if slot_node.kind != tk_tuple() || value.kind != tk_tuple() || value.b != slot_node.b { return false }
+    for i in 0..slot_node.b {
+        if sum_written_lands(a, vec_get((*a).kids, value.a + i), vec_get((*a).kids, slot_node.a + i)) { return true }
+    }
+    return false
+}
+
+// Whether an argument may hold an array a slice parameter copies into the frame: any
+// value but one whose shape never holds one, or a name whose type holds none
+func may_hold_array(c: *SumCtx, arg_id: int64) -> bool {
+    a: *Ast = (*(*c).t).ast
+    e: ExprNode = vec_get((*a).exprs, arg_id)
+    if never_array(e) { return false }
+    if e.kind != xk_ident() { return true }
+    kind: int64 = vec_get((*a).types, sum_chain_ty(c, arg_id)).kind
+    return kind == tk_array() || kind == tk_tuple()
+}
+
+/** The written type a callee declares for one written argument: a module function's
+ *  parameter, one a bound name reaches, a method's by its receiver's type, or an enum
+ *  constructor's payload field. A generic function's parameter takes the type
+ *  parameters the other written arguments bind. A builtin and anything else no
+ *  declaration names give none, and so does an argument whose shape never holds an
+ *  array
+ *  @params c - The current summary walk
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first written argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params index - The written argument's position, the receiver not counted
+ *  @returns {int64} - The parameter's written type, or -1 */
+export func sum_param_written(c: *SumCtx, callee_id: int64, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    if index < 0 || index >= arg_len || !may_hold_array(c, vec_get((*a).kids, arg_off + index)) { return -1 }
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    if callee.kind == xk_ident() {
+        name: string = ast_name(a, callee.a)
+        mut target: string = name
+        if sum_name_bound(c, name) { target = sum_bound_target(c, name) }
+        function_id: int64 = unwrap_or(map_get((*t).module_fns, target), -1)
+        if function_id >= 0 && vec_get((*a).funcs, function_id).generics_len > 0 {
+            return sum_generic_param(c, vec_get((*a).funcs, function_id), arg_off, arg_len, index)
+        }
+        return function_param_written(t, function_id, index)
+    }
+    if callee.kind != xk_field() { return -1 }
+    base: ExprNode = vec_get((*a).exprs, callee.a)
+    if base.kind == xk_ident() && map_has((*t).enum_idx, ast_name(a, base.a)) {
+        variant: int64 = unwrap_or(map_get((*t).variant_by_enum, sum_variant_key(ast_name(a, base.a), ast_name(a, callee.b))), -1)
+        if variant < 0 { return -1 }
+        node: VariantNode = vec_get((*a).variants, variant)
+        if index >= node.fields_len { return -1 }
+        return vec_get((*a).fields, vec_get((*a).kids, node.fields_off + index)).ty
+    }
+    key: string = sum_method_key(c, callee)
+    if str_len(key) == 0 { return -1 }
+    return function_param_written(t, unwrap_or(map_get((*t).method_funcs, key), -1), index)
+}
+
+// A generic function's parameter as the call binds it, read only for an argument that
+// holds an array, the one value a bound slice parameter copies into the frame
+func sum_generic_param(c: *SumCtx, function: FuncNode, arg_off: int64, arg_len: int64, index: int64) -> int64 {
+    a: *Ast = (*(*c).t).ast
+    if index < 0 || index >= arg_len || index >= function.params_len { return -1 }
+    if !param_may_take_array(a, function, index) { return -1 }
+    if never_array(vec_get((*a).exprs, vec_get((*a).kids, arg_off + index))) { return -1 }
+    held: int64 = sum_temp_base_ty(c, vec_get((*a).kids, arg_off + index))
+    if held < 0 { return -1 }
+    kind: int64 = vec_get((*a).types, held).kind
+    if kind != tk_array() && kind != tk_tuple() { return -1 }
+    actuals: *Vector<int64> = alloc(vec_new())
+    for j in 0..arg_len {
+        written: int64 = sum_temp_base_ty(c, vec_get((*a).kids, arg_off + j))
+        if written >= 0 && spells_type_parameter((*c).t, written) {
+            vec_push(actuals, -1)
+        } else {
+            vec_push(actuals, written)
+        }
+    }
+    return bound_param_written(a, function, actuals, index)
+}
+
+// A declared function's written parameter type, -1 for a function with no such
+// parameter or one typed by its own type parameter
+func function_param_written(t: *SumTables, function_id: int64, index: int64) -> int64 {
+    a: *Ast = (*t).ast
+    if function_id < 0 || index < 0 { return -1 }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if index >= function.params_len { return -1 }
+    return vec_get((*a).params, vec_get((*a).kids, function.params_off + index)).ty
+}
