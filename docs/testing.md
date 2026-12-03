@@ -48,8 +48,7 @@ testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n
   since a real compile and link can want a lot of memory.
 - `--flags words` places build flags before every `run`, `run_raw`, and
   `build_fail` record's own `flags`, one argument split on spaces, so a whole
-  manifest runs under a gate tool, `--flags "--layout-probe --layout-check"` among
-  them. Check, tool, and special records take nothing from it.
+  manifest runs under a gate tool, `--flags "--layout-check"` among them. Check, tool, and special records take nothing from it.
 
 Every record that builds a program links against the dusk runtime, and since
 1.15.1 those runtime objects are cached under the build's output directory
@@ -394,17 +393,17 @@ show.
 
 ## The layout tools
 
-Three build flags, read by `build`, `run`, and `ir` alike, prove that a change to
-how a string or an error is laid out reached every site that lowers one. Each is off in a plain build, and a
-build with all three off emits the same bytes as one that never heard of them.
+Two build flags, read by `build`, `run`, and `ir` alike, prove that a change to
+how a string or an error is laid out reached every site that lowers one. Each is off
+in a plain build, and a build with both off emits the same bytes as one that never
+heard of them. A string and an error are the identified pairs `%dusk.string` and
+`%dusk.error`, both `type { ptr, i64 }`, in every build, apart from each other and
+from a slice or a managed pointer of the same layout, so a site that spells either
+by hand, or passes one where the other belongs, is a clang type error on the path
+that runs with no flag at all. The probe flag that once gave both a one member
+body for the same purpose is retired, and `--layout-probe` is refused like any
+other word the tools do not take.
 
-- `--layout-probe` is accepted and changes nothing. It lowered an error to a one
-  member identified struct while an error was one word, so a site that spelled an
-  error by hand was a clang type error. A string and an error are now the identified
-  pairs `%dusk.string` and `%dusk.error`, both `type { ptr, i64 }`, in every build,
-  apart from each other and from a slice or a managed pointer of the same layout, so
-  a site that spells either by hand, or passes one where the other belongs, is a
-  clang type error on the path that runs without the flag.
 - `--layout-check` asks the type pass for the kind of every expression of the
   module codegen lowers, a string, an error, a `*raw char`, another type, or none,
   and holds what codegen lowers each to against it, at every expression, place,
@@ -432,15 +431,15 @@ build with all three off emits the same bytes as one that never heard of them.
   touched.
 
 Any other word that opens with `--layout-` is refused by name, `dusk: unknown
-layout flag '--layout-prob'; the layout tools are --layout-probe, --layout-check,
-and --layout-marks`, so a gate script with a typo never passes as a plain build,
-and `build --lib` takes none of them. A gate runs a manifest under the probe and
-the check through the runner's `--flags`, and checks a module's IR directly:
+layout flag '--layout-prob'; the layout tools are --layout-check and
+--layout-marks`, so a gate script with a typo never passes as a plain build, and
+`build --lib` takes none of them. A gate runs a manifest under the check through the
+runner's `--flags`, and checks a module's IR directly:
 
 ```sh
-DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest --flags "--layout-probe --layout-check"
-DUSK_HOME=$PWD target/dusk-out/dusk ir --layout-probe --layout-check compiler/dusk.dusk > /dev/null
-DUSK_HOME=$PWD target/dusk-out/dusk ir --target=wasm32 --layout-probe examples/hello.dusk | clang -x ir -c --target=wasm32-wasi -o /dev/null -
+DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest --flags "--layout-check"
+DUSK_HOME=$PWD target/dusk-out/dusk ir --layout-check compiler/dusk.dusk > /dev/null
+DUSK_HOME=$PWD target/dusk-out/dusk ir --target=wasm32 examples/hello.dusk | clang -x ir -c --target=wasm32-wasi -o /dev/null -
 ```
 
 ## The signature lints
@@ -572,6 +571,16 @@ and the new refusals the old compiler accepted.
 
 ```sh
 DUSK_DUMP_NORM=tools/dump-norm-2.0.0.sh tools/dump-differential.sh /path/to/v1.17.3/dusk target/dusk-out/dusk tools/dump-allow-2.0.0.txt
+```
+
+A change to the layout of a value nearly every module holds is past what a filter
+can read back: since 2.0.0 lays a string and an error out as a data pointer and a
+byte count, every module that names one moved. `DUSK_DUMP_NO_IR=1` leaves both `ir`
+commands out, the tally covers every other dump and says the IR rows were left out,
+and the IR is held by the suite, the stage ladder, and the IR lints instead.
+
+```sh
+DUSK_DUMP_NO_IR=1 tools/dump-differential.sh /path/to/v1.17.3/dusk target/dusk-out/dusk tools/dump-allow-2.0.0.txt
 ```
 
 Each command runs caged, under an address space limit, a timeout, and low

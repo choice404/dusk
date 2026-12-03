@@ -20,8 +20,11 @@
 # instead of thousands of allow rows: when DUSK_DUMP_NORM names an executable
 # filter, both sides of the ir and ir --target=wasm32 commands pass through it
 # before the compare, so the tally counts only what the filter does not explain.
+# A change to the layout of a value nearly every module holds, which no filter can
+# read back, sets DUSK_DUMP_NO_IR=1 instead: neither ir command runs, and the tally
+# covers every other dump.
 #
-# Usage: [DUSK_DUMP_NORM=filter] tools/dump-differential.sh <old-dusk> <new-dusk> [allow-file] [source-list]
+# Usage: [DUSK_DUMP_NORM=filter] [DUSK_DUMP_NO_IR=1] tools/dump-differential.sh <old-dusk> <new-dusk> [allow-file] [source-list]
 #   source-list defaults to every .dusk under examples/, tests/dawn/*/src/main.dusk,
 #   lib/std/*.dusk, tests/runner/testrun.dusk, compiler/dusk.dusk, compiler/dawn.dusk.
 # Runs serially and caged; never start one beside a self build.
@@ -32,6 +35,7 @@ NEW=${2:?usage: dump-differential.sh <old-dusk> <new-dusk> [allow-file] [source-
 ALLOW=${3:-}
 LIST=${4:-}
 NORM=${DUSK_DUMP_NORM:-}
+NO_IR=${DUSK_DUMP_NO_IR:-}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 OLD=$(realpath "$OLD"); NEW=$(realpath "$NEW")
@@ -62,11 +66,16 @@ run_one() { # <bin> <cmd...> -> stdout+stderr file, exit code appended
   echo "exit=$?" >> "$WORK/out"
 }
 
+COMMANDS=(lex scan parse load desugar check "check --json" mono esc ir "ir --target=wasm32" doc "doc --json")
+if [[ "$NO_IR" == 1 ]]; then
+  COMMANDS=(lex scan parse load desugar check "check --json" mono esc doc "doc --json")
+fi
+
 same=0; differ=0; allowedn=0; okruns=0
 while read -r f; do
   [[ -f "$f" ]] || continue
   stem=$(echo "$f" | tr '/' '_')
-  for cmd in lex scan parse load desugar check "check --json" mono esc ir "ir --target=wasm32" doc "doc --json"; do
+  for cmd in "${COMMANDS[@]}"; do
     # shellcheck disable=SC2086
     run_one "$OLD" $cmd "$f"; mv "$WORK/out" "$WORK/old"
     # shellcheck disable=SC2086
@@ -85,5 +94,7 @@ while read -r f; do
   done
 done < "$LIST"
 
-echo "dump-differential: same=$same allowed=$allowedn differ=$differ (new side succeeded in $okruns runs)"
+ir_note=""
+[[ "$NO_IR" == 1 ]] && ir_note=", ir rows left out"
+echo "dump-differential: same=$same allowed=$allowedn differ=$differ (new side succeeded in $okruns runs$ir_note)"
 [[ $differ -eq 0 ]]
