@@ -1,0 +1,272 @@
+/** std.fault: the fault classes, their exit statuses, and the fault hook. A fault is a
+ *  misuse caught at run time that the program cannot continue past. A fault raised
+ *  through fault_raise takes the runtime's fault funnel: it writes its line,
+ *  fatal: and the message, to stderr, flushing stdout first, runs the runtime's own
+ *  fault actions, and ends the process with the status of its class, 101 to 118.
+ *  DUSK_FAULT=abort in the environment makes the funnel end the process with SIGABRT
+ *  instead, for a core file. The runtime's own checks, an index out of bounds or a
+ *  stale pointer among them, still end the process with SIGABRT and their line
+ *  unchanged, and do not reach the hook.
+ *
+ *  A program may claim the fault hook once, with fault_hook_claim, and wait for a fault
+ *  on a thread of its own with fault_wait. The first fault then parks the thread that
+ *  raised it and releases the waiter with the fault's class, status, location, and
+ *  message; the waiter may log, clean up, and end the process itself, and when its
+ *  thread finishes the process ends with the class status. The hook runs under the
+ *  time limit the claim names, measured from the fault, and the faulting thread never
+ *  resumes. While a fault is being handled, a return from main, an exit from any
+ *  thread, and a second fault on another thread each park the thread that takes them,
+ *  so the process never ends with another status.
+ *
+ *  Native targets only: the wasm playground's runtime does not define these entries,
+ *  and a fault on wasm traps, as it always has. A library built with build --lib
+ *  leaves the process to its host, so a fault there aborts and the hook cannot be
+ *  claimed.
+ *
+ *  Every exported name carries the fault_ prefix or names a type of this module, since
+ *  an exported std name is reserved in every program that imports it. */
+
+@paradigm procedural
+
+@import std.string
+
+// The fault shims in the C runtime. A class crosses as its number, 1 to 18, the
+// FaultClass variant's index plus one. cool_std_fault never returns. cool_fault_claim
+// answers a token above 0, 0 when the hook is already claimed, -1 off a native
+// target, -2 for a limit out of range, -3 when the runtime could not set the hook
+// up, and -4 in a library build; cool_fault_wait answers the fault's class, -1 for a
+// token no claim answered, -2 when a waiter already waits, and -3 on a pool worker.
+// The info calls read the first fault's record in place, NUL terminated texts that
+// stay until the process ends
+foreign "C" {
+    func cool_std_fault(cls: int64, text: *raw char, n: int64) -> void
+    func cool_fault_claim(limit_ms: int64) -> int64
+    func cool_fault_wait(token: int64) -> int64
+    func cool_fault_status_of(cls: int64) -> int64
+    func cool_fault_info_status() -> int64
+    func cool_fault_info_loc() -> *raw char
+    func cool_fault_info_loc_len() -> int64
+    func cool_fault_info_text() -> *raw char
+    func cool_fault_info_text_len() -> int64
+}
+
+/** The class of a fault, each with its own exit status, 100 plus its place in this
+ *  list: Bounds is 101 and Hardware 118. Bounds is an index outside an array, a slice,
+ *  or a string; Null a null pointer dereference; Stale a freed or stale pointer;
+ *  DoubleFree and BadFree a second free and a free of memory the heap never handed
+ *  out; Shift a shift amount past its operand's width; EmptyCall a call through an
+ *  empty function or interface value; Arithmetic an integer operation with no
+ *  result; OutOfMemory an allocation the system refused; CBoundary a string that
+ *  cannot cross to C; Async and Thread a misuse of the event loop, a future, a
+ *  thread, or a channel; Contract a precondition a library or the program itself
+ *  states; Internal a runtime invariant broken. Sealed, Region, AllocRefused, and
+ *  Hardware are reserved, so the faults a later release raises add no variant.
+ *  Matching a FaultClass is exhaustive, so the variant set is a compatibility promise. */
+export enum FaultClass {
+    Bounds,
+    Null,
+    Stale,
+    DoubleFree,
+    BadFree,
+    Shift,
+    EmptyCall,
+    Arithmetic,
+    OutOfMemory,
+    CBoundary,
+    Async,
+    Thread,
+    Contract,
+    Sealed,
+    Region,
+    AllocRefused,
+    Internal,
+    Hardware,
+}
+
+/** A fault, as fault_wait hands it to the hook: its class, the exit status the process
+ *  ends with, and the location and message of its line. location is a path:line when
+ *  the fault names one and empty when it does not. location and message are borrowed
+ *  views of the runtime's fault record, made with cstr, so reading them allocates
+ *  nothing: the record is written once, by the first fault, before the waiter is
+ *  released, and stays until the process ends. Never free either one. */
+export struct Fault {
+    class: FaultClass,
+    status: int64,
+    location: string,
+    message: string,
+}
+
+/** The claimed fault hook, from fault_hook_claim. It is a token, so it crosses spawn
+ *  and fault_wait takes it on the waiter's thread. */
+export struct FaultHook {
+    token: int64,
+}
+
+// The number of a class, its index in FaultClass plus one, as the runtime reads it
+func fc_number(c: FaultClass) -> int64 {
+    match c {
+        Bounds => return 1,
+        Null => return 2,
+        Stale => return 3,
+        DoubleFree => return 4,
+        BadFree => return 5,
+        Shift => return 6,
+        EmptyCall => return 7,
+        Arithmetic => return 8,
+        OutOfMemory => return 9,
+        CBoundary => return 10,
+        Async => return 11,
+        Thread => return 12,
+        Contract => return 13,
+        Sealed => return 14,
+        Region => return 15,
+        AllocRefused => return 16,
+        Internal => return 17,
+        Hardware => return 18,
+    }
+}
+
+// The class the runtime numbers n, Internal for a number outside the table
+func fc_of(n: int64) -> FaultClass {
+    if n < 1 || n > 18 {
+        return FaultClass.Internal
+    }
+    all: FaultClass[] = [FaultClass.Bounds, FaultClass.Null, FaultClass.Stale, FaultClass.DoubleFree, FaultClass.BadFree, FaultClass.Shift, FaultClass.EmptyCall, FaultClass.Arithmetic, FaultClass.OutOfMemory, FaultClass.CBoundary, FaultClass.Async, FaultClass.Thread, FaultClass.Contract, FaultClass.Sealed, FaultClass.Region, FaultClass.AllocRefused, FaultClass.Internal, FaultClass.Hardware]
+    return all[n - 1]
+}
+
+// No fault, the Fault an error is paired with
+func fault_none() -> Fault {
+    return Fault { class: FaultClass.Internal, status: 0, location: "", message: "" }
+}
+
+/** Claims the fault hook for the program, once. The hook then runs on the thread that
+ *  calls fault_wait, for the first fault the process meets, for at most limit_ms
+ *  milliseconds from the fault; past that the process ends with the class status and
+ *  the line fatal: the fault hook ran past its limit of N ms. A waiter that has not
+ *  reached fault_wait within the smaller of the limit and one second of the fault
+ *  never runs the hook, and the line says no fault waiter arrived within N ms.
+ *
+ *  Claim at the top of main and spawn the waiter at once, so a fault early in the
+ *  program finds it waiting. A program that blocks signals with std.signal blocks them
+ *  first, since signal_block is refused once a thread is alive, the waiter included.
+ *  The waiter counts as a live thread, so while it waits the event loop's check for an
+ *  idle loop with work still pending does not fire.
+ *  @param limit_ms how long the hook may run, from 1 to 600000 milliseconds
+ *  @return the hook paired with an error: the fault hook is already claimed, the limit
+ *  sentence, the library sentence in a build --lib library, or no error once the hook
+ *  is claimed; a refused claim's hook has token 0
+ *  @example
+ *  hk, he := fault_hook_claim(5000)
+ *  if he.exists() {
+ *      printerr(he.message)
+ *      return 1
+ *  }
+ *  t, te := spawn(lambda () -> void {
+ *      f, we := fault_wait(hk)
+ *      if we.exists() {
+ *          return
+ *      }
+ *      printerr(f"{fault_name(f.class)}: {f.message}")
+ *  })
+ *  te.ignore() */
+export func fault_hook_claim(limit_ms: int64) -> (FaultHook, error) {
+    rc: int64 = cool_fault_claim(limit_ms)
+    if rc > 0 {
+        return (FaultHook { token: rc }, error {})
+    }
+    if rc == 0 {
+        return (FaultHook { token: 0 }, error { message: "the fault hook is already claimed" })
+    }
+    if rc == -2 {
+        return (FaultHook { token: 0 }, error { message: f"the fault hook's limit is from 1 to 600000 milliseconds, not {limit_ms}" })
+    }
+    if rc == -4 {
+        return (FaultHook { token: 0 }, error { message: "a library cannot claim the fault hook; its host owns the process" })
+    }
+    if rc == -3 {
+        return (FaultHook { token: 0 }, error { message: "the runtime could not set the fault hook up" })
+    }
+    return (FaultHook { token: 0 }, error { message: "the fault hook is not available on this target" })
+}
+
+/** Waits on the calling thread for the first fault, and makes this thread the hook's.
+ *  It returns once a fault has parked the thread that raised it, with the fault, and
+ *  the code after it is the hook: log, restore what needs restoring, stop children,
+ *  sync, and return, which ends the process with f.status. The hook may not use the
+ *  event loop, whose thread may be the one parked, and a dusk mutex the parked thread
+ *  held stays locked, so a hook that locks it waits out its limit. A fault inside the
+ *  hook writes its own line, fatal: ... (inside the fault hook), and ends the process
+ *  at once with the first fault's status. Without a fault the wait never returns, and
+ *  the process ends as it would have.
+ *  @param h the hook fault_hook_claim answered
+ *  @return the fault paired with an error: not a claimed fault hook for a hook no claim
+ *  answered, the fault hook already has a waiter for a second waiter; on an error the
+ *  Fault has status 0 and empty texts */
+export func fault_wait(h: FaultHook) -> (Fault, error) {
+    rc: int64 = cool_fault_wait(h.token)
+    if rc >= 1 {
+        loc: string = cstr(cool_fault_info_loc())
+        text: string = cstr(cool_fault_info_text())
+        return (Fault { class: fc_of(rc), status: cool_fault_info_status(), location: loc, message: text }, error {})
+    }
+    if rc == -2 {
+        return (fault_none(), error { message: "the fault hook already has a waiter" })
+    }
+    if rc == -3 {
+        return (fault_none(), error { message: "a pool task cannot wait for a fault; wait on a thread of its own from spawn" })
+    }
+    return (fault_none(), error { message: "not a claimed fault hook; fault_wait takes the hook fault_hook_claim answered" })
+}
+
+/** Raises a fault of class c with message as its text, through the same funnel the
+ *  runtime's faults take: the line fatal: message on stderr, stdout flushed first, the
+ *  hook if one is claimed, and the end of the process with the status of c. It never
+ *  returns. Any class may be raised, the reserved ones included; Contract is the class
+ *  for a precondition the program itself states.
+ *  @param c the class, which picks the exit status
+ *  @param message the text of the line, read up to its first NUL
+ *  @example
+ *  if len < 0 {
+ *      fault_raise(FaultClass.Contract, "a length is never negative")
+ *  } */
+export func fault_raise(c: FaultClass, message: string) -> void {
+    buf: *raw char = cbuf(message)
+    cool_std_fault(fc_number(c), buf, str_len(message))
+}
+
+/** The exit status a fault of class c ends the process with, 100 plus the class's
+ *  place in FaultClass, 101 for Bounds to 118 for Hardware. Under DUSK_FAULT=abort the
+ *  process ends with SIGABRT instead.
+ *  @param c the class
+ *  @return the status, from 101 to 118 */
+export func fault_status(c: FaultClass) -> int64 {
+    return cool_fault_status_of(fc_number(c))
+}
+
+/** The name of class c in lower case words, bounds, double free, or out of memory, for
+ *  a line a hook writes.
+ *  @param c the class
+ *  @return the name, a literal the caller never frees */
+export func fault_name(c: FaultClass) -> string {
+    match c {
+        Bounds => return "bounds",
+        Null => return "null",
+        Stale => return "stale",
+        DoubleFree => return "double free",
+        BadFree => return "bad free",
+        Shift => return "shift",
+        EmptyCall => return "empty call",
+        Arithmetic => return "arithmetic",
+        OutOfMemory => return "out of memory",
+        CBoundary => return "C boundary",
+        Async => return "async",
+        Thread => return "thread",
+        Contract => return "contract",
+        Sealed => return "sealed",
+        Region => return "region",
+        AllocRefused => return "allocation refused",
+        Internal => return "internal",
+        Hardware => return "hardware",
+    }
+}

@@ -8,7 +8,9 @@
    Each helper is static inline, so every source that includes this file has its
    own copy and no symbol leaves it. They behave exactly as runtime.c's own
    cool_n_span, cool_ctext, and cool_ctext_done, which they mirror byte for byte in
-   what they print. */
+   what they print. Their faults go through the fault funnel, cool_fault.h, with
+   the classes OutOfMemory and CBoundary, so they end the process with 109 and 110
+   where runtime.c's still abort. */
 
 #ifndef COOL_CTEXT_H
 #define COOL_CTEXT_H
@@ -20,13 +22,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cool_fault.h"
+
 extern void cool_null_fault(void);
 
 /* Out of memory while making a C string, the line runtime.c's builders print. */
-static inline void cool_ct_oom(void) {
-    fflush(stdout);
-    fputs("fatal: out of memory\n", stderr);
-    abort();
+__attribute__((noreturn)) static inline void cool_ct_oom(void) {
+    cool_fault(COOL_F_OOM, NULL, "out of memory");
 }
 
 /* The byte count a helper may read from p: zero for a length of zero or below,
@@ -43,9 +45,7 @@ static inline size_t cool_ct_span(const char *p, int64_t n) {
     }
 #if INT64_MAX > SIZE_MAX
     if ((uint64_t)n > (uint64_t)SIZE_MAX) {
-        fflush(stdout);
-        fprintf(stderr, "fatal: a string length of %" PRId64 " bytes does not fit this target's memory\n", n);
-        abort();
+        cool_fault(COOL_F_CBOUNDARY, NULL, "a string length of %" PRId64 " bytes does not fit this target's memory", n);
     }
 #endif
     return (size_t)n;

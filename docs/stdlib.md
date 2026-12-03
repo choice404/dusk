@@ -897,6 +897,83 @@ A library built with `build --lib` leaves its host's signal policy alone: `signa
 
 The module's exported names, `Signal`, `SignalEvent`, `SignalFd`, and the ten `signal_` functions, are reserved in every program that imports it, directly or through another module, so a program that imports `std.signal` and defines its own `signal_send` is refused, `duplicate definition of 'signal_send'`. Rename the program's function.
 
+## std.fault
+
+Added in 2.0.0. The fault classes, their exit statuses, and the fault hook. A fault is a misuse caught at run time that the program cannot continue past. A fault raised with `fault_raise` goes through the runtime's fault funnel: it flushes stdout, writes its line, `fatal: ` and the message, to stderr, and ends the process with the status of its class, 101 to 118. A program may claim the fault hook, a thread of its own that runs once the first fault arrives, under a time limit, before the process ends. The runtime's own checks, an index out of bounds or a stale pointer among them, still end the process with SIGABRT, their line unchanged, and do not reach the hook. Native targets only.
+
+| Function                                                  | Description                                                         |
+| --------------------------------------------------------- | ------------------------------------------------------------------- |
+| `fault_hook_claim(limit_ms: int64) -> (FaultHook, error)` | Claims the hook, once, with a limit of 1 to 600000 milliseconds measured from the fault. |
+| `fault_wait(h: FaultHook) -> (Fault, error)`              | Waits on the calling thread for the first fault and makes this thread the hook's; the code after it is the hook. |
+| `fault_raise(c: FaultClass, message: string) -> void`     | Raises a fault of class `c` with `message` as its text; never returns. |
+| `fault_status(c: FaultClass) -> int64`                    | The status a fault of class `c` ends the process with, 101 to 118.  |
+| `fault_name(c: FaultClass) -> string`                     | The class's name in lower case words, `bounds` or `out of memory`.  |
+
+```text
+@import std.fault
+
+func main() -> int32 {
+    hk, he := fault_hook_claim(5000)
+    if he.exists() {
+        printerr(he.message)
+        return 1
+    }
+    t, te := spawn(lambda () -> void {
+        f, we := fault_wait(hk)
+        if we.exists() {
+            return
+        }
+        println(f"hook: {fault_name(f.class)}: {f.message}")
+        // restore the terminal, stop children, sync; returning ends the process
+    })
+    if te.exists() {
+        printerr(te.message)
+        return 1
+    }
+    // ... the program
+    fault_raise(FaultClass.Contract, "the configuration names no root")
+    je := join(t)    // never reached: fault_raise does not return
+    je.ignore()
+    return 0
+}
+```
+
+| Status | `FaultClass`   | Name                 | Status | `FaultClass`   | Name                 |
+| ------ | -------------- | -------------------- | ------ | -------------- | -------------------- |
+| 101    | `Bounds`       | `bounds`             | 110    | `CBoundary`    | `C boundary`         |
+| 102    | `Null`         | `null`               | 111    | `Async`        | `async`              |
+| 103    | `Stale`        | `stale`              | 112    | `Thread`       | `thread`             |
+| 104    | `DoubleFree`   | `double free`        | 113    | `Contract`     | `contract`           |
+| 105    | `BadFree`      | `bad free`           | 114    | `Sealed`       | `sealed`             |
+| 106    | `Shift`        | `shift`              | 115    | `Region`       | `region`             |
+| 107    | `EmptyCall`    | `empty call`         | 116    | `AllocRefused` | `allocation refused` |
+| 108    | `Arithmetic`   | `arithmetic`         | 117    | `Internal`     | `internal`           |
+| 109    | `OutOfMemory`  | `out of memory`      | 118    | `Hardware`     | `hardware`           |
+
+The statuses sit clear of the shell's 126, 127, and 128 plus a signal, and of `sysexits`' 64 to 78. `Sealed`, `Region`, `AllocRefused`, and `Hardware` are reserved: nothing raises them yet but `fault_raise`, so a fault a later release raises adds no variant. A match over `FaultClass` is exhaustive, so the variant set is a compatibility promise, and a match that leaves `Hardware` out is refused, `non exhaustive match, missing variant 'Hardware'`. `Contract` is the class for a precondition the program itself states.
+
+A `Fault` carries the `class`, the `status` the process ends with, the `location`, a `path:line` or empty when the fault names none, and the `message`. A fault from `fault_raise` names no location. `location` and `message` are borrowed views of the runtime's fault record, made with `cstr`, so reading them allocates nothing; the record is written once, by the first fault, before the waiter is released, and stays until the process ends. Never free either one.
+
+The hook, in order:
+
+- Claim at the top of `main` and spawn the waiter at once. A program that blocks signals with `std.signal` blocks them first, since `signal_block` is refused once a thread is alive, the waiter included.
+- The first fault parks the thread that raised it for good: its `defer` blocks do not run, and every dusk `mutex` it held stays locked, so a hook that locks one waits out its limit. The fault then flushes stdout, writes its line, and releases the waiter with the fault.
+- The hook may log, restore what needs restoring, stop children, and sync. When its thread finishes, by returning from the lambda or, when `main` is the waiter, by returning from `main`, the process ends with the class status, and what the hook printed is flushed first, through a pipe too. It may not use the event loop, whose thread may be the one parked.
+- The hook runs for at most `limit_ms` from the fault, `fatal: the fault hook ran past its limit of 200 ms` past that. A waiter that has not reached `fault_wait` within the smaller of the limit and one second of the fault never runs the hook, `fatal: no fault waiter arrived within 1000 ms`, so a waiter whose own thread faults first costs a second, not the limit.
+- A second fault on another thread writes its own line and parks. A fault inside the hook writes its own line, `fatal: the hook faulted (inside the fault hook)`, and ends the process at once with the first fault's status.
+- While a fault is handled, a return from `main` and an `exit` from any thread but the hook's park, so the process never ends with another status than the fault's, 0 included.
+- Out of memory: the claim sets 256 KiB of address space aside, and an `OutOfMemory` fault gives it back before the hook runs, so the hook has room to allocate. The waiter also allocates and frees a small block as it starts waiting, so its thread's allocator exists before memory runs short.
+
+The refusals: a limit outside 1 to 600000, `the fault hook's limit is from 1 to 600000 milliseconds, not 0`; a second claim, `the fault hook is already claimed`; a wait on a hook no claim answered, `not a claimed fault hook; fault_wait takes the hook fault_hook_claim answered`; a second waiter, `the fault hook already has a waiter`. A refused claim answers a hook with token 0, and a refused wait a `Fault` of status 0 with empty texts. Without a fault `fault_wait` never returns, and the process ends as it would have.
+
+`DUSK_FAULT=abort` in the environment, read once at startup, makes a fault end the process with SIGABRT, and a core file where the system keeps one, after the line and the hook. Any other value is said once at startup, `dusk: DUSK_FAULT 'core' names no fault mode; set it to abort for SIGABRT and a core file, or unset it`, and changes nothing. A fault never returns to the code that raised it: the funnel ends with `_exit`, or `abort` under `DUSK_FAULT=abort`, and a trap after either, so a program that defines its own `_exit` or `abort` through `export "C"` dies by SIGILL rather than continuing.
+
+The module is native only. The wasm playground's runtime does not define its entries, so a wasm module that imports it emits but does not link, and a fault on wasm traps, as it always has. A library built with `build --lib` leaves the process to its host: a fault there writes its line and aborts whatever `DUSK_FAULT` says, and `fault_hook_claim` answers `a library cannot claim the fault hook; its host owns the process`.
+
+The waiter counts as a live thread, so while it waits the event loop's check for an idle loop with work still pending does not fire; a program that claims the hook and awaits a future nothing completes waits instead of faulting.
+
+The module's exported names, `FaultClass`, `Fault`, `FaultHook`, and the five `fault_` functions, are reserved in every program that imports it, directly or through another module.
+
 ## std.flags
 
 Added in 1.8.1. A small command line flag parser built as register then parse. A program declares its flags up front, then hands the whole `argv` to `flags_parse`, which fills the flag values and collects the leftover positional words in order. There are no short flags and no grouping: a flag is always its long name matched as `--` followed by the registered name, stored without the dashes. Build a `Flags` on the heap with `alloc(flags_new(...))` and pass it by pointer so registration and parsing persist.

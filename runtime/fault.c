@@ -1,7 +1,22 @@
 #define _GNU_SOURCE
-/* fault.c: the native home of the runtime's fault funnel, the one path every
-   fault takes to end the process. It is listed in runtime/SOURCES ahead of its
-   contents, so the list does not change again when they land; until then it
-   compiles to an object that defines nothing. */
+/* fault.c: the native home of the runtime's fault funnel, the one path every fault
+   takes to end the process, and of the fault hook std.fault claims. The body is
+   fault_impl.h, which the wasm build compiles through wasm_shim.c instead; this file
+   adds the constructor.
 
-#include <stdint.h>
+   The constructor runs at priority 102, after signal.c's startup snapshot at 101 and
+   before every runtime constructor at the default priority. It reads DUSK_FAULT once,
+   where abort makes a fault end the process with SIGABRT and a core file rather than
+   its class status, and registers the atexit guard that keeps a return from main
+   from ending the process with another status while a fault is being handled. A
+   library build has neither: its host owns the process, so a fault there aborts. */
+
+#include "fault_impl.h"
+
+#ifdef COOL_FAULT_HOOK
+__attribute__((constructor(102))) static void cool_fault_init(void) {
+    int saved = errno;
+    cool_fault_startup();
+    errno = saved;
+}
+#endif

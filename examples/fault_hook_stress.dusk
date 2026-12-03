@@ -1,0 +1,234 @@
+@paradigm procedural
+
+// The fault handshake, run many times over. The program runs itself once per round,
+// each child under timeout(1), the round picking one of ten ways a fault meets the
+// hook and one of the eighteen classes, and checks that every child ends with the
+// status that way promises and none hangs. The rounds default to 100;
+// `fault_hook_stress <rounds>` runs more.
+@csource "fault_fixture.c"
+
+@import std.fault
+@import std.os
+@import std.string
+@import std.concurrent.channel
+@import std.concurrent.thread
+
+foreign "C" {
+    func fault_fixture_exit(code: int64) -> void
+}
+
+// The class at place i of FaultClass, 0 for Bounds
+func class_at(i: int64) -> FaultClass {
+    all: FaultClass[] = [FaultClass.Bounds, FaultClass.Null, FaultClass.Stale, FaultClass.DoubleFree, FaultClass.BadFree, FaultClass.Shift, FaultClass.EmptyCall, FaultClass.Arithmetic, FaultClass.OutOfMemory, FaultClass.CBoundary, FaultClass.Async, FaultClass.Thread, FaultClass.Contract, FaultClass.Sealed, FaultClass.Region, FaultClass.AllocRefused, FaultClass.Internal, FaultClass.Hardware]
+    return all[i]
+}
+
+// The threads a child leaves behind: none of them ever returns
+func leave(a: thread, b: thread) -> void {
+}
+
+// The status a child of way w raising class c must end with
+func expected(w: int64, c: FaultClass) -> int64 {
+    if w == 2 || w == 4 || w == 7 {
+        return fault_status(FaultClass.Contract)
+    }
+    if w == 3 {
+        return fault_status(FaultClass.Null)
+    }
+    if w == 8 {
+        return 3
+    }
+    return fault_status(c)
+}
+
+// Way 1, 5, and 8: a spawned waiter, main faults. Way 5's hook faults too, and way
+// 8's hook ends the process with 3 itself
+func spawned_waiter(w: int64, c: FaultClass) -> int32 {
+    hk, he := fault_hook_claim(10000)
+    he.ignore()
+    t, te := spawn(lambda () -> void {
+        f, we := fault_wait(hk)
+        we.ignore()
+        println(f"hook: {fault_name(f.class)}")
+        if w == 5 {
+            fault_raise(FaultClass.Stale, "the hook faulted")
+        }
+        if w == 8 {
+            fault_fixture_exit(3)
+        }
+    })
+    te.ignore()
+    fault_raise(c, "main faulted")
+    je := join(t)
+    je.ignore()
+    return 0
+}
+
+// Way 2: two threads fault at once after a barrier
+func two_raisers() -> int32 {
+    hk, he := fault_hook_claim(10000)
+    he.ignore()
+    go: Channel<int64> = chan_new(2)
+    t, te := spawn(lambda () -> void {
+        f, we := fault_wait(hk)
+        we.ignore()
+        println(f"hook: {fault_name(f.class)}")
+    })
+    te.ignore()
+    a, ae := spawn(lambda () -> void {
+        v, re := chan_recv(go)
+        re.ignore()
+        fault_raise(FaultClass.Contract, f"raiser a {v}")
+    })
+    ae.ignore()
+    b, be := spawn(lambda () -> void {
+        v, re := chan_recv(go)
+        re.ignore()
+        fault_raise(FaultClass.Contract, f"raiser b {v}")
+    })
+    be.ignore()
+    s1 := chan_send(go, 1)
+    s1.ignore()
+    s2 := chan_send(go, 2)
+    s2.ignore()
+    leave(a, b)
+    je := join(t)
+    je.ignore()
+    return 0
+}
+
+// Way 3: the waiter's own thread faults before it reaches fault_wait
+func waiter_first() -> int32 {
+    hk, he := fault_hook_claim(30)
+    he.ignore()
+    t, te := spawn(lambda () -> void {
+        fault_raise(FaultClass.Null, "the waiter faulted first")
+        f, we := fault_wait(hk)
+        we.ignore()
+        println(f.message)
+    })
+    te.ignore()
+    je := join(t)
+    je.ignore()
+    return 0
+}
+
+// Way 4 and 7: a spawned thread faults; during the hook main returns 0 (way 4) or a
+// third thread asks for exit 0 (way 7)
+func exit_during_hook(w: int64) -> int32 {
+    hk, he := fault_hook_claim(10000)
+    he.ignore()
+    started: Channel<int64> = chan_new(2)
+    hook, hte := spawn(lambda () -> void {
+        f, we := fault_wait(hk)
+        we.ignore()
+        s1 := chan_send(started, f.status)
+        s1.ignore()
+        s2 := chan_send(started, f.status)
+        s2.ignore()
+        sleep_ms(5)
+        println(f"hook: {fault_name(f.class)}")
+    })
+    hte.ignore()
+    raiser, rte := spawn(lambda () -> void {
+        fault_raise(FaultClass.Contract, "a spawned thread faulted")
+    })
+    rte.ignore()
+    if w == 7 {
+        other, ote := spawn(lambda () -> void {
+            v, re := chan_recv(started)
+            re.ignore()
+            fault_fixture_exit(v - 113)
+        })
+        ote.ignore()
+        je := join(other)
+        je.ignore()
+    }
+    v, re := chan_recv(started)
+    re.ignore()
+    leave(hook, raiser)
+    return int32(v - 113)
+}
+
+// Way 6: main is the waiter and returns after the hook
+func main_waits(c: FaultClass) -> int32 {
+    hk, he := fault_hook_claim(10000)
+    he.ignore()
+    raiser, rte := spawn(lambda () -> void {
+        fault_raise(c, "a spawned thread faulted")
+    })
+    rte.ignore()
+    f, we := fault_wait(hk)
+    if we.exists() {
+        je := join(raiser)
+        je.ignore()
+        return 1
+    }
+    println(f"hook: {fault_name(f.class)}")
+    return 0
+}
+
+// Way 9: claimed, no waiter ever spawned
+func no_waiter(c: FaultClass) -> int32 {
+    hk, he := fault_hook_claim(20)
+    he.ignore()
+    println(hk.token > 0)
+    fault_raise(c, "no waiter")
+    return 0
+}
+
+// One child: way w with class c
+func child(w: int64, c: FaultClass) -> int32 {
+    if w == 0 {
+        fault_raise(c, "no hook")
+    }
+    if w == 1 || w == 5 || w == 8 {
+        return spawned_waiter(w, c)
+    }
+    if w == 2 {
+        return two_raisers()
+    }
+    if w == 3 {
+        return waiter_first()
+    }
+    if w == 4 || w == 7 {
+        return exit_during_hook(w)
+    }
+    if w == 6 {
+        return main_waits(c)
+    }
+    return no_waiter(c)
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 3 && argv[1] == "child" {
+        w, we := parse_int(argv[2])
+        k, ke := parse_int(argv[3])
+        if we.exists() || ke.exists() {
+            return 1
+        }
+        return child(w, class_at(k))
+    }
+    mut rounds: int64 = 100
+    if argc > 1 {
+        n, ne := parse_int(argv[1])
+        if ne.exists() {
+            println(ne.message)
+            return 1
+        }
+        rounds = n
+    }
+    mut bad: int64 = 0
+    for i in 0..rounds {
+        w: int64 = i % 10
+        k: int64 = (i / 10) % 18
+        code: int64 = run(f"timeout 20 {quote(argv[0])} child {w} {k} > /dev/null 2>&1")
+        want: int64 = expected(w, class_at(k))
+        if code != want {
+            bad++
+            println(f"round {i}, way {w}, {fault_name(class_at(k))}: exit {code}, not {want}")
+        }
+    }
+    println(f"{rounds - bad} of {rounds} rounds ended with their status")
+    return 0
+}
