@@ -1,0 +1,89 @@
+/** tcmethodarg: a method call's arguments are held to the parameters the method declares
+ *  the way a function call's are: the count, each argument's type and width, the range
+ *  of a literal written for a narrow parameter, and the rule that a slice never stands
+ *  for an array, a pointer to one, or an array inside another type. An impl method and
+ *  an interface method are read by the receiver's type, a pointer receiver included,
+ *  and a method's own type parameters are open until monomorphization makes them
+ *  ground, when the pass after it checks the instance the call reaches. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import ty
+@import tycompat
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcfit
+@import tciface
+@import tccallshape
+@import tccallcheck
+@import tclitconv
+
+/** Checks the arguments of a call of a method the receiver's type declares against the
+ *  parameters it declares
+ *  @params tc - The checker
+ *  @params f - The callee, the method read off its receiver
+ *  @params params - The method's declared parameters, as written
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count
+ *  @params arg_tys - Each argument's inferred type */
+export func check_method_args(tc: *TypeChecker, f: ExprNode, params: TyList, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> void {
+    a: *Ast = (*tc).ast
+    if params.len != arg_len { tc_emit(tc, call_msg_count(params.len, arg_len), f.lo, f.hi) }
+    mut i: int64 = 0
+    while i < params.len && i < arg_len {
+        check_method_arg(tc, sig_ty_at((*tc).sigtab, params, i), i, vec_get((*a).kids, arg_off + i), vec_get(arg_tys, i))
+        i++
+    }
+}
+
+// One argument against the parameter as written: a collector a bare lambda cannot mint
+// and a handled error first, then the type the parameter takes with an interface
+// erased the way a function's is, with the conformance an interface asks for
+func check_method_arg(tc: *TypeChecker, written: int64, index: int64, arg_id: int64, arg_ty: int64) -> void {
+    a: *Ast = (*tc).ast
+    arg: ExprNode = vec_get((*a).exprs, arg_id)
+    is_self_pointer: bool = self_value_in_ptr_position(tc, arg_id, written)
+    check_slice_covariance(tc, written, arg_ty, arg_id, arg.lo, arg.hi)
+    pn: TyNode = ty_get((*tc).ty, written)
+    if pn.kind == tyk_error() && ty_get((*tc).ty, arg_ty).kind == tyk_error() && arg.kind == xk_ident() {
+        mark_err_handled(tc, ast_name(a, arg.a))
+    }
+    if pn.kind == tyk_collector() && ty_get((*tc).ty, pn.a).kind == tyk_func() && arg.kind == xk_lambda() {
+        tc_emit(tc, "a bare lambda cannot become a closure collector at a method argument; write the mint explicitly: collector<F>(lambda ...)", arg.lo, arg.hi)
+        return
+    }
+    // Monomorphization leaves a method's own type parameter spelled by name with no
+    // declaration behind it, so the pass after it reads such a parameter as open
+    if names_open_type(tc, written) { return }
+    expected: int64 = unmangle((*tc).ty, fix((*tc).sigtab, written), (*tc).future_elems)
+    actual: int64 = field_arg_ty(tc, arg_id, arg_ty)
+    if !is_self_pointer && !compat((*tc).ty, expected, actual) && !literal_takes(tc, expected, arg_id) {
+        tc_emit(tc, mismatch_or_nested_view(tc, expected, actual, arg_id, arg_wrong_msg(index)), arg.lo, arg.hi)
+    }
+    check_int_fits(tc, arg_id, expected)
+    check_conformance(tc, written, actual, arg.lo, arg.hi)
+    tuple_iface_mismatch(tc, written, actual, arg.lo, arg.hi)
+}
+
+// Whether a type names, anywhere inside it, a type no struct, enum, or interface declares
+func names_open_type(tc: *TypeChecker, id: int64) -> bool {
+    t: *TyArena = (*tc).ty
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_named() {
+        name: string = ty_name(t, id)
+        return !tc_has_struct(tc, name) && !tc_has_enum(tc, name) && !tc_has_iface(tc, name)
+    }
+    if n.kind == tyk_tuple() || n.kind == tyk_func() {
+        for i in 0..n.len {
+            if names_open_type(tc, vec_get((*t).kids, n.off + i)) { return true }
+        }
+    }
+    if n.kind == tyk_func() { return names_open_type(tc, n.a) }
+    if n.kind == tyk_ptr() || n.kind == tyk_rawptr() || n.kind == tyk_slice() || n.kind == tyk_array() { return names_open_type(tc, n.a) }
+    if n.kind == tyk_collector() || n.kind == tyk_future() { return names_open_type(tc, n.a) }
+    return false
+}

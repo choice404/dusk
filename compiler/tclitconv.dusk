@@ -13,6 +13,7 @@
 @import tycompat
 @import tcstate
 @import tcscope
+@import tcbin
 @import tctemp
 @import tcown
 
@@ -92,26 +93,98 @@ func calls_alloc(a: *Ast, e: ExprNode) -> bool {
     return callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "alloc")
 }
 
-// One member of a literal: a nested literal converts member by member, and any other
-// member converts as the value it is, read by the type its declarations give it
+// One member of a literal: a nested literal the walk reaches converts member by member
+// and by nothing else, and any other member converts as the value it is, read by the
+// type its declarations give it
 func member_converts(tc: *TypeChecker, target: int64, member_id: int64, is_counted: bool) -> bool {
     if literal_converts_counted(tc, target, member_id, is_counted) { return true }
+    if walk_reaches(tc, target, member_id) { return false }
     member: int64 = written_member_ty(tc, member_id)
     if ty_get((*tc).ty, member).kind == tyk_unknown() { return false }
     return compat((*tc).ty, target, member)
 }
 
-// A member's type: an unsuffixed literal by its kind, anything else by the type its
-// declarations give it
-func written_member_ty(tc: *TypeChecker, member_id: int64) -> int64 {
+/** The deepest member of a literal that does not convert to the type its site holds
+ *  there, a length aside, which the fit walk reports by itself
+ *  @params tc - The checker
+ *  @params target - The type the literal is written for
+ *  @params value_id - The literal
+ *  @returns {(int64, int64)} - The member and the type held there, or (-1, -1) when
+ *  every member converts */
+export func stray_member(tc: *TypeChecker, target: int64, value_id: int64) -> (int64, int64) {
     a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, member_id)
-    if e.kind == xk_char() { return ty_char((*tc).ty) }
-    if e.kind == xk_rune() { return ty_rune((*tc).ty) }
-    if e.kind == xk_bool() { return ty_bool((*tc).ty) }
-    if e.kind == xk_int() && e.b < 0 { return ty_int((*tc).ty, 0) }
-    if e.kind == xk_int() || e.kind == xk_float() { return ty_unknown((*tc).ty) }
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    n: TyNode = ty_get((*tc).ty, target)
+    if !walk_reaches(tc, target, value_id) { return (-1, -1) }
+    for i in 0..e.b {
+        mut held: int64 = n.a
+        if e.kind == xk_tuple() { held = vec_get((*(*tc).ty).kids, n.off + i) }
+        kid: int64 = vec_get((*a).kids, e.a + i)
+        if !member_converts(tc, held, kid, false) {
+            inner, inner_held := stray_member(tc, held, kid)
+            if inner >= 0 { return (inner, inner_held) }
+            return (kid, held)
+        }
+    }
+    return (-1, -1)
+}
+
+/** The refusal of a literal member that does not convert to the type its site holds
+ *  there, or empty when the checker cannot read the member's type
+ *  @params tc - The checker
+ *  @params member_id - The member stray_member found
+ *  @params held - The type the literal holds there
+ *  @returns {string} - The sentence */
+export func stray_member_msg(tc: *TypeChecker, member_id: int64, held: int64) -> string {
+    t: *TyArena = (*tc).ty
+    member: int64 = written_member_ty(tc, member_id)
+    if ty_get(t, member).kind == tyk_unknown() { return "" }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "this element is ")
+    sb_push(b, ty_src(t, member))
+    sb_push(b, " where the literal holds ")
+    sb_push(b, ty_src(t, held))
+    sb_push(b, "; convert it to ")
+    sb_push(b, ty_src(t, held))
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return mismatch_or_nested_view(tc, held, member, member_id, out)
+}
+
+// Whether the member walk judges a member: an array literal for an array or slice
+// target, and a tuple literal for a tuple of its arity
+func walk_reaches(tc: *TypeChecker, target: int64, member_id: int64) -> bool {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, member_id)
+    n: TyNode = ty_get((*tc).ty, target)
+    if e.kind == xk_array() { return n.kind == tyk_array() || n.kind == tyk_slice() }
+    return e.kind == xk_tuple() && n.kind == tyk_tuple() && e.b == n.len
+}
+
+// A member's type: a literal by its kind and suffix, anything else by the type it
+// inferred to, or where that is open, by the type its declarations give it
+func written_member_ty(tc: *TypeChecker, member_id: int64) -> int64 {
+    literal: int64 = literal_member_ty(tc, member_id)
+    if ty_get((*tc).ty, literal).kind != tyk_unknown() { return literal }
+    inferred: int64 = noted_member_ty(tc, member_id)
+    if ty_get((*tc).ty, inferred).kind != tyk_unknown() { return inferred }
     return temp_base_ty(tc, member_id)
+}
+
+// A literal member's type by its kind and suffix, or unknown for any other member
+func literal_member_ty(tc: *TypeChecker, member_id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    t: *TyArena = (*tc).ty
+    e: ExprNode = vec_get((*a).exprs, member_id)
+    if e.kind == xk_char() { return ty_char(t) }
+    if e.kind == xk_rune() { return ty_rune(t) }
+    if e.kind == xk_bool() { return ty_bool(t) }
+    if e.kind == xk_int() && e.b < 0 { return ty_int(t, 0) }
+    if e.kind == xk_int() && int_suffix_unsigned(ast_name(a, e.b)) { return ty_uint(t, int_suffix_width(ast_name(a, e.b))) }
+    if e.kind == xk_int() { return ty_int(t, int_suffix_width(ast_name(a, e.b))) }
+    if e.kind == xk_float() && e.b < 0 { return ty_float(t, 0) }
+    if e.kind == xk_float() { return ty_float(t, float_suffix_width(ast_name(a, e.b))) }
+    return ty_unknown(t)
 }
 
 /** Joins one more branch into the type the branches agree on. Where the site the value
@@ -132,16 +205,28 @@ export func join_branch_type(tc: *TypeChecker, declared: int64, held: int64, tai
     return -1
 }
 
+/** A type as a sentence names it, the type of an empty array literal with no element
+ *  type to read spelled as the literal it is
+ *  @params t - The type arena
+ *  @params id - The type
+ *  @returns {string} - The spelling */
+export func literal_ty_src(t: *TyArena, id: int64) -> string {
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_array() && n.w == 0 && ty_get(t, n.a).kind == tyk_unknown() { return "an empty array" }
+    return ty_src(t, id)
+}
+
 /** The refusal of a branch whose type the ones before it do not agree with, naming the
  *  two types where they are arrays of different lengths, a slice after an array, or an
  *  array and a slice inside a type where nothing converts
  *  @params tc - The checker
  *  @params base - The site's own sentence
  *  @params noun - What a branch is called, a branch or an arm
+ *  @params declared - The type the value's site declares, or -1
  *  @params held - The type the branches before it agreed on
  *  @params tail_ty - The branch's type
  *  @returns {string} - The sentence */
-export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, held: int64, tail_ty: int64) -> string {
+export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, declared: int64, held: int64, tail_ty: int64) -> string {
     t: *TyArena = (*tc).ty
     is_length: bool = compat_any_length(t, held, tail_ty)
     if !is_length && !compat_views_anywhere(t, held, tail_ty) { return base }
@@ -150,11 +235,14 @@ export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, he
     sb_push(b, "; one ")
     sb_push(b, noun)
     sb_push(b, " yields ")
-    sb_push(b, ty_src(t, held))
+    sb_push(b, literal_ty_src(t, held))
     sb_push(b, " and another ")
-    sb_push(b, ty_src(t, tail_ty))
+    sb_push(b, literal_ty_src(t, tail_ty))
     if is_length {
         sb_push(b, ", and an array's length is part of its type")
+    } else if compat(t, tail_ty, held) && declared >= 0 {
+        // The site writes the array type, so no annotation of a slice can help here
+        sb_push(b, ", and a slice does not convert to an array, since an array's length is part of its type; copy the elements into an array")
     } else if compat(t, tail_ty, held) {
         sb_push(b, ", and an array converts to a slice only where a slice type is written; bind the value to a name annotated with the slice type")
     } else {

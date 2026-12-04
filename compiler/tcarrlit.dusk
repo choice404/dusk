@@ -139,7 +139,7 @@ export func infer_array(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     for i in 0..e.b {
         kid: int64 = vec_get((*a).kids, e.a + i)
         if hint >= 0 { hint_array_literal(tc, kid, elem_of(t, hint)) }
-        vec_push(elems, infer_expr(tc, kid))
+        vec_push(elems, note_member_ty(tc, kid, infer_expr(tc, kid)))
     }
     if e.b == 0 {
         if hint >= 0 { return ty_array(t, elem_of(t, hint), 0) }
@@ -155,9 +155,23 @@ export func infer_array(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
         return ty_array(t, elem, e.b)
     }
     if hint >= 0 && literal_members_convert(tc, hint, id) { return ty_array(t, elem_of(t, hint), e.b) }
+    if hint >= 0 && refuse_stray_member(tc, hint, id) { return ty_unknown(t) }
     badx: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, e.a + bad))
-    tc_emit(tc, elements_disagree_msg(t, bad, vec_get(elems, bad), lead, elem), badx.lo, badx.hi)
+    is_rows: bool = rows_fit_slice(tc, id, elem, vec_get(elems, bad))
+    tc_emit(tc, elements_disagree_msg(t, bad, vec_get(elems, bad), lead, elem, is_rows), badx.lo, badx.hi)
     return ty_unknown(t)
+}
+
+// Refuses the member of a literal its site types that does not convert to the type held
+// there, at the member, or reports false when no such member has a type the checker reads
+func refuse_stray_member(tc: *TypeChecker, hint: int64, id: int64) -> bool {
+    member, held := stray_member(tc, hint, id)
+    if member < 0 { return false }
+    msg: string = stray_member_msg(tc, member, held)
+    if str_len(msg) == 0 { return false }
+    mx: ExprNode = vec_get((*(*tc).ast).exprs, member)
+    tc_emit(tc, msg, mx.lo, mx.hi)
+    return true
 }
 
 // The element whose type the others agree on: the lead the lowering reads, or, where the
@@ -174,9 +188,11 @@ func known_lead(tc: *TypeChecker, e: ExprNode, elems: *Vector<int64>, lead: int6
     return lead
 }
 
-// The first element other than the lead that does not convert to the lead's type, or -1
+// The first element other than the lead that does not convert to the lead's type, or -1.
+// The lead is built at the width its literals default to, so a nested literal, a tuple,
+// or an alloc of a literal holds the others to int64 where it spells no width
 func disagreeing_element(t: *TyArena, elems: *Vector<int64>, lead: int64) -> int64 {
-    elem: int64 = vec_get(elems, lead)
+    elem: int64 = harden(t, vec_get(elems, lead))
     for i in 0..vec_len(elems) {
         if i != lead && !compat(t, elem, vec_get(elems, i)) { return i }
     }
@@ -194,17 +210,17 @@ func range_elements(tc: *TypeChecker, e: ExprNode, elem: int64) -> void {
 
 // The refusal of a literal whose elements name two types, with the way across for rows
 // of different lengths
-func elements_disagree_msg(t: *TyArena, bad: int64, bad_ty: int64, lead: int64, lead_ty: int64) -> string {
+func elements_disagree_msg(t: *TyArena, bad: int64, bad_ty: int64, lead: int64, lead_ty: int64, is_rows: bool) -> string {
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "the elements of an array literal must agree on one type, and element ")
     sb_push_int(b, bad + 1)
     sb_push(b, " is ")
-    sb_push(b, ty_src(t, bad_ty))
+    sb_push(b, literal_ty_src(t, bad_ty))
     sb_push(b, " where element ")
     sb_push_int(b, lead + 1)
     sb_push(b, " is ")
-    sb_push(b, ty_src(t, lead_ty))
-    if is_sequence(t, bad_ty) && is_sequence(t, lead_ty) {
+    sb_push(b, literal_ty_src(t, lead_ty))
+    if is_rows {
         sb_push(b, "; bind the literal to a name annotated with a slice of slices, which holds rows of any length")
     } else {
         sb_push(b, "; convert the element to the other's type")
@@ -213,6 +229,15 @@ func elements_disagree_msg(t: *TyArena, bad: int64, bad_ty: int64, lead: int64, 
     sb_free(b)
     free(b)
     return out
+}
+
+// Whether a slice of slices of the lead's elements, written for the literal, would take
+// every row, so the rows differ only in length or as an array beside a slice
+func rows_fit_slice(tc: *TypeChecker, id: int64, lead_ty: int64, bad_ty: int64) -> bool {
+    t: *TyArena = (*tc).ty
+    if !is_sequence(t, bad_ty) || !is_sequence(t, lead_ty) { return false }
+    rows: int64 = ty_slice(t, ty_slice(t, elem_of(t, harden(t, lead_ty))))
+    return literal_members_convert(tc, rows, id)
 }
 
 func is_sequence(t: *TyArena, id: int64) -> bool {
