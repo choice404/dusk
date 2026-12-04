@@ -1,0 +1,234 @@
+/** tcarrlit: an array literal is an array of its own length. Its elements agree on one
+ *  type, the type of the first element that is not an unsuffixed integer literal, and
+ *  every other element converts to that one as a value at its own site. Where the
+ *  lowering builds the elements at a declared element type instead, the value of an
+ *  annotated binding and an argument to a function the module declares, the
+ *  declaration licenses the literal, and its elements convert to that element type one
+ *  by one, so rows of different lengths fill a slice of slices. An if or a match used
+ *  as a value is licensed the same way where the lowering writes its branches into a
+ *  slot of the declared type, an annotated binding, an assignment, and a return. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tycompat
+@import tysigs
+@import tcstate
+@import tcscope
+@import litclass
+@import tcfit
+@import tclitconv
+@import tcown
+@import tcexpr
+
+/** Licenses an array literal written where a declared array or slice type receives it
+ *  and the lowering builds its elements at that type's element type
+ *  @params tc - The checker
+ *  @params value_id - The value written at the site
+ *  @params declared - The type the site declares */
+export func hint_array_literal(tc: *TypeChecker, value_id: int64, declared: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_array() { return }
+    n: TyNode = ty_get((*tc).ty, declared)
+    if n.kind != tyk_array() && n.kind != tyk_slice() { return }
+    hints: *Map<int64, int64> = (*tc).site_types
+    map_put(hints, value_id, declared)
+}
+
+/** Licenses an if or a match used as a value written where the lowering writes each
+ *  branch into a slot of the declared type, so each branch converts to that type
+ *  @params tc - The checker
+ *  @params value_id - The value written at the site
+ *  @params declared - The type the site declares */
+export func hint_branching_value(tc: *TypeChecker, value_id: int64, declared: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_ifexpr() && e.kind != xk_match() { return }
+    if ty_get((*tc).ty, declared).kind == tyk_unknown() { return }
+    hints: *Map<int64, int64> = (*tc).site_types
+    map_put(hints, value_id, declared)
+}
+
+/** Licenses the value of a single binding against its annotation
+ *  @params tc - The checker
+ *  @params stmt - The let statement */
+export func hint_let_value(tc: *TypeChecker, stmt: StmtNode) -> void {
+    if stmt.b != 1 { return }
+    a: *Ast = (*tc).ast
+    b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a))
+    if b.ty < 0 { return }
+    declared: int64 = tc_type(tc, b.ty)
+    hint_array_literal(tc, stmt.c, declared)
+    hint_branching_value(tc, stmt.c, declared)
+}
+
+/** The type a declaring site licensed a value with, or -1
+ *  @params tc - The checker
+ *  @params id - The value
+ *  @returns {int64} - The declared type, or -1 */
+export func site_type(tc: *TypeChecker, id: int64) -> int64 {
+    hints: *Map<int64, int64> = (*tc).site_types
+    if !map_has(hints, id) { return -1 }
+    return unwrap_or(map_get(hints, id), -1)
+}
+
+/** Licenses each branch tail of a licensed if or match that is itself one, since the
+ *  lowering writes it into the same slot
+ *  @params tc - The checker
+ *  @params id - The if or match
+ *  @params e - Its node */
+export func hint_branch_tails(tc: *TypeChecker, id: int64, e: ExprNode) -> void {
+    declared: int64 = site_type(tc, id)
+    if declared < 0 { return }
+    a: *Ast = (*tc).ast
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 { hint_branching_value(tc, tail, declared) }
+    }
+}
+
+/** Licenses the arguments of a direct call of a function the module declares against
+ *  its parameters. A call through a value, a method, an async function, and a foreign
+ *  one build their arguments as the values they are
+ *  @params tc - The checker
+ *  @params f - The callee
+ *  @params cn - The callee's function type
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count */
+export func hint_call_literals(tc: *TypeChecker, f: ExprNode, cn: TyNode, arg_off: int64, arg_len: int64) -> void {
+    if f.kind != xk_ident() || cn.kind != tyk_func() || cn.len != arg_len { return }
+    a: *Ast = (*tc).ast
+    if !any_array_literal(a, arg_off, arg_len) { return }
+    name: string = ast_name(a, f.a)
+    sigs: *TypeSigs = (*tc).sigtab
+    if !sig_has_fn(sigs, name) || is_local(tc, name) || sig_is_foreign(sigs, name) { return }
+    asyncs: *Map<string, int64> = (*tc).async_fns
+    if map_has(asyncs, name) { return }
+    for i in 0..arg_len {
+        hint_array_literal(tc, vec_get((*a).kids, arg_off + i), vec_get((*(*tc).ty).kids, cn.off + i))
+    }
+}
+
+// Whether any argument is written as an array literal
+func any_array_literal(a: *Ast, arg_off: int64, arg_len: int64) -> bool {
+    for i in 0..arg_len {
+        if vec_get((*a).exprs, vec_get((*a).kids, arg_off + i)).kind == xk_array() { return true }
+    }
+    return false
+}
+
+/** The type of an array literal: an array of its own length whose element is the type
+ *  its elements agree on. An empty literal has no element to read one off, so it takes
+ *  the declared element type where one is licensed, and an element any type converts
+ *  to where none is
+ *  @params tc - The checker
+ *  @params id - The literal
+ *  @params e - Its node
+ *  @returns {int64} - The literal's type, or unknown when it was refused */
+export func infer_array(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    t: *TyArena = (*tc).ty
+    hint: int64 = site_type(tc, id)
+    elems: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.b {
+        kid: int64 = vec_get((*a).kids, e.a + i)
+        if hint >= 0 { hint_array_literal(tc, kid, elem_of(t, hint)) }
+        vec_push(elems, infer_expr(tc, kid))
+    }
+    if e.b == 0 {
+        if hint >= 0 { return ty_array(t, elem_of(t, hint), 0) }
+        return ty_array(t, ty_unknown(t), 0)
+    }
+    // A length the declaration does not hold is the fit walk's to report at the site
+    if hint >= 0 && literal_count_only(tc, hint, id) { return ty_unknown(t) }
+    lead: int64 = known_lead(tc, e, elems, array_lead(a, e.a, e.b))
+    elem: int64 = vec_get(elems, lead)
+    bad: int64 = disagreeing_element(t, elems, lead)
+    if bad < 0 {
+        if hint < 0 { range_elements(tc, e, elem) }
+        return ty_array(t, elem, e.b)
+    }
+    if hint >= 0 && literal_members_convert(tc, hint, id) { return ty_array(t, elem_of(t, hint), e.b) }
+    badx: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, e.a + bad))
+    tc_emit(tc, elements_disagree_msg(t, bad, vec_get(elems, bad), lead, elem), badx.lo, badx.hi)
+    return ty_unknown(t)
+}
+
+// The element whose type the others agree on: the lead the lowering reads, or, where the
+// surface pass cannot type that one before monomorphization, the first element it can
+// type that is no literal. The pass after monomorphization types every element
+func known_lead(tc: *TypeChecker, e: ExprNode, elems: *Vector<int64>, lead: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    if ty_get(t, vec_get(elems, lead)).kind != tyk_unknown() { return lead }
+    a: *Ast = (*tc).ast
+    for i in 0..e.b {
+        is_typed: bool = ty_get(t, vec_get(elems, i)).kind != tyk_unknown()
+        if is_typed && !literal_class(a, vec_get((*a).kids, e.a + i)) { return i }
+    }
+    return lead
+}
+
+// The first element other than the lead that does not convert to the lead's type, or -1
+func disagreeing_element(t: *TyArena, elems: *Vector<int64>, lead: int64) -> int64 {
+    elem: int64 = vec_get(elems, lead)
+    for i in 0..vec_len(elems) {
+        if i != lead && !compat(t, elem, vec_get(elems, i)) { return i }
+    }
+    return -1
+}
+
+// Each element is built at the type the elements agreed on, so a literal among them is
+// held to that type's range, `[n, 300]` over an int8 n among them
+func range_elements(tc: *TypeChecker, e: ExprNode, elem: int64) -> void {
+    a: *Ast = (*tc).ast
+    for i in 0..e.b {
+        check_lit_fits_target(tc, vec_get((*a).kids, e.a + i), elem)
+    }
+}
+
+// The refusal of a literal whose elements name two types, with the way across for rows
+// of different lengths
+func elements_disagree_msg(t: *TyArena, bad: int64, bad_ty: int64, lead: int64, lead_ty: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "the elements of an array literal must agree on one type, and element ")
+    sb_push_int(b, bad + 1)
+    sb_push(b, " is ")
+    sb_push(b, ty_src(t, bad_ty))
+    sb_push(b, " where element ")
+    sb_push_int(b, lead + 1)
+    sb_push(b, " is ")
+    sb_push(b, ty_src(t, lead_ty))
+    if is_sequence(t, bad_ty) && is_sequence(t, lead_ty) {
+        sb_push(b, "; bind the literal to a name annotated with a slice of slices, which holds rows of any length")
+    } else {
+        sb_push(b, "; convert the element to the other's type")
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func is_sequence(t: *TyArena, id: int64) -> bool {
+    n: TyNode = ty_get(t, id)
+    return n.kind == tyk_array() || n.kind == tyk_slice()
+}
+
+/** Refuses a binding with no annotation of an empty array literal, which has no element
+ *  to give the binding a type
+ *  @params tc - The checker
+ *  @params value_id - The binding's value
+ *  @param lo - The span start
+ *  @param hi - The span end */
+export func refuse_bare_empty_literal(tc: *TypeChecker, value_id: int64, lo: int64, hi: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_array() || e.b != 0 { return }
+    tc_emit(tc, "an empty array literal has no element type; annotate the binding with the type it holds, as in xs: int64[] = []", lo, hi)
+}

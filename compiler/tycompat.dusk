@@ -1,0 +1,168 @@
+/** tycompat: whether a value of one checked type stands where another is expected.
+ *  An integer adapts to a literal of either width, a char or a rune converts to an
+ *  integer as a value, and an array converts to a slice of its element type where a
+ *  whole value is copied: the value itself, a member of a tuple, and an element of an
+ *  array. Nothing converts what is only referred to, a slice's elements, a pointee,
+ *  what a collector or a future holds, or a function's parameters and result, and a
+ *  slice never stands for an array, since an array's length is part of its type. */
+
+@paradigm procedural
+
+@import std.vector
+@import ty
+
+/** Whether a value of type b stands where type a is expected
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {bool} - True when the value converts or already agrees */
+export func compat(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true, views_convert())
+}
+
+/** Whether two types would agree if an array and a slice stood for each other anywhere
+ *  inside them, so a site that refuses a pair compat refuses can name the position as
+ *  the reason
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {bool} - True when only an array and a slice keep them apart */
+export func compat_views_anywhere(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true, views_convert() + views_any_array() + views_any_slice())
+}
+
+/** Whether two types would agree if a slice stood for an array where a whole value is
+ *  copied, the value itself, a tuple member, or an array element, so a site can say
+ *  that a slice never does
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {bool} - True when only such a slice keeps them apart */
+export func compat_slice_for_array(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true, views_convert() + views_top_slice())
+}
+
+/** Whether two types would agree if arrays of different lengths stood for each other,
+ *  so a site can say that the length is what keeps them apart
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {bool} - True when only an array's length keeps them apart */
+export func compat_any_length(t: *TyArena, a: int64, b: int64) -> bool {
+    return compat_in(t, a, b, true, views_convert() + views_any_length())
+}
+
+// The conversion rule at one position of the walk, a set of bits. views_convert marks a
+// position that copies a whole value, where an array becomes a slice of its element
+// type; the lowering copies the array into the frame first. The other bits widen the
+// rule for a diagnostic alone: an array standing for a slice at any depth, a slice
+// standing for an array at any depth, and a slice standing for an array where a whole
+// value is copied
+func views_convert() -> int64 { return 1 }
+func views_any_array() -> int64 { return 2 }
+func views_any_slice() -> int64 { return 4 }
+func views_top_slice() -> int64 { return 8 }
+func views_any_length() -> int64 { return 16 }
+
+func views_has(views: int64, bit: int64) -> bool {
+    return (views & bit) != 0
+}
+
+// The rule one level down, inside something read where it lies: a slice's elements, a
+// pointee, what a collector or a future holds, and a function's parameters and result
+func views_inside(views: int64) -> int64 {
+    return views & (views_any_array() + views_any_slice() + views_top_slice() + views_any_length())
+}
+
+// A char or a rune converts to an integer, and an integer to either, only as a value:
+// the conversion widens or narrows the one value as it moves, a tuple's members one
+// by one. A slice, an array, a pointer, a collector, or a future of chars is read in
+// place at a char's width, and a function value is called with the arguments and
+// returns the result at the widths its own body declares, so an element, a pointee,
+// a parameter, or a result holds to its own kind. Only an unsuffixed literal, which
+// is converted at the site that writes it, still adapts. is_value is false once the
+// walk is inside one of those, and every member below it holds to that
+func scalar_char_compat(na: TyNode, nb: TyNode, is_value: bool) -> bool {
+    if is_value { return true }
+    if na.kind == tyk_int() { return na.w == 0 }
+    return nb.w == 0
+}
+
+// An array and a slice of either side: a slice takes an array only where the position
+// converts, and an array takes a slice nowhere. Two arrays agree at one length, their
+// elements under the same rule, since each element of an array is copied whole
+func seq_compat(t: *TyArena, na: TyNode, nb: TyNode, views: int64) -> bool {
+    if na.kind == tyk_slice() && nb.kind == tyk_array() {
+        if !views_has(views, views_convert() + views_any_array()) { return false }
+        return compat_in(t, na.a, nb.a, false, views)
+    }
+    if na.kind == tyk_array() && nb.kind == tyk_slice() {
+        is_top: bool = views_has(views, views_convert()) && views_has(views, views_top_slice())
+        if !is_top && !views_has(views, views_any_slice()) { return false }
+        return compat_in(t, na.a, nb.a, false, views)
+    }
+    if na.kind == tyk_slice() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
+    is_length_ok: bool = na.w == nb.w || views_has(views, views_any_length())
+    return is_length_ok && compat_in(t, na.a, nb.a, false, views)
+}
+
+func is_seq(n: TyNode) -> bool {
+    return n.kind == tyk_slice() || n.kind == tyk_array()
+}
+
+func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) -> bool {
+    if a == b { return true }
+    na: TyNode = ty_get(t, a)
+    nb: TyNode = ty_get(t, b)
+    if na.kind == tyk_unknown() || nb.kind == tyk_unknown() { return true }
+    // Two integers agree when their widths agree AND their signedness agrees. A
+    // width 0 operand is an unsuffixed literal, which still adapts to either side,
+    // so `x: uint32 = 5` binds while `x: uint32 = y` with a signed y does not. This
+    // single arm is what seals cross-sign binds, arguments, returns, and stores,
+    // the same choke the width rule already used.
+    if na.kind == tyk_int() && nb.kind == tyk_int() {
+        if na.w == 0 || nb.w == 0 { return true }
+        return na.w == nb.w && na.a == nb.a
+    }
+    if na.kind == tyk_float() && nb.kind == tyk_float() { return na.w == 0 || nb.w == 0 || na.w == nb.w }
+    if na.kind == tyk_char() && nb.kind == tyk_int() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_int() && nb.kind == tyk_char() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_rune() && nb.kind == tyk_int() { return scalar_char_compat(na, nb, is_value) }
+    if na.kind == tyk_int() && nb.kind == tyk_rune() { return scalar_char_compat(na, nb, is_value) }
+    if is_seq(na) && is_seq(nb) { return seq_compat(t, na, nb, views) }
+    if na.kind == tyk_ptr() && nb.kind == tyk_ptr() {
+        ia: TyNode = ty_get(t, na.a)
+        ib: TyNode = ty_get(t, nb.a)
+        if ia.kind == tyk_unit() || ib.kind == tyk_unit() { return true }
+        return compat_in(t, na.a, nb.a, false, views_inside(views))
+    }
+    if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
+    if na.kind == tyk_ptr() && nb.kind == tyk_rawptr() {
+        ia2: TyNode = ty_get(t, na.a)
+        return ia2.kind == tyk_unit()
+    }
+    if na.kind == tyk_future() && nb.kind == tyk_future() {
+        ia3: TyNode = ty_get(t, na.a)
+        ib3: TyNode = ty_get(t, nb.a)
+        if ia3.kind == tyk_unknown() || ib3.kind == tyk_unknown() { return true }
+        return compat_in(t, na.a, nb.a, false, views_inside(views))
+    }
+    if na.kind == tyk_collector() && nb.kind == tyk_collector() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }
+    if (na.kind == tyk_func() || na.kind == tyk_slice()) && nb.kind == tyk_collector() {
+        inner: TyNode = ty_get(t, nb.a)
+        if inner.kind == tyk_func() || inner.kind == tyk_slice() { return compat_in(t, a, nb.a, is_value, views) }
+    }
+    if na.kind == tyk_tuple() && nb.kind == tyk_tuple() && na.len == nb.len {
+        for i in 0..na.len {
+            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value, views) { return false }
+        }
+        return true
+    }
+    if na.kind == tyk_func() && nb.kind == tyk_func() && na.len == nb.len {
+        for j in 0..na.len {
+            if !compat_in(t, vec_get((*t).kids, na.off + j), vec_get((*t).kids, nb.off + j), false, views_inside(views)) { return false }
+        }
+        return compat_in(t, na.a, nb.a, false, views_inside(views))
+    }
+    return false
+}

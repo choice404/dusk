@@ -8,6 +8,7 @@
 @import std.functional.maybe
 @import ast
 @import ty
+@import tycompat
 @import tcstate
 @import tcscope
 @import tcbin
@@ -34,6 +35,7 @@
 @import tctuple
 @import tcbranch
 @import tcloopview
+@import tcarrlit
 
 func cannot_iterate_msg(rendered: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -229,6 +231,7 @@ func check_return_value(tc: *TypeChecker, expr_id: int64) -> void {
         // lowers to a hole, so the written return node is consulted through cur_ret_ast.
         if !(*tc).types_only && branching && (is_managed_ty(tc, (*tc).cur_ret) || is_typaram_ast(tc, (*tc).cur_ret_ast)) { (*tc).match_ctx = 1 }
         license_zero(tc, expr_id, (*tc).cur_ret)
+        hint_branching_value(tc, expr_id, (*tc).cur_ret)
         t = infer_expr(tc, expr_id)
         (*tc).match_ctx = 0
     }
@@ -246,7 +249,7 @@ func check_return_value(tc: *TypeChecker, expr_id: int64) -> void {
             }
         }
     }
-    if !compat((*tc).ty, (*tc).cur_ret, t) && !literal_members_convert(tc, (*tc).cur_ret, expr_id) {
+    if !compat((*tc).ty, (*tc).cur_ret, t) && !literal_takes(tc, (*tc).cur_ret, expr_id) {
         rn: TyNode = ty_get((*tc).ty, (*tc).cur_raw_ret)
         tn: TyNode = ty_get((*tc).ty, t)
         mut handled: bool = false
@@ -326,7 +329,10 @@ func check_for_stmt(tc: *TypeChecker, id: int64, s: StmtNode) -> void {
     }
     if ground && forclass == fc_none() {
         eln: TyNode = ty_get((*tc).ty, elem_of((*tc).ty, it))
-        if eln.kind == tyk_unknown() {
+        // An array or a slice whose elements the surface pass cannot type yet, a literal
+        // of generic call results among them, is the pass after monomorphization's
+        is_open_seq: bool = !(*tc).types_only && (itn.kind == tyk_array() || itn.kind == tyk_slice())
+        if eln.kind == tyk_unknown() && !is_open_seq {
             tc_emit(tc, cannot_iterate_msg(ty_render((*tc).ty, it)), subject.lo, subject.hi)
         }
     }
@@ -417,12 +423,13 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
     } else if s.kind == sk_assign() {
         lt: int64 = infer_expr(tc, s.a)
         license_zero(tc, s.b, lt)
+        hint_branching_value(tc, s.b, lt)
         rt: int64 = infer_expr(tc, s.b)
         lhs: ExprNode = vec_get((*a).exprs, s.a)
         if !is_place_expr(tc, s.a) {
             tc_emit(tc, assign_place_msg(tc, s.a), lhs.lo, lhs.hi)
         }
-        if !compat((*tc).ty, lt, rt) && !check_char_array_lit(tc, lt, s.b) && !literal_members_convert(tc, lt, s.b) && !literal_target_takes(tc, lt, rt, s.a) {
+        if !compat((*tc).ty, lt, rt) && !check_char_array_lit(tc, lt, s.b) && !literal_takes(tc, lt, s.b) {
             tc_emit(tc, mismatch_or_nested_view(tc, lt, rt, s.b, "assignment type mismatch"), lhs.lo, lhs.hi)
         }
         check_int_fits(tc, s.b, lt)
@@ -451,7 +458,7 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
             if links_as_alias(tc, lt) || links_as_alias(tc, chain_ty(tc, s.b)) {
                 link_binding_aliases(tc, dst, s.b, true)
             }
-        } else {
+        } else if is_place_expr(tc, s.a) {
             // A store rooted at a parameter is the summary's to report, by the parameter
             root: string = store_root(tc, s.a)
             is_local_root: bool = str_len(root) > 0 && param_alias_of(tc, root) < 0

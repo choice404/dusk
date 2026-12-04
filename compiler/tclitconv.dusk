@@ -2,9 +2,7 @@
  *  own site, so each converts to the element or member type the target declares the
  *  way a lone value does: `x: int64[4] = ['a', 'b', 'c', 'd']` widens each char, and
  *  `y: char[1] = [n]` narrows the integer `n`. A slice, an array, or a tuple that
- *  already exists still holds its own element width. An array literal's type reads as
- *  a slice of its elements while the lowering keeps the array, so the sites that join
- *  two types or assign into a binding built from one read which side is the literal. */
+ *  already exists still holds its own element width. */
 
 @paradigm procedural
 
@@ -12,6 +10,7 @@
 @import std.vector
 @import ast
 @import ty
+@import tycompat
 @import tcstate
 @import tcscope
 @import tctemp
@@ -26,19 +25,45 @@
  *  @returns {bool} - True when every member converts; false for anything else, which
  *  the caller judges by the plain compatibility rule */
 export func literal_members_convert(tc: *TypeChecker, target: int64, value_id: int64) -> bool {
+    return literal_converts_counted(tc, target, value_id, true)
+}
+
+/** Whether a literal's members convert to a target and only an array literal's length
+ *  keeps the two apart, which the fit walk reports at the site by itself
+ *  @params tc - The checker
+ *  @params target - The declared type the literal is written for
+ *  @params value_id - The literal
+ *  @returns {bool} - True when a length alone differs */
+export func literal_count_only(tc: *TypeChecker, target: int64, value_id: int64) -> bool {
+    if literal_converts_counted(tc, target, value_id, true) { return false }
+    return literal_converts_counted(tc, target, value_id, false)
+}
+
+/** Whether a site takes a literal written for its target: its members convert, or only
+ *  a length differs and the fit walk names it, so the site adds no sentence of its own
+ *  @params tc - The checker
+ *  @params target - The declared type the literal is written for
+ *  @params value_id - The literal
+ *  @returns {bool} - True when the site leaves the literal to the fit walk */
+export func literal_takes(tc: *TypeChecker, target: int64, value_id: int64) -> bool {
+    return literal_converts_counted(tc, target, value_id, false)
+}
+
+// The member walk, with an array literal's length held to an array target's or not
+func literal_converts_counted(tc: *TypeChecker, target: int64, value_id: int64, is_counted: bool) -> bool {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
     n: TyNode = ty_get((*tc).ty, target)
     if e.kind == xk_array() && (n.kind == tyk_array() || n.kind == tyk_slice()) {
-        if n.kind == tyk_array() && e.b != n.w { return false }
+        if is_counted && n.kind == tyk_array() && e.b != n.w { return false }
         for i in 0..e.b {
-            if !member_converts(tc, n.a, vec_get((*a).kids, e.a + i)) { return false }
+            if !member_converts(tc, n.a, vec_get((*a).kids, e.a + i), is_counted) { return false }
         }
         return true
     }
     if e.kind == xk_tuple() && n.kind == tyk_tuple() && e.b == n.len {
         for j in 0..e.b {
-            if !member_converts(tc, vec_get((*(*tc).ty).kids, n.off + j), vec_get((*a).kids, e.a + j)) { return false }
+            if !member_converts(tc, vec_get((*(*tc).ty).kids, n.off + j), vec_get((*a).kids, e.a + j), is_counted) { return false }
         }
         return true
     }
@@ -58,7 +83,7 @@ export func annotated_alloc_converts(tc: *TypeChecker, target: int64, value_id: 
     e: ExprNode = vec_get((*a).exprs, value_id)
     n: TyNode = ty_get((*tc).ty, target)
     if e.kind != xk_call() || e.c != 1 || n.kind != tyk_ptr() || !calls_alloc(a, e) { return false }
-    return member_converts(tc, n.a, vec_get((*a).kids, e.b))
+    return member_converts(tc, n.a, vec_get((*a).kids, e.b), true)
 }
 
 // Whether a call is spelled alloc, the builtin no binding may shadow
@@ -69,8 +94,8 @@ func calls_alloc(a: *Ast, e: ExprNode) -> bool {
 
 // One member of a literal: a nested literal converts member by member, and any other
 // member converts as the value it is, read by the type its declarations give it
-func member_converts(tc: *TypeChecker, target: int64, member_id: int64) -> bool {
-    if literal_members_convert(tc, target, member_id) { return true }
+func member_converts(tc: *TypeChecker, target: int64, member_id: int64, is_counted: bool) -> bool {
+    if literal_converts_counted(tc, target, member_id, is_counted) { return true }
     member: int64 = written_member_ty(tc, member_id)
     if ty_get((*tc).ty, member).kind == tyk_unknown() { return false }
     return compat((*tc).ty, target, member)
@@ -89,165 +114,64 @@ func written_member_ty(tc: *TypeChecker, member_id: int64) -> int64 {
     return temp_base_ty(tc, member_id)
 }
 
-/** The branches of an if or a match read so far: whether every one is built from an
- *  array literal, and for each the type its lowering keeps, the literals at their own
- *  lengths, beside the branch's tail */
-export struct BranchTypes {
-    is_literal: bool,
-    shapes: *Vector<int64>,
-    tails: *Vector<int64>,
-}
-
-/** A record of no branches yet
- *  @returns {*BranchTypes} - The empty record */
-export func branch_types_new() -> *BranchTypes {
-    return alloc(BranchTypes { is_literal: true, shapes: alloc(vec_new()), tails: alloc(vec_new()) })
-}
-
-/** Joins one more branch into the type the branches agree on: the type held so far when
- *  the branch converts to it, else, while every branch so far is built from an array
- *  literal, the branch's own type when the held one converts to that. A literal that
- *  reads as a slice meets a branch that holds the array in either order, and the result
- *  keeps the array; a branch that only refers to a slice never stands for the array.
- *  Read with the branch's names in scope, so the lengths its literals keep are recorded
- *  for branch_short_literal
+/** Joins one more branch into the type the branches agree on. Where the site the value
+ *  is written at declares a type every branch converts to, an annotated binding, an
+ *  assignment, or a return, the branches agree on that type, since the lowering writes
+ *  each into a slot of it; elsewhere a branch agrees when it converts to the type the
+ *  branches before it hold, so an array after a slice agrees, while arrays of different
+ *  lengths, and a slice after an array, disagree
  *  @params tc - The checker
- *  @params bt - The branches read so far
- *  @params held - The type they agree on, or -1 before the first
- *  @params tail_id - The branch's tail
- *  @params tail_ty - The tail's type
+ *  @params declared - The type the value's site declares, or -1
+ *  @params held - The type the branches before it agree on, or -1 before the first
+ *  @params tail_ty - The branch's type
  *  @returns {int64} - The agreed type, or -1 when the branch disagrees */
-export func join_branch_type(tc: *TypeChecker, bt: *BranchTypes, held: int64, tail_id: int64, tail_ty: int64) -> int64 {
-    is_literal: bool = born_of_literal(tc, tail_id)
-    was_literal: bool = (*bt).is_literal
-    (*bt).is_literal = was_literal && is_literal
-    vec_push((*bt).tails, tail_id)
-    vec_push((*bt).shapes, literal_shape(tc, tail_id, tail_ty))
+export func join_branch_type(tc: *TypeChecker, declared: int64, held: int64, tail_ty: int64) -> int64 {
+    if declared >= 0 && compat((*tc).ty, declared, tail_ty) && (held < 0 || compat((*tc).ty, declared, held)) { return declared }
     if held < 0 { return tail_ty }
     if compat((*tc).ty, held, tail_ty) { return held }
-    if was_literal && compat((*tc).ty, tail_ty, held) { return tail_ty }
     return -1
 }
 
-/** The first branch that keeps an array literal at a length other than the one the
- *  agreed type writes there, so its value would not fit the result
+/** The refusal of a branch whose type the ones before it do not agree with, naming the
+ *  two types where they are arrays of different lengths, a slice after an array, or an
+ *  array and a slice inside a type where nothing converts
  *  @params tc - The checker
- *  @params bt - The branches, all read
- *  @params agreed - The type they agreed on
- *  @returns {int64} - That branch's tail, or -1 when every literal fits */
-export func branch_short_literal(tc: *TypeChecker, bt: *BranchTypes, agreed: int64) -> int64 {
-    for i in 0..vec_len((*bt).tails) {
-        if !widths_agree((*tc).ty, agreed, vec_get((*bt).shapes, i)) { return vec_get((*bt).tails, i) }
-    }
-    return -1
-}
-
-/** Whether an assignment's target, built from an array literal, takes a value whose type
- *  keeps an array where the target's own type reads the literal as a slice: the
- *  lowering holds the target as the array the literal is, so the value agrees with it
- *  when its arrays are as long as the literal's
- *  @params tc - The checker
- *  @params target_ty - The target's type
- *  @params value_ty - The assigned value's type
- *  @params target_id - The assigned place
- *  @returns {bool} - True when the literal side takes the value */
-export func literal_target_takes(tc: *TypeChecker, target_ty: int64, value_ty: int64, target_id: int64) -> bool {
-    if !compat((*tc).ty, value_ty, target_ty) || !born_of_literal(tc, target_id) { return false }
-    return widths_agree((*tc).ty, value_ty, literal_shape(tc, target_id, target_ty))
-}
-
-/** Records that a binding no annotation types holds what an array literal built, with
- *  the type its lowering keeps
- *  @params tc - The checker
- *  @params name - The binding, just declared
- *  @params value_id - Its initializer
- *  @params written - Its annotation, or -1
- *  @params value_ty - Its type */
-export func note_literal_binding(tc: *TypeChecker, name: string, value_id: int64, written: int64, value_ty: int64) -> void {
-    if written >= 0 || !born_of_literal(tc, value_id) { return }
-    declare_literal_born(tc, name, literal_shape(tc, value_id, value_ty))
-}
-
-// Whether a value is an array literal or is read off one: the literal, an element or a
-// range of it, a dereference or an alloc of it, or a binding built from it. A branch is
-// not followed, so a binding a branch builds holds the type the branches agreed on
-func born_of_literal(tc: *TypeChecker, value_id: int64) -> bool {
-    if value_id < 0 { return false }
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, value_id)
-    if e.kind == xk_array() { return true }
-    if e.kind == xk_index() { return born_of_literal(tc, e.a) }
-    if e.kind == xk_unary() && e.a == uop_deref() { return born_of_literal(tc, e.b) }
-    if e.kind == xk_ident() { return holds_literal_array(tc, ast_name(a, e.a)) }
-    if e.kind == xk_call() && e.c == 1 && calls_alloc(a, e) { return born_of_literal(tc, vec_get((*a).kids, e.b)) }
-    return false
-}
-
-// The type a value's lowering keeps where its type reads an array literal as a slice:
-// the literal as an array of its own length, an alloc of one as a pointer to that, a
-// range, an element, or a dereference read off one, and a binding built from one as its
-// declaration recorded. Anything else keeps the type it has
-func literal_shape(tc: *TypeChecker, value_id: int64, ty: int64) -> int64 {
-    if value_id < 0 { return ty }
-    a: *Ast = (*tc).ast
+ *  @params base - The site's own sentence
+ *  @params noun - What a branch is called, a branch or an arm
+ *  @params held - The type the branches before it agreed on
+ *  @params tail_ty - The branch's type
+ *  @returns {string} - The sentence */
+export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, held: int64, tail_ty: int64) -> string {
     t: *TyArena = (*tc).ty
-    e: ExprNode = vec_get((*a).exprs, value_id)
-    n: TyNode = ty_get(t, ty)
-    if e.kind == xk_array() {
-        if n.kind != tyk_slice() && n.kind != tyk_array() { return ty }
-        if e.b == 0 { return ty_array(t, n.a, 0) }
-        return ty_array(t, literal_shape(tc, vec_get((*a).kids, e.a), n.a), e.b)
+    is_length: bool = compat_any_length(t, held, tail_ty)
+    if !is_length && !compat_views_anywhere(t, held, tail_ty) { return base }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, base)
+    sb_push(b, "; one ")
+    sb_push(b, noun)
+    sb_push(b, " yields ")
+    sb_push(b, ty_src(t, held))
+    sb_push(b, " and another ")
+    sb_push(b, ty_src(t, tail_ty))
+    if is_length {
+        sb_push(b, ", and an array's length is part of its type")
+    } else if compat(t, tail_ty, held) {
+        sb_push(b, ", and an array converts to a slice only where a slice type is written; bind the value to a name annotated with the slice type")
+    } else {
+        sb_push(b, ", and an array and a slice convert only as a whole value, a tuple member, or an array element; make the inner types match")
     }
-    if e.kind == xk_call() && e.c == 1 && calls_alloc(a, e) && n.kind == tyk_ptr() {
-        return ty_ptr(t, literal_shape(tc, vec_get((*a).kids, e.b), n.a))
-    }
-    if e.kind == xk_index() && vec_get((*a).exprs, e.b).kind == xk_range() {
-        if n.kind != tyk_slice() { return ty }
-        return ty_slice(t, element_shape(tc, e.a, n.a))
-    }
-    if e.kind == xk_index() { return element_shape(tc, e.a, ty) }
-    if e.kind == xk_unary() && e.a == uop_deref() {
-        whole: TyNode = ty_get(t, literal_shape(tc, e.b, ty_ptr(t, ty)))
-        if whole.kind == tyk_ptr() { return whole.a }
-        return ty
-    }
-    if e.kind != xk_ident() { return ty }
-    recorded: int64 = literal_shape_of(tc, ast_name(a, e.a))
-    if recorded < 0 { return ty }
-    return recorded
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
 }
 
-// The type each element of a value's lowering keeps, read off an array literal, or the
-// element type the value's own type gives
-func element_shape(tc: *TypeChecker, base_id: int64, elem_ty: int64) -> int64 {
-    whole: TyNode = ty_get((*tc).ty, literal_shape(tc, base_id, ty_slice((*tc).ty, elem_ty)))
-    if whole.kind == tyk_array() || whole.kind == tyk_slice() { return whole.a }
-    return elem_ty
-}
-
-// Whether every array a lowering keeps has the length a type writes at the same place,
-// where the type writes an array there too. A slice beside an array is left to the
-// conversion rules, and anything that is no array, slice, pointer, or tuple agrees
-func widths_agree(t: *TyArena, want: int64, have: int64) -> bool {
-    w: TyNode = ty_get(t, want)
-    h: TyNode = ty_get(t, have)
-    if w.kind == tyk_array() && h.kind == tyk_array() { return w.w == h.w && widths_agree(t, w.a, h.a) }
-    is_want_seq: bool = w.kind == tyk_array() || w.kind == tyk_slice()
-    is_have_seq: bool = h.kind == tyk_array() || h.kind == tyk_slice()
-    if is_want_seq && is_have_seq { return widths_agree(t, w.a, h.a) }
-    if w.kind == tyk_ptr() && h.kind == tyk_ptr() { return widths_agree(t, w.a, h.a) }
-    if w.kind != tyk_tuple() || h.kind != tyk_tuple() || w.len != h.len { return true }
-    for i in 0..w.len {
-        if !widths_agree(t, vec_get((*t).kids, w.off + i), vec_get((*t).kids, h.off + i)) { return false }
-    }
-    return true
-}
-
-/** The sentence for a value whose type differs from the expected one only where an
- *  array stands for a slice, or a slice for an array, in a position nothing converts:
- *  the conversion copies a whole value, a tuple's members, and an array's elements, and
- *  never what a slice, a pointer, or a function only refers to. An alloc whose array
- *  would become a slice says the one binding that converts it
+/** The sentence for a value whose type differs from the expected one only where a
+ *  slice stands for an array, which it never does, or an array for a slice in a
+ *  position nothing converts: the conversion copies a whole value, a tuple's members,
+ *  and an array's elements, and never what a slice, a pointer, or a function only
+ *  refers to. An alloc whose array would become a slice says the one binding that
+ *  converts it
  *  @params tc - The checker holding the type arena
  *  @params expected - The type the site expects
  *  @params actual - The value's type
@@ -257,8 +181,20 @@ func widths_agree(t: *TyArena, want: int64, have: int64) -> bool {
  *  else the site's own */
 export func mismatch_or_nested_view(tc: *TypeChecker, expected: int64, actual: int64, value_id: int64, otherwise: string) -> string {
     if value_id >= 0 && alloc_needs_binding(tc, expected, value_id) { return alloc_binding_msg() }
+    if compat_slice_for_array((*tc).ty, expected, actual) { return slice_for_array_msg() }
     if compat_views_anywhere((*tc).ty, expected, actual) { return nested_view_msg() }
+    if compat_any_length((*tc).ty, expected, actual) { return length_msg() }
     return otherwise
+}
+
+// Arrays of different lengths met, as the whole value or inside another type
+func length_msg() -> string {
+    return "an array's length is part of its type, so arrays of different lengths never stand for each other; make the lengths match, or declare a slice"
+}
+
+// A slice met where an array is expected as a whole value, a tuple member, or an element
+func slice_for_array_msg() -> string {
+    return "a slice does not convert to an array, since an array's length is part of its type; declare a slice here, or copy the elements into an array"
 }
 
 // Whether a value holds an alloc whose array only an annotated binding converts: the
