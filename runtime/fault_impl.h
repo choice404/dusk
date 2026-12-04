@@ -9,14 +9,18 @@
 
      1. Note the entry time on CLOCK_MONOTONIC, which every later wait is measured
         from, and unlock every mutex on this thread's held lock list, newest first.
-     2. Move the state from idle or claimed to faulting. A thread that loses this race
-        writes its own line from a stack buffer and parks for good, unless it is the
-        hook's thread, which adds " (inside the fault hook)" and ends the process at
-        once with the first fault's status.
+     2. Move the state from idle or claimed to faulting, or from exiting when this
+        thread is the one exiting. A thread that loses to an exit already under way
+        parks for good without a line. One that loses to an earlier fault writes its
+        own line from a stack buffer and parks for good, unless it is the hook's
+        thread or the funnel's own, which add " (inside the fault hook)" or
+        " (inside a fault action)" and end the process at once with the first
+        fault's status.
      3. The winner writes the class, the status, the location, and the text into the
         static record, which the hook later reads in place.
-     4. Flush stdout if its lock is free, never waiting on it, and write the line,
-        "fatal: <text>[ at <loc>]", with write(2).
+     4. Write the line, "fatal: <text>[ at <loc>]", with write(2), then flush stdout
+        when its descriptor has room and no other thread holds its lock, never
+        waiting on either.
      5. Run the runtime's fault actions in the order they were added.
      6. A library build aborts here; the wasm build traps.
      7. With no hook claimed, end the process.
@@ -24,15 +28,21 @@
         waiter, and wait for it to arrive, at most the smaller of the limit and one
         second from entry, then for its thread to finish, until entry plus the limit.
         Either wait running out writes its own line.
-     9. Flush stdout again if its lock is free, for the hook's own prints, then
-        _exit with the class status, or abort under DUSK_FAULT=abort. A trap follows
-        either call, so a program that defines its own _exit or abort through
-        export "C" still cannot make a fault return.
+     9. Flush stdout again the same way, for the hook's own prints, then _exit with
+        the class status, or abort under DUSK_FAULT=abort. A trap follows either
+        call, so a program that defines its own _exit or abort through export "C"
+        still cannot make a fault return.
 
-   During a fault every other way out parks the thread that takes it: exit, a return
-   from main included, through the atexit guard, and cool_proc_exit from any thread
-   but the hook's. So the process ends with the class status, or with the status the
-   hook's thread hands cool_proc_exit, and never with another. */
+   An exit commits too. The exit guard, the first to run of the program's exit
+   handlers, and cool_proc_exit move the state from idle or claimed to exiting, so a
+   fault that comes after it on another thread parks without a line and the process
+   ends with the exit's status, while a fault on the exiting thread itself still
+   writes its line and ends with its class status. Every run is either a fault first,
+   ending with the class status, or an exit first, with no fault line. During a fault
+   every other way out parks the thread that takes it: exit, a return from main
+   included, through the guard, and cool_proc_exit from any thread but the hook's.
+   So the process ends with the class status, or with the status the hook's thread
+   hands cool_proc_exit within its limit, and never with another. */
 
 #ifndef COOL_FAULT_IMPL_H
 #define COOL_FAULT_IMPL_H
@@ -52,6 +62,7 @@
 #include "cool_fault.h"
 
 #if !defined(__wasm__)
+#include <poll.h>
 #include <sys/mman.h>
 #define COOL_FAULT_NATIVE 1
 #endif
@@ -63,13 +74,16 @@
 #define COOL_FAULT_HOOK 1
 #endif
 
-/* The fault state, one word every thread reads and moves with atomics. */
+/* The fault state, one word every thread reads and moves with atomics. The order
+   matters: a waiter waits while the state is below hook. */
 #define COOL_FS_IDLE 0     /* no fault and no hook claimed */
 #define COOL_FS_CLAIMED 1  /* a hook is claimed and no fault has come */
-#define COOL_FS_FAULTING 2 /* the first fault writes its line and runs the actions */
-#define COOL_FS_HOOK 3     /* the waiter is released to run the hook */
-#define COOL_FS_DONE 4     /* the hook's thread is finished */
-#define COOL_FS_ENDING 5   /* the funnel stopped waiting and ends the process */
+#define COOL_FS_EXITING 2  /* a thread committed the process to its exit */
+#define COOL_FS_FAULTING 3 /* the first fault writes its line and runs the actions */
+#define COOL_FS_HOOK 4     /* the waiter is released to run the hook */
+#define COOL_FS_DONE 5     /* the hook's thread is finished */
+#define COOL_FS_ENDING 6   /* the end is taken: the funnel's after a wait ran out, or
+                              the hook's own through cool_proc_exit */
 
 #define COOL_F_LOC_CAP 512
 #define COOL_F_TEXT_CAP 1024
@@ -99,6 +113,13 @@ static cool_fault_record cool_fault_rec;
 static int cool_fault_state = COOL_FS_IDLE;
 static int cool_fault_rec_ready = 0;
 static int cool_fault_first_status = 0;
+static int cool_fault_claimed = 0;
+
+/* Whether the calling thread won the first fault, so a fault inside the funnel's
+   own work ends the process rather than parking the one thread that would end it,
+   and whether it committed the process to its exit. */
+static _Thread_local int cool_fault_on_winner = 0;
+static _Thread_local int cool_fault_exiter = 0;
 #ifdef COOL_FAULT_HOOK
 static int cool_fault_abort_mode = 0;
 #endif
@@ -111,9 +132,11 @@ static void (*volatile cool_fault_exit_fn)(int) = _exit;
 static void (*volatile cool_fault_abort_fn)(void) = abort;
 #endif
 
-/* The held lock list. */
+/* The held lock list: the kept mutexes, oldest first, and the count of holds past
+   the cap, which are counted and not kept. */
 static _Thread_local pthread_mutex_t *cool_fault_held[COOL_F_HELD_CAP];
 static _Thread_local int cool_fault_held_n = 0;
+static _Thread_local int cool_fault_held_over = 0;
 
 /* The fault actions, each with the sequence number its add took, which orders the
    run and makes a stale id remove nothing. */
@@ -181,11 +204,32 @@ __attribute__((noreturn)) static void cool_fault_park(void) {
 #endif
 }
 
-/* Flushes stdout when no other thread holds its lock: a thread blocked writing a
-   full pipe holds it, and the funnel must never wait on that. The lock is
-   recursive, so a flush under it is legal. */
+#ifdef COOL_FAULT_NATIVE
+/* Whether descriptor 1 takes a write now, asked with a poll that never waits. A pipe
+   whose reader stopped, or a terminal held by flow control, answers no. */
+static int cool_fault_stdout_room(void) {
+    struct pollfd p;
+    p.fd = 1;
+    p.events = POLLOUT;
+    p.revents = 0;
+    int rc;
+    do {
+        rc = poll(&p, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    return rc == 1 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLNVAL));
+}
+#endif
+
+/* Flushes stdout when its descriptor has room and no other thread holds its lock:
+   a thread blocked writing a full pipe holds it, a reader that stopped leaves the
+   pipe full, and the funnel must never wait on either. A pipe with room takes at
+   least a page, more than stdio holds for a pipe, so the flush does not wait. The
+   lock is recursive, so a flush under it is legal. */
 static void cool_fault_flush_try(void) {
 #ifdef COOL_FAULT_NATIVE
+    if (!cool_fault_stdout_room()) {
+        return;
+    }
     if (ftrylockfile(stdout) == 0) {
         fflush(stdout);
         funlockfile(stdout);
@@ -210,14 +254,32 @@ static void cool_fault_write(const char *p, size_t n) {
     }
 }
 
-/* Appends up to n bytes of src to line, never past limit. */
+/* The length of the first len bytes of a cut text without a UTF-8 sequence the cut
+   split at its end, so a text that was valid UTF-8 stays valid after the cut. */
+static size_t cool_fault_utf8_trim(const char *s, size_t len) {
+    size_t i = len;
+    size_t back = 0;
+    while (i > 0 && back < 4) {
+        unsigned char c = (unsigned char)s[i - 1];
+        if ((c & 0xC0) != 0x80) {
+            size_t need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+            return back + 1 < need ? i - 1 : len;
+        }
+        i--;
+        back++;
+    }
+    return len;
+}
+
+/* Appends up to n bytes of src to line, never past limit, cutting before a UTF-8
+   sequence the limit would split. */
 static void cool_fault_put(char *line, size_t limit, size_t *used, const char *src, size_t n) {
     if (*used >= limit) {
         return;
     }
     size_t room = limit - *used;
     if (n > room) {
-        n = room;
+        n = cool_fault_utf8_trim(src, room);
     }
     memcpy(line + *used, src, n);
     *used += n;
@@ -244,17 +306,18 @@ static size_t cool_fault_compose(char *line, size_t cap, const char *text, size_
 }
 
 /* The fault's text into dst, terminated: formatted from fmt and ap when fmt is set,
-   else the n bytes at bytes, cut to fit cap. Answers its length. */
+   else the n bytes at bytes, cut to fit cap before any UTF-8 sequence the cut would
+   split. Answers its length. */
 static size_t cool_fault_text(char *dst, size_t cap, const char *bytes, int64_t n, const char *fmt, va_list *ap) {
     size_t len = 0;
     if (fmt) {
         int w = vsnprintf(dst, cap, fmt, *ap);
         len = w < 0 ? 0 : (size_t)w;
         if (len >= cap) {
-            len = cap - 1;
+            len = cool_fault_utf8_trim(dst, cap - 1);
         }
     } else if (bytes && n > 0) {
-        len = (uint64_t)n < (uint64_t)(cap - 1) ? (size_t)n : cap - 1;
+        len = (uint64_t)n <= (uint64_t)(cap - 1) ? (size_t)n : cool_fault_utf8_trim(bytes, cap - 1);
         memcpy(dst, bytes, len);
     }
     dst[len] = 0;
@@ -263,29 +326,26 @@ static size_t cool_fault_text(char *dst, size_t cap, const char *bytes, int64_t 
 
 /* Unlocks every mutex on this thread's held list, newest first. */
 static void cool_fault_unhold(void) {
-    int n = cool_fault_held_n < COOL_F_HELD_CAP ? cool_fault_held_n : COOL_F_HELD_CAP;
-    for (int i = n - 1; i >= 0; i--) {
+    for (int i = cool_fault_held_n - 1; i >= 0; i--) {
         pthread_mutex_unlock(cool_fault_held[i]);
     }
     cool_fault_held_n = 0;
+    cool_fault_held_over = 0;
 }
 
 void cool_fault_hold(pthread_mutex_t *m) {
     if (cool_fault_held_n < COOL_F_HELD_CAP) {
-        cool_fault_held[cool_fault_held_n] = m;
+        cool_fault_held[cool_fault_held_n++] = m;
+        return;
     }
-    cool_fault_held_n++;
+    cool_fault_held_over++;
 }
 
+/* Removes m from the kept list, newest first, so a release out of order never
+   leaves a mutex the thread gave up on the list; a release of one not kept takes a
+   hold off the count past the cap. */
 void cool_fault_release(pthread_mutex_t *m) {
     int n = cool_fault_held_n;
-    if (n <= 0) {
-        return;
-    }
-    if (n > COOL_F_HELD_CAP) {
-        cool_fault_held_n = n - 1;
-        return;
-    }
     for (int i = n - 1; i >= 0; i--) {
         if (cool_fault_held[i] != m) {
             continue;
@@ -295,6 +355,9 @@ void cool_fault_release(pthread_mutex_t *m) {
         }
         cool_fault_held_n = n - 1;
         return;
+    }
+    if (cool_fault_held_over > 0) {
+        cool_fault_held_over--;
     }
 }
 
@@ -334,7 +397,9 @@ void cool_fault_action_remove(int id) {
 }
 
 /* Runs the fault actions in the order they were added, from a copy taken under the
-   lock, so an action never runs with it held. */
+   lock, so an action never runs with it held. An action removed after the copy may
+   still run once, which is why an action's argument must live until the process
+   ends. */
 static void cool_fault_run_actions(void) {
     cool_fault_action run[COOL_F_ACTIONS];
     int n = 0;
@@ -387,17 +452,28 @@ __attribute__((noreturn)) static void cool_fault_end(int status) {
 #endif
 }
 
-/* A fault on a thread that lost the state to an earlier one: its own line, then the
-   park, or on the hook's thread the end with the first fault's status. */
-__attribute__((noreturn)) static void cool_fault_lost(const char *loc, const char *bytes, int64_t n, const char *fmt,
-                                                      va_list *ap) {
+/* A fault on a thread that lost the state, seen as the state it lost to. Under an
+   exit another thread committed it parks without a line, so the exit's status
+   stands alone. After an earlier fault it writes its own line and parks, or on the
+   hook's thread or the funnel's own it ends the process with the first fault's
+   status, since parking either would leave nothing to end it. */
+__attribute__((noreturn)) static void cool_fault_lost(int seen, const char *loc, const char *bytes, int64_t n,
+                                                      const char *fmt, va_list *ap) {
+    if (seen == COOL_FS_EXITING) {
+        cool_fault_park();
+    }
     char text[COOL_F_LOST_TEXT];
     char line[COOL_F_LOST_LINE];
     size_t text_len = cool_fault_text(text, sizeof text, bytes, n, fmt, ap);
-    int isHook = cool_fault_on_hook_thread();
-    size_t len = cool_fault_compose(line, sizeof line, text, text_len, loc, isHook ? " (inside the fault hook)" : NULL);
+    const char *suffix = NULL;
+    if (cool_fault_on_hook_thread()) {
+        suffix = " (inside the fault hook)";
+    } else if (cool_fault_on_winner) {
+        suffix = " (inside a fault action)";
+    }
+    size_t len = cool_fault_compose(line, sizeof line, text, text_len, loc, suffix);
     cool_fault_write(line, len);
-    if (isHook) {
+    if (suffix) {
         cool_fault_end(__atomic_load_n(&cool_fault_first_status, __ATOMIC_SEQ_CST));
     }
     cool_fault_park();
@@ -433,9 +509,40 @@ static void cool_fault_waited_out(const char *what, int64_t ms) {
     }
 }
 
+/* Waits on the fault condvar until the CLOCK_MONOTONIC deadline, answering 0 on a
+   wake and nonzero once the deadline passed. Darwin has no pthread_condattr_setclock,
+   so there the condvar keeps the realtime clock and each wait converts the time left;
+   that branch is written and not yet tested. */
+static int cool_fault_timedwait(const struct timespec *deadline) {
+#if defined(__APPLE__)
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t left_ns = ((int64_t)deadline->tv_sec - (int64_t)now.tv_sec) * 1000000000LL
+        + ((int64_t)deadline->tv_nsec - (int64_t)now.tv_nsec);
+    if (left_ns <= 0) {
+        return ETIMEDOUT;
+    }
+    struct timespec real;
+    clock_gettime(CLOCK_REALTIME, &real);
+    real = cool_fault_after(real, left_ns / 1000000);
+    return pthread_cond_timedwait(&cool_fault_cv, &cool_fault_mu, &real);
+#else
+    return pthread_cond_timedwait(&cool_fault_cv, &cool_fault_mu, deadline);
+#endif
+}
+
+/* Moves the state from hook to ending, taking the end of the process. Answers 1 for
+   the taker; 0 when the hook is already done or the end was taken first. */
+static int cool_fault_take_end(void) {
+    int s = COOL_FS_HOOK;
+    return __atomic_compare_exchange_n(&cool_fault_state, &s, COOL_FS_ENDING, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
 /* Step 8: releases the waiter and waits for it to arrive and then to finish, each
    wait measured from the fault's entry. Returns once the hook is done or a wait ran
-   out, the state then done or ending. */
+   out, the state then done or ending. When the hook's thread took the end itself
+   through cool_proc_exit, the funnel parks and that thread's _exit ends the
+   process. */
 static void cool_fault_run_hook(const struct timespec *entry, int cls) {
     int64_t limit = __atomic_load_n(&cool_fault_limit_ms, __ATOMIC_SEQ_CST);
     int64_t arrival = limit < COOL_F_ARRIVAL_MS ? limit : COOL_F_ARRIVAL_MS;
@@ -448,7 +555,7 @@ static void cool_fault_run_hook(const struct timespec *entry, int cls) {
     __atomic_store_n(&cool_fault_state, COOL_FS_HOOK, __ATOMIC_SEQ_CST);
     pthread_cond_broadcast(&cool_fault_cv);
     while (!cool_fault_arrived) {
-        if (pthread_cond_timedwait(&cool_fault_cv, &cool_fault_mu, &arrive_by) != 0) {
+        if (cool_fault_timedwait(&arrive_by) != 0) {
             break;
         }
     }
@@ -458,30 +565,63 @@ static void cool_fault_run_hook(const struct timespec *entry, int cls) {
         cool_fault_waited_out("no fault waiter arrived within", arrival);
         return;
     }
-    while (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) != COOL_FS_DONE) {
-        if (pthread_cond_timedwait(&cool_fault_cv, &cool_fault_mu, &done_by) == 0) {
-            continue;
-        }
-        if (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) == COOL_FS_DONE) {
+    for (;;) {
+        int s = __atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST);
+        if (s == COOL_FS_DONE) {
             break;
         }
-        __atomic_store_n(&cool_fault_state, COOL_FS_ENDING, __ATOMIC_SEQ_CST);
-        pthread_mutex_unlock(&cool_fault_mu);
-        cool_fault_waited_out("the fault hook ran past its limit of", limit);
-        return;
+        if (s == COOL_FS_ENDING) {
+            pthread_mutex_unlock(&cool_fault_mu);
+            cool_fault_park();
+        }
+        if (cool_fault_timedwait(&done_by) == 0) {
+            continue;
+        }
+        if (cool_fault_take_end()) {
+            pthread_mutex_unlock(&cool_fault_mu);
+            cool_fault_waited_out("the fault hook ran past its limit of", limit);
+            return;
+        }
     }
     pthread_mutex_unlock(&cool_fault_mu);
 }
 #endif
 
-/* Moves the state from idle or claimed to faulting. Answers 1 with the state it
-   left in *prev for the winner, 0 for a thread a fault came before. */
+/* Moves the state from idle or claimed to faulting, or from exiting when the calling
+   thread is the one exiting. Answers 1 for the winner, with *prev claimed when a
+   hook waits; 0 for a thread an earlier fault or another thread's exit came before,
+   with the state it lost to in *prev. */
 static int cool_fault_win(int *prev) {
     int s = __atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST);
-    while (s <= COOL_FS_CLAIMED) {
+    for (;;) {
+        int mine = s <= COOL_FS_CLAIMED || (s == COOL_FS_EXITING && cool_fault_exiter);
+        if (!mine) {
+            *prev = s;
+            return 0;
+        }
+        int from = s;
         if (__atomic_compare_exchange_n(&cool_fault_state, &s, COOL_FS_FAULTING, 0, __ATOMIC_SEQ_CST,
                                         __ATOMIC_SEQ_CST)) {
-            *prev = s;
+            int claimed = __atomic_load_n(&cool_fault_claimed, __ATOMIC_SEQ_CST);
+            *prev = from == COOL_FS_EXITING ? (claimed ? COOL_FS_CLAIMED : COOL_FS_IDLE) : from;
+            cool_fault_on_winner = 1;
+            return 1;
+        }
+    }
+}
+
+/* Commits the process to an exit by the calling thread, moving the state from idle
+   or claimed to exiting. Answers 1 when this call committed it, 2 when the calling
+   thread had already, and 0 when another thread's exit or a fault came first. */
+static int cool_fault_commit_exit(void) {
+    int s = __atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST);
+    if (s == COOL_FS_EXITING && cool_fault_exiter) {
+        return 2;
+    }
+    while (s <= COOL_FS_CLAIMED) {
+        if (__atomic_compare_exchange_n(&cool_fault_state, &s, COOL_FS_EXITING, 0, __ATOMIC_SEQ_CST,
+                                        __ATOMIC_SEQ_CST)) {
+            cool_fault_exiter = 1;
             return 1;
         }
     }
@@ -500,7 +640,7 @@ __attribute__((noreturn)) static void cool_fault_enter(int cls, const char *loc,
     }
     int prev = COOL_FS_IDLE;
     if (!cool_fault_win(&prev)) {
-        cool_fault_lost(loc, bytes, n, fmt, ap);
+        cool_fault_lost(prev, loc, bytes, n, fmt, ap);
     }
     int status = COOL_F_STATUS_BASE + cls;
     __atomic_store_n(&cool_fault_first_status, status, __ATOMIC_SEQ_CST);
@@ -509,7 +649,7 @@ __attribute__((noreturn)) static void cool_fault_enter(int cls, const char *loc,
     cool_fault_rec.text_len = (int64_t)cool_fault_text(cool_fault_rec.text, COOL_F_TEXT_CAP, bytes, n, fmt, ap);
     size_t loc_len = loc ? strlen(loc) : 0;
     if (loc_len >= COOL_F_LOC_CAP) {
-        loc_len = COOL_F_LOC_CAP - 1;
+        loc_len = cool_fault_utf8_trim(loc, COOL_F_LOC_CAP - 1);
     }
     if (loc_len > 0) {
         memcpy(cool_fault_rec.loc, loc, loc_len);
@@ -517,10 +657,10 @@ __attribute__((noreturn)) static void cool_fault_enter(int cls, const char *loc,
     cool_fault_rec.loc[loc_len] = 0;
     cool_fault_rec.loc_len = (int64_t)loc_len;
     __atomic_store_n(&cool_fault_rec_ready, 1, __ATOMIC_RELEASE);
-    cool_fault_flush_try();
     size_t len = cool_fault_compose(cool_fault_rec.line, COOL_F_LINE_CAP, cool_fault_rec.text,
                                     (size_t)cool_fault_rec.text_len, cool_fault_rec.loc, NULL);
     cool_fault_write(cool_fault_rec.line, len);
+    cool_fault_flush_try();
     cool_fault_run_actions();
 #ifdef COOL_FAULT_HOOK
     if (prev == COOL_FS_CLAIMED) {
@@ -582,13 +722,23 @@ int64_t cool_fault_info_text_len(void) {
 
 void cool_proc_exit(int64_t code) {
     int status = (int)(code & 255);
-    if (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) <= COOL_FS_CLAIMED) {
+    int committed = cool_fault_commit_exit();
+    if (committed == 1) {
         fflush(stdout);
         cool_fault_clean_exit_fn(status);
         __builtin_trap();
     }
 #ifdef COOL_FAULT_NATIVE
-    if (cool_fault_on_hook_thread()) {
+    if (committed == 2) {
+        /* Already exiting on this thread, from an exit handler: exit would run the
+           handlers again, so the end is _exit. */
+        cool_fault_flush_try();
+        cool_fault_exit_fn(status);
+        __builtin_trap();
+    }
+#endif
+#ifdef COOL_FAULT_HOOK
+    if (cool_fault_on_hook_thread() && cool_fault_take_end()) {
         cool_fault_flush_try();
         cool_fault_exit_fn(status);
         __builtin_trap();
@@ -609,14 +759,16 @@ static void cool_fault_waiter_gone(void *v) {
     pthread_mutex_unlock(&cool_fault_mu);
 }
 
-/* The atexit guard. Before any fault it does nothing. During one, the hook's thread
-   leaving through exit, main returning when main is the waiter, marks the hook
-   done; every caller then parks, so the funnel ends the process with the class
-   status instead of exit ending it with another. Registered at startup and again by
-   the claim, and safe to run twice. */
+/* The atexit guard. Before any fault it commits the process to this exit, so a
+   fault that comes after it on another thread parks without a line, and returns.
+   During a fault, the hook's thread leaving through exit, main returning when main
+   is the waiter, marks the hook done; every caller then parks, so the funnel ends
+   the process with the class status instead of exit ending it with another. A
+   thread that calls exit while another's exit is committed parks too. Registered at
+   startup and again by the claim, and safe to run twice. */
 static void cool_fault_exit_guard(void *v) {
     (void)v;
-    if (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) <= COOL_FS_CLAIMED) {
+    if (cool_fault_commit_exit() != 0) {
         return;
     }
     if (cool_fault_on_hook_thread()) {
@@ -644,10 +796,15 @@ static void cool_fault_setup(void) {
     if (pthread_condattr_init(&ca) != 0) {
         return;
     }
+#if defined(__APPLE__)
+    /* No pthread_condattr_setclock here; cool_fault_timedwait converts instead. */
+    int rc = pthread_cond_init(&cool_fault_cv, &ca);
+#else
     int rc = pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
     if (rc == 0) {
         rc = pthread_cond_init(&cool_fault_cv, &ca);
     }
+#endif
     pthread_condattr_destroy(&ca);
     if (rc != 0 || pthread_key_create(&cool_fault_key, cool_fault_waiter_gone) != 0) {
         return;
@@ -684,13 +841,27 @@ static void cool_fault_warm(void) {
         cool_gen_free(g);
     }
 }
+
+/* The answer to a claim that found the state past idle: 0 when the hook was claimed,
+   during a fault too; -5 once the process is committed to an exit; and a park for a
+   fault ending a process that never claimed it, which ends around the thread. */
+static int64_t cool_fault_claim_refused(int s) {
+    if (s == COOL_FS_CLAIMED || __atomic_load_n(&cool_fault_claimed, __ATOMIC_SEQ_CST)) {
+        return 0;
+    }
+    if (s == COOL_FS_EXITING) {
+        return -5;
+    }
+    cool_fault_park();
+}
 #endif
 
 /** Claims the fault hook with a limit of limit_ms milliseconds, measured from a
  *  fault's entry. Answers a token above 0 for cool_fault_wait; 0 when the hook is
- *  already claimed; -1 off a native target; -2 for a limit outside 1 to 600000;
- *  -3 when the runtime could not make its condvar or key; -4 in a library build.
- *  A claim that meets a fault already ending the process parks. */
+ *  already claimed, during a fault too; -1 off a native target; -2 for a limit
+ *  outside 1 to 600000; -3 when the runtime could not make its condvar or key; -4 in
+ *  a library build; -5 once the process is committed to an exit. A claim that meets
+ *  a fault ending a process that never claimed the hook parks. */
 int64_t cool_fault_claim(int64_t limit_ms) {
 #if !defined(COOL_FAULT_NATIVE)
     (void)limit_ms;
@@ -708,13 +879,9 @@ int64_t cool_fault_claim(int64_t limit_ms) {
     }
     pthread_mutex_lock(&cool_fault_mu);
     int s = __atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST);
-    if (s == COOL_FS_CLAIMED) {
-        pthread_mutex_unlock(&cool_fault_mu);
-        return 0;
-    }
     if (s != COOL_FS_IDLE) {
         pthread_mutex_unlock(&cool_fault_mu);
-        cool_fault_park();
+        return cool_fault_claim_refused(s);
     }
     void *r = mmap(NULL, COOL_F_RESERVE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     __atomic_store_n(&cool_fault_reserve, r == MAP_FAILED ? NULL : r, __ATOMIC_SEQ_CST);
@@ -729,8 +896,9 @@ int64_t cool_fault_claim(int64_t limit_ms) {
     (void)cool_fault_guard_exit();
     if (!__atomic_compare_exchange_n(&cool_fault_state, &s, COOL_FS_CLAIMED, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
         pthread_mutex_unlock(&cool_fault_mu);
-        cool_fault_park();
+        return cool_fault_claim_refused(s);
     }
+    __atomic_store_n(&cool_fault_claimed, 1, __ATOMIC_SEQ_CST);
     pthread_mutex_unlock(&cool_fault_mu);
     return token;
 #endif

@@ -1,12 +1,13 @@
 /** std.fault: the fault classes, their exit statuses, and the fault hook. A fault is a
  *  misuse caught at run time that the program cannot continue past. A fault raised
  *  through fault_raise takes the runtime's fault funnel: it writes its line,
- *  fatal: and the message, to stderr, flushing stdout first, runs the runtime's own
- *  fault actions, and ends the process with the status of its class, 101 to 118.
- *  DUSK_FAULT=abort in the environment makes the funnel end the process with SIGABRT
- *  instead, for a core file. The runtime's own checks, an index out of bounds or a
- *  stale pointer among them, still end the process with SIGABRT and their line
- *  unchanged, and do not reach the hook.
+ *  fatal: and the message, to stderr, then flushes stdout when it can without
+ *  waiting, runs the runtime's own fault actions, and ends the process with the
+ *  status of its class, 101 to 118. DUSK_FAULT=abort in the environment makes the
+ *  funnel end the process with SIGABRT instead, for a core file. The runtime's own
+ *  checks, an index out of bounds or a stale pointer among them, and the standard
+ *  library's own faults still end the process with SIGABRT and their line unchanged,
+ *  and do not reach the hook.
  *
  *  A program may claim the fault hook once, with fault_hook_claim, and wait for a fault
  *  on a thread of its own with fault_wait. The first fault then parks the thread that
@@ -14,9 +15,10 @@
  *  message; the waiter may log, clean up, and end the process itself, and when its
  *  thread finishes the process ends with the class status. The hook runs under the
  *  time limit the claim names, measured from the fault, and the faulting thread never
- *  resumes. While a fault is being handled, a return from main, an exit from any
- *  thread, and a second fault on another thread each park the thread that takes them,
- *  so the process never ends with another status.
+ *  resumes. A fault and an exit race once: whichever commits first decides, so a run
+ *  ends with the fault's line and its class status, or with the exit's status and no
+ *  fault line. Once a fault leads, a return from main, an exit from any thread, and a
+ *  second fault on another thread each park the thread that takes them.
  *
  *  Native targets only: the wasm playground's runtime does not define these entries,
  *  and a fault on wasm traps, as it always has. A library built with build --lib
@@ -34,7 +36,8 @@
 // FaultClass variant's index plus one. cool_std_fault never returns. cool_fault_claim
 // answers a token above 0, 0 when the hook is already claimed, -1 off a native
 // target, -2 for a limit out of range, -3 when the runtime could not set the hook
-// up, and -4 in a library build; cool_fault_wait answers the fault's class, -1 for a
+// up, -4 in a library build, and -5 once the process is committed to an exit;
+// cool_fault_wait answers the fault's class, -1 for a
 // token no claim answered, -2 when a waiter already waits, and -3 on a pool worker.
 // The info calls read the first fault's record in place, NUL terminated texts that
 // stay until the process ends
@@ -88,7 +91,9 @@ export enum FaultClass {
  *  the fault names one and empty when it does not. location and message are borrowed
  *  views of the runtime's fault record, made with cstr, so reading them allocates
  *  nothing: the record is written once, by the first fault, before the waiter is
- *  released, and stays until the process ends. Never free either one. */
+ *  released, and stays until the process ends. Never free either one. The message is
+ *  cut to 1023 bytes and the location to 511, each before any UTF-8 sequence the cut
+ *  would split. */
 export struct Fault {
     class: FaultClass,
     status: int64,
@@ -151,25 +156,39 @@ func fault_none() -> Fault {
  *  program finds it waiting. A program that blocks signals with std.signal blocks them
  *  first, since signal_block is refused once a thread is alive, the waiter included.
  *  The waiter counts as a live thread, so while it waits the event loop's check for an
- *  idle loop with work still pending does not fire.
+ *  idle loop with work still pending does not fire. The waiter is never joined: with
+ *  no fault it waits until the process ends, so hand its handle to a function that
+ *  keeps it, as leave_waiter below does, and return from main as usual.
  *  @param limit_ms how long the hook may run, from 1 to 600000 milliseconds
  *  @return the hook paired with an error: the fault hook is already claimed, the limit
- *  sentence, the library sentence in a build --lib library, or no error once the hook
- *  is claimed; a refused claim's hook has token 0
+ *  sentence, the library sentence in a build --lib library, the process is exiting,
+ *  or no error once the hook is claimed; a refused claim's hook has token 0
  *  @example
- *  hk, he := fault_hook_claim(5000)
- *  if he.exists() {
- *      printerr(he.message)
- *      return 1
+ *  // The waiter is never joined: it waits for a fault until the process ends
+ *  func leave_waiter(w: thread) -> void {
  *  }
- *  t, te := spawn(lambda () -> void {
- *      f, we := fault_wait(hk)
- *      if we.exists() {
- *          return
+ *
+ *  func main() -> int32 {
+ *      hk, he := fault_hook_claim(5000)
+ *      if he.exists() {
+ *          printerr(he.message)
+ *          return 1
  *      }
- *      printerr(f"{fault_name(f.class)}: {f.message}")
- *  })
- *  te.ignore() */
+ *      t, te := spawn(lambda () -> void {
+ *          f, we := fault_wait(hk)
+ *          if we.exists() {
+ *              return
+ *          }
+ *          printerr(f"{fault_name(f.class)}: {f.message}")
+ *      })
+ *      if te.exists() {
+ *          printerr(te.message)
+ *          return 1
+ *      }
+ *      leave_waiter(t)
+ *      // ... the program, which ends with 0 when no fault comes
+ *      return 0
+ *  } */
 export func fault_hook_claim(limit_ms: int64) -> (FaultHook, error) {
     rc: int64 = cool_fault_claim(limit_ms)
     if rc > 0 {
@@ -187,6 +206,9 @@ export func fault_hook_claim(limit_ms: int64) -> (FaultHook, error) {
     if rc == -3 {
         return (FaultHook { token: 0 }, error { message: "the runtime could not set the fault hook up" })
     }
+    if rc == -5 {
+        return (FaultHook { token: 0 }, error { message: "the process is exiting, so the fault hook can no longer be claimed" })
+    }
     return (FaultHook { token: 0 }, error { message: "the fault hook is not available on this target" })
 }
 
@@ -197,8 +219,10 @@ export func fault_hook_claim(limit_ms: int64) -> (FaultHook, error) {
  *  event loop, whose thread may be the one parked, and a dusk mutex the parked thread
  *  held stays locked, so a hook that locks it waits out its limit. A fault inside the
  *  hook writes its own line, fatal: ... (inside the fault hook), and ends the process
- *  at once with the first fault's status. Without a fault the wait never returns, and
- *  the process ends as it would have.
+ *  at once with the first fault's status. End the hook by returning, never through C's
+ *  exit: another thread's exit during the fault holds the C library's exit lock, so a
+ *  second exit waits out the limit. Without a fault the wait never returns, and the
+ *  process ends as it would have.
  *  @param h the hook fault_hook_claim answered
  *  @return the fault paired with an error: not a claimed fault hook for a hook no claim
  *  answered, the fault hook already has a waiter for a second waiter; on an error the
@@ -219,13 +243,14 @@ export func fault_wait(h: FaultHook) -> (Fault, error) {
     return (fault_none(), error { message: "not a claimed fault hook; fault_wait takes the hook fault_hook_claim answered" })
 }
 
-/** Raises a fault of class c with message as its text, through the same funnel the
- *  runtime's faults take: the line fatal: message on stderr, stdout flushed first, the
+/** Raises a fault of class c with message as its text, through the funnel: the line
+ *  fatal: message on stderr, then stdout flushed when it can be without waiting, the
  *  hook if one is claimed, and the end of the process with the status of c. It never
  *  returns. Any class may be raised, the reserved ones included; Contract is the class
  *  for a precondition the program itself states.
  *  @param c the class, which picks the exit status
- *  @param message the text of the line, read up to its first NUL
+ *  @param message the text of the line, read up to its first NUL and cut to 1023 bytes
+ *  before any UTF-8 sequence the cut would split
  *  @example
  *  if len < 0 {
  *      fault_raise(FaultClass.Contract, "a length is never negative")

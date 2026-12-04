@@ -9,8 +9,9 @@
    own copy and no symbol leaves it. They behave exactly as runtime.c's own
    cool_n_span, cool_ctext, and cool_ctext_done, which they mirror byte for byte in
    what they print. Their faults go through the fault funnel, cool_fault.h, with
-   the classes OutOfMemory and CBoundary, so they end the process with 109 and 110
-   where runtime.c's still abort. */
+   the classes OutOfMemory and CBoundary, so once something calls them they end the
+   process with 109 and 110 where runtime.c's still abort; process.c and linux.c
+   include this file and call nothing in it yet. */
 
 #ifndef COOL_CTEXT_H
 #define COOL_CTEXT_H
