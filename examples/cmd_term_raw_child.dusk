@@ -1,0 +1,119 @@
+@paradigm procedural
+
+@import std.command
+@import std.fault
+@import std.term
+
+@csource "pty_fixture.c"
+
+foreign "C" {
+    func pty_fixture_open(name: *void, cap: int64) -> int64
+    func pty_fixture_slave(path: *raw char) -> int64
+    func pty_fixture_close(fd: int64) -> void
+}
+
+// A raw terminal's restore belongs to the program that made it raw. A child
+// std.command starts on that terminal takes none of it: one that fails before its
+// exec, at its namespaces, its directory, or the exec itself, ends with exit_group
+// and runs no exit handler and no fault action, and one that execs is a new image
+// with no record, a dusk program among them, whether it returns from main or faults.
+// So the terminal stays raw through every child until this program sets it back.
+// Each child keeps the terminal's descriptor under its own number, as the namespace
+// failure does every descriptor, so an exit handler run in a child would find the
+// terminal its record names and set it back
+
+// Whether the terminal at fd echoes now, or false when its state cannot be read
+func echoes(fd: int64) -> bool {
+    st, e := term_get(fd)
+    if e.exists() {
+        println(e.message)
+        return false
+    }
+    on: bool = term_state_echo(st)
+    term_state_free(st)
+    return on
+}
+
+// Starts c with the terminal as its stdin and under its own number, stderr dropped,
+// waits, and says how the child ended and whether the terminal echoes after it
+func run_on(label: string, c: Command, fd: int64) -> void {
+    cmd_stdin(c, Stdio.Fd(fd))
+    cmd_keep_fd(c, fd)
+    cmd_stderr(c, Stdio.Null)
+    child, e := cmd_spawn(c)
+    if e.exists() {
+        println(f"{label}: {e.message}; echo {echoes(fd)}")
+        return
+    }
+    st, we := child_wait(child)
+    child_close(child)
+    if we.exists() {
+        println(f"{label}: {we.message}")
+        return
+    }
+    println(f"{label}: exit {exit_code(st)}; echo {echoes(fd)}")
+}
+
+// The dusk child: its stdin is the terminal, it holds no restore of its own, and it
+// returns from main or faults
+func child(mode: string) -> int32 {
+    println(f"dusk child: stdin is a terminal {is_terminal(0)}")
+    if mode == "fault" {
+        fault_raise(FaultClass.Contract, "the child faults")
+    }
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 {
+        return child(argv[1])
+    }
+    name: *raw char = alloc_bytes(256)
+    master: int64 = pty_fixture_open(name, 256)
+    if master < 0 {
+        println("no pseudo terminal")
+        return 1
+    }
+    fd: int64 = pty_fixture_slave(name)
+    free(name)
+    before, re := term_raw(fd)
+    if re.exists() {
+        println(re.message)
+        return 1
+    }
+    println(f"raw: echo {echoes(fd)}")
+    ok := cmd_new("true")
+    run_on("true", ok, fd)
+    cmd_free(ok)
+    missing := cmd_new("/nonexistent/program")
+    run_on("a failed exec", missing, fd)
+    cmd_free(missing)
+    // A flag unshare(2) refuses, so the child fails at its namespaces, before it
+    // closes a descriptor
+    nons := cmd_new("true")
+    cmd_unshare(nons, 1)
+    run_on("a failed unshare", nons, fd)
+    cmd_free(nons)
+    nodir := cmd_new("true")
+    cmd_dir(nodir, "/nonexistent")
+    run_on("a failed directory", nodir, fd)
+    cmd_free(nodir)
+    plain := cmd_new(argv[0])
+    cmd_arg(plain, "return")
+    run_on("a dusk child that returns", plain, fd)
+    cmd_free(plain)
+    faulting := cmd_new(argv[0])
+    cmd_arg(faulting, "fault")
+    run_on("a dusk child that faults", faulting, fd)
+    cmd_free(faulting)
+    se := term_set(fd, before)
+    if se.exists() {
+        println(se.message)
+        return 1
+    }
+    println(f"set back by this program: echo {echoes(fd)}")
+    term_state_free(before)
+    pty_fixture_close(fd)
+    pty_fixture_close(master)
+    return 0
+}

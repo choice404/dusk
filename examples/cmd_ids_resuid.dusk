@@ -1,0 +1,231 @@
+@paradigm procedural
+
+@import std.command
+@import std.concurrent.thread
+@import std.linux
+@import std.linuxflags
+@import std.string
+
+// cmd_ids sets all three user ids and all three group ids, so a child dropped from
+// root keeps no saved id to regain it. That needs two ids mapped, root and the one
+// dropped to, where an unprivileged user namespace maps one, so this program maps
+// the second from the user's subordinate range with newuidmap and newgidmap.
+//
+// The first run starts itself as "inner" in a new user namespace, writes the maps
+// from outside, 0 to this user and 1 to the first subordinate id, and waits. inner
+// waits for its map, then execs itself as "root", since an exec as root inside the
+// namespace is what hands the capabilities back. root starts grep with cmd_ids(1, 1)
+// and reads the real, effective, saved, and file system id of each as 1, and its
+// supplementary groups cleared, as cmd_ids clears them for a root caller. Every id
+// change happens inside the child's own user namespace. A system with no newuidmap,
+// no subordinate range for this user, or a kernel that refuses the namespace skips
+
+// The start of the subordinate range a name:start:count line gives the user known by
+// name or by the number id, or -1
+func range_start(line: string, name: string, id: string) -> int64 {
+    first: int64 = str_find(line, ":")
+    if first < 0 {
+        return -1
+    }
+    key: string = substring(line, 0, first)
+    rest: string = substring(line, first + 1, str_len(line))
+    is_mine: bool = key == name || key == id
+    free(key)
+    second: int64 = str_find(rest, ":")
+    if !is_mine || second < 0 {
+        free(rest)
+        return -1
+    }
+    digits: string = substring(rest, 0, second)
+    free(rest)
+    n, pe := parse_int(digits)
+    free(digits)
+    if pe.exists() {
+        return -1
+    }
+    return n
+}
+
+// The first subordinate id path grants this user, or -1
+func sub_start(path: string, name: string, id: string) -> int64 {
+    text, e := read_file(path)
+    if e.exists() {
+        return -1
+    }
+    mut found: int64 = -1
+    mut start: int64 = 0
+    n: int64 = str_len(text)
+    for i in 0..n + 1 {
+        if found < 0 && (i == n || text[i] == 10) {
+            line: string = substring(text, start, i)
+            found = range_start(line, name, id)
+            free(line)
+            start = i + 1
+        }
+    }
+    free(text)
+    return found
+}
+
+// What id prints for flag, -un for the user's name or -g for its group, with the
+// newline dropped
+func id_text(flag: string) -> string {
+    c := cmd_new("id")
+    cmd_arg(c, flag)
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    free(err)
+    if e.exists() || exit_code(st) != 0 || str_len(out) == 0 {
+        return out
+    }
+    text: string = substring(out, 0, str_len(out) - 1)
+    free(out)
+    return text
+}
+
+// This user's group id, or -1
+func group_id() -> int64 {
+    text: string = id_text("-g")
+    n, pe := parse_int(text)
+    free(text)
+    if pe.exists() {
+        return -1
+    }
+    return n
+}
+
+// Runs tool (newuidmap or newgidmap) for pid with 0 mapped to own and 1 to sub. The
+// error the tool answers or prints, or none
+func write_map(tool: string, pid: int64, own: int64, sub: int64) -> error {
+    c := cmd_new(tool)
+    cmd_args(c, [f"{pid}", "0", f"{own}", "1", "1", f"{sub}", "1"])
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    free(out)
+    if e.exists() {
+        free(err)
+        return e
+    }
+    if exit_code(st) != 0 {
+        failure: error = error { message: f"{tool} exited {exit_code(st)}: {err}" }
+        free(err)
+        return failure
+    }
+    free(err)
+    return error {}
+}
+
+// The ids of the child cmd_ids(1, 1) starts, read by grep from its own status
+func root() -> int32 {
+    println(f"root: uid {getuid()}, euid {geteuid()}")
+    c := cmd_new("grep")
+    cmd_args(c, ["-E", "^(Uid|Gid|Groups):", "/proc/self/status"])
+    cmd_ids(c, 1, 1)
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    if e.exists() {
+        println(f"root: {e.message}")
+        free(out)
+        free(err)
+        return 1
+    }
+    println(f"child uid line 1 1 1 1: {str_contains(out, "Uid:\t1\t1\t1\t1\n")}")
+    println(f"child gid line 1 1 1 1: {str_contains(out, "Gid:\t1\t1\t1\t1\n")}")
+    // The kernel ends the group list with a space, so an empty one reads "\t \n"
+    println(f"child groups cleared: {str_contains(out, "Groups:\t \n")}")
+    ok: bool = str_contains(out, "Uid:\t1\t1\t1\t1\n") && str_contains(out, "Gid:\t1\t1\t1\t1\n") && str_contains(out, "Groups:\t \n") && exit_code(st) == 0
+    if !ok {
+        println(f"child: {out}stderr: '{err}', exit {exit_code(st)}")
+    }
+    free(out)
+    free(err)
+    if !ok {
+        return 1
+    }
+    return 0
+}
+
+// Waits for the map the parent writes, then execs this program as root, which
+// takes the namespace's capabilities at that exec
+func inner(self: string) -> int32 {
+    mut waited: int64 = 0
+    while getuid() != 0 && waited < 10000 {
+        sleep_ms(5)
+        waited = waited + 5
+    }
+    if getuid() != 0 {
+        println("inner: the id map never arrived")
+        return 1
+    }
+    c := cmd_new(self)
+    cmd_arg(c, "root")
+    e := cmd_exec(c)
+    cmd_free(c)
+    if e.exists() {
+        println(f"inner: {e.message}")
+    }
+    return 1
+}
+
+// Ends the child that waits for a map that will not come
+func give_up(child: Child, why: string) -> int32 {
+    ke := child_kill(child, Signal.Kill)
+    ke.ignore()
+    st, we := child_wait(child)
+    we.ignore()
+    child_close(child)
+    println(f"skipped: {why}, the waiting child ended with {exit_code(st)}")
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 && argv[1] == "root" {
+        return root()
+    }
+    if argc > 1 && argv[1] == "inner" {
+        return inner(argv[0])
+    }
+    uid: int64 = getuid()
+    gid: int64 = group_id()
+    name: string = id_text("-un")
+    uid_sub: int64 = sub_start("/etc/subuid", name, f"{uid}")
+    gid_sub: int64 = sub_start("/etc/subgid", name, f"{uid}")
+    free(name)
+    if uid_sub < 0 || gid_sub < 0 || gid < 0 {
+        println("skipped: no subordinate ids for this user")
+        return 0
+    }
+    c := cmd_new(argv[0])
+    cmd_arg(c, "inner")
+    cmd_unshare(c, clone_newuser())
+    child, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        if ends_with(e.message, ": Operation not permitted (namespaces)") || ends_with(e.message, ": No space left on device (namespaces)") {
+            println(f"skipped: {e.message}")
+            return 0
+        }
+        println(e.message)
+        return 1
+    }
+    pid: int64 = child_pid(child)
+    ge := write_map("newgidmap", pid, gid, gid_sub)
+    if ge.exists() {
+        return give_up(child, ge.message)
+    }
+    ue := write_map("newuidmap", pid, uid, uid_sub)
+    if ue.exists() {
+        return give_up(child, ue.message)
+    }
+    st, we := child_wait(child)
+    child_close(child)
+    if we.exists() {
+        println(we.message)
+        return 1
+    }
+    println(f"the namespace's root exited {exit_code(st)}")
+    if exit_code(st) != 0 {
+        return 1
+    }
+    return 0
+}
