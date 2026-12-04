@@ -66,10 +66,12 @@ static int64_t cool_chain_cap = 0;
 static int64_t *cool_chain_slot = NULL;
 static int64_t cool_chain_slot_cap = 0;
 
-static void cool_site_oom(void) {
-    fflush(stdout);
-    fputs("fatal: out of memory\n", stderr);
-    abort();
+/* Out of memory while interning a chain. Every caller holds the heap lock, so it
+   is unlocked here, and each growth asks for its memory before it writes, so the
+   tables stay whole for the fault hook. */
+__attribute__((noreturn)) static void cool_site_oom(void) {
+    pthread_mutex_unlock(&cool_heap_lock);
+    cool_fault(COOL_F_OOM, NULL, "out of memory");
 }
 
 /* The hash of a chain over its location pointers. Locations are interned constants
@@ -121,10 +123,14 @@ static void cool_chain_rehash(void) {
     }
 }
 
-/* Appends a new chain and returns its id. */
+/* Appends a new chain and returns its id. Both tables grow before the chain is
+   written, so a growth that runs out of memory leaves them as they were. */
 static int64_t cool_chain_add(uint64_t h, const char **locs, int64_t n) {
     if (cool_chain_n == 0) {
         cool_chain_n = 1;
+    }
+    if (2 * (cool_chain_n + 1) > cool_chain_slot_cap) {
+        cool_chain_rehash();
     }
     if (cool_chain_n >= cool_chain_cap) {
         int64_t ncap = cool_chain_cap ? cool_chain_cap * 2 : 256;
@@ -143,11 +149,7 @@ static int64_t cool_chain_add(uint64_t h, const char **locs, int64_t n) {
     for (int64_t i = 0; i < n; i++) {
         cool_chains[id].loc[i] = locs[i];
     }
-    if (2 * cool_chain_n > cool_chain_slot_cap) {
-        cool_chain_rehash();
-    } else {
-        cool_chain_slot_put(id);
-    }
+    cool_chain_slot_put(id);
     return id;
 }
 
@@ -185,9 +187,21 @@ static void cool_site_record_locked(void *p) {
     *COOL_GEN_CHAIN_WORD(p) = cool_chain_intern_locked(locs, k);
 }
 
+/* The innermost recorded call site of the calling thread, the location a fault
+   with none of its own names in a heap sites build, or null on an empty stack. */
+const char *cool_site_top(void) {
+    int64_t top = cool_site_depth < COOL_SITE_CAP ? cool_site_depth : COOL_SITE_CAP;
+    return top > 0 ? cool_site_stack[top - 1] : NULL;
+}
+
 #else
 
 #define COOL_SITE_PRE 0
+
+/* A build without heap sites records no call site. */
+const char *cool_site_top(void) {
+    return NULL;
+}
 
 static inline void cool_site_record_locked(void *p) {
     (void)p;

@@ -16,6 +16,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "cool_fault.h"
+
 extern void *cool_handle_alloc(int64_t size);
 extern int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t n);
 extern int64_t cool_live_threads(void);
@@ -29,10 +31,11 @@ extern int64_t cool_reactor_armed(void);
 extern void cool_gc_add_region(void *base, int64_t len);
 extern void cool_gc_del_region(void *base);
 
-static void cool_async_fatal(const char *msg) {
-    fflush(stdout);
-    fputs(msg, stderr);
-    abort();
+/* A fault of the event loop and the task substrate, of class cls: Async for a
+   misuse of the loop or a future, OutOfMemory, or EmptyCall. Every site raises
+   with the loop lock released and before it writes. */
+__attribute__((noreturn)) static void cool_async_fatal(int cls, const char *text) {
+    cool_fault(cls, NULL, "%s", text);
 }
 
 /* An error as a future stores it: the message pointer and its byte count, with a
@@ -62,9 +65,7 @@ static const struct cool_err cool_no_err = { NULL, 0 };
    named rather than read as one of the two. */
 static void cool_err_width_check(int64_t width) {
     if (width != 8 && width != 16) {
-        fflush(stdout);
-        fprintf(stderr, "fatal: an error slot is 8 or 16 bytes wide, not %" PRId64 "\n", width);
-        abort();
+        cool_fault(COOL_F_ASYNC, NULL, "an error slot is 8 or 16 bytes wide, not %" PRId64, width);
     }
 }
 
@@ -197,23 +198,23 @@ static void cool_loop_assert_owner(void) {
     pthread_t owner = l->owner;
     pthread_mutex_unlock(&l->mu);
     if (!running) {
-        cool_async_fatal("fatal: the event loop is not running\n");
+        cool_async_fatal(COOL_F_ASYNC, "the event loop is not running");
     }
     if (!pthread_equal(pthread_self(), owner)) {
-        cool_async_fatal("fatal: the event loop was touched off its thread\n");
+        cool_async_fatal(COOL_F_ASYNC, "the event loop was touched off its thread");
     }
 }
 
 /* The generation check against the record header, named for the future
-   family. A retired record means the future was already consumed or freed. */
-static void cool_future_check(void *f, int64_t gen) {
-    if (!f) {
-        cool_async_fatal("fatal: use of a dead future\n");
+   family. A retired record means the future was already consumed or freed. Every
+   caller holds the loop lock, which a miss unlocks before it faults. */
+static void cool_future_check(cool_loop *l, void *f, int64_t gen) {
+    int64_t *g = f ? (int64_t *)((char *)f - 8) : NULL;
+    if (f && (gen == 0 || __atomic_load_n(g, __ATOMIC_SEQ_CST) == gen)) {
+        return;
     }
-    int64_t *g = (int64_t *)((char *)f - 8);
-    if (gen != 0 && __atomic_load_n(g, __ATOMIC_SEQ_CST) != gen) {
-        cool_async_fatal("fatal: use of a dead future\n");
-    }
+    pthread_mutex_unlock(&l->mu);
+    cool_async_fatal(COOL_F_ASYNC, "use of a dead future");
 }
 
 /* Timer heap plumbing, a binary min heap ordered by deadline then seq, so
@@ -264,7 +265,8 @@ static void cool_timers_push(cool_loop *l, cool_ltimer t) {
         int64_t cap = l->tcap ? l->tcap * 2 : 16;
         cool_ltimer *grown = realloc(l->timers, (size_t)cap * sizeof(cool_ltimer));
         if (!grown) {
-            cool_async_fatal("fatal: out of memory\n");
+            pthread_mutex_unlock(&l->mu);
+            cool_async_fatal(COOL_F_OOM, "out of memory");
         }
         l->timers = grown;
         l->tcap = cap;
@@ -371,11 +373,11 @@ void cool_loop_kick(void) {
 void *cool_future_new(int64_t elem_size) {
     cool_loop_assert_owner();
     if (elem_size < 1) {
-        cool_async_fatal("fatal: future element size must be at least 1\n");
+        cool_async_fatal(COOL_F_ASYNC, "future element size must be at least 1");
     }
     cool_future *fut = (cool_future *)cool_handle_alloc((int64_t)sizeof(cool_future) + elem_size);
     if (!fut) {
-        cool_async_fatal("fatal: out of memory\n");
+        cool_async_fatal(COOL_F_OOM, "out of memory");
     }
     fut->state = 0;
     fut->err = cool_no_err;
@@ -403,7 +405,7 @@ static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const
     pthread_mutex_lock(&l->mu);
     if (!l->running) {
         pthread_mutex_unlock(&l->mu);
-        cool_async_fatal("fatal: the event loop is not running\n");
+        cool_async_fatal(COOL_F_ASYNC, "the event loop is not running");
     }
     if (!f) {
         pthread_mutex_unlock(&l->mu);
@@ -468,7 +470,7 @@ static void cool_future_take_locked(cool_loop *l, void *f, int64_t gen, void *ou
     int64_t bad = cool_gen_retire_checked(f, gen, &dummy, 0);
     pthread_mutex_unlock(&l->mu);
     if (bad) {
-        cool_async_fatal("fatal: use of a dead future\n");
+        cool_async_fatal(COOL_F_ASYNC, "use of a dead future");
     }
 }
 
@@ -480,7 +482,7 @@ int64_t cool_future_try_w(void *f, int64_t gen, void *out, void *err_out, int64_
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     cool_future *fut = (cool_future *)f;
     cool_timers_fire_due(l);
     if (fut->state == 0) {
@@ -528,7 +530,7 @@ void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
     cool_loop *l = &cool_the_loop;
     cool_future *fut = (cool_future *)f;
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     for (;;) {
         cool_timers_fire_due(l);
         if (fut->state == 1) {
@@ -537,7 +539,8 @@ void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
         }
         if (l->tlen == 0) {
             if (cool_live_threads() == 0 && cool_pool_inflight() == 0 && cool_reactor_armed() == 0) {
-                cool_async_fatal("fatal: the event loop is idle but work is still pending\n");
+                pthread_mutex_unlock(&l->mu);
+                cool_async_fatal(COOL_F_ASYNC, "the event loop is idle but work is still pending");
             }
             pthread_cond_wait(&l->wake, &l->mu);
         } else {
@@ -566,7 +569,7 @@ int64_t cool_future_await_ms_w(void *f, int64_t gen, int64_t ms, void *out, void
     }
     int64_t deadline = cool_mono_ms() + ms;
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     for (;;) {
         cool_timers_fire_due(l);
         if (fut->state == 1) {
@@ -603,13 +606,13 @@ void cool_future_release(void *f, int64_t gen) {
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     cool_timers_purge(l, f);
     int64_t dummy = 0;
     int64_t bad = cool_gen_retire_checked(f, gen, &dummy, 0);
     pthread_mutex_unlock(&l->mu);
     if (bad) {
-        cool_async_fatal("fatal: use of a dead future\n");
+        cool_async_fatal(COOL_F_ASYNC, "use of a dead future");
     }
 }
 
@@ -621,7 +624,7 @@ void *cool_timer_new(int64_t ms) {
     cool_loop *l = &cool_the_loop;
     cool_future *fut = (cool_future *)cool_handle_alloc((int64_t)sizeof(cool_future) + 8);
     if (!fut) {
-        cool_async_fatal("fatal: out of memory\n");
+        cool_async_fatal(COOL_F_OOM, "out of memory");
     }
     fut->state = 0;
     fut->err = cool_no_err;
@@ -654,12 +657,12 @@ void *cool_task_new(void *poll, int64_t frame_size, int64_t result_size) {
     // Codegen passes the task's own poll symbol; a null one would be called from
     // the loop with no dusk location to name, so it faults by name here
     if (!poll) {
-        cool_async_fatal("fatal: call of an empty function value\n");
+        cool_async_fatal(COOL_F_EMPTY_CALL, "call of an empty function value");
     }
     int64_t elem_size = result_size < 1 ? 1 : result_size;
     cool_future *fut = (cool_future *)cool_handle_alloc((int64_t)sizeof(cool_future) + elem_size);
     if (!fut) {
-        cool_async_fatal("fatal: out of memory\n");
+        cool_async_fatal(COOL_F_OOM, "out of memory");
     }
     fut->state = 0;
     fut->err = cool_no_err;
@@ -667,9 +670,11 @@ void *cool_task_new(void *poll, int64_t frame_size, int64_t result_size) {
     fut->waiter = NULL;
     cool_task *t = (cool_task *)malloc(sizeof(cool_task) + (size_t)(frame_size < 0 ? 0 : frame_size));
     if (!t) {
-        cool_async_fatal("fatal: out of memory\n");
+        cool_async_fatal(COOL_F_OOM, "out of memory");
     }
-    t->poll = (void (*)(void *))poll;
+    // The copy reads the symbol codegen handed in back as a function pointer
+    // without the object to function pointer cast ISO C leaves undefined
+    memcpy(&t->poll, &poll, sizeof t->poll);
     t->fut = fut;
     t->fut_gen = cool_future_gen(fut);
     t->next = NULL;
@@ -709,13 +714,13 @@ void cool_task_await(void *frame, void *f, int64_t gen) {
     cool_loop *l = &cool_the_loop;
     cool_task *self = (cool_task *)((char *)frame - sizeof(cool_task));
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     cool_future *fut = (cool_future *)f;
     if (fut->state == 1) {
         cool_task_enqueue(l, self);
     } else if (fut->waiter && fut->waiter != self) {
         pthread_mutex_unlock(&l->mu);
-        cool_async_fatal("fatal: two tasks await one future\n");
+        cool_async_fatal(COOL_F_ASYNC, "two tasks await one future");
     } else {
         fut->waiter = self;
     }
@@ -778,7 +783,7 @@ void *cool_task_env_alloc(void *frame, int64_t n) {
     cool_task *t = (cool_task *)((char *)frame - sizeof(cool_task));
     cool_env_block *b = (cool_env_block *)malloc(sizeof(cool_env_block) + (size_t)(n < 0 ? 0 : n));
     if (!b) {
-        cool_async_fatal("fatal: out of memory\n");
+        cool_async_fatal(COOL_F_OOM, "out of memory");
     }
     b->next = (cool_env_block *)t->envs;
     t->envs = b;
@@ -799,11 +804,11 @@ void cool_future_take_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
     cool_loop_assert_owner();
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
-    cool_future_check(f, gen);
+    cool_future_check(l, f, gen);
     cool_future *fut = (cool_future *)f;
     if (fut->state == 0) {
         pthread_mutex_unlock(&l->mu);
-        cool_async_fatal("fatal: a task resumed on a pending future\n");
+        cool_async_fatal(COOL_F_ASYNC, "a task resumed on a pending future");
     }
     cool_future_take_locked(l, f, gen, out, err_out, width);
 }
@@ -827,12 +832,12 @@ void cool_loop_run(void *f, int64_t gen, void *out, int64_t n) {
     pthread_mutex_lock(&l->mu);
     if (l->cranking) {
         pthread_mutex_unlock(&l->mu);
-        cool_async_fatal("fatal: async_run re-entered the event loop\n");
+        cool_async_fatal(COOL_F_ASYNC, "async_run re-entered the event loop");
     }
     l->cranking = 1;
     for (;;) {
         cool_timers_fire_due(l);
-        cool_future_check(f, gen);
+        cool_future_check(l, f, gen);
         cool_future *fut = (cool_future *)f;
         if (fut->state == 1) {
             struct cool_err err_scratch = cool_no_err;
@@ -861,7 +866,7 @@ void cool_loop_run(void *f, int64_t gen, void *out, int64_t n) {
         } else {
             l->cranking = 0;
             pthread_mutex_unlock(&l->mu);
-            cool_async_fatal("fatal: the event loop is idle but work is still pending\n");
+            cool_async_fatal(COOL_F_ASYNC, "the event loop is idle but work is still pending");
         }
     }
 }
@@ -869,5 +874,5 @@ void cool_loop_run(void *f, int64_t gen, void *out, int64_t n) {
 /* The unreachable arm of a poll's entry switch. A task must never resume in a
    state its own state machine did not emit. */
 void cool_task_state_fault(void) {
-    cool_async_fatal("fatal: a task resumed in an invalid state\n");
+    cool_async_fatal(COOL_F_ASYNC, "a task resumed in an invalid state");
 }

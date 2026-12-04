@@ -35,10 +35,8 @@
 #ifdef COOL_ASAN
 /* A break in the heap's own bookkeeping, which no dusk program can cause through
    the language, named rather than left to corrupt the heap further. */
-static void cool_heap_internal(const char *what) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: internal error: %s\n", what);
-    abort();
+__attribute__((noreturn)) static void cool_heap_internal(const char *what) {
+    cool_fault(COOL_F_INTERNAL, NULL, "internal error: %s", what);
 }
 #endif
 
@@ -74,7 +72,9 @@ static int64_t cool_heap_held = 0;
 
 /* Appends a freshly minted payload and its capacity with the heap lock held.
    Growth failure is out of memory, fatal, since dropping an entry would under
-   root the collector and free a still reachable block. */
+   root the collector and free a still reachable block. The fault unlocks the heap
+   lock first; a grown array that was kept holds every entry, so the registry is
+   whole for the fault hook. */
 static void cool_reg_add_locked(void *p, int64_t room) {
     if (cool_reg_n == cool_reg_cap) {
         int64_t ncap = cool_reg_cap ? cool_reg_cap * 2 : 128;
@@ -87,9 +87,8 @@ static void cool_reg_add_locked(void *p, int64_t room) {
             cool_reg_room = nr;
         }
         if (!np || !nr) {
-            fflush(stdout);
-            fputs("fatal: out of memory\n", stderr);
-            abort();
+            pthread_mutex_unlock(&cool_heap_lock);
+            cool_fault(COOL_F_OOM, NULL, "out of memory");
         }
         cool_reg_cap = ncap;
     }
@@ -106,12 +105,14 @@ static void cool_reg_add_locked(void *p, int64_t room) {
    its slot and rewriting the moved block's slot word, so a removal is constant
    time. An entry that does not name the block is the heap's own bookkeeping gone
    wrong, never something a program did, and is fatal by name rather than a
-   registry that silently drops a live root. */
-static void cool_reg_del_locked(void *p) {
+   registry that silently drops a live root. Answers 1 for such an entry, before
+   any write, so the caller unlocks its locks and faults; 0 once the entry is
+   removed. */
+static int cool_reg_del_locked(void *p) {
     int64_t i = *COOL_GEN_SLOT_WORD(p);
     int64_t last = cool_reg_n - 1;
     if (i < 0 || i > last || cool_reg_ptr[i] != p) {
-        cool_heap_internal("the heap registry does not hold a block being freed");
+        return 1;
     }
     if (i != last) {
         cool_reg_ptr[i] = cool_reg_ptr[last];
@@ -119,6 +120,7 @@ static void cool_reg_del_locked(void *p) {
         *COOL_GEN_SLOT_WORD(cool_reg_ptr[i]) = i;
     }
     cool_reg_n = last;
+    return 0;
 }
 #endif
 
@@ -151,9 +153,7 @@ int64_t cool_gen_registry_snapshot(void ***ptrs, int64_t **sizes) {
         free(pp);
         free(ss);
         pthread_mutex_unlock(&cool_heap_lock);
-        fflush(stdout);
-        fputs("fatal: out of memory\n", stderr);
-        abort();
+        cool_fault(COOL_F_OOM, NULL, "out of memory");
     }
     // A parked block is not a root: its payload is whatever the program left
     // there before the free, and scanning it would mint references out of dead

@@ -1,9 +1,9 @@
 /* fault_impl.h: the fault funnel, the one path every fault takes to end the
-   process, and the fault hook a program may claim. Compiled once, by fault.c, so
-   its functions are defined exactly once in a link. Its wasm branches are for a wasm
-   runtime that links it; the playground links runtime.c and wasm_shim.c alone, and
-   neither reaches a fault entry yet. Not a standalone header: the including file
-   defines _GNU_SOURCE first on a native target.
+   process, and the fault hook a program may claim. Compiled once per link: by
+   fault.c on a native target, and by wasm_shim.c in the wasm playground, which
+   links runtime.c and wasm_shim.c alone and whose faults write their line and
+   trap. Not a standalone header: the including file defines _GNU_SOURCE first on a
+   native target.
 
    The funnel, cool_fault and the std entry cool_std_fault:
 
@@ -169,27 +169,33 @@ extern void *cool_gen_alloc(int64_t n);
 extern void cool_gen_free(void *p);
 #endif
 
-/* The innermost call site of the program's own files under --heap-sites, for a
-   fault that names no location of its own. TODO: read the top of heap_sites.h's site
-   stack once runtime.c exports it; until then such a fault names none. */
+/* The innermost call site of the program's own files, heap_sites.h's in runtime.c,
+   null outside a --heap-sites build or on an empty stack. */
+extern const char *cool_site_top(void);
+
+/* The location a fault with none of its own names: the innermost call site of the
+   program's own files under --heap-sites, else none. */
 static const char *cool_fault_site(void) {
-    return NULL;
+    return cool_site_top();
 }
+
+#ifdef COOL_FAULT_HOOK
+/* thread.c's live thread gauge, moved with a kick of the event loop, and its pool
+   worker query. */
+extern void cool_live_threads_add(int64_t delta);
+extern int64_t cool_thread_on_pool_worker(void);
 
 /* Lowers (delta -1) or raises (delta +1) the live thread gauge around the wait, so
    a waiter parked in fault_wait does not keep the event loop's deadlock check from
-   firing, and kicks the loop to look again. TODO: call thread.c's gauge once it
-   exports one; until then a waiter counts as a live thread. */
-#ifdef COOL_FAULT_HOOK
+   firing, and kicks the loop to look again. */
 static void cool_fault_gauge(int64_t delta) {
-    (void)delta;
+    cool_live_threads_add(delta);
 }
 
 /* Whether the calling thread runs pool tasks, which fault_wait refuses, since a
-   worker parked for good would stall every later task and the pool's shutdown.
-   TODO: ask thread.c once it exports the answer; until then every thread may wait. */
+   worker parked for good would stall every later task and the pool's shutdown. */
 static int cool_fault_on_pool_worker(void) {
-    return 0;
+    return cool_thread_on_pool_worker() != 0;
 }
 #endif
 

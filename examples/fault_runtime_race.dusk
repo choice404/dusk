@@ -1,0 +1,71 @@
+@paradigm procedural
+
+@import std.fault
+@import std.concurrent.atomic
+@import std.concurrent.channel
+@import std.concurrent.thread
+
+// Two threads free their own raw block twice at once after a barrier, so two double
+// free faults, each caught under the heap lock, race into the funnel. One wins and
+// runs the hook, once; the other unlocks the heap lock, writes its own line, and
+// parks. The hook then allocates on the heap both faults held a moment ago, both
+// lines appear, and the process ends with 104, DoubleFree.
+func main() -> int32 {
+    raised: AtomicInt = atomic_new(0)
+    runs: AtomicInt = atomic_new(0)
+    hk, he := fault_hook_claim(5000)
+    if he.exists() {
+        printerr(he.message)
+        return 1
+    }
+    hook, hte := spawn(lambda () -> void {
+        f, we := fault_wait(hk)
+        if we.exists() {
+            printerr(we.message)
+            return
+        }
+        // Give the losing thread time to write its line before the process ends
+        while atomic_load(raised) < 2 {
+            sleep_ms(1)
+        }
+        sleep_ms(100)
+        n: int64 = atomic_add(runs, 1)
+        b: *int64 = alloc(n)
+        println(f"hooks {*b}, {fault_name(f.class)} {f.status}")
+        free(b)
+    })
+    hte.ignore()
+    go: Channel<int64> = chan_new(2)
+    a, ae := spawn(lambda () -> void {
+        p: *raw int64 = alloc_bytes(8)
+        v, re := chan_recv(go)
+        re.ignore()
+        n: int64 = atomic_add(raised, v)
+        p[0] = n
+        free(p)
+        free(p)
+    })
+    ae.ignore()
+    c, ce := spawn(lambda () -> void {
+        q: *raw int64 = alloc_bytes(8)
+        v, re := chan_recv(go)
+        re.ignore()
+        n: int64 = atomic_add(raised, v)
+        q[0] = n
+        free(q)
+        free(q)
+    })
+    ce.ignore()
+    s1 := chan_send(go, 1)
+    s1.ignore()
+    s2 := chan_send(go, 1)
+    s2.ignore()
+    // Neither racer returns, so these joins wait until the process ends
+    ja := join(a)
+    ja.ignore()
+    jc := join(c)
+    jc.ignore()
+    jh := join(hook)
+    jh.ignore()
+    return 0
+}

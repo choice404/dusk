@@ -6,11 +6,9 @@
    hand C a shorter one than the program holds.
 
    Each helper is static inline, so every source that includes this file has its
-   own copy and no symbol leaves it. They behave exactly as runtime.c's own
-   cool_n_span, cool_ctext, and cool_ctext_done, which they mirror byte for byte in
-   what they print. Their faults go through the fault funnel, cool_fault.h, with
-   the classes OutOfMemory and CBoundary, so they end the process with 109 and 110
-   where runtime.c's still abort. linux.c copies every text it hands the kernel
+   own copy and no symbol leaves it. runtime.c uses them for its own copies for C.
+   Their faults go through the fault funnel, cool_fault.h, with the classes
+   OutOfMemory and CBoundary, so they end the process with 109 and 110. linux.c copies every text it hands the kernel
    through cool_ct_text, and process.c measures each builder text with cool_ct_span
    before a copy of its own, whose failure is a refusal rather than a fault. */
 

@@ -47,11 +47,16 @@ void cool_gen_scan_end(void);
 static pthread_mutex_t cool_free_gate = PTHREAD_MUTEX_INITIALIZER;
 static int64_t cool_gen_counter = 0;
 
+/* The gate is on the collector thread's held lock list while it is taken, so a
+   fault the collector raises between the two, out of memory in the snapshot,
+   unlocks it and a free in the fault hook does not wait on it. */
 void cool_gen_scan_begin(void) {
     pthread_mutex_lock(&cool_free_gate);
+    cool_fault_hold(&cool_free_gate);
 }
 
 void cool_gen_scan_end(void) {
+    cool_fault_release(&cool_free_gate);
     pthread_mutex_unlock(&cool_free_gate);
 }
 
@@ -113,13 +118,19 @@ static void cool_asan_free(void *p) {
         pthread_mutex_unlock(&cool_free_gate);
         cool_heap_internal("a free of a block the runtime owns");
     }
+    // The registry entry goes first: one that does not name the block is the
+    // internal fault, raised before anything here is written
+    if (cool_reg_del_locked(p) != 0) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        pthread_mutex_unlock(&cool_free_gate);
+        cool_heap_internal("the heap registry does not hold a block being freed");
+    }
     int64_t size = *COOL_GEN_SIZE_WORD(p);
     __atomic_fetch_add(COOL_GEN_GEN_WORD(p), 1, __ATOMIC_SEQ_CST);
     cool_str_stamp_bump(p);
     cool_heap_blocks -= 1;
     cool_heap_bytes -= size;
     cool_heap_held -= size;
-    cool_reg_del_locked(p);
     pthread_mutex_unlock(&cool_heap_lock);
     free(COOL_GEN_BASE(p));
     pthread_mutex_unlock(&cool_free_gate);

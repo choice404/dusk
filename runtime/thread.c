@@ -13,6 +13,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cool_fault.h"
 #include "thread_mask.h"
 
 extern void *cool_handle_alloc(int64_t size);
@@ -37,6 +38,15 @@ int64_t cool_live_threads(void) {
 
 int64_t cool_pool_inflight(void) {
     return __atomic_load_n(&cool_pool_inflight_n, __ATOMIC_SEQ_CST);
+}
+
+/* Moves the live thread gauge by delta and kicks the loop, so a parked await
+   looks again. The fault hook's waiter lowers it while it waits in fault_wait,
+   which no completion can come out of, and raises it again before the hook runs,
+   so the event loop's check for an idle loop with work pending still fires. */
+void cool_live_threads_add(int64_t delta) {
+    __atomic_fetch_add(&cool_live_threads_n, delta, __ATOMIC_SEQ_CST);
+    cool_loop_kick();
 }
 
 typedef struct {
@@ -76,9 +86,7 @@ static void cool_fnval_entry_check(void *fn) {
     if (fn) {
         return;
     }
-    fflush(stdout);
-    fputs("fatal: call of an empty function value\n", stderr);
-    abort();
+    cool_fault(COOL_F_EMPTY_CALL, NULL, "call of an empty function value");
 }
 
 /* Spawns a thread running fn(env). Returns the handle record's data pointer,
@@ -132,9 +140,7 @@ int64_t cool_thread_join(void *rec, int64_t gen) {
 void *cool_alloc_env(int64_t n) {
     void *p = malloc((size_t)n);
     if (!p) {
-        fflush(stdout);
-        fputs("fatal: out of memory\n", stderr);
-        abort();
+        cool_fault(COOL_F_OOM, NULL, "out of memory");
     }
     return p;
 }
@@ -182,10 +188,11 @@ typedef struct {
     int closed;
 } cool_chan;
 
-static void cool_thread_fatal(const char *msg) {
-    fflush(stdout);
-    fputs(msg, stderr);
-    abort();
+/* A fault of the thread layer, of class cls: a misuse of a thread, a channel, a
+   mutex, a condvar, or the pool, or memory running out. A site under a lock it
+   holds unlocks it first. */
+__attribute__((noreturn)) static void cool_thread_fatal(int cls, const char *text) {
+    cool_fault(cls, NULL, "%s", text);
 }
 
 /* Creates a bounded channel. Exhaustion and a bad capacity are fatal, the
@@ -193,21 +200,21 @@ static void cool_thread_fatal(const char *msg) {
    error path a fresh program could act on. */
 void *cool_chan_new(int64_t elem_size, int64_t cap) {
     if (elem_size < 1) {
-        cool_thread_fatal("fatal: channel element size must be at least 1\n");
+        cool_thread_fatal(COOL_F_THREAD, "channel element size must be at least 1");
     }
     if (cap < 1) {
-        cool_thread_fatal("fatal: channel capacity must be at least 1\n");
+        cool_thread_fatal(COOL_F_THREAD, "channel capacity must be at least 1");
     }
     if (cap > INT64_MAX / elem_size) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     cool_chan *c = malloc(sizeof(cool_chan));
     if (!c) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     c->buf = malloc((size_t)(cap * elem_size));
     if (!c->buf) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     c->elem_size = elem_size;
     c->cap = cap;
@@ -220,7 +227,7 @@ void *cool_chan_new(int64_t elem_size, int64_t cap) {
         || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
         || pthread_cond_init(&c->not_full, &ca) != 0
         || pthread_cond_init(&c->not_empty, &ca) != 0) {
-        cool_thread_fatal("fatal: channel init failed\n");
+        cool_thread_fatal(COOL_F_THREAD, "channel init failed");
     }
     pthread_condattr_destroy(&ca);
     return c;
@@ -397,7 +404,7 @@ static void *cool_chan_recv_bridge_main(void *arg) {
     free(arg);
     void *buf = malloc((size_t)b.elem_size);
     if (!buf) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     int64_t rc = cool_chan_recv(b.ch, buf);
     const char *err = NULL;
@@ -423,7 +430,7 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
     int64_t gen = cool_future_gen(fut);
     cool_recv_bridge *b = malloc(sizeof *b);
     if (!b) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     b->ch = ch;
     b->fut = fut;
@@ -437,7 +444,7 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
         __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
         void *zero = calloc(1, (size_t)elem_size);
         if (!zero) {
-            cool_thread_fatal("fatal: out of memory\n");
+            cool_thread_fatal(COOL_F_OOM, "out of memory");
         }
         cool_future_complete_c(fut, gen, zero, "channel receive could not start a helper thread");
         free(zero);
@@ -501,11 +508,11 @@ void *cool_net_resolve_future(void *host, int64_t port) {
     int64_t gen = cool_future_gen(fut);
     cool_resolve_bridge *bridge = malloc(sizeof *bridge);
     if (!bridge) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     bridge->host = strdup(host ? (char *)host : "");
     if (!bridge->host) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     bridge->port = port;
     bridge->fut = fut;
@@ -518,7 +525,7 @@ void *cool_net_resolve_future(void *host, int64_t port) {
         __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
         void *zero = calloc(1, 32);
         if (!zero) {
-            cool_thread_fatal("fatal: out of memory\n");
+            cool_thread_fatal(COOL_F_OOM, "out of memory");
         }
         cool_future_complete_c(fut, gen, zero, "name resolution could not start a helper thread");
         free(zero);
@@ -538,13 +545,13 @@ void *cool_net_resolve_future(void *host, int64_t port) {
 void *cool_mutex_new(void) {
     pthread_mutex_t *m = malloc(sizeof(pthread_mutex_t));
     if (!m) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     pthread_mutexattr_t ma;
     if (pthread_mutexattr_init(&ma) != 0
         || pthread_mutexattr_settype(&ma, PTHREAD_MUTEX_ERRORCHECK) != 0
         || pthread_mutex_init(m, &ma) != 0) {
-        cool_thread_fatal("fatal: mutex init failed\n");
+        cool_thread_fatal(COOL_F_THREAD, "mutex init failed");
     }
     pthread_mutexattr_destroy(&ma);
     return m;
@@ -557,20 +564,20 @@ void *cool_mutex_new(void) {
 void cool_mutex_lock(void *m) {
     int rc = pthread_mutex_lock((pthread_mutex_t *)m);
     if (rc == EDEADLK) {
-        cool_thread_fatal("fatal: mutex relocked by the thread that holds it\n");
+        cool_thread_fatal(COOL_F_THREAD, "mutex relocked by the thread that holds it");
     }
     if (rc != 0) {
-        cool_thread_fatal("fatal: lock of an invalid or freed mutex\n");
+        cool_thread_fatal(COOL_F_THREAD, "lock of an invalid or freed mutex");
     }
 }
 
 void cool_mutex_unlock(void *m) {
     int rc = pthread_mutex_unlock((pthread_mutex_t *)m);
     if (rc == EPERM) {
-        cool_thread_fatal("fatal: mutex unlocked by a thread that does not hold it\n");
+        cool_thread_fatal(COOL_F_THREAD, "mutex unlocked by a thread that does not hold it");
     }
     if (rc != 0) {
-        cool_thread_fatal("fatal: unlock of an invalid or freed mutex\n");
+        cool_thread_fatal(COOL_F_THREAD, "unlock of an invalid or freed mutex");
     }
 }
 
@@ -582,10 +589,10 @@ void cool_mutex_free(void *m) {
     pthread_mutex_t *mu = (pthread_mutex_t *)m;
     int rc = pthread_mutex_trylock(mu);
     if (rc == EBUSY || rc == EDEADLK) {
-        cool_thread_fatal("fatal: mutex freed while held\n");
+        cool_thread_fatal(COOL_F_THREAD, "mutex freed while held");
     }
     if (rc != 0) {
-        cool_thread_fatal("fatal: free of an invalid or freed mutex\n");
+        cool_thread_fatal(COOL_F_THREAD, "free of an invalid or freed mutex");
     }
     pthread_mutex_unlock(mu);
     pthread_mutex_destroy(mu);
@@ -603,14 +610,14 @@ typedef struct {
 void *cool_cond_new(void) {
     cool_cond *c = malloc(sizeof(cool_cond));
     if (!c) {
-        cool_thread_fatal("fatal: out of memory\n");
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     c->waiters = 0;
     pthread_condattr_t ca;
     if (pthread_condattr_init(&ca) != 0
         || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
         || pthread_cond_init(&c->cv, &ca) != 0) {
-        cool_thread_fatal("fatal: condvar init failed\n");
+        cool_thread_fatal(COOL_F_THREAD, "condvar init failed");
     }
     pthread_condattr_destroy(&ca);
     return c;
@@ -627,7 +634,7 @@ void cool_cond_wait(void *cv, void *m) {
     int rc = pthread_cond_wait(&c->cv, (pthread_mutex_t *)m);
     __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
     if (rc != 0) {
-        cool_thread_fatal("fatal: condvar wait without holding the mutex\n");
+        cool_thread_fatal(COOL_F_THREAD, "condvar wait without holding the mutex");
     }
 }
 
@@ -645,7 +652,7 @@ void cool_cond_broadcast(void *cv) {
 void cool_cond_free(void *cv) {
     cool_cond *c = (cool_cond *)cv;
     if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) != 0) {
-        cool_thread_fatal("fatal: condvar freed while threads wait on it\n");
+        cool_thread_fatal(COOL_F_THREAD, "condvar freed while threads wait on it");
     }
     pthread_cond_destroy(&c->cv);
     free(c);
@@ -658,7 +665,8 @@ void cool_chan_free(void *ch) {
     cool_chan *c = (cool_chan *)ch;
     pthread_mutex_lock(&c->mu);
     if (c->waiters > 0) {
-        cool_thread_fatal("fatal: channel freed while threads wait on it\n");
+        pthread_mutex_unlock(&c->mu);
+        cool_thread_fatal(COOL_F_THREAD, "channel freed while threads wait on it");
     }
     pthread_mutex_unlock(&c->mu);
     pthread_cond_destroy(&c->not_full);
@@ -698,6 +706,12 @@ static cool_pool cool_the_pool = {
 /* Set on every pool worker, so a task that calls pool_shutdown is caught by
    name instead of joining its own thread, which POSIX leaves undefined. */
 static __thread int cool_on_pool_worker = 0;
+
+/* Whether the calling thread is a pool worker, which the fault hook's waiter may
+   not be: a worker parked for good would stall every later task. */
+int64_t cool_thread_on_pool_worker(void) {
+    return cool_on_pool_worker;
+}
 
 /* Workers pull tasks in submission order and exit once a shutdown is flagged
    and the queue has drained, so every accepted task runs exactly once. The
@@ -794,7 +808,8 @@ int64_t cool_pool_submit(void *fn, void *env) {
     }
     cool_pool_task *t = malloc(sizeof(cool_pool_task));
     if (!t) {
-        cool_thread_fatal("fatal: out of memory\n");
+        pthread_mutex_unlock(&p->mu);
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
     t->fn = cool_body_fn(fn);
     t->env = env;
@@ -822,7 +837,7 @@ int64_t cool_pool_submit(void *fn, void *env) {
 void cool_pool_shutdown(void) {
     cool_pool *p = &cool_the_pool;
     if (cool_on_pool_worker) {
-        cool_thread_fatal("fatal: the thread pool cannot shut down from inside a pool task\n");
+        cool_thread_fatal(COOL_F_THREAD, "the thread pool cannot shut down from inside a pool task");
     }
     pthread_mutex_lock(&p->mu);
     if (!p->running) {

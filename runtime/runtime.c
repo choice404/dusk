@@ -22,6 +22,9 @@
 #include <dirent.h>
 #include <time.h>
 
+#include "cool_fault.h"
+#include "ctext.h"
+
 #ifdef __wasm__
 /* wasi-libc has no process or shell layer, so popen and pclose are absent from
    its stdio.h. cool_popen and cool_pclose below must still compile for the wasm
@@ -74,16 +77,11 @@ void cool_flush(void) {
     fflush(stdout);
 }
 
-/* The byte count a length carrying entry may read, defined with the entries
-   below: zero for a length of zero or less, the named null fault for a null
-   pointer beside a positive length. */
-static size_t cool_n_span(const char *p, int64_t n);
-
 /* Byte counted text writers for char, char array, and char slice printing.
    The buffer is not NUL terminated; exactly n bytes go to the stream, so an
    embedded NUL or a multibyte UTF-8 sequence passes through untouched. */
 void cool_print_bytes(const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     if (len > 0) {
         fwrite(p, 1, len, stdout);
     }
@@ -95,7 +93,7 @@ void cool_print_bytes(const char *p, int64_t n) {
    from the first byte to the newline, as puts holds it, so a line another thread
    prints never lands between a text and its newline. */
 void cool_println_bytes(const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     flockfile(stdout);
     if (len > 0) {
         fwrite(p, 1, len, stdout);
@@ -105,7 +103,7 @@ void cool_println_bytes(const char *p, int64_t n) {
 }
 
 void cool_eprint_bytes(const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     fflush(stdout);
     if (len > 0) {
         fwrite(p, 1, len, stderr);
@@ -218,10 +216,8 @@ typedef struct {
     size_t cap;
 } cool_fsb;
 
-static void cool_fsb_oom(void) {
-    fflush(stdout);
-    fputs("fatal: out of memory\n", stderr);
-    abort();
+__attribute__((noreturn)) static void cool_fsb_oom(void) {
+    cool_fault(COOL_F_OOM, NULL, "out of memory");
 }
 
 static void cool_fsb_reserve(cool_fsb *b, size_t extra) {
@@ -269,7 +265,7 @@ void *cool_fsb_new(void) {
    so an embedded NUL or a multibyte UTF-8 sequence passes through, matching
    cool_print_bytes. */
 void cool_fsb_bytes(void *h, const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     if (len == 0) {
         return;
     }
@@ -419,14 +415,13 @@ __attribute__((always_inline)) static inline int cool_in_image(const void *p) {
    free itself instead of faulting namelessly one word ahead of the pointer the
    program handed in. loc is the "path:line" of the free when codegen passed one,
    or null for a caller that has none, which keeps the sentence without a place. */
-static void cool_const_free_fault(const char *loc) {
-    fflush(stdout);
+__attribute__((noreturn)) static void cool_const_free_fault(const char *loc) {
+    // The location sits inside the sentence, so the text carries it and the empty
+    // location keeps the funnel from naming a second one
     if (loc) {
-        fprintf(stderr, "fatal: free of a string literal or other constant at %s; it was never allocated\n", loc);
-    } else {
-        fputs("fatal: free of a string literal or other constant; it was never allocated\n", stderr);
+        cool_fault(COOL_F_BAD_FREE, "", "free of a string literal or other constant at %s; it was never allocated", loc);
     }
-    abort();
+    cool_fault(COOL_F_BAD_FREE, NULL, "free of a string literal or other constant; it was never allocated");
 }
 
 /* Every block a free can reclaim starts its payload on this boundary: a
@@ -444,14 +439,8 @@ static void cool_const_free_fault(const char *loc) {
    caller that has none. The test catches an interior address at any offset that
    is not a multiple of the boundary; one at such a multiple, the start of a view
    included, reads as a block start and is the language's honor system. */
-static void cool_interior_free_fault(const char *loc) {
-    fflush(stdout);
-    if (loc) {
-        fprintf(stderr, "fatal: free of a pointer into the middle of a block at %s\n", loc);
-    } else {
-        fputs("fatal: free of a pointer into the middle of a block\n", stderr);
-    }
-    abort();
+__attribute__((noreturn)) static void cool_interior_free_fault(const char *loc) {
+    cool_fault(COOL_F_BAD_FREE, loc, "free of a pointer into the middle of a block");
 }
 
 /* Lifetime stamps for the string index bound. A block freed and handed out again
@@ -601,7 +590,9 @@ void *cool_gen_alloc(int64_t size) {
 }
 
 /* The retire path with the heap lock already held. loc names the free in the
-   double free fault, or is null for a caller with no location. */
+   double free fault, or is null for a caller with no location. The fault unlocks
+   the heap lock first and comes before any write, so the fault hook finds the
+   heap whole and free. */
 static void cool_gen_free_locked(void *p, const char *loc) {
     // Double free guard: a block already parked must not be parked again, or a
     // later allocation could hand the same address out twice. The parked bit in
@@ -614,13 +605,8 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     int64_t *hdr = COOL_GEN_SIZE_WORD(p);
     int64_t size = *hdr;
     if (size & COOL_GEN_FREED_TAG) {
-        fflush(stdout);
-        if (loc) {
-            fprintf(stderr, "fatal: double free at %s\n", loc);
-        } else {
-            fputs("fatal: double free\n", stderr);
-        }
-        abort();
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
     }
     cool_heap_blocks -= 1;
     if (size >= 0) {
@@ -754,82 +740,62 @@ int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t n) {
 /* The heap gauge: counter reads and the live report. */
 #include "heap_gauge.h"
 
-void cool_gen_fault(void) {
-    fflush(stdout);
-    fputs("fatal: use of a freed or stale pointer\n", stderr);
-    abort();
+__attribute__((noreturn)) void cool_gen_fault(void) {
+    cool_fault(COOL_F_STALE, NULL, "use of a freed or stale pointer");
 }
 
 /* Reports a dereference of a null managed pointer. The untracked generation
    zero path skips the header check, so codegen tests for null there and calls
    this, keeping the named fault contract instead of dying by raw signal. */
-void cool_null_fault(void) {
-    fflush(stdout);
-    fputs("fatal: dereference of a null pointer\n", stderr);
-    abort();
+__attribute__((noreturn)) void cool_null_fault(void) {
+    cool_fault(COOL_F_NULL, NULL, "dereference of a null pointer");
 }
 
 /* Reports an array or slice index outside its bounds. Codegen emits a check
    before each array or slice index and calls this on a miss, so an out of range
    access traps instead of reading or writing past the end. */
-void cool_bounds_fault(void) {
-    fflush(stdout);
-    fputs("fatal: index out of bounds\n", stderr);
-    abort();
+__attribute__((noreturn)) void cool_bounds_fault(void) {
+    cool_fault(COOL_F_BOUNDS, NULL, "index out of bounds");
 }
 
 /* Location carrying fault variants. Codegen interns one "path:line" constant
    per fault site and passes it here, so a runtime fault names the statement
    that raised it instead of leaving a binary-wide search. */
-void cool_bounds_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: index out of bounds at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_bounds_fault_at(const char *loc) {
+    cool_fault(COOL_F_BOUNDS, loc, "index out of bounds");
 }
 
-void cool_gen_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: use of a freed or stale pointer at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_gen_fault_at(const char *loc) {
+    cool_fault(COOL_F_STALE, loc, "use of a freed or stale pointer");
 }
 
-void cool_null_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: dereference of a null pointer at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_null_fault_at(const char *loc) {
+    cool_fault(COOL_F_NULL, loc, "dereference of a null pointer");
 }
 
-void cool_shift_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: shift amount out of range at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_shift_fault_at(const char *loc) {
+    cool_fault(COOL_F_SHIFT, loc, "shift amount out of range");
 }
 
 /* Reports a call through a function value that holds no function. Codegen tests
    the code pointer before every indirect call and calls this on null, so the
    empty value faults by name instead of jumping to address zero. */
-void cool_fnval_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: call of an empty function value at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_fnval_fault_at(const char *loc) {
+    cool_fault(COOL_F_EMPTY_CALL, loc, "call of an empty function value");
 }
 
 /* Reports a method call on an interface value that holds no implementation.
    Codegen tests the dispatch table pointer before it loads a method slot and
    calls this on null. */
-void cool_iface_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: method call on an empty interface value at %s\n", loc);
-    abort();
+__attribute__((noreturn)) void cool_iface_fault_at(const char *loc) {
+    cool_fault(COOL_F_EMPTY_CALL, loc, "method call on an empty interface value");
 }
 
 /* Reports a shift amount at or above the operand width. LLVM shifts are poison
    at such an amount, so codegen guards every dynamic shift and calls this on a
    miss, trapping loudly rather than silently masking to a wrong value. */
-void cool_shift_fault(void) {
-    fflush(stdout);
-    fputs("fatal: shift amount out of range\n", stderr);
-    abort();
+__attribute__((noreturn)) void cool_shift_fault(void) {
+    cool_fault(COOL_F_SHIFT, NULL, "shift amount out of range");
 }
 
 /* Reports an integer division or remainder by zero. LLVM's sdiv, udiv, srem, and
@@ -837,9 +803,7 @@ void cool_shift_fault(void) {
    once the optimizer reasons from it, so codegen tests every divisor that is not a
    nonzero constant and calls this on a zero. */
 __attribute__((noreturn)) void cool_div_zero_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: division by zero at %s\n", loc);
-    abort();
+    cool_fault(COOL_F_ARITHMETIC, loc, "division by zero");
 }
 
 /* Reports a signed division or remainder of the width's lowest value by -1. The
@@ -847,9 +811,7 @@ __attribute__((noreturn)) void cool_div_zero_fault_at(const char *loc) {
    undefined there, so codegen tests the pair before every signed division whose
    divisor is not a constant other than -1 and calls this on a match. */
 __attribute__((noreturn)) void cool_div_overflow_fault_at(const char *loc) {
-    fflush(stdout);
-    fprintf(stderr, "fatal: integer overflow in division at %s\n", loc);
-    abort();
+    cool_fault(COOL_F_ARITHMETIC, loc, "integer overflow in division");
 }
 
 /* The string index bound. s[i] on a string is legal when i is at most the offset
@@ -994,9 +956,7 @@ void cool_str_index_at(const char *s, int64_t i, const char *loc) {
    an integer result and faults by name rather than returning a wrong value. */
 int64_t cool_pow_i64(int64_t base, int64_t exp) {
     if (exp < 0) {
-        fflush(stdout);
-        fputs("fatal: negative exponent in integer '**'\n", stderr);
-        abort();
+        cool_fault(COOL_F_ARITHMETIC, NULL, "negative exponent in integer '**'");
     }
     uint64_t result = 1;
     uint64_t b = (uint64_t)base;
@@ -1048,7 +1008,7 @@ static char *cool_gen_dup(char *tmp, size_t len) {
    which routes to the same generational heap. write truncates the file and
    writes the NUL terminated data, returning the byte count or -1 on failure. */
 char *cool_read_file(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(path, "rbe");
     if (!f) {
         return NULL;
     }
@@ -1081,7 +1041,7 @@ int64_t cool_write_file(const char *path, const char *data) {
     if (!data) {
         data = "";
     }
-    FILE *f = fopen(path, "wb");
+    FILE *f = fopen(path, "wbe");
     if (!f) {
         return -1;
     }
@@ -1279,8 +1239,7 @@ char *cool_realpath(const char *path) {
     if (!tmp) {
         char *empty = (char *)cool_gen_alloc(1);
         if (!empty) {
-            fputs("fatal: out of memory\n", stderr);
-            abort();
+            cool_fault(COOL_F_OOM, NULL, "out of memory");
         }
         empty[0] = '\0';
         return empty;
@@ -1302,8 +1261,7 @@ char *cool_env(const char *name) {
     size_t len = strlen(v);
     char *out = (char *)cool_gen_alloc((int64_t)len + 1);
     if (!out) {
-        fputs("fatal: out of memory\n", stderr);
-        abort();
+        cool_fault(COOL_F_OOM, NULL, "out of memory");
     }
     memcpy(out, v, len + 1);
     return out;
@@ -1622,26 +1580,9 @@ double cool_parse_float(const char *s, int64_t *ok) {
    holds a NUL at its length. Each allocation goes through cool_gen_alloc, so a
    --heap-sites build records it under the call site codegen bracketed. */
 
-/* The byte count an entry may read from p, after the zero length and null tests.
-   On a target whose size_t is narrower than a length, a length past it names
-   more bytes than memory holds, so it faults rather than narrowing to a shorter
-   count. */
-static size_t cool_n_span(const char *p, int64_t n) {
-    if (n <= 0) {
-        return 0;
-    }
-    if (!p) {
-        cool_null_fault();
-    }
-#if INT64_MAX > SIZE_MAX
-    if ((uint64_t)n > (uint64_t)SIZE_MAX) {
-        fflush(stdout);
-        fprintf(stderr, "fatal: a string length of %" PRId64 " bytes does not fit this target's memory\n", n);
-        abort();
-    }
-#endif
-    return (size_t)n;
-}
+/* The byte count an entry may read from p is ctext.h's cool_ct_span: zero for a
+   length of zero or below, the named null fault for a null pointer beside a
+   positive length, and a fault for a length past this target's memory. */
 
 /* A fresh generational string of len bytes plus the NUL after them, written by
    the caller. Out of memory is fatal, so no owned result is ever null. */
@@ -1661,8 +1602,8 @@ static char *cool_str_mint(size_t len) {
    different lengths compare without a read and a string equals itself without
    one. A NUL compares as a byte, and the zero string equals "". */
 int64_t cool_str_eq_n(const char *a, int64_t la, const char *b, int64_t lb) {
-    size_t x = cool_n_span(a, la);
-    (void)cool_n_span(b, lb);
+    size_t x = cool_ct_span(a, la);
+    (void)cool_ct_span(b, lb);
     // The lengths compare as the int64 values the strings carry, before any
     // narrowing to a byte count
     int64_t wa = la > 0 ? la : 0;
@@ -1679,8 +1620,8 @@ int64_t cool_str_eq_n(const char *a, int64_t la, const char *b, int64_t lb) {
 /* The + operator: a fresh string of both halves' bytes and a NUL, two zero
    strings included. */
 char *cool_str_concat_n(const char *a, int64_t la, const char *b, int64_t lb) {
-    size_t x = cool_n_span(a, la);
-    size_t y = cool_n_span(b, lb);
+    size_t x = cool_ct_span(a, la);
+    size_t y = cool_ct_span(b, lb);
     if (x > (size_t)INT64_MAX - 1 - y) {
         cool_fsb_oom();
     }
@@ -1698,7 +1639,7 @@ char *cool_str_concat_n(const char *a, int64_t la, const char *b, int64_t lb) {
    uint64_t, so on a string free of NUL it equals cool_hash_str to the bit and a
    map keyed by strings probes the slots it always did. */
 int64_t cool_hash_bytes(const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     const unsigned char *q = (const unsigned char *)p;
     uint64_t h = 0;
     for (size_t i = 0; i < len; i++) {
@@ -1711,11 +1652,9 @@ int64_t cool_hash_bytes(const char *p, int64_t n) {
    byte block. A negative count names no bytes and faults by name. */
 char *cool_str_copy(const char *p, int64_t n) {
     if (n < 0) {
-        fflush(stdout);
-        fprintf(stderr, "fatal: a string length cannot be negative, got %" PRId64 "\n", n);
-        abort();
+        cool_fault(COOL_F_CBOUNDARY, NULL, "a string length cannot be negative, got %" PRId64, n);
     }
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     char *out = cool_str_mint(len);
     if (len > 0) {
         memcpy(out, p, len);
@@ -1732,7 +1671,7 @@ int64_t cool_strlen0(const char *p) {
    its first NUL, so a NUL inside the length would hand C a shorter text than the
    program holds; that is a fault naming the offset, never a silent cut. */
 static void cool_nul_check(const char *p, int64_t n, const char *loc) {
-    size_t len = cool_n_span(p, n);
+    size_t len = cool_ct_span(p, n);
     if (len == 0) {
         return;
     }
@@ -1741,13 +1680,7 @@ static void cool_nul_check(const char *p, int64_t n, const char *loc) {
         return;
     }
     int64_t at = (int64_t)(z - p);
-    fflush(stdout);
-    if (loc) {
-        fprintf(stderr, "fatal: string holds a NUL byte at offset %" PRId64 "; a C string cannot carry it at %s\n", at, loc);
-    } else {
-        fprintf(stderr, "fatal: string holds a NUL byte at offset %" PRId64 "; a C string cannot carry it\n", at);
-    }
-    abort();
+    cool_fault(COOL_F_CBOUNDARY, loc, "string holds a NUL byte at offset %" PRId64 "; a C string cannot carry it", at);
 }
 
 /* The check of cptr, which hands C a string's own bytes in place. */
@@ -1764,16 +1697,15 @@ void cool_cbuf_check(const char *p, int64_t n, const char *loc) {
    be made of: a negative count, which names no bytes at all, a count the program wrote
    unsigned past the largest length, or a count above 0 at a null pointer, which holds
    none. The lowering branches here only for one of the three. */
-void cool_str_bytes_fault_at(int64_t n, int64_t is_unsigned, const char *loc) {
-    fflush(stdout);
+__attribute__((noreturn)) void cool_str_bytes_fault_at(int64_t n, int64_t is_unsigned, const char *loc) {
     if (n < 0 && is_unsigned) {
-        fprintf(stderr, "fatal: a string length cannot exceed %" PRId64 ", got %" PRIu64 " at %s\n", INT64_MAX, (uint64_t)n, loc);
-    } else if (n < 0) {
-        fprintf(stderr, "fatal: a string length cannot be negative, got %" PRId64 " at %s\n", n, loc);
-    } else {
-        fprintf(stderr, "fatal: a null pointer holds no bytes, got a length of %" PRId64 " at %s\n", n, loc);
+        cool_fault(COOL_F_CBOUNDARY, loc, "a string length cannot exceed %" PRId64 ", got %" PRIu64, INT64_MAX,
+                   (uint64_t)n);
     }
-    abort();
+    if (n < 0) {
+        cool_fault(COOL_F_CBOUNDARY, loc, "a string length cannot be negative, got %" PRId64, n);
+    }
+    cool_fault(COOL_F_CBOUNDARY, loc, "a null pointer holds no bytes, got a length of %" PRId64, n);
 }
 
 /* The check an address sanitized build runs on str_adopt: the adopted buffer must
@@ -1788,9 +1720,7 @@ void cool_adopt_check(const char *p, int64_t n, const char *loc) {
         cool_null_fault_at(loc);
     }
     if (p[n] != 0) {
-        fflush(stdout);
-        fprintf(stderr, "fatal: str_adopt takes a buffer with a NUL after its %" PRId64 " bytes at %s\n", n, loc);
-        abort();
+        cool_fault(COOL_F_CBOUNDARY, loc, "str_adopt takes a buffer with a NUL after its %" PRId64 " bytes", n);
     }
 }
 
@@ -1798,42 +1728,17 @@ void cool_adopt_check(const char *p, int64_t n, const char *loc) {
 #define PATH_MAX 4096
 #endif
 
-/* Copies a text that carries its length into a NUL terminated buffer for a C
-   call, the caller's stack buffer of cap bytes when it fits and a malloc'd one
-   otherwise. Answers null when the text holds a NUL, which no C string carries,
-   so the caller refuses it before C sees a shorter text than the program holds. */
-static char *cool_ctext(char *stack, size_t cap, const char *p, int64_t n) {
-    size_t len = cool_n_span(p, n);
-    if (len > 0 && memchr(p, 0, len)) {
-        return NULL;
-    }
-    char *buf = stack;
-    if (len >= cap) {
-        buf = malloc(len + 1);
-        if (!buf) {
-            cool_fsb_oom();
-        }
-    }
-    if (len > 0) {
-        memcpy(buf, p, len);
-    }
-    buf[len] = 0;
-    return buf;
-}
-
-/* Releases a cool_ctext buffer that did not fit the stack. */
-static void cool_ctext_done(char *buf, char *stack) {
-    if (buf && buf != stack) {
-        free(buf);
-    }
-}
+/* A text that carries its length is copied into a NUL terminated buffer for a C
+   call by ctext.h's cool_ct_text, the caller's stack buffer of cap bytes when it
+   fits and a malloc'd one otherwise, and released by cool_ct_done. A text holding
+   a NUL answers null, so the caller refuses it before C sees a shorter text. */
 
 /* Reads a whole file named by a C path into a generational buffer with a NUL
    after its bytes, writing the byte count read through len. Null on any failure,
    as cool_read_file answers, and also where that twin answers a short buffer:
    when the read itself fails, a directory on some filesystems among them. */
 static char *cool_slurp_file(const char *path, int64_t *len) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = fopen(path, "rbe");
     if (!f) {
         return NULL;
     }
@@ -1872,14 +1777,14 @@ static char *cool_slurp_file(const char *path, int64_t *len) {
    is in the result, a NUL included, and a NUL follows them. */
 char *cool_read_file_n(const char *path, int64_t n, int64_t *status_len) {
     char stack[PATH_MAX];
-    char *cpath = cool_ctext(stack, sizeof stack, path, n);
+    char *cpath = cool_ct_text(stack, sizeof stack, path, n);
     if (!cpath) {
         *status_len = -2;
         return NULL;
     }
     int64_t len = -1;
     char *buf = cool_slurp_file(cpath, &len);
-    cool_ctext_done(cpath, stack);
+    cool_ct_done(cpath, stack);
     *status_len = buf ? len : -1;
     return buf;
 }
@@ -1891,13 +1796,13 @@ char *cool_read_file_n(const char *path, int64_t n, int64_t *status_len) {
    file's name. */
 int64_t cool_write_file_n(const char *path, int64_t pn, const char *data, int64_t dn) {
     char stack[PATH_MAX];
-    char *cpath = cool_ctext(stack, sizeof stack, path, pn);
+    char *cpath = cool_ct_text(stack, sizeof stack, path, pn);
     if (!cpath) {
         return -2;
     }
-    size_t len = cool_n_span(data, dn);
-    FILE *f = fopen(cpath, "wb");
-    cool_ctext_done(cpath, stack);
+    size_t len = cool_ct_span(data, dn);
+    FILE *f = fopen(cpath, "wbe");
+    cool_ct_done(cpath, stack);
     if (!f) {
         return -1;
     }
@@ -1916,7 +1821,7 @@ int64_t cool_write_file_n(const char *path, int64_t pn, const char *data, int64_
    is a byte strtod cannot consume, so the text fails as unparsable. */
 double cool_parse_float_n(const char *s, int64_t n, int64_t *ok) {
     char stack[PATH_MAX];
-    char *text = cool_ctext(stack, sizeof stack, s, n);
+    char *text = cool_ct_text(stack, sizeof stack, s, n);
     *ok = 0;
     if (!text) {
         return 0.0;
@@ -1930,7 +1835,7 @@ double cool_parse_float_n(const char *s, int64_t n, int64_t *ok) {
             v = d;
         }
     }
-    cool_ctext_done(text, stack);
+    cool_ct_done(text, stack);
     return v;
 }
 

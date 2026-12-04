@@ -505,14 +505,14 @@ static int64_t file_family(void) {
         char *copy = malloc(total + 1);
         memcpy(copy, view, total);
         copy[total] = 0;
-        int64_t want = total < PATH_MAX ? 4 : -1;
+        int64_t edge_want = total < PATH_MAX ? 4 : -1;
         int64_t tw = cool_write_file(copy, "edge");
         int64_t nw = cool_write_file_n(view, (int64_t)total, "edge", 4);
-        check(tw == want && nw == want, "write_file_n at the edge of the stack copy");
+        check(tw == edge_want && nw == edge_want, "write_file_n at the edge of the stack copy");
         char *tr = cool_read_file(copy);
         st = 99;
         char *nr = cool_read_file_n(view, (int64_t)total, &st);
-        if (want < 0) {
+        if (edge_want < 0) {
             check(tr == NULL && nr == NULL && st == -1, "read_file_n past PATH_MAX fails like its twin");
         } else {
             check(tr != NULL && nr != NULL && st == 4 && memcmp(tr, nr, 5) == 0, "read_file_n at PATH_MAX - 1 reads");
@@ -964,8 +964,8 @@ static int64_t future_family(void) {
     for (size_t i = 0; i < sizeof odd / sizeof odd[0]; i++) {
         f = cool_future_new(8);
         gen = cool_future_gen(f);
-        struct cool_err stage = odd[i];
-        check(cool_future_complete_w(f, gen, &elem, &stage, 16) == 0, "an odd width 16 completion");
+        struct cool_err odd_err = odd[i];
+        check(cool_future_complete_w(f, gen, &elem, &odd_err, 16) == 0, "an odd width 16 completion");
         memset(slot, 0xAB, sizeof slot);
         cool_future_take_w(f, gen, &got, slot, 16);
         memcpy(&e, slot, sizeof e);
@@ -975,10 +975,26 @@ static int64_t future_family(void) {
     return family_end("future");
 }
 
-/* Runs fn in a forked child with stderr captured, and checks that it aborts
-   printing exactly want. The child takes the default abort and writes stdout to
-   nowhere, so neither the scratch cleanup nor a stray line leaves it. */
-static void expect_fault(void (*fn)(void), const char *want, const char *what) {
+/* Whether a fault line read is the one wanted. A heap sites build names the dusk
+   call site, the call of rt_n_forms, for a fault that names no location, so there
+   the line may carry it before its newline */
+static int fault_line_matches(const char *got, const char *want) {
+    if (strcmp(got, want) == 0) {
+        return 1;
+    }
+    size_t body = strlen(want) - 1;
+    if (strstr(want, " at here.dusk:") != NULL || strncmp(got, want, body) != 0) {
+        return 0;
+    }
+    static const char site[] = " at examples/runtime_n_forms.dusk:15\n";
+    return strcmp(got + body, site) == 0;
+}
+
+/* Runs fn in a forked child with stderr captured, and checks that it ends with the
+   fault status of its class, printing exactly want. The child takes the default
+   abort and writes stdout to nowhere, so neither the scratch cleanup nor a stray
+   line leaves it. */
+static void expect_fault(void (*fn)(void), int status_want, const char *want, const char *what) {
     fflush(stdout);
     fflush(stderr);
     int fds[2];
@@ -1018,7 +1034,7 @@ static void expect_fault(void (*fn)(void), const char *want, const char *what) {
     close(fds[0]);
     int status = 0;
     waitpid(pid, &status, 0);
-    check(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT && strcmp(buf, want) == 0, what);
+    check(WIFEXITED(status) && WEXITSTATUS(status) == status_want && fault_line_matches(buf, want), what);
 }
 
 static const char *FAULT_LOC = "here.dusk:3";
@@ -1137,35 +1153,35 @@ static void f_free_argv_string(void) {
 
 /* Every misuse the length carrying entries refuse, each by its sentence */
 static int64_t fault_family(void) {
-    expect_fault(f_cptr_nul_at, "fatal: string holds a NUL byte at offset 2; a C string cannot carry it at here.dusk:3\n",
+    expect_fault(f_cptr_nul_at, 110, "fatal: string holds a NUL byte at offset 2; a C string cannot carry it at here.dusk:3\n",
                  "cptr_check of a NUL names the offset and the place");
-    expect_fault(f_cptr_nul, "fatal: string holds a NUL byte at offset 0; a C string cannot carry it\n",
+    expect_fault(f_cptr_nul, 110, "fatal: string holds a NUL byte at offset 0; a C string cannot carry it\n",
                  "cptr_check of a NUL with no place");
-    expect_fault(f_cbuf_nul_at, "fatal: string holds a NUL byte at offset 4; a C string cannot carry it at here.dusk:3\n",
+    expect_fault(f_cbuf_nul_at, 110, "fatal: string holds a NUL byte at offset 4; a C string cannot carry it at here.dusk:3\n",
                  "cbuf_check of a NUL names the offset and the place");
-    expect_fault(f_cbuf_nul, "fatal: string holds a NUL byte at offset 1; a C string cannot carry it\n",
+    expect_fault(f_cbuf_nul, 110, "fatal: string holds a NUL byte at offset 1; a C string cannot carry it\n",
                  "cbuf_check of a NUL with no place");
-    expect_fault(f_null_eq, NULL_FAULT, "str_eq_n of null beside a length");
-    expect_fault(f_null_eq_right, NULL_FAULT, "str_eq_n of null on the right beside a length");
-    expect_fault(f_null_concat, NULL_FAULT, "str_concat_n of null beside a length");
-    expect_fault(f_null_hash, NULL_FAULT, "hash_bytes of null beside a length");
-    expect_fault(f_null_copy, NULL_FAULT, "str_copy of null beside a length");
-    expect_fault(f_null_cptr, NULL_FAULT, "cptr_check of null beside a length");
-    expect_fault(f_null_cbuf, NULL_FAULT, "cbuf_check of null beside a length");
-    expect_fault(f_null_println, NULL_FAULT, "println_bytes of null beside a length");
-    expect_fault(f_null_print, NULL_FAULT, "print_bytes of null beside a length");
-    expect_fault(f_null_eprint, NULL_FAULT, "eprint_bytes of null beside a length");
-    expect_fault(f_null_fsb, NULL_FAULT, "fsb_bytes of null beside a length");
-    expect_fault(f_null_read_path, NULL_FAULT, "read_file_n of a null path beside a length");
-    expect_fault(f_null_write_data, NULL_FAULT, "write_file_n of null data beside a length");
-    expect_fault(f_null_float, NULL_FAULT, "parse_float_n of null beside a length");
-    expect_fault(f_copy_negative, "fatal: a string length cannot be negative, got -1\n", "str_copy of a negative length");
-    expect_fault(f_width_try, "fatal: an error slot is 8 or 16 bytes wide, not 12\n", "try_w of a width of 12");
-    expect_fault(f_width_complete, "fatal: an error slot is 8 or 16 bytes wide, not 12\n", "complete_w of a width of 12");
-    expect_fault(f_free_argv_pairs,
+    expect_fault(f_null_eq, 102, NULL_FAULT, "str_eq_n of null beside a length");
+    expect_fault(f_null_eq_right, 102, NULL_FAULT, "str_eq_n of null on the right beside a length");
+    expect_fault(f_null_concat, 102, NULL_FAULT, "str_concat_n of null beside a length");
+    expect_fault(f_null_hash, 102, NULL_FAULT, "hash_bytes of null beside a length");
+    expect_fault(f_null_copy, 102, NULL_FAULT, "str_copy of null beside a length");
+    expect_fault(f_null_cptr, 102, NULL_FAULT, "cptr_check of null beside a length");
+    expect_fault(f_null_cbuf, 102, NULL_FAULT, "cbuf_check of null beside a length");
+    expect_fault(f_null_println, 102, NULL_FAULT, "println_bytes of null beside a length");
+    expect_fault(f_null_print, 102, NULL_FAULT, "print_bytes of null beside a length");
+    expect_fault(f_null_eprint, 102, NULL_FAULT, "eprint_bytes of null beside a length");
+    expect_fault(f_null_fsb, 102, NULL_FAULT, "fsb_bytes of null beside a length");
+    expect_fault(f_null_read_path, 102, NULL_FAULT, "read_file_n of a null path beside a length");
+    expect_fault(f_null_write_data, 102, NULL_FAULT, "write_file_n of null data beside a length");
+    expect_fault(f_null_float, 102, NULL_FAULT, "parse_float_n of null beside a length");
+    expect_fault(f_copy_negative, 110, "fatal: a string length cannot be negative, got -1\n", "str_copy of a negative length");
+    expect_fault(f_width_try, 111, "fatal: an error slot is 8 or 16 bytes wide, not 12\n", "try_w of a width of 12");
+    expect_fault(f_width_complete, 111, "fatal: an error slot is 8 or 16 bytes wide, not 12\n", "complete_w of a width of 12");
+    expect_fault(f_free_argv_pairs, 105,
                  "fatal: free of a string literal or other constant at here.dusk:3; it was never allocated\n",
                  "a free of the argv pairs block");
-    expect_fault(f_free_argv_string, "fatal: free of a string literal or other constant; it was never allocated\n",
+    expect_fault(f_free_argv_string, 105, "fatal: free of a string literal or other constant; it was never allocated\n",
                  "a free of an argv string");
     return family_end("faults");
 }

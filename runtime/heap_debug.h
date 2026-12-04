@@ -29,10 +29,9 @@ static int64_t cool_dbg_double = 0;
 
 #define COOL_DBG_FIRST_CAP 1024
 
-static void cool_dbg_oom(void) {
-    fflush(stdout);
-    fputs("fatal: out of memory\n", stderr);
-    abort();
+/* Out of memory growing the table. The caller unlocks the heap lock first. */
+__attribute__((noreturn)) static void cool_dbg_oom(void) {
+    cool_fault(COOL_F_OOM, NULL, "out of memory");
 }
 
 /* The first slot an address probes from. Blocks are sixteen byte aligned, so the

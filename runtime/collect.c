@@ -37,6 +37,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "cool_fault.h"
+
 /* The header contract shared with the generational heap: payload sits 16 bytes
    past the malloc base, the size word at base and the generation word at base
    plus 8, so payload minus 8 is the generation the dereference check reads. */
@@ -116,16 +118,29 @@ typedef struct gc_region {
 
 static gc_region *gc_regions = NULL;
 
-static void gc_oom(void) {
-    fflush(stdout);
-    fputs("fatal: out of memory\n", stderr);
-    abort();
+/* Out of memory in the collector. A collection and a mint take the collector lock
+   through gc_lock_take, which puts it on the thread's held lock list, so the
+   funnel unlocks it before the fault hook runs, wherever under it this is
+   reached. Each table grows before it is written, so the tables stay whole. */
+__attribute__((noreturn)) static void gc_oom(void) {
+    cool_fault(COOL_F_OOM, NULL, "out of memory");
 }
 
-static void gc_off_thread(void) {
-    fflush(stdout);
-    fputs("fatal: the collector runs on the main thread only\n", stderr);
-    abort();
+__attribute__((noreturn)) static void gc_off_thread(void) {
+    cool_fault(COOL_F_THREAD, NULL, "the collector runs on the main thread only");
+}
+
+/* The collector lock around a mint or a collection, held on the thread's held
+   lock list for its whole span, the registry snapshot's out of memory fault, which
+   cannot name it, included. */
+static void gc_lock_take(void) {
+    pthread_mutex_lock(&gc_lock);
+    cool_fault_hold(&gc_lock);
+}
+
+static void gc_lock_give(void) {
+    cool_fault_release(&gc_lock);
+    pthread_mutex_unlock(&gc_lock);
 }
 
 /* The main thread's true stack base, the highest address any frame on it can
@@ -457,7 +472,7 @@ void *cool_collect_alloc(int64_t size) {
     if (size < 0) {
         size = 0;
     }
-    pthread_mutex_lock(&gc_lock);
+    gc_lock_take();
     if (gc_bytes_since >= gc_threshold) {
         gc_collect_locked();
     }
@@ -476,7 +491,6 @@ void *cool_collect_alloc(int64_t size) {
     if (!base) {
         base = (char *)malloc(COOL_GC_HDR + (size_t)size);
         if (!base) {
-            pthread_mutex_unlock(&gc_lock);
             gc_oom();
         }
         int64_t *hdr = (int64_t *)base;
@@ -486,7 +500,7 @@ void *cool_collect_alloc(int64_t size) {
     }
     gc_bytes_since += size;
     gc_live_bytes += size;
-    pthread_mutex_unlock(&gc_lock);
+    gc_lock_give();
     return base + COOL_GC_HDR;
 }
 
@@ -495,9 +509,9 @@ void cool_gc_collect(void) {
     if (!gc_on_anchor()) {
         gc_off_thread();
     }
-    pthread_mutex_lock(&gc_lock);
+    gc_lock_take();
     gc_collect_locked();
-    pthread_mutex_unlock(&gc_lock);
+    gc_lock_give();
 }
 
 /* The free guard the generational heap consults before retiring a pointer. A

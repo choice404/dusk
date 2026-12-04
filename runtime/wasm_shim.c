@@ -19,6 +19,14 @@
 
 #ifdef __wasm__
 
+/* The fault funnel runtime.c's checks call. On wasm it writes the line and traps;
+   no hook can be claimed. Its stdlib.h declares system as returning int, which
+   would clash with the int64 one below, so that one declaration takes another
+   name while the header is read. */
+#define system cool_wasm_libc_system
+#include "fault_impl.h"
+#undef system
+
 /* Process and shell layer: absent from wasi-libc. These back std.os.run and
    std.process, which the playground never invokes. system returns the int64
    std.os declares for it, so the wasm signature matches the emitted call. */

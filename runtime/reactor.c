@@ -56,6 +56,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include "cool_fault.h"
 #include "reactor_poller.h"
 #include "thread_mask.h"
 
@@ -64,10 +65,11 @@ extern int64_t cool_future_gen(void *f);
 extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
 extern void cool_loop_kick(void);
 
-static void cool_reactor_fatal(const char *msg) {
-    fflush(stdout);
-    fputs(msg, stderr);
-    abort();
+/* A fault of the reactor, Async for a misuse or a reactor that cannot go on,
+   OutOfMemory for memory running out. A site under the reactor mutex unlocks it
+   first. */
+__attribute__((noreturn)) static void cool_reactor_fatal(int cls, const char *text) {
+    cool_fault(cls, NULL, "%s", text);
 }
 
 /* Ignores SIGPIPE process-wide before main runs and before any thread is
@@ -123,24 +125,33 @@ static cool_reg_entry *cool_reg = NULL;
 static int64_t cool_reg_len = 0;
 static int64_t cool_reg_cap = 0;
 
-/* Records fd->w, called with the reactor mutex held. Overwrites any existing
-   entry for the fd, which can only be a stale watch left by a close-while-armed
-   misuse (a still registered fd would have failed the arm with EEXIST). */
+/* Makes room for one more registry entry, called with the reactor mutex held and
+   before an arm writes anything, so running out of memory unlocks the mutex and
+   faults with the registry and the gauge as they were. */
+static void cool_reg_reserve(pthread_mutex_t *mu) {
+    if (cool_reg_len < cool_reg_cap) {
+        return;
+    }
+    int64_t cap = cool_reg_cap ? cool_reg_cap * 2 : 8;
+    cool_reg_entry *grown = realloc(cool_reg, (size_t)cap * sizeof(cool_reg_entry));
+    if (!grown) {
+        pthread_mutex_unlock(mu);
+        cool_reactor_fatal(COOL_F_OOM, "out of memory");
+    }
+    cool_reg = grown;
+    cool_reg_cap = cap;
+}
+
+/* Records fd->w, called with the reactor mutex held after cool_reg_reserve.
+   Overwrites any existing entry for the fd, which can only be a stale watch left
+   by a close-while-armed misuse (a still registered fd would have failed the arm
+   with EEXIST). */
 static void cool_reg_put(int64_t fd, void *w) {
     for (int64_t i = 0; i < cool_reg_len; i++) {
         if (cool_reg[i].fd == fd) {
             cool_reg[i].w = w;
             return;
         }
-    }
-    if (cool_reg_len == cool_reg_cap) {
-        int64_t cap = cool_reg_cap ? cool_reg_cap * 2 : 8;
-        cool_reg_entry *grown = realloc(cool_reg, (size_t)cap * sizeof(cool_reg_entry));
-        if (!grown) {
-            cool_reactor_fatal("fatal: out of memory\n");
-        }
-        cool_reg = grown;
-        cool_reg_cap = cap;
     }
     cool_reg[cool_reg_len].fd = fd;
     cool_reg[cool_reg_len].w = w;
@@ -225,7 +236,7 @@ static void *cool_reactor_main(void *arg) {
     for (;;) {
         int n = cool_poller_wait(&r->poller, evs, COOL_REACTOR_BATCH, 1);
         if (n < 0) {
-            cool_reactor_fatal("fatal: the reactor could not wait for readiness\n");
+            cool_reactor_fatal(COOL_F_ASYNC, "the reactor could not wait for readiness");
         }
         int stopping = 0;
         for (int i = 0; i < n; i++) {
@@ -241,7 +252,7 @@ static void *cool_reactor_main(void *arg) {
         for (;;) {
             int m = cool_poller_wait(&r->poller, evs, COOL_REACTOR_BATCH, 0);
             if (m < 0) {
-                cool_reactor_fatal("fatal: the reactor could not wait for readiness\n");
+                cool_reactor_fatal(COOL_F_ASYNC, "the reactor could not wait for readiness");
             }
             if (m == 0) {
                 return NULL;
@@ -315,13 +326,13 @@ void cool_reactor_stop(void) {
     r->stopped = 0;
     if (cool_poller_wake(&r->poller) != 0) {
         pthread_mutex_unlock(&r->mu);
-        cool_reactor_fatal("fatal: the reactor could not be signalled to stop\n");
+        cool_reactor_fatal(COOL_F_ASYNC, "the reactor could not be signalled to stop");
     }
     pthread_t t = r->thread;
     pthread_mutex_unlock(&r->mu);
     pthread_join(t, NULL);
     if (cool_reactor_armed() != 0) {
-        cool_reactor_fatal("fatal: the reactor stopped while a watch is still armed\n");
+        cool_reactor_fatal(COOL_F_ASYNC, "the reactor stopped while a watch is still armed");
     }
     pthread_mutex_lock(&r->mu);
     cool_poller_destroy(&r->poller);
@@ -345,7 +356,7 @@ void *cool_fd_ready(int64_t fd, int64_t for_write) {
     int64_t gen = cool_future_gen(fut);
     cool_watch *w = (cool_watch *)malloc(sizeof(cool_watch));
     if (!w) {
-        cool_reactor_fatal("fatal: out of memory\n");
+        cool_reactor_fatal(COOL_F_OOM, "out of memory");
     }
     w->fut = fut;
     w->gen = gen;
@@ -354,19 +365,20 @@ void *cool_fd_ready(int64_t fd, int64_t for_write) {
     pthread_mutex_lock(&r->mu);
     if (!r->running) {
         pthread_mutex_unlock(&r->mu);
-        cool_reactor_fatal("fatal: the reactor is not running\n");
+        cool_reactor_fatal(COOL_F_ASYNC, "the reactor is not running");
     }
+    cool_reg_reserve(&r->mu);
     __atomic_fetch_add(&cool_reactor_armed_n, 1, __ATOMIC_SEQ_CST);
     int armed = cool_poller_arm(&r->poller, (int)fd, (int)for_write, w);
     if (armed != 0) {
         pthread_mutex_unlock(&r->mu);
         if (armed == 1) {
-            cool_reactor_fatal("fatal: the file descriptor already has an armed watch\n");
+            cool_reactor_fatal(COOL_F_ASYNC, "the file descriptor already has an armed watch");
         }
         if (armed == 2) {
-            cool_reactor_fatal("fatal: a regular file cannot report readiness\n");
+            cool_reactor_fatal(COOL_F_ASYNC, "a regular file cannot report readiness");
         }
-        cool_reactor_fatal("fatal: a readiness watch was armed on an invalid file descriptor\n");
+        cool_reactor_fatal(COOL_F_ASYNC, "a readiness watch was armed on an invalid file descriptor");
     }
     cool_reg_put(fd, w);
     pthread_mutex_unlock(&r->mu);
