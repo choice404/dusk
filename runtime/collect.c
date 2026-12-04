@@ -370,7 +370,11 @@ static void gc_collect_locked(void) {
             gc_sorted[gc_sorted_n++] = i;
         }
     }
-    qsort(gc_sorted, (size_t)gc_sorted_n, sizeof(int64_t), gc_cmp_idx);
+    /* Before the first descriptor the index is still unallocated, and qsort's
+       base must not be null even for no elements. */
+    if (gc_sorted_n > 1) {
+        qsort(gc_sorted, (size_t)gc_sorted_n, sizeof(int64_t), gc_cmp_idx);
+    }
     gc_work_n = 0;
 
     /* Root set. The register spill catches a root held only in a callee saved
