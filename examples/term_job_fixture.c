@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -85,6 +86,10 @@ int64_t job_fixture_run(const char *self, const char *leg) {
     if (pipe(pipefd) != 0) {
         return -1;
     }
+    /* The session's child copies stdout's buffer, and a sanitizer's _exit flushes
+       it, so print nothing twice */
+    fflush(stdout);
+    fflush(stderr);
     pid_t s = fork();
     if (s < 0) {
         close(pipefd[0]);
@@ -114,6 +119,8 @@ int64_t job_fixture_run(const char *self, const char *leg) {
    seconds. Its pid, or -1. */
 int64_t job_fixture_group(void) {
     pid_t parent = getpid();
+    fflush(stdout);
+    fflush(stderr);
     pid_t p = fork();
     if (p == 0) {
         setpgid(0, 0);
