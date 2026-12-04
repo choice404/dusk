@@ -1,0 +1,228 @@
+/** std.term: a terminal's modes, its size, and the controlling terminal. term_raw puts a
+ *  terminal in raw mode, every byte to the program as it is typed with no echo, no line
+ *  editing, and no signal keys, and hands back the state to restore with term_set;
+ *  term_echo turns echo alone on or off; term_size reads the window size; and
+ *  term_take_control, term_set_foreground, and term_foreground are a shell's or an
+ *  init's hold on its console.
+ *
+ *  A raw terminal is put back however the program ends but one. Until term_set restores
+ *  the state term_raw saved, the runtime keeps a copy of it, and both a fault, through
+ *  the fault funnel's own actions, and an exit, a return from main included, set the
+ *  terminal back to it. A death by a signal runs neither, so a program killed by
+ *  SIGKILL, or by a signal it neither blocks nor ignores, leaves its terminal raw, and
+ *  stty sane repairs it.
+ *
+ *  term_raw changes the mode with TCSAFLUSH, which drops input typed ahead and not yet
+ *  read, and term_set and term_echo with TCSADRAIN, which waits for output already
+ *  written and keeps typed ahead input. A process in a background process group of its
+ *  terminal that changes the terminal's state, or its foreground group, is stopped by
+ *  SIGTTOU unless it blocks or ignores that signal, the job control rule the kernel
+ *  keeps for every program.
+ *
+ *  A TermState is a handle into a table in the C runtime, with term_state_free its one
+ *  release, so a copy names the same saved state, and once it is freed every copy
+ *  answers terminal state is freed.
+ *
+ *  Native targets only: termios is POSIX, tested on Linux and written for the BSDs and
+ *  macOS too. A library built with build --lib leaves its host's terminal alone:
+ *  term_set, term_raw, term_echo, term_take_control, and term_set_foreground answer a
+ *  library does not change its host's terminal, and the reads still work.
+ *
+ *  Every exported name carries the term_ prefix, or names a type of this module, but
+ *  is_terminal, and each is reserved in every program that imports it. */
+
+@paradigm procedural
+
+@import std.os
+
+// The terminal shims in the C runtime. Each answers 0, a value, or a handle on
+// success, -1 with errno, -4 for a freed state, -6 for a call a library build refuses,
+// -7 when every slot for a raw terminal's restore is taken, and -9 when no fault
+// action slot is left for it
+foreign "C" {
+    func cool_term_is_tty(fd: int64) -> int64
+    func cool_term_get(fd: int64) -> int64
+    func cool_term_set(fd: int64, h: int64) -> int64
+    func cool_term_raw(fd: int64) -> int64
+    func cool_term_echo(fd: int64, on: int64) -> int64
+    func cool_term_size(fd: int64, out: *raw int64) -> int64
+    func cool_term_take_control(fd: int64) -> int64
+    func cool_term_set_fg(fd: int64, pgid: int64) -> int64
+    func cool_term_fg(fd: int64) -> int64
+    func cool_term_state_echo(h: int64) -> int64
+    func cool_term_state_free(h: int64) -> void
+}
+
+/** A terminal's saved state, from term_get or term_raw, for term_set. h is an opaque
+ *  handle into a table in the C runtime, released by term_state_free. */
+export struct TermState {
+    h: int64,
+}
+
+// The error a shim answered: none for 0 or more, and otherwise the sentence for its
+// code, the OS failure read from code, the errno taken right after the call
+func tm_result(rc: int64, code: int64) -> error {
+    if rc >= 0 {
+        return error {}
+    }
+    if rc == -4 {
+        return error { message: "terminal state is freed" }
+    }
+    if rc == -6 {
+        return error { message: "a library does not change its host's terminal" }
+    }
+    if rc == -7 {
+        return error { message: "too many terminals are raw at once; restore one with term_set first" }
+    }
+    if rc == -9 {
+        return error { message: "the runtime has no fault action left to restore the terminal with" }
+    }
+    return error { message: errstr(code) }
+}
+
+/** Whether fd is a terminal, isatty(3).
+ *  @param fd the descriptor
+ *  @return true for a terminal, false for anything else or no descriptor */
+export func is_terminal(fd: int64) -> bool {
+    return cool_term_is_tty(fd) == 1
+}
+
+/** Saves the state of the terminal fd, its modes and control characters, tcgetattr(3).
+ *  @param fd the terminal
+ *  @return the saved state paired with an error, Inappropriate ioctl for device when fd
+ *  is not a terminal among them; on failure the TermState is freed from the start */
+export func term_get(fd: int64) -> (TermState, error) {
+    h: int64 = cool_term_get(fd)
+    code: int64 = os_errno()
+    if h > 0 {
+        return (TermState { h: h }, error {})
+    }
+    return (TermState { h: 0 }, tm_result(h, code))
+}
+
+/** Sets the terminal fd to a saved state, tcsetattr(3) with TCSADRAIN: output already
+ *  written drains first and input typed ahead is kept. Setting the state term_raw saved
+ *  for fd also drops the restore the runtime kept for a fault or an exit. The state
+ *  stays saved for another term_set until term_state_free.
+ *  @param fd the terminal
+ *  @param st the state to set
+ *  @return an error, terminal state is freed, the library sentence, or the OS failure,
+ *  or no error once set */
+export func term_set(fd: int64, st: TermState) -> error {
+    rc: int64 = cool_term_set(fd, st.h)
+    code: int64 = os_errno()
+    return tm_result(rc, code)
+}
+
+/** Puts the terminal fd in raw mode: every byte reaches a read as it is typed, with no
+ *  echo, no line editing, no CR to NL translation, no signal keys, so Ctrl-C is a byte
+ *  rather than SIGINT, and no output processing. The change is made with TCSAFLUSH,
+ *  which drops input typed ahead and not yet read. Until term_set puts the saved state
+ *  back, a fault or an exit puts it back too; a death by a signal does not.
+ *  @param fd the terminal
+ *  @return the state fd had, for term_set, paired with an error: the OS failure, the
+ *  library sentence, or a full restore table; on an error nothing changed
+ *  @example
+ *  saved, e := term_raw(0)
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  // ... read keys one at a time
+ *  re := term_set(0, saved)
+ *  term_state_free(saved) */
+export func term_raw(fd: int64) -> (TermState, error) {
+    h: int64 = cool_term_raw(fd)
+    code: int64 = os_errno()
+    if h > 0 {
+        return (TermState { h: h }, error {})
+    }
+    return (TermState { h: 0 }, tm_result(h, code))
+}
+
+/** Turns the echo of the terminal fd on or off, leaving the rest of its state, with
+ *  TCSADRAIN. The runtime keeps no restore for it: save the state with term_get first
+ *  and set it back with term_set.
+ *  @param fd the terminal
+ *  @param on whether typed bytes echo
+ *  @return an error, the OS failure or the library sentence, or no error once set */
+export func term_echo(fd: int64, on: bool) -> error {
+    mut flag: int64 = 0
+    if on {
+        flag = 1
+    }
+    rc: int64 = cool_term_echo(fd, flag)
+    code: int64 = os_errno()
+    return tm_result(rc, code)
+}
+
+/** The window size of the terminal fd, TIOCGWINSZ, as its rows and its columns. A
+ *  terminal no one sized answers 0 and 0.
+ *  @param fd the terminal
+ *  @return the rows and the columns paired with an error; 0 and 0 on an error */
+export func term_size(fd: int64) -> (int64, int64, error) {
+    out: *raw int64 = alloc_bytes(sizeof(int64) * 2)
+    rc: int64 = cool_term_size(fd, out)
+    code: int64 = os_errno()
+    rows: int64 = out[0]
+    cols: int64 = out[1]
+    free(out)
+    if rc < 0 {
+        return (0, 0, tm_result(rc, code))
+    }
+    return (rows, cols, error {})
+}
+
+/** Makes the terminal fd the controlling terminal of this process's session,
+ *  TIOCSCTTY. Only a session leader with no controlling terminal may, so a getty or an
+ *  init calls setsid first and then this on the console it opened.
+ *  @param fd the terminal
+ *  @return an error, the OS failure or the library sentence, or no error once taken */
+export func term_take_control(fd: int64) -> error {
+    rc: int64 = cool_term_take_control(fd)
+    code: int64 = os_errno()
+    return tm_result(rc, code)
+}
+
+/** Makes pgid the foreground process group of the terminal fd, tcsetpgrp(3), the group
+ *  whose reads the terminal answers and which its signal keys reach. fd must be this
+ *  process's controlling terminal and pgid a group of its session. A caller in a
+ *  background group stops on SIGTTOU unless it blocks or ignores it.
+ *  @param fd the controlling terminal
+ *  @param pgid the process group
+ *  @return an error, the OS failure or the library sentence, or no error once set */
+export func term_set_foreground(fd: int64, pgid: int64) -> error {
+    rc: int64 = cool_term_set_fg(fd, pgid)
+    code: int64 = os_errno()
+    return tm_result(rc, code)
+}
+
+/** The foreground process group of the terminal fd, tcgetpgrp(3). fd must be this
+ *  process's controlling terminal.
+ *  @param fd the controlling terminal
+ *  @return the group paired with an error, Inappropriate ioctl for device for a
+ *  terminal that is not this process's controlling terminal among them; -1 on an
+ *  error */
+export func term_foreground(fd: int64) -> (int64, error) {
+    rc: int64 = cool_term_fg(fd)
+    code: int64 = os_errno()
+    if rc >= 0 {
+        return (rc, error {})
+    }
+    return (-1, tm_result(rc, code))
+}
+
+/** Whether a saved state has echo on.
+ *  @param st the saved state
+ *  @return true when typed bytes echo in st, false when they do not or st is freed */
+export func term_state_echo(st: TermState) -> bool {
+    return cool_term_state_echo(st.h) == 1
+}
+
+/** Releases a saved state. Every copy of st is freed with it, and a second free,
+ *  through any copy, does nothing. Freeing the state term_raw saved leaves the restore
+ *  the runtime keeps for a fault or an exit in place, so the terminal still goes back
+ *  to it then; term_set it first to take that restore away.
+ *  @param st the saved state to free */
+export func term_state_free(st: TermState) -> void {
+    cool_term_state_free(st.h)
+}

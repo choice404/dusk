@@ -1,0 +1,429 @@
+@paradigm procedural
+
+@import std.linux
+@import std.fs
+@import std.process
+
+@csource "linux_ns_fixture.c"
+
+foreign "C" {
+    func linux_ns_fixture_inode(path: *raw char) -> int64
+    func linux_ns_fixture_pid() -> int64
+}
+
+// The sandbox: every call std.linux makes on a machine, made in a child of this
+// program inside namespaces of its own, so nothing reaches the host. The program
+// itself only reads: it refuses to run as root in the initial user namespace, where
+// the kernel would not be a second guard, and starts itself as the child.
+//
+// The child unshares a user, a mount, and a UTS namespace before anything else,
+// checks it is in a user namespace other than the first, and maps itself to root
+// there. Then it sets the hostname, makes / private, mounts a tmpfs on /tmp, and
+// starts the PID leg: after unshare(clone_newpid()) the next process it starts is PID
+// 1 of a new PID namespace, and that grandchild checks it is PID 1, that its PID
+// namespace is not the program's, and that it is root of a private user namespace
+// before it calls reboot(PowerOff), which ends only that namespace, the kernel
+// reporting its init as ended by SIGINT. Last the child pivots its root to the tmpfs,
+// detaches the old root, and chroots into a directory of it.
+//
+// Where user namespaces are off, an unshare answering Operation not permitted or No
+// space left on device, the record prints a skipped line and passes; any other
+// failure fails it. Every check that fails prints what it saw and exits 1.
+
+// The probe file the child writes into its tmpfs, never into the host's /tmp
+func probe_name() -> string {
+    return "dusk-linux-ns-sandbox-probe"
+}
+
+// The inode naming the namespace at a /proc/self/ns link
+func ns_inode(path: string) -> int64 {
+    buf: *raw char = cbuf(path)
+    ino: int64 = linux_ns_fixture_inode(buf)
+    free(buf)
+    return ino
+}
+
+// The three numbers of the first line of an id map and the number of lines,
+// -1 for a field the line lacks
+func map_fields(text: string) -> (int64, int64, int64, int64) {
+    mut fields: int64[3] = [-1, -1, -1]
+    mut count: int64 = 0
+    mut lines: int64 = 0
+    mut in_num: bool = false
+    mut i: int64 = 0
+    n: int64 = str_len(text)
+    while i < n {
+        c: char = text[i]
+        if c >= 48 && c <= 57 {
+            if !in_num && lines == 0 && count < 3 {
+                fields[count] = 0
+            }
+            if lines == 0 && count < 3 {
+                fields[count] = fields[count] * 10 + int64(c) - 48
+            }
+            in_num = true
+        } else {
+            if in_num {
+                count++
+            }
+            in_num = false
+            if c == 10 {
+                lines++
+                count = 3
+            }
+        }
+        i++
+    }
+    if in_num {
+        lines++
+    }
+    return (fields[0], fields[1], fields[2], lines)
+}
+
+// The text of a file the kernel writes as it is read, a /proc file among them. Such
+// a file's size reads 0, so read_file sees none of it; this reads blocks to the end,
+// at most 64 KiB, and answers an error for a file it cannot open or read
+func read_proc(path: string) -> (string, error) {
+    fd, oe := open_file(path, o_rdonly(), 0)
+    if oe.exists() {
+        return ("", oe)
+    }
+    cap: int64 = 65536
+    buf: *raw char = alloc_bytes(cap + 1)
+    mut n: int64 = 0
+    mut more: bool = true
+    mut failure: error = error {}
+    while more && n < cap {
+        got, re := read_bytes(fd, ptr_add(buf, n), cap - n)
+        if re.exists() {
+            failure = re
+            more = false
+        } else if got == 0 {
+            more = false
+        } else {
+            n = n + got
+        }
+    }
+    ce := close_file(fd)
+    ce.ignore()
+    buf[n] = 0
+    text: string = cstr(buf)
+    out: string = substring(text, 0, n)
+    free(buf)
+    return (out, failure)
+}
+
+// Whether the calling process may be in the first user namespace: true unless its
+// uid map reads as at least one line and not the first namespace's, which maps 0 to
+// 0 over every id. A map that cannot be read, or one with no line yet, counts as the
+// first namespace, so a guard built on this refuses when it cannot tell
+func in_initial_userns() -> bool {
+    text, e := read_proc("/proc/self/uid_map")
+    if e.exists() {
+        return true
+    }
+    a, b, c, lines := map_fields(text)
+    if lines < 1 {
+        return true
+    }
+    return a == 0 && b == 0 && c == 4294967295
+}
+
+// The grandchild, PID 1 of a new PID namespace. Its exit code says which guard
+// refused it: 3 not PID 1, 4 the program's own PID namespace, 5 the first user
+// namespace, 6 not root there, 7 a restart command holding a NUL was not refused, 8
+// reboot answered an error. Each guard comes before reboot, which never returns
+// here when it works
+func pid1_leg(outer_pid_ns: int64) -> int32 {
+    if linux_ns_fixture_pid() != 1 {
+        return 3
+    }
+    if ns_inode("/proc/self/ns/pid") == outer_pid_ns {
+        return 4
+    }
+    if in_initial_userns() {
+        return 5
+    }
+    if getuid() != 0 {
+        return 6
+    }
+    ne := reboot(RebootCmd.RestartWith("dusk\0sandbox"))
+    if !ne.exists() || ne.message != "the restart command holds a NUL byte" {
+        return 7
+    }
+    e := reboot(RebootCmd.PowerOff)
+    if e.exists() {
+        return 8
+    }
+    return 9
+}
+
+// The transcript of what the PID leg's exit code means
+func pid1_said(code: int64) -> string {
+    if code == 130 {
+        return "pid: the namespace's init ended by SIGINT"
+    }
+    if code == 3 {
+        return "pid: refused, the grandchild was not PID 1"
+    }
+    if code == 4 {
+        return "pid: refused, the grandchild shared the program's PID namespace"
+    }
+    if code == 5 {
+        return "pid: refused, the grandchild was in the first user namespace"
+    }
+    if code == 6 {
+        return "pid: refused, the grandchild was not root of its user namespace"
+    }
+    if code == 7 {
+        return "pid: a restart command holding a NUL was not refused"
+    }
+    return f"pid: the grandchild ended with {code}"
+}
+
+// Prints what failed and answers 1
+func failed(what: string, e: error) -> int32 {
+    if e.exists() {
+        println(f"{what}: {e.message}")
+    }
+    return 1
+}
+
+// The source field of the last tmpfs mounted on /tmp in this mount namespace
+func tmp_source() -> string {
+    text, e := read_proc("/proc/self/mountinfo")
+    if e.exists() {
+        return ""
+    }
+    mut found: string = ""
+    lines := str_split(text, "\n")
+    count: int64 = vec_len(lines)
+    for i in 0..count {
+        line: string = vec_get(lines, i)
+        at: int64 = str_find(line, " - tmpfs ")
+        if str_contains(line, " /tmp ") && at >= 0 {
+            rest: string = substring(line, at + 9, str_len(line))
+            sp: int64 = str_find(rest, " ")
+            found = substring(rest, 0, sp)
+        }
+    }
+    return found
+}
+
+// The user, mount, and UTS legs, before the PID leg
+func ns_legs(outer_user: int64, outer_uts: int64) -> int32 {
+    if ns_inode("/proc/self/ns/user") == outer_user || in_initial_userns() || getuid() != 0 {
+        println("user: refused, not root of a private user namespace")
+        return 1
+    }
+    println("user: mapped to uid 0 in a private user namespace")
+    he := sethostname("dusk-sandbox")
+    if he.exists() {
+        return failed("uts", he)
+    }
+    name, ne := hostname()
+    if ne.exists() || name != "dusk-sandbox" || ns_inode("/proc/self/ns/uts") == outer_uts {
+        println("uts: refused, the hostname did not move")
+        return 1
+    }
+    println("uts: hostname dusk-sandbox in a private UTS namespace")
+    nul := sethostname("dusk\0sandbox")
+    if nul.exists() {
+        println(f"uts: {nul.message}")
+    }
+    pe := mount("", "/", "", ms_rec() | ms_private(), "")
+    if pe.exists() {
+        return failed("mount", pe)
+    }
+    println("mount: / is private")
+    fe := mount("probe", "/tmp", "", 0, "")
+    if fe.exists() {
+        println(f"mount: an empty filesystem type reaches the kernel as NULL: {fe.message}")
+    }
+    de := mount("", "/tmp", "tmpfs", 0, "size=1m\0,exec")
+    if de.exists() {
+        println(f"mount: {de.message}")
+    }
+    return tmpfs_leg()
+}
+
+// Mounts the tmpfs on /tmp and writes the probe into it
+func tmpfs_leg() -> int32 {
+    te := mount("", "/tmp", "tmpfs", ms_nosuid() | ms_nodev(), "size=1m,mode=0755")
+    if te.exists() {
+        return failed("tmpfs", te)
+    }
+    path: string = f"/tmp/{probe_name()}"
+    we := write_file(path, "inside")
+    if we.exists() {
+        return failed("tmpfs", we)
+    }
+    text, re := read_file(path)
+    if re.exists() {
+        return failed("tmpfs", re)
+    }
+    println(f"tmpfs: the probe reads back {text}, source {tmp_source()}")
+    return 0
+}
+
+// The PID leg: the next process this child starts is PID 1 of a new PID namespace
+func pid_leg(self: string) -> int32 {
+    outer_pid: int64 = ns_inode("/proc/self/ns/pid")
+    e := unshare(clone_newpid())
+    if e.exists() {
+        return failed("pid", e)
+    }
+    code: int64 = run(f"exec {quote(self)} pid1 {outer_pid}")
+    println(pid1_said(code))
+    if code != 130 {
+        return 1
+    }
+    return 0
+}
+
+// The root legs, last, since they leave this child nothing outside the tmpfs
+func root_legs() -> int32 {
+    oe := make_dir("/tmp/old", mode_0755())
+    if oe.exists() {
+        return failed("pivot_root", oe)
+    }
+    pe := pivot_root("/tmp", "/tmp/old")
+    if pe.exists() {
+        return failed("pivot_root", pe)
+    }
+    text, re := read_file(f"/{probe_name()}")
+    if re.exists() || text != "inside" {
+        println("pivot_root: refused, the tmpfs is not the root")
+        return 1
+    }
+    println("pivot_root: the tmpfs is the root")
+    ue := umount("/old", mnt_detach())
+    if ue.exists() {
+        return failed("umount", ue)
+    }
+    old, oe2 := file_stat("/old/proc")
+    if !oe2.exists() {
+        println(f"umount: the old root still holds /proc, mode {old.mode}")
+        return 1
+    }
+    println("umount: the old root is detached")
+    return chroot_leg()
+}
+
+// Chroots into a directory of the tmpfs
+func chroot_leg() -> int32 {
+    je := make_dir("/jail", mode_0755())
+    if je.exists() {
+        return failed("chroot", je)
+    }
+    we := write_file("/jail/inside", "jailed")
+    if we.exists() {
+        return failed("chroot", we)
+    }
+    nul := chroot("/jail\0/etc")
+    if nul.exists() {
+        println(f"chroot: {nul.message}")
+    }
+    ce := chroot("/jail")
+    if ce.exists() {
+        return failed("chroot", ce)
+    }
+    text, re := read_file("/inside")
+    gone, ge := read_file(f"/{probe_name()}")
+    if re.exists() || text != "jailed" || !ge.exists() {
+        println(f"chroot: refused, the jail reads {text} and the probe {gone}")
+        return 1
+    }
+    println("chroot: the jail holds only its own files")
+    return 0
+}
+
+// The child: every namespace leg, in order
+func inside(self: string, outer_user: int64, outer_uts: int64) -> int32 {
+    status, se := read_proc("/proc/self/status")
+    if se.exists() || !str_contains(status, "\nThreads:\t1\n") {
+        println("inside: refused, more than one thread")
+        return 1
+    }
+    e := unshare(clone_newuser() | clone_newns() | clone_newuts())
+    if e.exists() {
+        if e.message == errstr(1) || e.message == errstr(28) {
+            println(f"skipped: user namespaces are not available here ({e.message})")
+            return 0
+        }
+        return failed("unshare", e)
+    }
+    me := userns_map_self()
+    if me.exists() {
+        return failed("userns_map_self", me)
+    }
+    if in_initial_userns() {
+        println("inside: refused, still in the first user namespace")
+        return 1
+    }
+    if ns_legs(outer_user, outer_uts) != 0 {
+        return 1
+    }
+    if pid_leg(self) != 0 {
+        return 1
+    }
+    return root_legs()
+}
+
+// The program: starts the child, prints its transcript, and checks the host
+func outer(self: string) -> int32 {
+    if in_initial_userns() && getuid() == 0 {
+        println("skipped: running as root in the initial user namespace")
+        return 0
+    }
+    before, be := hostname()
+    if be.exists() {
+        return failed("hostname", be)
+    }
+    user: int64 = ns_inode("/proc/self/ns/user")
+    uts: int64 = ns_inode("/proc/self/ns/uts")
+    out, code, e := run_capture(f"{quote(self)} inside {user} {uts} 2>&1")
+    if e.exists() {
+        return failed("run_capture", e)
+    }
+    println(out)
+    if code != 0 {
+        println(f"the sandbox child exited {code}")
+        return 1
+    }
+    if starts_with(out, "skipped: ") {
+        return 0
+    }
+    after, ae := hostname()
+    if ae.exists() || after != before {
+        println("host: the hostname moved")
+        return 1
+    }
+    println("host: hostname unchanged")
+    st, pe := file_stat(f"/tmp/{probe_name()}")
+    if !pe.exists() {
+        println(f"host: a probe of {st.size} bytes reached /tmp")
+        return 1
+    }
+    println("host: no probe file in /tmp")
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 2 && argv[1] == "pid1" {
+        ns, pe := parse_int(argv[2])
+        if pe.exists() {
+            return 2
+        }
+        return pid1_leg(ns)
+    }
+    if argc > 3 && argv[1] == "inside" {
+        user, ue := parse_int(argv[2])
+        uts, te := parse_int(argv[3])
+        if ue.exists() || te.exists() {
+            return 2
+        }
+        return inside(argv[0], user, uts)
+    }
+    return outer(argv[0])
+}

@@ -1,0 +1,518 @@
+/** std.linux: the Linux system calls a PID 1, a service manager, or a sandbox makes,
+ *  each under its C library name: mount and umount, sync, reboot, chroot and
+ *  pivot_root, setsid, sethostname and hostname, ioctl, unshare and setns with
+ *  userns_map_self, set_child_subreaper, getuid and geteuid, and timer descriptors.
+ *  The flag values live in std.linuxflags, which this module imports.
+ *
+ *  Every call that can fail answers an error, the OS failure in strerror's words or a
+ *  sentence of this module's own. A text crosses to C whole or not at all: a path, a
+ *  hostname, a mount string, or a restart command holding a NUL byte is refused by
+ *  name before any call, since C would read it only up to that byte.
+ *
+ *  Namespaces and threads. The kernel moves a process into a user namespace, by
+ *  unshare or setns, and into another mount namespace by setns, only while it runs
+ *  one thread, and answers EINVAL otherwise; std.linux reports that EINVAL in a
+ *  threaded process as this process has more than one thread. Every other namespace
+ *  an unshare makes in a threaded process takes the calling thread alone, and a new
+ *  PID namespace only the children that thread starts. A dusk program runs more
+ *  than one thread once it spawns one, claims the fault hook with its waiter, starts
+ *  the pool or the event loop, or runs a --heap-sites build with DUSK_HEAP_SIGNAL
+ *  set, so call unshare at the top of main, before any of those, or give the
+ *  namespaces to a child with std.command's cmd_unshare, which unshares in the child
+ *  before it runs anything.
+ *
+ *  A timer descriptor is a handle into a table in the C runtime, with timer_fd_close
+ *  its one release: a copy of a TimerFd names the same descriptor, and once it is
+ *  closed every copy answers timer descriptor is closed rather than reading whatever
+ *  descriptor takes the number next. Close a timer only once no readable future is
+ *  armed on its number, since the event loop keeps a watch until it fires.
+ *
+ *  Linux only. On another target every call but sync, getuid, and geteuid answers
+ *  Function not implemented; that branch of the runtime is written and untested. The
+ *  wasm runtime defines none of these functions, so a wasm link of a program that
+ *  imports this module fails naming them. A library built with build --lib keeps
+ *  every call but setsid, which would move its host to a new session.
+ *
+ *  Each exported name is the C library's, or names a type of this module, and is
+ *  reserved in every program that imports it, directly or through another module. */
+
+@paradigm procedural
+
+@import std.os
+@import std.string
+@import std.linuxflags
+
+// The Linux shims in the C runtime. Text crosses as a pointer and a byte count and is
+// copied there, so a buffer is freed once the call returns. Each answers 0 or a value
+// on success, -1 with errno, -2 for a text holding a NUL, -3 for a namespace change a
+// threaded process cannot make, -4 for a closed timer, -5 for timer times out of
+// range, -6 for a call a library build refuses, and -8 for userns_map_self with no
+// user namespace waiting for its map
+foreign "C" {
+    func cool_linux_mount_n(src: *raw char, src_n: int64, dst: *raw char, dst_n: int64, fstype: *raw char, fstype_n: int64, flags: int64, data: *raw char, data_n: int64) -> int64
+    func cool_linux_umount_n(dst: *raw char, dst_n: int64, flags: int64) -> int64
+    func cool_linux_sync() -> void
+    func cool_linux_reboot(which: int64, arg: *raw char, arg_n: int64) -> int64
+    func cool_linux_chroot_n(dir: *raw char, dir_n: int64) -> int64
+    func cool_linux_pivot_root_n(new_root: *raw char, new_n: int64, put_old: *raw char, old_n: int64) -> int64
+    func cool_linux_setsid() -> int64
+    func cool_linux_sethostname_n(name: *raw char, name_n: int64) -> int64
+    func cool_linux_hostname(buf: *raw char, cap: int64) -> int64
+    func cool_linux_ioctl(fd: int64, request: int64, arg: *void) -> int64
+    func cool_linux_ioctl_int(fd: int64, request: int64, arg: int64) -> int64
+    func cool_linux_unshare(flags: int64) -> int64
+    func cool_linux_setns(fd: int64, nstype: int64) -> int64
+    func cool_linux_userns_map_self() -> int64
+    func cool_linux_subreaper(on: int64) -> int64
+    func cool_linux_getuid() -> int64
+    func cool_linux_geteuid() -> int64
+    func cool_linux_timer_open(first_ms: int64, every_ms: int64) -> int64
+    func cool_linux_timer_read(h: int64) -> int64
+    func cool_linux_timer_number(h: int64) -> int64
+    func cool_linux_timer_close(h: int64) -> void
+}
+
+/** What reboot asks the kernel for: restart, halt, or power off the machine, turn the
+ *  Ctrl-Alt-Del key on (CadOn, the kernel restarts at once) or off (CadOff, init gets
+ *  SIGINT), start the kernel kexec loaded, or restart with a command the firmware or
+ *  boot loader reads (RestartWith). */
+export enum RebootCmd {
+    Restart,
+    Halt,
+    PowerOff,
+    CadOn,
+    CadOff,
+    Kexec,
+    RestartWith(command: string),
+}
+
+/** A timer descriptor, from timer_fd. h is an opaque handle into a table in the C
+ *  runtime, released by timer_fd_close. */
+export struct TimerFd {
+    h: int64,
+}
+
+// Whether s holds a NUL byte within its length, where a C string would end it
+func lx_has_nul(s: string) -> bool {
+    head: string = substring(s, 0, str_len(s))
+    cut: bool = head != s
+    free(head)
+    return cut
+}
+
+// The refusal of a text holding a NUL, naming it as what
+func lx_nul(what: string) -> error {
+    return error { message: f"{what} holds a NUL byte" }
+}
+
+// The error a shim answered: none for 0 or more, the OS failure for -1, read from
+// code, the errno taken right after the call, and the NUL refusal naming what for -2
+func lx_result(rc: int64, code: int64, what: string) -> error {
+    if rc >= 0 {
+        return error {}
+    }
+    if rc == -2 {
+        return lx_nul(what)
+    }
+    if rc == -3 {
+        return error { message: "this process has more than one thread; unshare a user or PID namespace in a child with cmd_unshare" }
+    }
+    return error { message: errstr(code) }
+}
+
+// Mounts after the texts are known to hold no NUL
+func lx_mount(source: string, target: string, fstype: string, flags: int64, data: string) -> error {
+    sb: *raw char = cbuf(source)
+    tb: *raw char = cbuf(target)
+    fb: *raw char = cbuf(fstype)
+    db: *raw char = cbuf(data)
+    rc: int64 = cool_linux_mount_n(sb, str_len(source), tb, str_len(target), fb, str_len(fstype), flags, db, str_len(data))
+    code: int64 = os_errno()
+    free(sb)
+    free(tb)
+    free(fb)
+    free(db)
+    return lx_result(rc, code, "a mount text")
+}
+
+/** Mounts source on target, mount(2). fstype names the filesystem, tmpfs or proc or
+ *  ext4, flags combine the ms_ flags of std.linuxflags, and data is the filesystem's
+ *  option string, size=16m for a tmpfs. An empty source, fstype, or data reaches the
+ *  kernel as no string at all, the way a bind (ms_bind), a move (ms_move), a remount
+ *  (ms_remount), or a propagation change (ms_private, ms_slave, ms_shared) names
+ *  none. A mount needs CAP_SYS_ADMIN in the user namespace that owns the mount
+ *  namespace, so an unprivileged process mounts only inside its own namespaces.
+ *  @param source the device, the directory to bind or move, or a name for the mount
+ *  @param target the directory to mount on
+ *  @param fstype the filesystem type, empty for a bind, a move, or a propagation change
+ *  @param flags the ms_ flags, combined with |
+ *  @param data the filesystem's options, empty for none
+ *  @return an error, a NUL refusal naming the text or the OS failure, or no error once
+ *  mounted
+ *  @example
+ *  e := mount("", "/", "", ms_rec() | ms_private(), "")
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  te := mount("tmpfs", "/tmp", "tmpfs", ms_nosuid() | ms_nodev(), "size=16m") */
+export func mount(source: string, target: string, fstype: string, flags: int64, data: string) -> error {
+    if lx_has_nul(source) {
+        return lx_nul("the mount source")
+    }
+    if lx_has_nul(target) {
+        return lx_nul("the mount target")
+    }
+    if lx_has_nul(fstype) {
+        return lx_nul("the filesystem type")
+    }
+    if lx_has_nul(data) {
+        return lx_nul("the mount data")
+    }
+    return lx_mount(source, target, fstype, flags, data)
+}
+
+/** Unmounts the filesystem mounted at target, umount2(2), with the mnt_ flags of
+ *  std.linuxflags, mnt_detach() to finish once nothing uses it.
+ *  @param target the mount point
+ *  @param flags the mnt_ flags, combined with |, or 0
+ *  @return an error, the OS failure, Device or resource busy for a mount in use among
+ *  them, or no error once unmounted */
+export func umount(target: string, flags: int64) -> error {
+    if lx_has_nul(target) {
+        return lx_nul("the umount target")
+    }
+    tb: *raw char = cbuf(target)
+    rc: int64 = cool_linux_umount_n(tb, str_len(target), flags)
+    code: int64 = os_errno()
+    free(tb)
+    return lx_result(rc, code, "the umount target")
+}
+
+/** Commits every filesystem's buffered writes to disk, sync(2). reboot does not sync
+ *  on its own, so a PID 1 calls this first. */
+export func sync() -> void {
+    cool_linux_sync()
+}
+
+// The index of cmd as the runtime reads it
+func lx_reboot_index(cmd: RebootCmd) -> int64 {
+    match cmd {
+        Restart => return 0,
+        Halt => return 1,
+        PowerOff => return 2,
+        CadOn => return 3,
+        CadOff => return 4,
+        Kexec => return 5,
+        RestartWith(command) => return 6,
+    }
+}
+
+// The command RestartWith carries, empty for every other variant
+func lx_reboot_text(cmd: RebootCmd) -> string {
+    match cmd {
+        RestartWith(command) => return command,
+        _ => return "",
+    }
+}
+
+/** Restarts, halts, or powers off the machine, or changes what Ctrl-Alt-Del does,
+ *  reboot(2). It does not sync first: call sync, and unmount what can be unmounted,
+ *  before it. The call needs CAP_SYS_BOOT and otherwise answers Operation not
+ *  permitted. In a PID namespace other than the first, the kernel ends that
+ *  namespace's init instead of the machine, by SIGINT for Halt and PowerOff and by
+ *  SIGHUP for Restart and RestartWith, which is what its parent's wait reads, and
+ *  answers Invalid argument for the other commands. On success Restart, Halt,
+ *  PowerOff, Kexec, and RestartWith never return.
+ *  @param cmd what to ask the kernel for
+ *  @return an error, a NUL refusal for RestartWith's command or the OS failure; no
+ *  error after CadOn or CadOff */
+export func reboot(cmd: RebootCmd) -> error {
+    text: string = lx_reboot_text(cmd)
+    if lx_has_nul(text) {
+        return lx_nul("the restart command")
+    }
+    tb: *raw char = cbuf(text)
+    rc: int64 = cool_linux_reboot(lx_reboot_index(cmd), tb, str_len(text))
+    code: int64 = os_errno()
+    free(tb)
+    return lx_result(rc, code, "the restart command")
+}
+
+/** Makes dir the root directory of this process, chroot(2). The working directory is
+ *  left where it was, so a program that means to stay inside changes it to a path
+ *  under dir after.
+ *  @param dir the new root
+ *  @return an error, the OS failure, or no error once the root moved */
+export func chroot(dir: string) -> error {
+    if lx_has_nul(dir) {
+        return lx_nul("the chroot directory")
+    }
+    db: *raw char = cbuf(dir)
+    rc: int64 = cool_linux_chroot_n(db, str_len(dir))
+    code: int64 = os_errno()
+    free(db)
+    return lx_result(rc, code, "the chroot directory")
+}
+
+/** Makes the mount at new_root the root mount of this mount namespace and moves the
+ *  old root mount to put_old, a directory at or under new_root, pivot_root(2). new_root
+ *  must be a mount point other than the current root's, and neither may be a shared
+ *  mount, so a sandbox marks / private (ms_rec, ms_private) first. Afterwards umount
+ *  put_old with mnt_detach to drop the old tree.
+ *  @param new_root the mount to make the root
+ *  @param put_old where the old root mount goes
+ *  @return an error, the OS failure, or no error once the root moved */
+export func pivot_root(new_root: string, put_old: string) -> error {
+    if lx_has_nul(new_root) {
+        return lx_nul("the new root")
+    }
+    if lx_has_nul(put_old) {
+        return lx_nul("the old root's directory")
+    }
+    nb: *raw char = cbuf(new_root)
+    ob: *raw char = cbuf(put_old)
+    rc: int64 = cool_linux_pivot_root_n(nb, str_len(new_root), ob, str_len(put_old))
+    code: int64 = os_errno()
+    free(nb)
+    free(ob)
+    return lx_result(rc, code, "a pivot_root path")
+}
+
+/** Starts a new session and process group led by this process, with no controlling
+ *  terminal, setsid(2). A process that already leads a process group cannot, and
+ *  answers Operation not permitted. In a library build it is refused, a library does
+ *  not move its host to a new session.
+ *  @return the new session's id, which is this process's pid, paired with an error;
+ *  -1 on an error */
+export func setsid() -> (int64, error) {
+    rc: int64 = cool_linux_setsid()
+    code: int64 = os_errno()
+    if rc >= 0 {
+        return (rc, error {})
+    }
+    if rc == -6 {
+        return (-1, error { message: "a library does not move its host to a new session" })
+    }
+    return (-1, error { message: errstr(code) })
+}
+
+/** Sets the hostname of this process's UTS namespace, sethostname(2), which needs
+ *  CAP_SYS_ADMIN there; unshare(clone_newuts()) first to change it for this process
+ *  and its children alone. The kernel takes at most 64 bytes.
+ *  @param name the new hostname
+ *  @return an error, the OS failure, or no error once set */
+export func sethostname(name: string) -> error {
+    if lx_has_nul(name) {
+        return lx_nul("the hostname")
+    }
+    nb: *raw char = cbuf(name)
+    rc: int64 = cool_linux_sethostname_n(nb, str_len(name))
+    code: int64 = os_errno()
+    free(nb)
+    return lx_result(rc, code, "the hostname")
+}
+
+/** The hostname of this process's UTS namespace, uname(2)'s nodename.
+ *  @return the hostname, a fresh string the caller frees, paired with an error; empty
+ *  on an error */
+export func hostname() -> (string, error) {
+    buf: *raw char = alloc_bytes(256)
+    n: int64 = cool_linux_hostname(buf, 256)
+    code: int64 = os_errno()
+    if n < 0 {
+        free(buf)
+        return ("", error { message: errstr(code) })
+    }
+    name: string = cstr(buf)
+    out: string = substring(name, 0, n)
+    free(buf)
+    return (out, error {})
+}
+
+/** ioctl(2) on fd with request and a pointer to an argument laid out for that
+ *  request, the honor system: nothing checks that arg points at what the request
+ *  reads or writes, or that it is large enough. request is an int64 so every request
+ *  number, those above 2^31 included, crosses whole; the runtime hands it to the C
+ *  library as its unsigned long.
+ *  @param fd the descriptor
+ *  @param request the request number
+ *  @param arg the argument the request reads or writes
+ *  @return the call's result, 0 for most requests, paired with an error; -1 on an
+ *  error, Inappropriate ioctl for device for a request fd does not take among them */
+export func ioctl(fd: int64, request: int64, arg: *void) -> (int64, error) {
+    rc: int64 = cool_linux_ioctl(fd, request, arg)
+    code: int64 = os_errno()
+    if rc >= 0 {
+        return (rc, error {})
+    }
+    return (-1, error { message: errstr(code) })
+}
+
+/** ioctl(2) on fd with request and an integer passed by value, the form TIOCSCTTY,
+ *  TCFLSH, and TCSBRK take, which ioctl with a pointer cannot pass.
+ *  @param fd the descriptor
+ *  @param request the request number
+ *  @param arg the integer argument
+ *  @return the call's result paired with an error; -1 on an error */
+export func ioctl_int(fd: int64, request: int64, arg: int64) -> (int64, error) {
+    rc: int64 = cool_linux_ioctl_int(fd, request, arg)
+    code: int64 = os_errno()
+    if rc >= 0 {
+        return (rc, error {})
+    }
+    return (-1, error { message: errstr(code) })
+}
+
+/** Moves this process into new namespaces, unshare(2), one per clone_ flag of
+ *  std.linuxflags in flags. A new user namespace gives the process every capability
+ *  inside it, so an unprivileged process unshares clone_newuser() together with the
+ *  others it wants and then maps itself with userns_map_self. A new PID namespace
+ *  takes the children started after the call, the first of them its PID 1, and
+ *  never this process. The kernel moves a whole process into a user namespace only
+ *  while it runs one thread; in a threaded process that is refused with this process
+ *  has more than one thread; unshare a user or PID namespace in a child with
+ *  cmd_unshare, and the other flags move the calling thread alone, a new PID
+ *  namespace taking only the children that thread starts.
+ *  @param flags the clone_ flags, combined with |
+ *  @return an error, the threaded sentence or the OS failure, Operation not permitted
+ *  where user namespaces are off among them, or no error once moved
+ *  @example
+ *  e := unshare(clone_newuser() | clone_newns() | clone_newuts())
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  me := userns_map_self() */
+export func unshare(flags: int64) -> error {
+    rc: int64 = cool_linux_unshare(flags)
+    code: int64 = os_errno()
+    return lx_result(rc, code, "")
+}
+
+/** Moves this process into the namespace an open descriptor of /proc/<pid>/ns names,
+ *  setns(2). nstype is the namespace's clone_ flag, which the kernel checks against
+ *  the descriptor, or 0 for any type. A user or mount namespace takes a process
+ *  running one thread, and a threaded process is refused with this process has more
+ *  than one thread; join a user or mount namespace before any thread starts.
+ *  @param fd the namespace's descriptor
+ *  @param nstype the namespace's clone_ flag, or 0
+ *  @return an error, the threaded sentence or the OS failure, or no error once moved */
+export func setns(fd: int64, nstype: int64) -> error {
+    rc: int64 = cool_linux_setns(fd, nstype)
+    code: int64 = os_errno()
+    if rc == -3 {
+        return error { message: "this process has more than one thread; join a user or mount namespace before any thread starts" }
+    }
+    return lx_result(rc, code, "")
+}
+
+/** Maps this process to root inside the user namespace its last unshare of
+ *  clone_newuser() made: it denies setgroups, then maps uid 0 inside to the uid the
+ *  process had before the unshare and gid 0 to its gid, one id each. Inside, the
+ *  process then runs as uid 0 with every capability over its own namespaces, and a
+ *  program it starts keeps them; outside, it is still the user it was.
+ *  @return an error, userns_map_self follows unshare(clone_newuser()) in this process
+ *  when no such unshare waits for its map, or the OS failure, or no error once mapped */
+export func userns_map_self() -> error {
+    rc: int64 = cool_linux_userns_map_self()
+    code: int64 = os_errno()
+    if rc == -8 {
+        return error { message: "userns_map_self follows unshare(clone_newuser()) in this process" }
+    }
+    return lx_result(rc, code, "")
+}
+
+/** Makes this process the reaper of its orphaned descendants (on true) or stops it
+ *  (on false), prctl(PR_SET_CHILD_SUBREAPER): a process whose parent exits is handed
+ *  to the nearest subreaper above it rather than to PID 1, so a service manager that
+ *  is not PID 1 still waits for every process its services leave behind.
+ *  @param on whether to reap orphans
+ *  @return an error, the OS failure, or no error once set */
+export func set_child_subreaper(on: bool) -> error {
+    mut flag: int64 = 0
+    if on {
+        flag = 1
+    }
+    rc: int64 = cool_linux_subreaper(flag)
+    code: int64 = os_errno()
+    return lx_result(rc, code, "")
+}
+
+/** The real user id of this process, getuid(2), as the current user namespace maps it.
+ *  @return the uid */
+export func getuid() -> int64 {
+    return cool_linux_getuid()
+}
+
+/** The effective user id of this process, geteuid(2), as the current user namespace
+ *  maps it.
+ *  @return the effective uid */
+export func geteuid() -> int64 {
+    return cool_linux_geteuid()
+}
+
+/** Opens a timer descriptor on the monotonic clock, close on exec and nonblocking,
+ *  that expires first_ms milliseconds from now and then every every_ms milliseconds,
+ *  or once when every_ms is 0. A first_ms of 0 expires at once, since the kernel
+ *  would read a zero first expiry as a disarmed timer and the runtime sets one
+ *  nanosecond instead. A negative time, and both times 0, which would never fire, are
+ *  refused. The descriptor turns readable at each expiry, so the event loop's
+ *  readable takes it, and timer_fd_read counts the expirations.
+ *  @param first_ms the first expiry, in milliseconds from now
+ *  @param every_ms the period after it in milliseconds, or 0 for one expiry
+ *  @return the timer paired with an error; on failure the TimerFd is closed from the
+ *  start and every call on it answers timer descriptor is closed
+ *  @example
+ *  t, e := timer_fd(20, 20)
+ *  if e.exists() {
+ *      return e
+ *  }
+ *  m, me := await readable(timer_fd_number(t))
+ *  n, re := timer_fd_read(t)
+ *  timer_fd_close(t) */
+export func timer_fd(first_ms: int64, every_ms: int64) -> (TimerFd, error) {
+    if first_ms < 0 || every_ms < 0 {
+        return (TimerFd { h: 0 }, error { message: f"timer_fd takes times of 0 or more milliseconds, not {first_ms} and {every_ms}" })
+    }
+    if first_ms == 0 && every_ms == 0 {
+        return (TimerFd { h: 0 }, error { message: "timer_fd(0, 0) would never fire; give a first expiry or a period above 0" })
+    }
+    h: int64 = cool_linux_timer_open(first_ms, every_ms)
+    code: int64 = os_errno()
+    if h > 0 {
+        return (TimerFd { h: h }, error {})
+    }
+    return (TimerFd { h: 0 }, error { message: errstr(code) })
+}
+
+/** The expirations of t since the last read, without waiting: 0 when it has not
+ *  expired since, so read it after its descriptor turns readable.
+ *  @param t the timer
+ *  @return the count paired with an error, timer descriptor is closed for a closed t
+ *  or the OS failure */
+export func timer_fd_read(t: TimerFd) -> (int64, error) {
+    rc: int64 = cool_linux_timer_read(t.h)
+    code: int64 = os_errno()
+    if rc >= 0 {
+        return (rc, error {})
+    }
+    if rc == -4 {
+        return (0, error { message: "timer descriptor is closed" })
+    }
+    return (0, error { message: errstr(code) })
+}
+
+/** The descriptor number behind t, for the event loop's readable or a poll of the
+ *  program's own. The number is borrowed: it is the timer's only until timer_fd_close.
+ *  @param t the timer
+ *  @return the descriptor number, or -1 once t is closed */
+export func timer_fd_number(t: TimerFd) -> int64 {
+    return cool_linux_timer_number(t.h)
+}
+
+/** Closes the descriptor behind t and releases its handle. Every copy of t is closed
+ *  with it, and a second close, through any copy, does nothing. Close a timer only
+ *  once no readable future is armed on its number.
+ *  @param t the timer to close */
+export func timer_fd_close(t: TimerFd) -> void {
+    cool_linux_timer_close(t.h)
+}

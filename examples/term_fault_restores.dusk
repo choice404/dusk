@@ -1,0 +1,93 @@
+@paradigm procedural
+
+@import std.term
+@import std.fault
+@import std.process
+@import std.string
+
+@csource "pty_fixture.c"
+
+foreign "C" {
+    func pty_fixture_open(name: *void, cap: int64) -> int64
+    func pty_fixture_slave(path: *raw char) -> int64
+    func pty_fixture_close(fd: int64) -> void
+    func pty_fixture_quit(code: int64) -> void
+}
+
+// Where a raw terminal goes when its program ends without term_set. Three children
+// of this program each put a pseudo terminal the program opened into raw mode: one
+// raises a fault, one returns from main, and one ends past every exit handler, as a
+// process killed by a signal does. The program reads the terminal's echo after each:
+// the fault and the return restore it, and the last leaves it raw
+
+// A child: the pty raw, then the way out its leg names
+func child(leg: string, path: string) -> int32 {
+    buf: *raw char = cbuf(path)
+    fd: int64 = pty_fixture_slave(buf)
+    free(buf)
+    st, e := term_raw(fd)
+    if e.exists() {
+        println(e.message)
+        return 1
+    }
+    term_state_free(st)
+    if leg == "fault" {
+        fault_raise(FaultClass.Contract, "the terminal goes back before the process ends")
+    }
+    if leg == "quit" {
+        pty_fixture_quit(7)
+    }
+    return 3
+}
+
+// Whether the terminal at fd echoes now
+func echoes(fd: int64) -> bool {
+    st, e := term_get(fd)
+    if e.exists() {
+        println(e.message)
+        return false
+    }
+    on: bool = term_state_echo(st)
+    term_state_free(st)
+    return on
+}
+
+// Runs one leg against the pty at path and prints its code and the echo after
+func run_leg(self: string, leg: string, path: string, fd: int64) -> void {
+    code: int64 = run(f"exec {quote(self)} child {leg} {quote(path)} 2>/dev/null")
+    println(f"{leg}: exit {code}, echo {echoes(fd)}")
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 3 && argv[1] == "child" {
+        return child(argv[2], argv[3])
+    }
+    name: *raw char = alloc_bytes(256)
+    master: int64 = pty_fixture_open(name, 256)
+    if master < 0 {
+        println("no pseudo terminal")
+        free(name)
+        return 1
+    }
+    // cstr only views the buffer, so copy the path before the buffer is freed
+    view: string = cstr(name)
+    path: string = substring(view, 0, str_len(view))
+    fd: int64 = pty_fixture_slave(name)
+    free(name)
+    saved, ge := term_get(fd)
+    if ge.exists() {
+        println(ge.message)
+        return 1
+    }
+    println(f"before: echo {echoes(fd)}")
+    run_leg(argv[0], "fault", path, fd)
+    run_leg(argv[0], "return", path, fd)
+    run_leg(argv[0], "quit", path, fd)
+    se := term_set(fd, saved)
+    se.ignore()
+    term_state_free(saved)
+    println(f"term_set: echo {echoes(fd)}")
+    pty_fixture_close(fd)
+    pty_fixture_close(master)
+    return 0
+}
