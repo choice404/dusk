@@ -1,0 +1,99 @@
+@paradigm procedural
+
+@import std.term
+@import std.process
+@import std.string
+
+@csource "pty_fixture.c"
+
+foreign "C" {
+    func pty_fixture_open(name: *void, cap: int64) -> int64
+    func pty_fixture_slave(path: *raw char) -> int64
+    func pty_fixture_close(fd: int64) -> void
+}
+
+// The restore a term_raw leaves for the exit belongs to its terminal, not to the
+// descriptor number it was reached by. A child puts pseudo terminal A raw, closes it,
+// and opens pseudo terminal B, which takes the number A had; it turns B's echo off
+// itself and returns. The exit's restore must leave B alone, so B ends with its echo
+// off, as it does after a control child that never made A raw
+
+// Whether the terminal at fd echoes now
+func echoes(fd: int64) -> bool {
+    st, e := term_get(fd)
+    if e.exists() {
+        println(e.message)
+        return false
+    }
+    on: bool = term_state_echo(st)
+    term_state_free(st)
+    return on
+}
+
+// Opens the slave at path
+func open_slave(path: string) -> int64 {
+    b: *raw char = cbuf(path)
+    fd: int64 = pty_fixture_slave(b)
+    free(b)
+    return fd
+}
+
+// The child: A raw unless control, A closed, B opened on A's number with its echo
+// turned off, then a return from main
+func child(pa: string, pb: string, control: bool) -> int32 {
+    fa: int64 = open_slave(pa)
+    if !control {
+        st, e := term_raw(fa)
+        if e.exists() {
+            println(e.message)
+            return 1
+        }
+        term_state_free(st)
+    }
+    pty_fixture_close(fa)
+    fb: int64 = open_slave(pb)
+    if fb != fa {
+        println(f"B took descriptor {fb}, not A's {fa}")
+        return 1
+    }
+    oe := term_echo(fb, false)
+    if oe.exists() {
+        println(oe.message)
+        return 1
+    }
+    return 0
+}
+
+// Opens a pseudo terminal: its master and its slave's path
+func open_pty() -> (int64, string) {
+    name: *raw char = alloc_bytes(256)
+    master: int64 = pty_fixture_open(name, 256)
+    view: string = cstr(name)
+    path: string = substring(view, 0, str_len(view))
+    free(name)
+    return (master, path)
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 3 && argv[1] == "child" {
+        return child(argv[2], argv[3], argc > 4)
+    }
+    ma, pa := open_pty()
+    mb, pb := open_pty()
+    if ma < 0 || mb < 0 {
+        println("no pseudo terminal")
+        return 1
+    }
+    fb: int64 = open_slave(pb)
+    println(f"B echoes before the child: {echoes(fb)}")
+    code: int64 = run(f"exec {quote(argv[0])} child {quote(pa)} {quote(pb)}")
+    println(f"the child exited {code}, B echoes after it: {echoes(fb)}")
+    oe := term_echo(fb, true)
+    oe.ignore()
+    c2: int64 = run(f"exec {quote(argv[0])} child {quote(pa)} {quote(pb)} control")
+    println(f"the control child exited {c2}, B echoes after it: {echoes(fb)}")
+    pty_fixture_close(fb)
+    pty_fixture_close(ma)
+    pty_fixture_close(mb)
+    return 0
+}

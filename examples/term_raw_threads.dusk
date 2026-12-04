@@ -1,0 +1,85 @@
+@paradigm procedural
+
+@import std.term
+@import std.fault
+@import std.process
+@import std.string
+@import std.concurrent.thread
+@import std.concurrent.atomic
+
+@csource "pty_fixture.c"
+
+foreign "C" {
+    func pty_fixture_open(name: *void, cap: int64) -> int64
+    func pty_fixture_slave(path: *raw char) -> int64
+}
+
+// The restore reads its records with no lock while other threads write them. Three
+// threads put pseudo terminals of their own raw and back in a loop, and main ends
+// while they run, by a fault in one child and by a return in another. The restore
+// copies a record whole or skips it, so either way the child ends with its own exit
+// code, and under ThreadSanitizer with no report
+
+// One thread's loop: raw and back on a terminal of its own until main ends the
+// process, counting the rounds
+func worker(rounds: AtomicInt) -> void {
+    name: *raw char = alloc_bytes(256)
+    master: int64 = pty_fixture_open(name, 256)
+    fd: int64 = pty_fixture_slave(name)
+    free(name)
+    if master < 0 || fd < 0 {
+        printerr("no pseudo terminal")
+        return
+    }
+    for i in 0..100000000 {
+        st, e := term_raw(fd)
+        if !e.exists() {
+            se := term_set(fd, st)
+            se.ignore()
+            term_state_free(st)
+        }
+        atomic_add(rounds, 1)
+    }
+}
+
+// A child: three workers, then the end its leg names once they have made rounds. The
+// workers are joined only on a leg neither child takes
+func child(leg: string) -> int32 {
+    rounds: AtomicInt = atomic_new(0)
+    t1, e1 := spawn(lambda () -> void { worker(rounds) })
+    t2, e2 := spawn(lambda () -> void { worker(rounds) })
+    t3, e3 := spawn(lambda () -> void { worker(rounds) })
+    if e1.exists() || e2.exists() || e3.exists() {
+        printerr("a worker did not start")
+        return 1
+    }
+    for i in 0..10000 {
+        if atomic_load(rounds) < 300 {
+            sleep_ms(1)
+        }
+    }
+    if leg == "fault" {
+        fault_raise(FaultClass.Contract, "a fault while other threads take and drop restores")
+    }
+    if leg == "return" {
+        return 5
+    }
+    j1 := join(t1)
+    j1.ignore()
+    j2 := join(t2)
+    j2.ignore()
+    j3 := join(t3)
+    j3.ignore()
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 {
+        return child(argv[1])
+    }
+    f: int64 = run(f"exec {quote(argv[0])} fault")
+    println(f"fault: the child exited {f}")
+    r: int64 = run(f"exec {quote(argv[0])} return")
+    println(f"return: the child exited {r}")
+    return 0
+}

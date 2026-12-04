@@ -6,9 +6,11 @@
    and the controlling terminal.
 
    Text crosses as a pointer and a byte count and is copied into a terminated
-   buffer here, ctext.h's, so a text holding a NUL is refused with -2 and never
-   reaches the kernel shorter than the program holds it. An entry answers 0 or a
-   value on success, -1 with errno set, or one of the refusal codes below.
+   buffer here, ctext.h's, so a text holding a NUL is refused with -2, and a text
+   longer than the kernel reads, mount data of a page or more and a restart command
+   of 256 bytes or more, with -10, so none reaches the kernel shorter than the
+   program holds it. An entry answers 0 or a value on success, -1 with errno set, or
+   one of the refusal codes below.
 
    A timer descriptor and a saved terminal state are opaque handles into tables of
    this file, handle_table.h's, each with one release entry, so a copy of a handle
@@ -16,19 +18,22 @@
 
    A terminal term_raw switched is put back when the process ends on a fault or
    through exit: the first term_raw registers one fault action and one exit handler,
-   and both walk a fixed table of saved states with tcsetattr, which is async signal
-   safe, and take no lock. A signal death leaves the terminal as it was.
+   and both walk a fixed table of saved states, one per terminal, with tcsetattr,
+   which is async signal safe, with SIGTTOU blocked and no lock taken. A signal
+   death leaves the terminal as it was.
 
    Linux only: off Linux every cool_linux_ entry but sync, getuid, and geteuid,
-   which are POSIX, answers ENOSYS, written and untested. The cool_term_ entries are POSIX termios and ioctl, written for the
-   BSDs and macOS as well and tested on Linux alone. A library build, COOL_LIB_BUILD,
-   refuses every call that changes its host's terminal or session. */
+   which are POSIX, answers ENOSYS, written and untested. The cool_term_ entries
+   are POSIX termios and ioctl, written for the BSDs and macOS as well and tested on
+   Linux alone. A library build, COOL_LIB_BUILD, refuses every call that changes its
+   host's terminal or session. */
 
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +41,7 @@
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/utsname.h>
 
@@ -45,6 +51,7 @@
 #include <sys/prctl.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
+#include <linux/nsfs.h>
 #include <linux/reboot.h>
 #define COOL_LX_LINUX 1
 #endif
@@ -58,11 +65,16 @@
 #define COOL_LX_NUL (-2)      /* a text holds a NUL byte */
 #define COOL_LX_THREADED (-3) /* a namespace change a threaded process cannot make */
 #define COOL_LX_CLOSED (-4)   /* a handle that is released or was never opened */
-#define COOL_LX_RANGE (-5)    /* timer times that are negative or both zero */
+#define COOL_LX_RANGE (-5)    /* timer times out of range, or an ioctl request past 32 bits */
 #define COOL_LX_LIBRARY (-6)  /* a library does not change its host's terminal or session */
 #define COOL_LX_FULL (-7)     /* every slot for a raw terminal's restore is taken */
 #define COOL_LX_UNMAPPED (-8) /* userns_map_self with no fresh user namespace */
 #define COOL_LX_NOACTION (-9) /* no fault action slot was left for the restore */
+#define COOL_LX_LONG (-10)    /* a text longer than the kernel reads */
+
+/* The longest restart command the kernel reads whole: it copies 255 bytes and a NUL
+   into a buffer of 256. */
+#define COOL_LX_REBOOT_ARG_MAX 255
 
 /* Whether a descriptor number fits a C int, the only kind a system call takes; one
    past it would reach the kernel cut to its low word, another descriptor. */
@@ -158,16 +170,24 @@ static int64_t cool_lx_threads(void) {
 
 /* The namespaces a threaded process cannot enter: a user namespace, which unshare
    and setns move the whole thread group into, and through setns a mount namespace,
-   whose filesystem state the threads share. A threaded unshare of the others moves
-   the calling thread alone. */
+   whose filesystem state the threads share. A threaded unshare of the others, a PID
+   and a mount namespace among them, moves the calling thread alone. */
 #define COOL_LX_SOLO_UNSHARE ((int64_t)CLONE_NEWUSER)
 #define COOL_LX_SOLO_SETNS ((int64_t)(CLONE_NEWUSER | CLONE_NEWNS))
 #endif
 
+/** The longest mount data the kernel reads whole, one page less the NUL it ends
+ *  the copy with: mount(2) copies one page of data and cuts what is past it. */
+int64_t cool_linux_mount_data_max(void) {
+    long page = sysconf(_SC_PAGESIZE);
+    return page > 1 ? (int64_t)page - 1 : 4095;
+}
+
 /** Mounts source on target, mount(2). An empty source, fstype, or data reaches the
  *  kernel as a null pointer, the way a bind, a move, a remount, or a propagation
- *  change names none. flags are the MS_ bits. 0, -1 with errno, or -2 when a text
- *  holds a NUL. */
+ *  change names none. flags are the MS_ bits. 0, -1 with errno, -2 when a text
+ *  holds a NUL, or -10 when data is longer than cool_linux_mount_data_max, which
+ *  the kernel would cut with no error. */
 int64_t cool_linux_mount_n(const char *src, int64_t src_n, const char *dst, int64_t dst_n, const char *fstype, int64_t fstype_n, int64_t flags, const char *data, int64_t data_n) {
 #ifdef COOL_LX_LINUX
     if (flags < 0) {
@@ -180,6 +200,9 @@ int64_t cool_linux_mount_n(const char *src, int64_t src_n, const char *dst, int6
         return COOL_LX_ERRNO;
     }
 #endif
+    if (data_n > cool_linux_mount_data_max()) {
+        return COOL_LX_LONG;
+    }
     cool_lx_text a, b, c, d;
     if (cool_lx_text_open(&a, src, src_n, 1) != 0) {
         return COOL_LX_NUL;
@@ -254,8 +277,8 @@ void cool_linux_sync(void) {
  *  RebootCmd variant: 0 Restart, 1 Halt, 2 PowerOff, 3 CadOn, 4 CadOff, 5 Kexec, and
  *  6 RestartWith, whose command arg is handed to the kernel. In a PID namespace
  *  other than the first, the kernel ends that namespace's init instead. Returns only
- *  on a failure or for CadOn and CadOff: 0, -1 with errno, or -2 when arg holds a
- *  NUL. */
+ *  on a failure or for CadOn and CadOff: 0, -1 with errno, -2 when arg holds a NUL,
+ *  or -10 when arg is longer than the 255 bytes the kernel reads, before any call. */
 int64_t cool_linux_reboot(int64_t which, const char *arg, int64_t arg_n) {
 #ifdef COOL_LX_LINUX
     static const unsigned int cmds[7] = {
@@ -266,6 +289,9 @@ int64_t cool_linux_reboot(int64_t which, const char *arg, int64_t arg_n) {
     if (which < 0 || which > 6) {
         errno = EINVAL;
         return COOL_LX_ERRNO;
+    }
+    if (which == 6 && arg_n > COOL_LX_REBOOT_ARG_MAX) {
+        return COOL_LX_LONG;
     }
     cool_lx_text t;
     t.s = NULL;
@@ -389,20 +415,30 @@ int64_t cool_linux_hostname(char *buf, int64_t cap) {
 }
 
 #ifdef COOL_LX_LINUX
-/* ioctl's request as the C library declares it: unsigned long under glibc, as the
-   kernel reads it, and int under musl and the other Linux libraries. An int64 holds
-   every request, those above 2^31 included, and the cast keeps its low bits. */
+/* ioctl's request as the C library declares it: unsigned long under glibc and int
+   under musl and the other Linux libraries. The kernel reads 32 bits of it, so a
+   request is taken from -2^31, a request above 2^31 written as its negative C int,
+   to 2^32 - 1, and its 32 bits are passed on. */
 #if defined(__GLIBC__)
-#define COOL_LX_REQ(r) ((unsigned long)(uint64_t)(r))
+#define COOL_LX_REQ(r) ((unsigned long)(uint32_t)(r))
 #else
-#define COOL_LX_REQ(r) ((int)(uint32_t)(uint64_t)(r))
+#define COOL_LX_REQ(r) ((int)(uint32_t)(r))
 #endif
+
+/* Whether an ioctl request fits the 32 bits the kernel reads. */
+static int cool_lx_req_ok(int64_t request) {
+    return request >= (int64_t)INT32_MIN && request <= (int64_t)UINT32_MAX;
+}
 #endif
 
 /** ioctl(2) on fd with request and a pointer argument, which the caller lays out
- *  for that request: the call's result, or -1 with errno. */
+ *  for that request: the call's result, -1 with errno, or -5 for a request outside
+ *  -2^31 to 2^32 - 1, which the kernel would read cut to its low 32 bits. */
 int64_t cool_linux_ioctl(int64_t fd, int64_t request, void *arg) {
 #ifdef COOL_LX_LINUX
+    if (!cool_lx_req_ok(request)) {
+        return COOL_LX_RANGE;
+    }
     if (!cool_lx_fd_ok(fd)) {
         errno = EBADF;
         return COOL_LX_ERRNO;
@@ -419,9 +455,13 @@ int64_t cool_linux_ioctl(int64_t fd, int64_t request, void *arg) {
 }
 
 /** ioctl(2) on fd with request and an integer argument passed by value, the form
- *  TIOCSCTTY and TCFLSH take: the call's result, or -1 with errno. */
+ *  TIOCSCTTY and TCFLSH take: the call's result, -1 with errno, or -5 for a request
+ *  outside -2^31 to 2^32 - 1. */
 int64_t cool_linux_ioctl_int(int64_t fd, int64_t request, int64_t arg) {
 #ifdef COOL_LX_LINUX
+    if (!cool_lx_req_ok(request)) {
+        return COOL_LX_RANGE;
+    }
     if (!cool_lx_fd_ok(fd)) {
         errno = EBADF;
         return COOL_LX_ERRNO;
@@ -438,8 +478,9 @@ int64_t cool_linux_ioctl_int(int64_t fd, int64_t request, int64_t arg) {
 }
 
 #ifdef COOL_LX_LINUX
-/* The ids this process had just before its last unshare of a user namespace, for
-   userns_map_self, since inside the new namespace they read as the overflow id
+/* The effective ids this process had just before its last unshare of a user
+   namespace, for userns_map_self: the kernel takes an unprivileged map only of the
+   writer's effective ids, and inside the new namespace they read as the overflow id
    until a map is written. fresh is set once that unshare succeeds and cleared once
    the maps are written. */
 static pthread_mutex_t cool_lx_ns_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -457,8 +498,8 @@ int64_t cool_linux_unshare(int64_t flags) {
         errno = EINVAL;
         return COOL_LX_ERRNO;
     }
-    uid_t uid = getuid();
-    gid_t gid = getgid();
+    uid_t uid = geteuid();
+    gid_t gid = getegid();
     int rc = unshare((int)(uint32_t)flags);
     if (rc != 0) {
         int saved = errno;
@@ -483,10 +524,30 @@ int64_t cool_linux_unshare(int64_t flags) {
 #endif
 }
 
+#ifdef COOL_LX_LINUX
+/* Whether a setns of fd with nstype that the kernel answered EINVAL was refused for
+   the process's threads: fd names a user or mount namespace, asked of the
+   descriptor itself with NS_GET_NSTYPE, nstype is 0 or that type, and the process
+   runs more than one thread. A descriptor that names no namespace, a pidfd among
+   them, is never blamed on threads. */
+static int cool_lx_setns_threaded(int fd, int64_t nstype) {
+    int type = ioctl(fd, NS_GET_NSTYPE);
+    if (type < 0) {
+        return 0;
+    }
+    if (nstype != 0 && nstype != (int64_t)type) {
+        return 0;
+    }
+    if (((int64_t)type & COOL_LX_SOLO_SETNS) == 0) {
+        return 0;
+    }
+    return cool_lx_threads() > 1;
+}
+#endif
+
 /** Moves this process into the namespace the descriptor fd names, setns(2), with
  *  nstype a CLONE_ bit or 0 for any type. -3 when the kernel answers EINVAL for a
- *  user or mount namespace, or any type, in a threaded process; 0, or -1 with
- *  errno. */
+ *  user or mount namespace in a threaded process; 0, or -1 with errno. */
 int64_t cool_linux_setns(int64_t fd, int64_t nstype) {
 #ifdef COOL_LX_LINUX
     if (!cool_lx_fd_ok(fd)) {
@@ -499,8 +560,7 @@ int64_t cool_linux_setns(int64_t fd, int64_t nstype) {
     }
     if (setns((int)fd, (int)nstype) != 0) {
         int saved = errno;
-        int solo = nstype == 0 || (nstype & COOL_LX_SOLO_SETNS) != 0;
-        if (saved == EINVAL && solo && cool_lx_threads() > 1) {
+        if (saved == EINVAL && cool_lx_setns_threaded((int)fd, nstype)) {
             return COOL_LX_THREADED;
         }
         errno = saved;
@@ -538,9 +598,9 @@ static int cool_lx_write_file(const char *path, const char *text, size_t n) {
 #endif
 
 /** Maps this process's own ids to 0 inside the user namespace its last unshare
- *  made: setgroups denied, then "0 <uid> 1" and "0 <gid> 1", the ids it had before
- *  the unshare. 0, -1 with errno, or -8 when no unshare of a user namespace in this
- *  process is waiting for its map. */
+ *  made: setgroups denied, then "0 <uid> 1" and "0 <gid> 1", the effective ids it
+ *  had before the unshare. 0, -1 with errno, or -8 when no unshare of a user
+ *  namespace in this process is waiting for its map. */
 int64_t cool_linux_userns_map_self(void) {
 #ifdef COOL_LX_LINUX
     pthread_mutex_lock(&cool_lx_ns_mu);
@@ -739,23 +799,24 @@ void cool_linux_timer_close(int64_t h) {
 /* ---- std.term ---- */
 
 /* A saved terminal state's entry: the termios copy, and the restore record
-   term_raw took for it with that record's sequence, or -1. */
+   term_raw took for it with that record's take number, or -1 when term_raw found
+   the terminal's record already taken and shared it. */
 typedef struct {
     struct termios t;
     int rec;
-    uint32_t rec_seq;
+    uint32_t rec_take;
 } cool_term_entry;
 
 static cool_htab cool_term_tab = COOL_HTAB_INIT(cool_term_entry);
 
 /* Adds a saved state to the handle table: its handle, or 0 when the table cannot
    grow. */
-static int64_t cool_term_save(const struct termios *t, int rec, uint32_t seq) {
+static int64_t cool_term_save(const struct termios *t, int rec, uint32_t take) {
     cool_term_entry e;
     memset(&e, 0, sizeof e);
     e.t = *t;
     e.rec = rec;
-    e.rec_seq = seq;
+    e.rec_take = take;
     cool_ht_lock(&cool_term_tab);
     int64_t h = cool_ht_add_locked(&cool_term_tab, &e);
     cool_ht_unlock(&cool_term_tab);
@@ -775,62 +836,137 @@ static int cool_term_load(int64_t h, cool_term_entry *out) {
 }
 
 #ifndef COOL_LIB_BUILD
+/* A terminal's identity: the device and inode of the file a descriptor opens and
+   the device it names, so a record tells its terminal from another that later takes
+   the same descriptor number. */
+typedef struct {
+    uint64_t dev;
+    uint64_t ino;
+    uint64_t rdev;
+} cool_term_id;
+
+/* The identity of what fd opens: 0, or -1 when fd is not open. fstat is async
+   signal safe, so the restore calls this too. */
+static int cool_term_id_of(int fd, cool_term_id *out) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        return -1;
+    }
+    out->dev = (uint64_t)st.st_dev;
+    out->ino = (uint64_t)st.st_ino;
+    out->rdev = (uint64_t)st.st_rdev;
+    return 0;
+}
+
+/* Whether two identities name one terminal. */
+static int cool_term_id_eq(const cool_term_id *a, const cool_term_id *b) {
+    return a->dev == b->dev && a->ino == b->ino && a->rdev == b->rdev;
+}
+
+/* Whether fd still opens the terminal id names. */
+static int cool_term_fd_names(int fd, const cool_term_id *id) {
+    cool_term_id now;
+    return cool_term_id_of(fd, &now) == 0 && cool_term_id_eq(&now, id);
+}
+
 /* The states a raw terminal goes back to when the process ends on a fault or
-   through exit. A record is written under cool_term_mu while it is inactive, its
-   seq zeroed and fenced first, and then published by the release store of active
-   beside a seq above every earlier one. The restore walks them with no lock, as a
-   seqlock reader: it copies a record whose active it loads set, then reads active and
-   seq again after an acquire fence and uses the copy only when neither moved, so a
-   record dropped and taken again under it is skipped, never half read. A library
-   build changes no terminal, so it keeps none. */
+   through exit, one record per terminal: the state it had before its first
+   term_raw, the terminal's identity, and the descriptor that last reached it.
+
+   A record's body is copied in and out as 32 bit words with atomic loads and
+   stores under a sequence lock. Writers hold cool_term_mu and make ver odd while
+   they write; the restore takes no lock, copies the words, and uses the copy only
+   when ver was even and did not move across the copy, so a record rewritten under
+   it is skipped, never half read. A library build changes no terminal, so it keeps
+   none. */
 #define COOL_TERM_RECS 32
 
 typedef struct {
-    int active;
+    uint32_t active;
+    uint32_t take;
     int fd;
-    uint32_t seq;
+    cool_term_id id;
     struct termios t;
+} cool_term_body;
+
+#define COOL_TERM_WORDS ((sizeof(cool_term_body) + sizeof(uint32_t) - 1) / sizeof(uint32_t))
+
+typedef struct {
+    uint32_t ver;
+    uint32_t words[COOL_TERM_WORDS];
 } cool_term_rec;
 
 static pthread_mutex_t cool_term_mu = PTHREAD_MUTEX_INITIALIZER;
 static cool_term_rec cool_term_recs[COOL_TERM_RECS];
-static uint32_t cool_term_seq = 0;
+static uint32_t cool_term_takes = 0;
 static int cool_term_hooked = 0;
 
-/* Puts every raw terminal back, the newest record first, so a terminal made raw
-   twice ends in the state it had before the first. The fault action and the exit
-   handler, run with no lock: tcsetattr with TCSANOW is async signal safe and never
-   waits for output to drain. */
+/* Copies record r's body into *out: 1, or 0 when a writer moved it during the copy. */
+static int cool_term_rec_read(cool_term_rec *r, cool_term_body *out) {
+    uint32_t w[COOL_TERM_WORDS];
+    uint32_t v1 = __atomic_load_n(&r->ver, __ATOMIC_ACQUIRE);
+    if ((v1 & 1u) != 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < COOL_TERM_WORDS; i++) {
+        w[i] = __atomic_load_n(&r->words[i], __ATOMIC_RELAXED);
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&r->ver, __ATOMIC_RELAXED) != v1) {
+        return 0;
+    }
+    memcpy(out, w, sizeof *out);
+    return 1;
+}
+
+/* Writes body b into record r. Called with cool_term_mu held, the one writer. */
+static void cool_term_rec_write(cool_term_rec *r, const cool_term_body *b) {
+    uint32_t w[COOL_TERM_WORDS];
+    memset(w, 0, sizeof w);
+    memcpy(w, b, sizeof *b);
+    uint32_t v = __atomic_load_n(&r->ver, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->ver, v + 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    for (size_t i = 0; i < COOL_TERM_WORDS; i++) {
+        __atomic_store_n(&r->words[i], w[i], __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&r->ver, v + 2u, __ATOMIC_RELEASE);
+}
+
+/* Marks record r free. Called with cool_term_mu held. */
+static void cool_term_rec_clear(cool_term_rec *r) {
+    cool_term_body b;
+    memset(&b, 0, sizeof b);
+    b.fd = -1;
+    cool_term_rec_write(r, &b);
+}
+
+/* Puts every raw terminal back to the state it had before its first term_raw: the
+   fault action and the exit handler. It takes no lock and calls only async signal
+   safe functions. A record whose descriptor no longer opens its terminal is
+   skipped, so another terminal that took the number is never touched. SIGTTOU is
+   blocked around the writes, since a process that handed its terminal's foreground
+   to another group would otherwise stop on it in the middle of a fault or an exit,
+   and with it blocked the kernel lets a background group set the terminal. */
 static void cool_term_restore_all(void *arg) {
     (void)arg;
-    uint32_t bound = UINT32_MAX;
-    for (;;) {
-        int best = -1;
-        uint32_t best_seq = 0;
-        for (int i = 0; i < COOL_TERM_RECS; i++) {
-            if (!__atomic_load_n(&cool_term_recs[i].active, __ATOMIC_ACQUIRE)) {
-                continue;
-            }
-            uint32_t s = __atomic_load_n(&cool_term_recs[i].seq, __ATOMIC_RELAXED);
-            if (s != 0 && s < bound && s > best_seq) {
-                best = i;
-                best_seq = s;
-            }
+    sigset_t ttou;
+    sigset_t old;
+    sigemptyset(&ttou);
+    sigaddset(&ttou, SIGTTOU);
+    int masked = pthread_sigmask(SIG_BLOCK, &ttou, &old) == 0;
+    for (int i = 0; i < COOL_TERM_RECS; i++) {
+        cool_term_body b;
+        if (!cool_term_rec_read(&cool_term_recs[i], &b) || !b.active) {
+            continue;
         }
-        if (best < 0) {
-            return;
+        if (!cool_term_fd_names(b.fd, &b.id)) {
+            continue;
         }
-        cool_term_rec *r = &cool_term_recs[best];
-        int active = __atomic_load_n(&r->active, __ATOMIC_ACQUIRE);
-        uint32_t seq = __atomic_load_n(&r->seq, __ATOMIC_RELAXED);
-        int fd = r->fd;
-        struct termios t = r->t;
-        __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (active && seq == best_seq && __atomic_load_n(&r->active, __ATOMIC_RELAXED) &&
-            __atomic_load_n(&r->seq, __ATOMIC_RELAXED) == best_seq) {
-            tcsetattr(fd, TCSANOW, &t);
-        }
-        bound = best_seq;
+        tcsetattr(b.fd, TCSANOW, &b.t);
+    }
+    if (masked) {
+        pthread_sigmask(SIG_SETMASK, &old, NULL);
     }
 }
 
@@ -839,10 +975,37 @@ static void cool_term_restore_at_exit(void) {
     cool_term_restore_all(NULL);
 }
 
-/* Takes a restore record for fd's state t, registering the fault action and the
-   exit handler the first time: the record's index, with its sequence in *seq, or a
-   refusal code. Called with cool_term_mu held. */
-static int cool_term_rec_take_locked(int fd, const struct termios *t, uint32_t *seq) {
+/* Takes a free record, reclaiming those whose descriptor no longer opens their
+   terminal when none is free: its index, or -1. Called with cool_term_mu held. */
+static int cool_term_rec_free_locked(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < COOL_TERM_RECS; i++) {
+            cool_term_body b;
+            if (!cool_term_rec_read(&cool_term_recs[i], &b)) {
+                continue;
+            }
+            if (!b.active) {
+                return i;
+            }
+            if (pass == 1 && !cool_term_fd_names(b.fd, &b.id)) {
+                cool_term_rec_clear(&cool_term_recs[i]);
+                return i;
+            }
+        }
+    }
+    return -1;
+}
+
+/* Finds or takes the record for the terminal id that fd opens, whose state before
+   this term_raw is t, registering the fault action and the exit handler the first
+   time. A terminal that already holds a record, reached by fd or by a descriptor
+   that still opens it, keeps it, the state from before its first term_raw, and only
+   learns the descriptor; *shared is then 1 and this term_raw gets no record of its
+   own. A record whose descriptor no longer opens its terminal is one the restore
+   would skip, so it is reclaimed and this term_raw takes a fresh one. Answers the
+   record's index with its take number in *take, or a refusal code. Called with
+   cool_term_mu held. */
+static int cool_term_rec_take_locked(int fd, const cool_term_id *id, const struct termios *t, uint32_t *take, int *shared) {
     if (!cool_term_hooked) {
         if (cool_fault_action_add(cool_term_restore_all, NULL) < 0) {
             return COOL_LX_NOACTION;
@@ -850,32 +1013,69 @@ static int cool_term_rec_take_locked(int fd, const struct termios *t, uint32_t *
         atexit(cool_term_restore_at_exit);
         cool_term_hooked = 1;
     }
+    *shared = 0;
     for (int i = 0; i < COOL_TERM_RECS; i++) {
-        if (__atomic_load_n(&cool_term_recs[i].active, __ATOMIC_ACQUIRE)) {
+        cool_term_body b;
+        if (!cool_term_rec_read(&cool_term_recs[i], &b) || !b.active || !cool_term_id_eq(&b.id, id)) {
             continue;
         }
-        cool_term_seq = cool_term_seq == UINT32_MAX - 1 ? 1 : cool_term_seq + 1;
-        __atomic_store_n(&cool_term_recs[i].seq, 0, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        cool_term_recs[i].fd = fd;
-        cool_term_recs[i].t = *t;
-        __atomic_store_n(&cool_term_recs[i].seq, cool_term_seq, __ATOMIC_RELAXED);
-        __atomic_store_n(&cool_term_recs[i].active, 1, __ATOMIC_RELEASE);
-        *seq = cool_term_seq;
+        if (b.fd != fd && !cool_term_fd_names(b.fd, &b.id)) {
+            cool_term_rec_clear(&cool_term_recs[i]);
+            continue;
+        }
+        b.fd = fd;
+        cool_term_rec_write(&cool_term_recs[i], &b);
+        *take = b.take;
+        *shared = 1;
         return i;
     }
-    return COOL_LX_FULL;
+    int i = cool_term_rec_free_locked();
+    if (i < 0) {
+        return COOL_LX_FULL;
+    }
+    cool_term_takes = cool_term_takes == UINT32_MAX ? 1u : cool_term_takes + 1u;
+    cool_term_body b;
+    memset(&b, 0, sizeof b);
+    b.active = 1;
+    b.take = cool_term_takes;
+    b.fd = fd;
+    b.id = *id;
+    b.t = *t;
+    cool_term_rec_write(&cool_term_recs[i], &b);
+    *take = b.take;
+    return i;
 }
 
-/* Drops record rec when it is still the one taken with seq for fd. */
-static void cool_term_rec_drop(int rec, uint32_t seq, int fd) {
+/* Drops record rec when it is still the one taken with take and, when id is given,
+   still names that terminal. */
+static void cool_term_rec_drop(int rec, uint32_t take, const cool_term_id *id) {
     if (rec < 0 || rec >= COOL_TERM_RECS) {
         return;
     }
     pthread_mutex_lock(&cool_term_mu);
-    cool_term_rec *r = &cool_term_recs[rec];
-    if (__atomic_load_n(&r->active, __ATOMIC_ACQUIRE) && __atomic_load_n(&r->seq, __ATOMIC_RELAXED) == seq && r->fd == fd) {
-        __atomic_store_n(&r->active, 0, __ATOMIC_RELEASE);
+    cool_term_body b;
+    if (cool_term_rec_read(&cool_term_recs[rec], &b) && b.active && b.take == take &&
+        (!id || cool_term_id_eq(&b.id, id))) {
+        cool_term_rec_clear(&cool_term_recs[rec]);
+    }
+    pthread_mutex_unlock(&cool_term_mu);
+}
+
+/* After a term_set that failed with code on fd: drops record rec, the restore of
+   the state being set, when its terminal can no longer be set back, since its
+   descriptor no longer opens it or, for EIO, fd opens it and it hung up. */
+static void cool_term_rec_forget(int rec, uint32_t take, int fd, int code) {
+    if (rec < 0 || rec >= COOL_TERM_RECS) {
+        return;
+    }
+    if (code != EBADF && code != ENOTTY && code != EIO) {
+        return;
+    }
+    pthread_mutex_lock(&cool_term_mu);
+    cool_term_body b;
+    if (cool_term_rec_read(&cool_term_recs[rec], &b) && b.active && b.take == take &&
+        (!cool_term_fd_names(b.fd, &b.id) || (code == EIO && cool_term_fd_names(fd, &b.id)))) {
+        cool_term_rec_clear(&cool_term_recs[rec]);
     }
     pthread_mutex_unlock(&cool_term_mu);
 }
@@ -922,8 +1122,10 @@ int64_t cool_term_get(int64_t fd) {
 
 /** Sets fd's terminal state to the saved state h, tcsetattr(3) with TCSADRAIN, so
  *  output already written drains first and typed ahead input is kept. When h is the
- *  state term_raw saved for fd, the restore that waited for the fault or the exit is
- *  dropped. 0, -1 with errno, -4 for a freed state, or -6 in a library build. */
+ *  state the first term_raw of fd's terminal saved, the restore that waited for the
+ *  fault or the exit is dropped; when the set fails because that terminal is gone,
+ *  its restore is dropped too. 0, -1 with errno, -4 for a freed state, or -6 in a
+ *  library build. */
 int64_t cool_term_set(int64_t fd, int64_t h) {
 #ifdef COOL_LIB_BUILD
     (void)fd;
@@ -935,22 +1137,30 @@ int64_t cool_term_set(int64_t fd, int64_t h) {
         return COOL_LX_CLOSED;
     }
     if (!cool_lx_fd_ok(fd)) {
+        cool_term_rec_forget(e.rec, e.rec_take, -1, EBADF);
         errno = EBADF;
         return COOL_LX_ERRNO;
     }
     if (tcsetattr((int)fd, TCSADRAIN, &e.t) != 0) {
+        int saved = errno;
+        cool_term_rec_forget(e.rec, e.rec_take, (int)fd, saved);
+        errno = saved;
         return COOL_LX_ERRNO;
     }
-    cool_term_rec_drop(e.rec, e.rec_seq, (int)fd);
+    cool_term_id id;
+    if (e.rec >= 0 && cool_term_id_of((int)fd, &id) == 0) {
+        cool_term_rec_drop(e.rec, e.rec_take, &id);
+    }
     return 0;
 #endif
 }
 
 /** Puts fd in raw mode with TCSAFLUSH, which drops input typed ahead, and saves the
  *  state it had: a handle to that state, -1 with errno, -6 in a library build, -7
- *  when every restore slot is taken, or -9 when no fault action slot is left. The
- *  saved state is restored when the process ends on a fault or through exit, until
- *  cool_term_set puts it back. */
+ *  when every restore record is taken by a terminal still open, or -9 when no fault
+ *  action slot is left. The state the terminal had before its first term_raw is
+ *  restored when the process ends on a fault or through exit, until a term_set with
+ *  the state that first term_raw saved. */
 int64_t cool_term_raw(int64_t fd) {
 #ifdef COOL_LIB_BUILD
     (void)fd;
@@ -964,16 +1174,22 @@ int64_t cool_term_raw(int64_t fd) {
     if (tcgetattr((int)fd, &old) != 0) {
         return COOL_LX_ERRNO;
     }
-    uint32_t seq = 0;
+    cool_term_id id;
+    if (cool_term_id_of((int)fd, &id) != 0) {
+        return COOL_LX_ERRNO;
+    }
+    uint32_t take = 0;
+    int shared = 0;
     pthread_mutex_lock(&cool_term_mu);
-    int rec = cool_term_rec_take_locked((int)fd, &old, &seq);
+    int rec = cool_term_rec_take_locked((int)fd, &id, &old, &take, &shared);
     pthread_mutex_unlock(&cool_term_mu);
     if (rec < 0) {
         return rec;
     }
-    int64_t h = cool_term_save(&old, rec, seq);
+    int own = shared ? -1 : rec;
+    int64_t h = cool_term_save(&old, own, take);
     if (h == 0) {
-        cool_term_rec_drop(rec, seq, (int)fd);
+        cool_term_rec_drop(own, take, NULL);
         errno = ENOMEM;
         return COOL_LX_ERRNO;
     }
@@ -981,7 +1197,7 @@ int64_t cool_term_raw(int64_t fd) {
     cool_term_make_raw(&raw);
     if (tcsetattr((int)fd, TCSAFLUSH, &raw) != 0) {
         int saved = errno;
-        cool_term_rec_drop(rec, seq, (int)fd);
+        cool_term_rec_drop(own, take, NULL);
         cool_ht_lock(&cool_term_tab);
         cool_ht_drop_locked(&cool_term_tab, h);
         cool_ht_unlock(&cool_term_tab);

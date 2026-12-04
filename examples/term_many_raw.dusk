@@ -1,0 +1,142 @@
+@paradigm procedural
+
+@import std.term
+@import std.process
+@import std.string
+@import std.vector
+
+@csource "pty_fixture.c"
+
+foreign "C" {
+    func pty_fixture_open(name: *void, cap: int64) -> int64
+    func pty_fixture_slave(path: *raw char) -> int64
+    func pty_fixture_close(fd: int64) -> void
+}
+
+// The runtime keeps the restores of 32 raw terminals at once. A terminal closed
+// while raw gives its slot back: forty pseudo terminals made raw and closed, the way
+// a terminal multiplexer drops a terminal it is done with, are never refused,
+// whether or not the program calls term_set after the close. Thirty three held open
+// and raw at once are refused at the thirty third, by name, until a term_set gives a
+// slot back. Each leg runs in a child of its own, so each starts with no restore kept
+
+// Forty pseudo terminals, each held open by its master while its slave is made raw
+// and closed with no term_set
+func closed_kept() -> int32 {
+    name: *raw char = alloc_bytes(256)
+    masters: *raw int64 = alloc_bytes(sizeof(int64) * 40)
+    mut refused: int64 = 0
+    for i in 0..40 {
+        masters[i] = pty_fixture_open(name, 256)
+        fd: int64 = pty_fixture_slave(name)
+        st, e := term_raw(fd)
+        if e.exists() {
+            if refused == 0 {
+                println(f"closed: term_raw {i}: {e.message}")
+            }
+            refused++
+        } else {
+            term_state_free(st)
+        }
+        pty_fixture_close(fd)
+    }
+    for i in 0..40 {
+        pty_fixture_close(masters[i])
+    }
+    free(masters)
+    free(name)
+    println(f"closed: refused {refused} of 40")
+    return 0
+}
+
+// Forty pseudo terminals, each made raw and closed, then set back after the close
+func closed_set() -> int32 {
+    name: *raw char = alloc_bytes(256)
+    mut refused: int64 = 0
+    for i in 0..40 {
+        master: int64 = pty_fixture_open(name, 256)
+        fd: int64 = pty_fixture_slave(name)
+        st, e := term_raw(fd)
+        if e.exists() {
+            if refused == 0 {
+                println(f"set after close: term_raw {i}: {e.message}")
+            }
+            refused++
+        }
+        pty_fixture_close(fd)
+        se := term_set(fd, st)
+        if i == 0 && se.exists() {
+            println(f"set after close: term_set {i}: {se.message}")
+        }
+        term_state_free(st)
+        pty_fixture_close(master)
+    }
+    free(name)
+    println(f"set after close: refused {refused} of 40")
+    return 0
+}
+
+// Thirty three pseudo terminals held open and raw, then 32 set back and the last
+// tried again
+func held_open() -> int32 {
+    name: *raw char = alloc_bytes(256)
+    masters: *raw int64 = alloc_bytes(sizeof(int64) * 33)
+    slaves: *raw int64 = alloc_bytes(sizeof(int64) * 33)
+    states: *Vector<TermState> = alloc(vec_new())
+    for i in 0..33 {
+        masters[i] = pty_fixture_open(name, 256)
+        slaves[i] = pty_fixture_slave(name)
+        st, e := term_raw(slaves[i])
+        if e.exists() {
+            println(f"open: term_raw {i}: {e.message}")
+        } else {
+            vec_push(states, st)
+        }
+    }
+    taken: int64 = vec_len(states)
+    for i in 0..taken {
+        st: TermState = vec_get(states, i)
+        se := term_set(slaves[i], st)
+        se.ignore()
+        term_state_free(st)
+    }
+    last, le := term_raw(slaves[32])
+    if le.exists() {
+        println(f"open: after {taken} term_set, term_raw 32: {le.message}")
+    } else {
+        println(f"open: after {taken} term_set, term_raw 32 is taken")
+        se := term_set(slaves[32], last)
+        se.ignore()
+        term_state_free(last)
+    }
+    for i in 0..33 {
+        pty_fixture_close(slaves[i])
+        pty_fixture_close(masters[i])
+    }
+    vec_free(states)
+    free(states)
+    free(slaves)
+    free(masters)
+    free(name)
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 && argv[1] == "closed" {
+        return closed_kept()
+    }
+    if argc > 1 && argv[1] == "set" {
+        return closed_set()
+    }
+    if argc > 1 && argv[1] == "open" {
+        return held_open()
+    }
+    legs: string[3] = ["closed", "set", "open"]
+    for i in 0..3 {
+        code: int64 = run(f"exec {quote(argv[0])} {legs[i]}")
+        if code != 0 {
+            println(f"{legs[i]}: the child exited {code}")
+        }
+    }
+    return 0
+}

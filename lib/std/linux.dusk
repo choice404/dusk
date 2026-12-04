@@ -7,14 +7,23 @@
  *  Every call that can fail answers an error, the OS failure in strerror's words or a
  *  sentence of this module's own. A text crosses to C whole or not at all: a path, a
  *  hostname, a mount string, or a restart command holding a NUL byte is refused by
- *  name before any call, since C would read it only up to that byte.
+ *  name before any call, since C would read it only up to that byte, and so is mount
+ *  data of a page or more or a restart command of 256 bytes or more, which the
+ *  kernel would cut with no error.
+ *
+ *  mount, umount, chroot, pivot_root, sethostname, setns, unshare, and reboot change
+ *  the machine itself when the process is in the machine's namespaces with the
+ *  privilege to. A test or an example makes them only inside namespaces of its own,
+ *  after unshare(clone_newuser() | ...) and userns_map_self, and reboot only as PID
+ *  1 of a PID namespace of its own.
  *
  *  Namespaces and threads. The kernel moves a process into a user namespace, by
  *  unshare or setns, and into another mount namespace by setns, only while it runs
  *  one thread, and answers EINVAL otherwise; std.linux reports that EINVAL in a
  *  threaded process as this process has more than one thread. Every other namespace
- *  an unshare makes in a threaded process takes the calling thread alone, and a new
- *  PID namespace only the children that thread starts. A dusk program runs more
+ *  an unshare makes in a threaded process, a PID or a mount namespace among them,
+ *  takes the calling thread alone, and a new PID namespace only the children that
+ *  thread starts. A dusk program runs more
  *  than one thread once it spawns one, claims the fault hook with its waiter, starts
  *  the pool or the event loop, or runs a --heap-sites build with DUSK_HEAP_SIGNAL
  *  set, so call unshare at the top of main, before any of those, or give the
@@ -49,6 +58,7 @@
 // range, -6 for a call a library build refuses, and -8 for userns_map_self with no
 // user namespace waiting for its map
 foreign "C" {
+    func cool_linux_mount_data_max() -> int64
     func cool_linux_mount_n(src: *raw char, src_n: int64, dst: *raw char, dst_n: int64, fstype: *raw char, fstype_n: int64, flags: int64, data: *raw char, data_n: int64) -> int64
     func cool_linux_umount_n(dst: *raw char, dst_n: int64, flags: int64) -> int64
     func cool_linux_sync() -> void
@@ -115,9 +125,34 @@ func lx_result(rc: int64, code: int64, what: string) -> error {
         return lx_nul(what)
     }
     if rc == -3 {
-        return error { message: "this process has more than one thread; unshare a user or PID namespace in a child with cmd_unshare" }
+        return error { message: "this process has more than one thread; unshare a user namespace in a child with cmd_unshare" }
+    }
+    if rc == -10 {
+        return error { message: f"{what} is longer than the kernel reads" }
     }
     return error { message: errstr(code) }
+}
+
+// The refusal of a text longer than the kernel reads, which it would cut with no
+// error, naming it as what with its length and the most the kernel takes
+func lx_long(what: string, n: int64, most: int64) -> error {
+    return error { message: f"{what} is {n} bytes; the kernel reads at most {most}" }
+}
+
+// The most bytes of a restart command the kernel reads
+func lx_reboot_arg_max() -> int64 {
+    return 255
+}
+
+// Whether an ioctl request fits the 32 bits the kernel reads: from -2^31, a request
+// above 2^31 written as its negative C int, to 2^32 - 1
+func lx_request_ok(request: int64) -> bool {
+    return request >= -2147483648 && request <= 4294967295
+}
+
+// The refusal of an ioctl request past 32 bits
+func lx_request_wide(request: int64) -> error {
+    return error { message: f"the ioctl request {request} does not fit the 32 bits the kernel reads" }
 }
 
 // Mounts after the texts are known to hold no NUL
@@ -140,16 +175,30 @@ func lx_mount(source: string, target: string, fstype: string, flags: int64, data
  *  option string, size=16m for a tmpfs. An empty source, fstype, or data reaches the
  *  kernel as no string at all, the way a bind (ms_bind), a move (ms_move), a remount
  *  (ms_remount), or a propagation change (ms_private, ms_slave, ms_shared) names
- *  none. A mount needs CAP_SYS_ADMIN in the user namespace that owns the mount
+ *  none. The kernel reads one page of data less a byte, 4095 bytes on most
+ *  machines, and cuts the rest with no error, so longer data is refused before the
+ *  call. A mount needs CAP_SYS_ADMIN in the user namespace that owns the mount
  *  namespace, so an unprivileged process mounts only inside its own namespaces.
+ *
+ *  This changes the machine's mounts when the process is in the machine's mount
+ *  namespace with the privilege to: a test or an example makes it only after
+ *  unshare(clone_newuser() | clone_newns()), as below.
  *  @param source the device, the directory to bind or move, or a name for the mount
  *  @param target the directory to mount on
  *  @param fstype the filesystem type, empty for a bind, a move, or a propagation change
  *  @param flags the ms_ flags, combined with |
  *  @param data the filesystem's options, empty for none
- *  @return an error, a NUL refusal naming the text or the OS failure, or no error once
- *  mounted
+ *  @return an error, a NUL or length refusal naming the text or the OS failure, or no
+ *  error once mounted
  *  @example
+ *  ue := unshare(clone_newuser() | clone_newns())
+ *  if ue.exists() {
+ *      return ue
+ *  }
+ *  me := userns_map_self()
+ *  if me.exists() {
+ *      return me
+ *  }
  *  e := mount("", "/", "", ms_rec() | ms_private(), "")
  *  if e.exists() {
  *      return e
@@ -168,11 +217,19 @@ export func mount(source: string, target: string, fstype: string, flags: int64, 
     if lx_has_nul(data) {
         return lx_nul("the mount data")
     }
+    most: int64 = cool_linux_mount_data_max()
+    if str_len(data) > most {
+        return lx_long("the mount data", str_len(data), most)
+    }
     return lx_mount(source, target, fstype, flags, data)
 }
 
 /** Unmounts the filesystem mounted at target, umount2(2), with the mnt_ flags of
  *  std.linuxflags, mnt_detach() to finish once nothing uses it.
+ *
+ *  This changes the machine's mounts when the process is in the machine's mount
+ *  namespace with the privilege to: a test makes it only inside a mount namespace of
+ *  its own.
  *  @param target the mount point
  *  @param flags the mnt_ flags, combined with |, or 0
  *  @return an error, the OS failure, Device or resource busy for a mount in use among
@@ -218,7 +275,12 @@ func lx_reboot_text(cmd: RebootCmd) -> string {
 /** Restarts, halts, or powers off the machine, or changes what Ctrl-Alt-Del does,
  *  reboot(2). It does not sync first: call sync, and unmount what can be unmounted,
  *  before it. The call needs CAP_SYS_BOOT and otherwise answers Operation not
- *  permitted. In a PID namespace other than the first, the kernel ends that
+ *  permitted. The kernel reads 255 bytes of RestartWith's command and cuts the rest
+ *  with no error, so a longer command is refused before the call.
+ *
+ *  This restarts or stops the machine itself when the process has the privilege to:
+ *  a test calls it only as PID 1 of a PID namespace of its own, where the kernel
+ *  ends that namespace's init instead. In a PID namespace other than the first, the kernel ends that
  *  namespace's init instead of the machine, by SIGINT for Halt and PowerOff and by
  *  SIGHUP for Restart and RestartWith, which is what its parent's wait reads, and
  *  answers Invalid argument for the other commands. On success Restart, Halt,
@@ -231,6 +293,9 @@ export func reboot(cmd: RebootCmd) -> error {
     if lx_has_nul(text) {
         return lx_nul("the restart command")
     }
+    if str_len(text) > lx_reboot_arg_max() {
+        return lx_long("the restart command", str_len(text), lx_reboot_arg_max())
+    }
     tb: *raw char = cbuf(text)
     rc: int64 = cool_linux_reboot(lx_reboot_index(cmd), tb, str_len(text))
     code: int64 = os_errno()
@@ -241,6 +306,9 @@ export func reboot(cmd: RebootCmd) -> error {
 /** Makes dir the root directory of this process, chroot(2). The working directory is
  *  left where it was, so a program that means to stay inside changes it to a path
  *  under dir after.
+ *
+ *  This changes the root of a process with the privilege to, and of every program it
+ *  starts: a test calls it only inside a mount namespace of its own.
  *  @param dir the new root
  *  @return an error, the OS failure, or no error once the root moved */
 export func chroot(dir: string) -> error {
@@ -259,6 +327,9 @@ export func chroot(dir: string) -> error {
  *  must be a mount point other than the current root's, and neither may be a shared
  *  mount, so a sandbox marks / private (ms_rec, ms_private) first. Afterwards umount
  *  put_old with mnt_detach to drop the old tree.
+ *
+ *  This moves the root of every process in the mount namespace: a test calls it only
+ *  inside a mount namespace of its own.
  *  @param new_root the mount to make the root
  *  @param put_old where the old root mount goes
  *  @return an error, the OS failure, or no error once the root moved */
@@ -299,6 +370,10 @@ export func setsid() -> (int64, error) {
 /** Sets the hostname of this process's UTS namespace, sethostname(2), which needs
  *  CAP_SYS_ADMIN there; unshare(clone_newuts()) first to change it for this process
  *  and its children alone. The kernel takes at most 64 bytes.
+ *
+ *  This renames the machine when the process is in the machine's UTS namespace with
+ *  the privilege to: a test calls it only after unshare(clone_newuser() |
+ *  clone_newuts()).
  *  @param name the new hostname
  *  @return an error, the OS failure, or no error once set */
 export func sethostname(name: string) -> error {
@@ -331,34 +406,48 @@ export func hostname() -> (string, error) {
 
 /** ioctl(2) on fd with request and a pointer to an argument laid out for that
  *  request, the honor system: nothing checks that arg points at what the request
- *  reads or writes, or that it is large enough. request is an int64 so every request
- *  number, those above 2^31 included, crosses whole; the runtime hands it to the C
- *  library as its unsigned long.
+ *  reads or writes, or that it is large enough. The kernel reads a request as 32
+ *  bits, so request is taken from -2^31 to 2^32 - 1, a request above 2^31 written
+ *  either as itself or as its negative C int, and one outside that range is refused
+ *  rather than cut to its low 32 bits.
  *  @param fd the descriptor
  *  @param request the request number
  *  @param arg the argument the request reads or writes
  *  @return the call's result, 0 for most requests, paired with an error; -1 on an
  *  error, Inappropriate ioctl for device for a request fd does not take among them */
 export func ioctl(fd: int64, request: int64, arg: *void) -> (int64, error) {
+    if !lx_request_ok(request) {
+        return (-1, lx_request_wide(request))
+    }
     rc: int64 = cool_linux_ioctl(fd, request, arg)
     code: int64 = os_errno()
     if rc >= 0 {
         return (rc, error {})
     }
+    if rc == -5 {
+        return (-1, lx_request_wide(request))
+    }
     return (-1, error { message: errstr(code) })
 }
 
 /** ioctl(2) on fd with request and an integer passed by value, the form TIOCSCTTY,
- *  TCFLSH, and TCSBRK take, which ioctl with a pointer cannot pass.
+ *  TCFLSH, and TCSBRK take, which ioctl with a pointer cannot pass. request is taken
+ *  from -2^31 to 2^32 - 1, as ioctl takes it.
  *  @param fd the descriptor
  *  @param request the request number
  *  @param arg the integer argument
  *  @return the call's result paired with an error; -1 on an error */
 export func ioctl_int(fd: int64, request: int64, arg: int64) -> (int64, error) {
+    if !lx_request_ok(request) {
+        return (-1, lx_request_wide(request))
+    }
     rc: int64 = cool_linux_ioctl_int(fd, request, arg)
     code: int64 = os_errno()
     if rc >= 0 {
         return (rc, error {})
+    }
+    if rc == -5 {
+        return (-1, lx_request_wide(request))
     }
     return (-1, error { message: errstr(code) })
 }
@@ -370,9 +459,14 @@ export func ioctl_int(fd: int64, request: int64, arg: int64) -> (int64, error) {
  *  takes the children started after the call, the first of them its PID 1, and
  *  never this process. The kernel moves a whole process into a user namespace only
  *  while it runs one thread; in a threaded process that is refused with this process
- *  has more than one thread; unshare a user or PID namespace in a child with
- *  cmd_unshare, and the other flags move the calling thread alone, a new PID
- *  namespace taking only the children that thread starts.
+ *  has more than one thread; unshare a user namespace in a child with cmd_unshare.
+ *  The other flags, a PID and a mount namespace among them, are taken in a threaded
+ *  process and move the calling thread alone, a new PID namespace taking only the
+ *  children that thread starts.
+ *
+ *  A new user namespace with a mount, UTS, or PID namespace is how a test makes the
+ *  calls of this module that change the machine, mount, sethostname, pivot_root, and
+ *  reboot among them, without changing it.
  *  @param flags the clone_ flags, combined with |
  *  @return an error, the threaded sentence or the OS failure, Operation not permitted
  *  where user namespaces are off among them, or no error once moved
@@ -392,7 +486,9 @@ export func unshare(flags: int64) -> error {
  *  setns(2). nstype is the namespace's clone_ flag, which the kernel checks against
  *  the descriptor, or 0 for any type. A user or mount namespace takes a process
  *  running one thread, and a threaded process is refused with this process has more
- *  than one thread; join a user or mount namespace before any thread starts.
+ *  than one thread; join a user or mount namespace before any thread starts. The
+ *  namespace's type is asked of the descriptor, so a descriptor that names no
+ *  namespace answers Invalid argument whatever the threads.
  *  @param fd the namespace's descriptor
  *  @param nstype the namespace's clone_ flag, or 0
  *  @return an error, the threaded sentence or the OS failure, or no error once moved */
@@ -406,8 +502,9 @@ export func setns(fd: int64, nstype: int64) -> error {
 }
 
 /** Maps this process to root inside the user namespace its last unshare of
- *  clone_newuser() made: it denies setgroups, then maps uid 0 inside to the uid the
- *  process had before the unshare and gid 0 to its gid, one id each. Inside, the
+ *  clone_newuser() made: it denies setgroups, then maps uid 0 inside to the effective
+ *  uid the process had before the unshare and gid 0 to its effective gid, one id
+ *  each, the only map the kernel takes from a process without privilege. Inside, the
  *  process then runs as uid 0 with every capability over its own namespaces, and a
  *  program it starts keeps them; outside, it is still the user it was.
  *  @return an error, userns_map_self follows unshare(clone_newuser()) in this process

@@ -1,13 +1,22 @@
 @paradigm procedural
 
 @import std.linux
+@import std.string
+
+@csource "linux_ns_fixture.c"
+
+foreign "C" {
+    func linux_ns_fixture_page() -> int64
+}
 
 // The refusals of std.linux's mount calls, none of which reaches anything: every
 // path names a directory that does not exist, so even a text cut at a NUL byte, or
 // a caller with every privilege, would find nothing to mount on, and each text
-// holding a NUL is refused before the kernel sees it. Flags and descriptors out of
-// range are refused before the kernel too. The calls that change namespaces,
-// the hostname, or the machine are made only inside the sandbox record
+// holding a NUL is refused before the kernel sees it, as is mount data of a page or
+// more, which the kernel would cut. Flags, descriptors, and ioctl requests out of
+// range are refused before the kernel too, and the ioctls name descriptor -1. The
+// calls that change namespaces, the hostname, or the machine are made only inside
+// the sandbox record
 
 func say(what: string, e: error) -> void {
     if e.exists() {
@@ -22,6 +31,49 @@ func nowhere() -> string {
     return "/dusk-linux-mount-refused-nowhere"
 }
 
+// Mount data of n bytes, options a tmpfs reads, padded with a long option name
+func data_of(n: int64) -> string {
+    head: string = "size=1m,"
+    pad: string = repeat("x", n - str_len(head))
+    out: string = f"{head}{pad}"
+    free(pad)
+    return out
+}
+
+// Mount data of one page less a byte reaches the kernel, which finds no target, and
+// of one page is refused by its length before the call. The page size differs
+// between machines, so the refusal is checked against it rather than printed
+func page_legs(target: string) -> void {
+    page: int64 = linux_ns_fixture_page()
+    under: string = data_of(page - 1)
+    say("mount data of a page less a byte", mount("none", target, "tmpfs", 0, under))
+    free(under)
+    over: string = data_of(page)
+    e := mount("none", target, "tmpfs", 0, over)
+    free(over)
+    if e.exists() && e.message == f"the mount data is {page} bytes; the kernel reads at most {page - 1}" {
+        println("mount data of a page: refused by its length")
+    } else {
+        say("mount data of a page", e)
+    }
+}
+
+// An ioctl request is taken from -2^31 to 2^32 - 1, the 32 bits the kernel reads
+func ioctl_legs() -> void {
+    a, ae := ioctl_int(-1, -2147483648, 0)
+    say(f"ioctl request -2^31 {a}", ae)
+    b, be := ioctl_int(-1, 4294967295, 0)
+    say(f"ioctl request 2^32 - 1 {b}", be)
+    c, ce := ioctl_int(-1, -2147483649, 0)
+    say(f"ioctl request below -2^31 {c}", ce)
+    d, de := ioctl_int(-1, 4294967296 + 21515, 0)
+    say(f"ioctl request past 32 bits {d}", de)
+    buf: *raw int64 = alloc_bytes(64)
+    g, ge := ioctl(-1, 1 << 62, buf)
+    say(f"ioctl request 2^62 {g}", ge)
+    free(buf)
+}
+
 func main() -> int32 {
     target: string = f"{nowhere()}/target"
     say("mount of a bad filesystem type", mount("none", target, "dusk-no-such-fs", 0, ""))
@@ -30,6 +82,7 @@ func main() -> int32 {
     say("mount target", mount("none", f"{nowhere()}\0/x", "tmpfs", 0, ""))
     say("mount type", mount("none", target, "tmpfs\0", 0, ""))
     say("mount data", mount("none", target, "tmpfs", 0, "size=1m\0,mode=0777"))
+    page_legs(target)
     say("umount", umount(target, 0))
     say("umount with an unknown flag", umount(target, 1024))
     say("umount with flags below 0", umount(target, -1))
@@ -42,5 +95,6 @@ func main() -> int32 {
     say("unshare with flags past 32 bits", unshare(1 << 40))
     say("setns of -1", setns(-1, clone_newuts()))
     say("setns with a type below 0", setns(0, -1))
+    ioctl_legs()
     return 0
 }

@@ -989,24 +989,26 @@ The module's exported names, `FaultClass`, `Fault`, `FaultHook`, and the five `f
 
 ## std.linux
 
-Added in 2.0.0. The Linux system calls a PID 1, a service manager, or a sandbox makes, each under its C library name. Every call that can fail answers an error, the OS failure in `strerror`'s words or a sentence of the module's own, and a text holding a NUL byte is refused by name before any call, `the mount data holds a NUL byte`, since C would read it only up to that byte. The flag values live in `std.linuxflags`, which this module imports. Linux only: on another target every call but `sync`, `getuid`, and `geteuid` answers `Function not implemented`, a branch written and not yet tested.
+Added in 2.0.0. The Linux system calls a PID 1, a service manager, or a sandbox makes, each under its C library name. Every call that can fail answers an error, the OS failure in `strerror`'s words or a sentence of the module's own, and a text holding a NUL byte is refused by name before any call, `the mount data holds a NUL byte`, since C would read it only up to that byte, as is a text longer than the kernel reads, mount data of a page or more and a restart command of 256 bytes or more. The flag values live in `std.linuxflags`, which this module imports. Linux only: on another target every call but `sync`, `getuid`, and `geteuid` answers `Function not implemented`, a branch written and not yet tested.
+
+`mount`, `umount`, `chroot`, `pivot_root`, `sethostname`, `setns`, `unshare`, and `reboot` change the real machine's mounts, root, hostname, or power when the process is in the machine's namespaces with the privilege to. In a test, make them only inside new namespaces of the test's own, as `enter` below does, and `reboot` only as PID 1 of a new PID namespace.
 
 | Function                                                  | Description                                                         |
 | --------------------------------------------------------- | ------------------------------------------------------------------- |
-| `mount(source: string, target: string, fstype: string, flags: int64, data: string) -> error` | `mount(2)`; an empty `source`, `fstype`, or `data` reaches the kernel as a null pointer, as a bind, a move, a remount, or a propagation change takes it. |
-| `umount(target: string, flags: int64) -> error`           | `umount2(2)` with the `mnt_` flags.                                 |
+| `mount(source: string, target: string, fstype: string, flags: int64, data: string) -> error` | `mount(2)`; an empty `source`, `fstype`, or `data` reaches the kernel as a null pointer, as a bind, a move, a remount, or a propagation change takes it. Changes the machine's mounts outside a mount namespace of the program's own. |
+| `umount(target: string, flags: int64) -> error`           | `umount2(2)` with the `mnt_` flags. Changes the machine's mounts outside a mount namespace of the program's own. |
 | `sync() -> void`                                          | Commits every filesystem's buffered writes; `reboot` does not on its own. |
-| `reboot(cmd: RebootCmd) -> error`                         | Restarts, halts, or powers off, or sets what Ctrl-Alt-Del does; needs `CAP_SYS_BOOT`. |
-| `chroot(dir: string) -> error`                            | Makes `dir` the root directory; the working directory stays where it was. |
-| `pivot_root(new_root: string, put_old: string) -> error`  | Makes the mount at `new_root` the root mount and moves the old one to `put_old`. |
+| `reboot(cmd: RebootCmd) -> error`                         | Restarts, halts, or powers off the machine, or sets what Ctrl-Alt-Del does; needs `CAP_SYS_BOOT`. Call it in a test only as PID 1 of a PID namespace of its own. |
+| `chroot(dir: string) -> error`                            | Makes `dir` the root directory; the working directory stays where it was. Call it in a test only inside a mount namespace of its own. |
+| `pivot_root(new_root: string, put_old: string) -> error`  | Makes the mount at `new_root` the root mount and moves the old one to `put_old`. Moves the machine's root outside a mount namespace of the program's own. |
 | `setsid() -> (int64, error)`                              | Starts a new session led by this process and answers its id; refused in a library build. |
-| `sethostname(name: string) -> error`                      | Sets the hostname of this process's UTS namespace.                  |
+| `sethostname(name: string) -> error`                      | Sets the hostname of this process's UTS namespace, the machine's outside a UTS namespace of the program's own. |
 | `hostname() -> (string, error)`                           | The hostname of this process's UTS namespace, a fresh string.       |
-| `ioctl(fd: int64, request: int64, arg: *void) -> (int64, error)` | `ioctl(2)` with a pointer argument, the honor system; the request crosses as C's `unsigned long`. |
-| `ioctl_int(fd: int64, request: int64, arg: int64) -> (int64, error)` | `ioctl(2)` with an integer passed by value, the form `TIOCSCTTY` and `TCFLSH` take. |
+| `ioctl(fd: int64, request: int64, arg: *void) -> (int64, error)` | `ioctl(2)` with a pointer argument, the honor system; a request from -2^31 to 2^32 - 1, the 32 bits the kernel reads, and refused outside it. |
+| `ioctl_int(fd: int64, request: int64, arg: int64) -> (int64, error)` | `ioctl(2)` with an integer passed by value, the form `TIOCSCTTY` and `TCFLSH` take; the same request range. |
 | `unshare(flags: int64) -> error`                          | Moves this process into new namespaces, one per `clone_` flag.      |
 | `setns(fd: int64, nstype: int64) -> error`                | Moves this process into the namespace a `/proc/<pid>/ns` descriptor names. |
-| `userns_map_self() -> error`                              | After `unshare(clone_newuser())`, maps this process to uid 0 and gid 0 inside. |
+| `userns_map_self() -> error`                              | After `unshare(clone_newuser())`, maps this process to uid 0 and gid 0 inside, from its effective ids outside. |
 | `set_child_subreaper(on: bool) -> error`                  | Makes this process the reaper of its orphaned descendants, or stops it. |
 | `getuid() -> int64`                                       | The real user id, as the current user namespace maps it.            |
 | `geteuid() -> int64`                                      | The effective user id, as the current user namespace maps it.       |
@@ -1043,7 +1045,7 @@ func enter() -> error {
 }
 ```
 
-Namespaces and threads. The kernel moves a process into a user namespace, by `unshare` or `setns`, and into another mount namespace by `setns`, only while it runs one thread. In a threaded process the call is refused by name, `this process has more than one thread; unshare a user or PID namespace in a child with cmd_unshare` from `unshare` and `this process has more than one thread; join a user or mount namespace before any thread starts` from `setns`. Every other namespace an `unshare` makes in a threaded process takes the calling thread alone, and a new PID namespace only the children that thread starts. A program is threaded once it spawns a thread, claims the fault hook with its waiter, starts the pool or the event loop, or runs a `--heap-sites` build with `DUSK_HEAP_SIGNAL` set, so unshare at the top of `main`, before any of those, or give the namespaces to a child. A new PID namespace never takes the process that unshares it, only the children it starts after, the first of them its PID 1.
+Namespaces and threads. The kernel moves a process into a user namespace, by `unshare` or `setns`, and into another mount namespace by `setns`, only while it runs one thread. In a threaded process the call is refused by name, `this process has more than one thread; unshare a user namespace in a child with cmd_unshare` from `unshare` and `this process has more than one thread; join a user or mount namespace before any thread starts` from `setns`, which asks the descriptor its namespace's type before it names threads. Every other namespace an `unshare` makes in a threaded process, a PID or a mount namespace among them, takes the calling thread alone, and a new PID namespace only the children that thread starts. A program is threaded once it spawns a thread, claims the fault hook with its waiter, starts the pool or the event loop, or runs a `--heap-sites` build with `DUSK_HEAP_SIGNAL` set, so unshare at the top of `main`, before any of those, or give the namespaces to a child. A new PID namespace never takes the process that unshares it, only the children it starts after, the first of them its PID 1.
 
 `timer_fd(0, every)` fires at once rather than disarming the timer, and `timer_fd(0, 0)`, which would never fire, and a negative time are refused. A `TimerFd` is a generation checked handle with `timer_fd_close` its one release, so a closed timer answers `timer descriptor is closed` through every copy. Its descriptor turns readable at each expiry, so `std.async.io`'s `readable` takes it; close the timer only once no `readable` future is armed on its number.
 
@@ -1061,7 +1063,7 @@ Added in 2.0.0. The flag values `std.linux` takes, each a function answering the
 
 ## std.term
 
-Added in 2.0.0. A terminal's modes, its size, and the controlling terminal. A raw terminal is put back however the program ends but one: until `term_set` puts back the state `term_raw` saved, the runtime keeps a copy of it, and a fault, through an action the fault funnel runs before the hook, and an exit, a return from `main` included, each set the terminal back to it. A death by a signal runs neither, so a program killed by SIGKILL, or by a signal it neither blocks nor ignores, leaves its terminal raw, and `stty sane` repairs it. Native targets only.
+Added in 2.0.0. A terminal's modes, its size, and the controlling terminal. A raw terminal is put back however the program ends but one: the first `term_raw` of a terminal makes the runtime keep the state from before it, until `term_set` sets the state that first `term_raw` answered, and a fault, through an action the fault funnel runs before the hook, and an exit, a return from `main` included, each set the terminal back to it. A death by a signal runs neither, so a program killed by SIGKILL, or by a signal it neither blocks nor ignores, leaves its terminal raw, and `stty sane` repairs it. Native targets only.
 
 | Function                                                  | Description                                                         |
 | --------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -1092,7 +1094,9 @@ func read_keys(fd: int64) -> error {
 }
 ```
 
-`term_raw`'s `TCSAFLUSH` drops input typed ahead and not yet read, and `term_set`'s and `term_echo`'s `TCSADRAIN` waits for output already written and keeps typed ahead input. A process in a background process group of its terminal that changes the terminal's state or its foreground group is stopped by SIGTTOU unless it blocks or ignores that signal. A `TermState` is a generation checked handle with `term_state_free` its one release, so a freed state answers `terminal state is freed` through every copy. The runtime keeps 32 raw terminals at once, `too many terminals are raw at once; restore one with term_set first` past that.
+`term_raw`'s `TCSAFLUSH` drops input typed ahead and not yet read, and `term_set`'s and `term_echo`'s `TCSADRAIN` waits for output already written and keeps typed ahead input. A process in a background process group of its terminal that changes the terminal's state or its foreground group is stopped by SIGTTOU unless it blocks or ignores that signal. A `TermState` is a generation checked handle with `term_state_free` its one release, so a freed state answers `terminal state is freed` through every copy.
+
+The runtime keeps one restore per terminal, known by the device its descriptor opens rather than the descriptor's number. A second `term_raw` of a raw terminal answers the raw state and leaves the kept state alone, so going raw twice and setting the first state back, or neither, ends with the terminal as it was found. A terminal that takes a closed one's descriptor number is never set to the closed one's state, and a restore whose terminal is closed gives its slot back. The runtime keeps 32 raw terminals open at once, `too many terminals are raw at once; restore one with term_set first` past that. The restore blocks SIGTTOU while it writes, so a program that handed its terminal's foreground to a job still ends and still sets the terminal back.
 
 A library built with `build --lib` leaves its host's terminal alone: `term_set`, `term_raw`, `term_echo`, `term_take_control`, and `term_set_foreground` answer `a library does not change its host's terminal`, and the reads still answer.
 
