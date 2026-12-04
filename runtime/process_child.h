@@ -29,8 +29,8 @@
    4. descriptors: each standard stream's source dup'd onto 0, 1, or 2 (a source
       already on its number loses close on exec instead), each kept descriptor loses
       close on exec, and every other descriptor from 3 up is closed, the error pipe
-      aside: close_range(2) over the gaps, or a walk of /proc/self/fd, or, with
-      neither, a failure here rather than a leak.
+      aside: close_range(2) over the gaps, or, on any failure of it, a walk of
+      /proc/self/fd, and when the walk fails too, a failure here rather than a leak.
    5. credentials: setgroups(2) when asked or implied, then setresgid(2) and
       setresuid(2) with all three ids each, so no saved id is left to regain.
    6. directory: umask(2), then chdir(2), after the drop, so the directory is entered
@@ -290,8 +290,8 @@ static long cool_ch_namespaces(const cool_child_plan *p) {
 }
 
 /* Closes every descriptor from 3 up that p->keep does not name by walking
-   /proc/self/fd, for a kernel without close_range. Closing while the walk reads is
-   safe: the directory reads in descriptor order. */
+   /proc/self/fd, for a kernel without close_range or a filter that refuses it.
+   Closing while the walk reads is safe: the directory reads in descriptor order. */
 static long cool_ch_close_walk(const cool_child_plan *p) {
     long dfd = cool_ch_sys4(SYS_openat, AT_FDCWD, "/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
     if (dfd < 0) {
@@ -329,7 +329,9 @@ static long cool_ch_close_walk(const cool_child_plan *p) {
 }
 
 /* Closes every descriptor from 3 up but the kept ones: close_range over each gap,
-   else the /proc walk, else a failure. */
+   and on any failure of it the /proc walk, else a failure. A kernel without
+   close_range answers ENOSYS, and a seccomp profile that predates it often answers
+   EPERM, so every error takes the walk, which closes whatever is left. */
 static long cool_ch_close_others(const cool_child_plan *p) {
     unsigned long first = 3;
     for (int k = 0; k <= p->nkeep; k++) {
@@ -339,11 +341,8 @@ static long cool_ch_close_others(const cool_child_plan *p) {
         }
         if (last >= first) {
             long r = cool_ch_sys3(SYS_close_range, first, last > 0xffffffffUL ? 0xffffffffUL : last, 0);
-            if (r == -ENOSYS) {
-                return cool_ch_close_walk(p);
-            }
             if (r < 0) {
-                return r;
+                return cool_ch_close_walk(p);
             }
         }
         if (k < p->nkeep) {

@@ -1,0 +1,102 @@
+@paradigm procedural
+
+@import std.command
+@import std.signal
+@import std.functional.maybe
+
+// A failed cmd_exec leaves a blocked signal pending, and a successful one hands it
+// to the new image still pending. SIGUSR1 is fatal at its default, so a failed exec
+// that unblocked it would end the process; SIGCHLD and SIGWINCH are ignored at their
+// default, so writing the default over them would discard them
+
+// The program's own pid, until std names one
+foreign "C" {
+    func getpid() -> int32
+}
+
+// The name a pending signal is printed under
+func label(s: Signal) -> string {
+    match s {
+        Usr1 => return "usr1",
+        Chld => return "chld",
+        Winch => return "winch",
+        _ => return "other",
+    }
+}
+
+// Prints every signal of set pending on this thread, read off a signal descriptor
+func drain(set: Signal[], who: string) -> void {
+    sfd, fe := signal_fd(set)
+    if fe.exists() {
+        println(fe.message)
+        return
+    }
+    mut is_done: bool = false
+    while !is_done {
+        ev, e := signal_read(sfd)
+        if e.exists() {
+            println(e.message)
+            is_done = true
+        } else {
+            match ev {
+                Some(got) => println(f"{who}: {label(got.signal)} pending"),
+                None => {
+                    is_done = true
+                },
+            }
+        }
+    }
+    signal_fd_close(sfd)
+}
+
+// Sends each signal of set to this process
+func send_all(set: Signal[]) -> void {
+    pid: int64 = int64(getpid())
+    for s in set {
+        e := signal_send(pid, s)
+        e.ignore()
+    }
+}
+
+// The new image: SIGUSR1 arrives blocked and pending across the exec
+func new_image() -> int32 {
+    set: Signal[] = [Signal.Usr1]
+    be := signal_block(set)
+    if be.exists() {
+        println(be.message)
+        return 1
+    }
+    drain(set, "new image")
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 {
+        return new_image()
+    }
+    set: Signal[] = [Signal.Usr1, Signal.Chld, Signal.Winch]
+    be := signal_block(set)
+    if be.exists() {
+        println(be.message)
+        return 1
+    }
+    send_all(set)
+    c := cmd_new("/nonexistent/tool")
+    e := cmd_exec(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+    }
+    println("still running after the failed exec")
+    drain(set, "after the failed exec")
+    send_all([Signal.Usr1])
+    x := cmd_new("/proc/self/exe")
+    cmd_argv0(x, "cmd_exec_pending")
+    cmd_arg(x, "new")
+    xe := cmd_exec(x)
+    cmd_free(x)
+    if xe.exists() {
+        println(xe.message)
+    }
+    return 1
+}

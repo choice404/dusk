@@ -18,7 +18,9 @@
 
    The table's mutex is the lock every reap happens under. A spawn holds it across
    the fork and the pidfd_open, so no reaper can take a child's status before the
-   child is recorded; a wait blocks with the mutex released, on the pidfd with
+   child is recorded, and on a kernel that has pidfds a pidfd_open that fails kills
+   and reaps the new child under it and fails the spawn, so no entry there goes
+   without its pidfd; a wait blocks with the mutex released, on the pidfd with
    poll(2) or with waitid(2) and WNOWAIT, which waits without reaping, then takes the
    mutex and reaps with WNOHANG. A pid therefore never leaves the kernel's process
    table while an entry still names it without a recorded status, so the number is
@@ -725,8 +727,10 @@ static const char *cool_prep_env_value(const cool_cmd *c, const char *key) {
 
 /* The candidate paths: the path itself when it holds a '/', else the name joined
    with each entry of the PATH the child will see (the command's own PATH, else
-   this process's, else the system default), an empty entry meaning the current
-   directory. A candidate longer than PATH_MAX is skipped, as execvp does. */
+   this process's unless cmd_env_clear dropped it, else the C library's default).
+   An empty entry is skipped, where execvp reads it as the current directory, so a
+   stray colon in PATH never runs a program out of the directory the child starts
+   in. A candidate longer than PATH_MAX is skipped, as execvp does. */
 static int cool_prep_cands(cool_prep *pr, const cool_cmd *c) {
     const char *name = c->path;
     if (strchr(name, '/')) {
@@ -757,8 +761,8 @@ static int cool_prep_cands(cool_prep *pr, const cool_cmd *c) {
     for (const char *s = path;;) {
         const char *end = strchr(s, ':');
         size_t len = end ? (size_t)(end - s) : strlen(s);
-        if ((len ? len : 1) + 1 + namelen < PATH_MAX) {
-            char *cand = len ? cool_join3(s, len, "/", name) : cool_join3(".", 1, "/", name);
+        if (len > 0 && len + 1 + namelen < PATH_MAX) {
+            char *cand = cool_join3(s, len, "/", name);
             if (cool_prep_own(pr, cand) != 0) {
                 return -1;
             }
@@ -1566,16 +1570,29 @@ int64_t cool_reap_orphans(void) {
 /* ---- spawn ---- */
 
 /* The exit descriptor of a new child: a pidfd on Linux 5.3 and later, a kqueue
-   watching for its exit on the BSDs and macOS (untested); -1 without one. */
-static int cool_child_exit_fd(pid_t pid, int *is_pidfd) {
+   watching for its exit on the BSDs and macOS (untested), or -1 without one.
+   *is_pidfd is set only once a pidfd is open at 3 or above. *fatal is the errno
+   of a pidfd that could not be opened on a kernel that has them, out of
+   descriptors say, which the spawn must fail with: a child kept without its pidfd
+   would be signalled and waited for by its number. A kernel with no pidfd_open
+   answers ENOSYS, and a seccomp profile that predates it EPERM, and there every
+   child goes without one, so neither is fatal. */
+static int cool_child_exit_fd(pid_t pid, int *is_pidfd, int *fatal) {
     *is_pidfd = 0;
+    *fatal = 0;
 #if defined(__linux__)
     int fd = (int)syscall(SYS_pidfd_open, pid, 0);
     if (fd < 0) {
+        *fatal = errno == ENOSYS || errno == EPERM ? 0 : errno;
+        return -1;
+    }
+    fd = cool_proc_lift(fd);
+    if (fd < 0) {
+        *fatal = errno;
         return -1;
     }
     *is_pidfd = 1;
-    return cool_proc_lift(fd);
+    return fd;
 #elif defined(COOL_PROC_KQUEUE)
     int kq = kqueue();
     if (kq < 0) {
@@ -1644,7 +1661,21 @@ static int64_t cool_spawn_fork(cool_prep *pr) {
             memset(&e, 0, sizeof e);
             e.pid = pid;
             e.seq = ++cool_child_seq;
-            e.xfd = cool_child_exit_fd(pid, &e.is_pidfd);
+            int fatal = 0;
+            e.xfd = cool_child_exit_fd(pid, &e.is_pidfd, &fatal);
+            if (fatal != 0) {
+                /* Killed and reaped here, under the lock, so no child runs without the
+                   descriptor its kills and waits rely on */
+                kill(pid, SIGKILL);
+                int st = 0;
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+                }
+                pr->err = fatal;
+                pr->stage = COOL_STAGE_FORK;
+                cool_ht_unlock(&cool_child_tab);
+                pthread_sigmask(SIG_SETMASK, &old, NULL);
+                return 0;
+            }
             for (int t = 0; t < 3; t++) {
                 e.fds[t] = pr->pfd[t];
                 pr->pfd[t] = -1;
@@ -1722,25 +1753,73 @@ int64_t cool_cmd_spawn(int64_t h, int64_t *out3) {
 
 /* ---- exec ---- */
 
-/* Sets every signal to the disposition the plan gives it, saving the old ones. */
+/* The handler a signal ignored now and at its default in the new image holds across
+   the exec. execve resets a caught signal to its default, so the new image starts
+   with the default, while this image, should the exec fail or another thread write
+   to a closed pipe meanwhile, still takes the signal as nothing and the write still
+   answers EPIPE. */
+static void cool_exec_nothing(int s) {
+    (void)s;
+}
+
+/* Moves each signal to what the new image needs, saving the old action of each one
+   it writes. A signal already right is left alone, since writing SIG_DFL or SIG_IGN
+   discards a pending instance; a caught one the new image takes at its default
+   keeps its handler, which execve resets; an ignored one the new image takes at its
+   default gets the empty handler; only a signal the new image ignores is written
+   SIG_IGN. */
 static void cool_exec_dispositions(const cool_child_plan *p, struct sigaction *saved, unsigned char *changed) {
     for (int s = 1; s < COOL_CH_NSIG && s < NSIG; s++) {
         changed[s] = 0;
         if (s == SIGKILL || s == SIGSTOP || (s > 31 && s < p->rtmin)) {
             continue;
         }
+        if (sigaction(s, NULL, &saved[s]) != 0) {
+            continue;
+        }
+        int is_ignored = !(saved[s].sa_flags & SA_SIGINFO) && saved[s].sa_handler == SIG_IGN;
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
-        sa.sa_handler = p->ign[s] ? SIG_IGN : SIG_DFL;
         sigemptyset(&sa.sa_mask);
-        changed[s] = sigaction(s, &sa, &saved[s]) == 0;
+        if (p->ign[s]) {
+            if (is_ignored) {
+                continue;
+            }
+            sa.sa_handler = SIG_IGN;
+        } else {
+            if (!is_ignored) {
+                continue;
+            }
+            sa.sa_handler = cool_exec_nothing;
+            sa.sa_flags = SA_RESTART;
+        }
+        changed[s] = sigaction(s, &sa, NULL) == 0;
+    }
+}
+
+/* The mask the exec runs under: each signal blocked in old and pending now stays
+   blocked, so the new image inherits it pending and a failed exec returns with it
+   still pending, and every other signal is unblocked, as the new image should start. */
+static void cool_exec_mask(const sigset_t *old, sigset_t *mask) {
+    sigset_t pending;
+    sigemptyset(mask);
+    if (sigpending(&pending) != 0) {
+        return;
+    }
+    for (int s = 1; s < NSIG; s++) {
+        if (sigismember(old, s) == 1 && sigismember(&pending, s) == 1) {
+            sigaddset(mask, s);
+        }
     }
 }
 
 /** Replaces this process with the command, honoring its argv, argv0, environment,
  *  kept descriptors, and ignored signals. Returns only on failure: 1 with an errno
  *  in out3[1] and the stage in out3[2], or 2 with a refusal code and its detail. A
- *  failed exec leaves the process as it was. */
+ *  failed exec restores the dispositions it wrote, the mask, and the kept
+ *  descriptors' flags, and a signal blocked and pending at the call is pending
+ *  still; one the new image ignores was discarded when it was set ignored, and one
+ *  blocked but not pending is unblocked while the exec runs. */
 int64_t cool_cmd_exec(int64_t h, int64_t *out3) {
     cool_prep pr;
     cool_prep_init(&pr);
@@ -1768,14 +1847,14 @@ int64_t cool_cmd_exec(int64_t h, int64_t *out3) {
     fflush(stdout);
     sigset_t all;
     sigset_t old;
-    sigset_t empty;
+    sigset_t mask;
     sigfillset(&all);
-    sigemptyset(&empty);
     pthread_sigmask(SIG_SETMASK, &all, &old);
     struct sigaction saved[COOL_CH_NSIG];
     unsigned char changed[COOL_CH_NSIG];
     cool_exec_dispositions(&pr.plan, saved, changed);
-    pthread_sigmask(SIG_SETMASK, &empty, NULL);
+    cool_exec_mask(&old, &mask);
+    pthread_sigmask(SIG_SETMASK, &mask, NULL);
     int err = ENOENT;
     int seen_eacces = 0;
     for (int i = 0; i < pr.plan.ncands; i++) {

@@ -8,8 +8,10 @@
  *
  *  No shell ever reads an argument, so a space, a quote, or a $ in one is just a
  *  byte. A program named without a / is looked for on the PATH the child will see,
- *  the command's own PATH when cmd_env sets one, else this process's; each
- *  candidate is tried in turn, and a candidate that is not executable is remembered,
+ *  the command's own PATH when cmd_env sets one, else this process's unless
+ *  cmd_env_clear dropped it, else the C library's default; an empty entry is
+ *  skipped rather than read as the current directory. Each candidate is tried in
+ *  turn, and a candidate that is not executable is remembered,
  *  so the error is Permission denied when one was found and No such file or
  *  directory when none was. A file the kernel cannot execute, a script with no #!
  *  line among them, is Exec format error; no shell is tried in its place.
@@ -119,11 +121,27 @@ export enum ExitStatus {
     Continued,
 }
 
+// The byte count a builder entry reads from cbuf(s). str_len stops at the first NUL
+// while s holds every byte, so a NUL inside s would hand C a shorter text than the
+// program compares and prints. The prefix up to the first NUL differs from s exactly
+// when one sits inside, and then the count reaches one byte further, onto that NUL,
+// so the entry refuses the text by name
+func cmd_span(s: string) -> int64 {
+    n: int64 = str_len(s)
+    head: string = substring(s, 0, n)
+    has_nul: bool = head != s
+    free(head)
+    if has_nul {
+        return n + 1
+    }
+    return n
+}
+
 // Hands the bytes of s to a builder entry that copies them, which is 0 for cmd_arg,
 // 1 for cmd_argv0, 2 for cmd_dir, and 3 for cmd_env_remove
 func cmd_text(h: int64, which: int64, s: string) -> void {
     buf: *raw char = cbuf(s)
-    n: int64 = str_len(s)
+    n: int64 = cmd_span(s)
     if which == 0 {
         cool_cmd_arg_n(h, buf, n)
     } else if which == 1 {
@@ -150,7 +168,7 @@ func cmd_text(h: int64, which: int64, s: string) -> void {
  *  cmd_free(c) */
 export func cmd_new(path: string) -> Command {
     buf: *raw char = cbuf(path)
-    h: int64 = cool_cmd_new_n(buf, str_len(path))
+    h: int64 = cool_cmd_new_n(buf, cmd_span(path))
     free(buf)
     return Command { h: h }
 }
@@ -188,7 +206,7 @@ export func cmd_argv0(c: Command, name: string) -> void {
 export func cmd_env(c: Command, key: string, value: string) -> void {
     kb: *raw char = cbuf(key)
     vb: *raw char = cbuf(value)
-    cool_cmd_env_n(c.h, kb, str_len(key), vb, str_len(value))
+    cool_cmd_env_n(c.h, kb, cmd_span(key), vb, cmd_span(value))
     free(kb)
     free(vb)
 }
@@ -202,8 +220,8 @@ export func cmd_env_remove(c: Command, key: string) -> void {
 
 /** Starts the child's environment empty instead of a copy of this program's, and
  *  drops every earlier cmd_env and cmd_env_remove; cmd_env calls after it add to the
- *  empty environment. The PATH search still reads this program's PATH unless cmd_env
- *  sets one.
+ *  empty environment. After cmd_env_clear a bare name is searched on the C library's
+ *  default PATH, /bin:/usr/bin under glibc, unless cmd_env sets one.
  *  @param c the command */
 export func cmd_env_clear(c: Command) -> void {
     cool_cmd_env_clear(c.h)
@@ -295,8 +313,10 @@ export func cmd_group(c: Command, pgid: int64) -> void {
 
 /** Runs the child as user uid and group gid: real, effective, and saved ids alike,
  *  so the child cannot regain the old ones. Changing them takes privilege, root or
- *  CAP_SETUID and CAP_SETGID; a failure stops the spawn. Run as root without
- *  cmd_groups, the child's supplementary groups are cleared too.
+ *  CAP_SETUID and CAP_SETGID; a failure stops the spawn. Only a program running as
+ *  root, effective uid 0, has the child's supplementary groups cleared when
+ *  cmd_groups is not called; one holding CAP_SETGID without being root hands the
+ *  child its own, so call cmd_groups to set them.
  *  @param c the command
  *  @param uid the user id
  *  @param gid the group id */
@@ -499,11 +519,18 @@ export func cmd_spawn(c: Command) -> (Child, error) {
  *  cmd_groups, cmd_session, cmd_group, cmd_umask, cmd_unshare, or cmd_map_root, is
  *  refused by name; set it in this process first or spawn instead.
  *
- *  Exec from a point where no other thread writes to a pipe or a socket: the signal
- *  dispositions move to the child's just before the exec, so for that moment
- *  SIGPIPE is at its default, and another thread's write to a closed pipe or socket
- *  ends the process instead of answering EPIPE. A failed exec restores the
- *  dispositions, the mask, and the kept descriptors' close on exec flags.
+ *  Just before the exec each signal moves to what the new image needs. One this
+ *  program ignores and the new image takes at its default is caught by an empty
+ *  handler meanwhile, which exec resets to the default, so a write to a closed pipe
+ *  still answers EPIPE; one the new image ignores and this program does not is set
+ *  ignored, which discards an instance of it already pending. A signal blocked and
+ *  pending at the call stays blocked across the exec, so the new image inherits it
+ *  pending; every other one is unblocked while the exec runs, so a signal at its
+ *  default that arrives in that instant takes its default action, as it would a
+ *  moment later in the new image. A failed exec restores the dispositions it
+ *  changed, the mask, and the kept descriptors' close on exec flags, and a signal
+ *  blocked and pending at the call is pending still, save one this program ignores
+ *  and the new image would not, which restoring the ignore discards.
  *  @param c the command
  *  @return the error, the reason the exec failed, since a return means it did */
 export func cmd_exec(c: Command) -> error {
@@ -543,9 +570,11 @@ func cmd_status(state: int64, value: int64, core: int64) -> ExitStatus {
  *  device unless cmd_stdin sets Inherit or Fd; a piped stdin is refused, since
  *  nothing would write it. The call returns once both pipes reach their end, so a
  *  grandchild that keeps one open, a daemon the child started, keeps it waiting after
- *  the child itself has exited. Output holding a NUL byte answers output holds a NUL
- *  byte with both strings empty. If reading fails, the child is killed and waited
- *  for before the error returns.
+ *  the child itself has exited. Nothing bounds it: the output is held in memory
+ *  however large it grows, and there is no timeout, so a child that never ends keeps
+ *  the call waiting; spawn with piped streams to bound either. Output holding a NUL
+ *  byte answers output holds a NUL byte with both strings empty. If reading fails,
+ *  the child is killed and waited for before the error returns.
  *  @param c the command
  *  @return stdout and stderr as fresh strings the caller owns and frees, the exit
  *  status, and an error
@@ -686,7 +715,9 @@ export func child_try_wait(c: Child) -> (ExitStatus, error) {
 
 /** Waits for the child's next change of state, for job control: Stopped when a
  *  signal stops it, Continued when SIGCONT resumes it, or the exit. Each stop and
- *  continue is answered once; an exit is recorded like child_wait's.
+ *  continue is answered once, and a stop not collected before the continue that
+ *  ends it is answered once, as Continued, as the kernel reports it. An exit is
+ *  recorded like child_wait's.
  *  @param c the child
  *  @return the status paired with an error */
 export func child_wait_state(c: Child) -> (ExitStatus, error) {
@@ -716,17 +747,20 @@ export func child_kill(c: Child, s: Signal) -> error {
 
 /** A descriptor that becomes readable once the child exits, its pidfd, for a poll
  *  of the program's own or the event loop's readable. It is borrowed until
- *  child_close; read the status with child_try_wait once it is readable.
+ *  child_close; read the status with child_try_wait once it is readable. Close the
+ *  child only after a readable armed on it has completed: child_close closes the
+ *  descriptor, and a watch still armed on a closed one never fires, so its await
+ *  never returns and reactor_stop reports the watch still armed.
  *  @param c the child
- *  @return the descriptor paired with an error, child handle is closed or no
- *  pidfd on this kernel */
+ *  @return the descriptor paired with an error, child handle is closed, or no
+ *  pidfd_open on this system */
 export func child_exit_fd(c: Child) -> (int64, error) {
     fd: int64 = cool_child_fd(c.h, 3)
     if fd == -3 {
         return (-1, child_failure(fd))
     }
     if fd < 0 {
-        return (-1, error { message: "this child has no exit descriptor; pidfd_open needs Linux 5.3 or later" })
+        return (-1, error { message: "this child has no exit descriptor; this system has no pidfd_open, Linux 5.3 or later, or a filter refuses it" })
     }
     return (fd, error {})
 }
@@ -734,7 +768,9 @@ export func child_exit_fd(c: Child) -> (int64, error) {
 /** Closes the child's handle and every copy: the parent's ends of its pipes at once,
  *  and its exit descriptor once its status is recorded. A child that has not been
  *  waited for is not killed; the runtime reaps it once it exits, at a later
- *  cmd_spawn or reap_orphans. A second close does nothing.
+ *  cmd_spawn or reap_orphans. A wait already blocked on the child through another
+ *  copy stays blocked until the child exits, then answers child handle is closed.
+ *  A second close does nothing.
  *  @param c the child */
 export func child_close(c: Child) -> void {
     cool_child_close(c.h)
@@ -744,7 +780,8 @@ export func child_close(c: Child) -> void {
  *  has its status recorded for its handle, and every other one, an orphan
  *  reparented to this process as PID 1 or a subreaper, is reaped and counted. That
  *  includes a child a C library started and meant to wait for itself, which then
- *  loses its status, and a shell run started while this runs. To learn which of
+ *  loses its status, and a child of run, run_capture, or proc_open in progress on
+ *  another thread, which then answers a wrong status. To learn which of
  *  its own children exited, a supervisor calls child_try_wait on each, or awaits
  *  readable on each child_exit_fd. In a library built with build --lib the host's
  *  children are the host's: only the children std.command started are reaped, and
