@@ -332,6 +332,65 @@ func check_int_lit_fits(tc: *TypeChecker, expr: int64, target: int64) -> void {
     if ok { check_const_fits(tc, target, nt, v, over, e.lo, e.hi) }
 }
 
+// The scalar leaf of the fit walk for a char or a rune target. An unsuffixed integer
+// literal, a negated one, or an expression of them names a byte or a Unicode scalar
+// value there, so its value must lie in the range the target holds, 0 to 255 for a
+// char and 0 to 1114111 (0x10FFFF) for a rune. A cast, `char(300)`, is a value
+// conversion and is not a site, so it wraps as before
+func check_scalar_lit_fits(tc: *TypeChecker, expr: int64, is_rune: bool) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr)
+    ok, v, over := bare_const_int(tc, expr)
+    if !ok { return }
+    mut high: int64 = 255
+    if is_rune { high = 1114111 }
+    if !over && v >= 0 && v <= high { return }
+    tc_emit(tc, scalar_fit_msg(v, over, is_rune), e.lo, e.hi)
+}
+
+// The reject a char or rune literal earns, naming the value, the type, and its range,
+// and the cast that spells a wrap on purpose
+func scalar_fit_msg(v: int64, over: bool, is_rune: bool) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    if over {
+        sb_push(b, "constant expression overflows int64 and")
+    } else {
+        sb_push(b, "literal ")
+        sb_push_int(b, v)
+    }
+    if is_rune {
+        sb_push(b, " does not fit in rune, which holds 0 to 1114111 (0x10FFFF); cast with rune(..) if the wrap is meant")
+    } else {
+        sb_push(b, " does not fit in char, which holds 0 to 255; cast with char(..) if the wrap is meant")
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The operand of an alloc ranged against the pointee. An array literal whose length
+// differs from an array pointee already earns the pointer's own length sentence at the
+// site, so only its elements are ranged here
+func check_alloc_operand_fits(tc: *TypeChecker, arg: int64, pointee: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, arg)
+    pn: TyNode = ty_get((*tc).ty, pointee)
+    if e.kind != xk_array() || pn.kind != tyk_array() || e.b == pn.w {
+        check_lit_fits_target(tc, arg, pointee)
+        return
+    }
+    for i in 0..e.b {
+        check_lit_fits_target(tc, vec_get((*a).kids, e.a + i), pn.a)
+    }
+}
+
+// Whether a call is spelled alloc, the builtin no binding may shadow
+func calls_alloc_builtin(a: *Ast, e: ExprNode) -> bool {
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    return callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "alloc")
+}
+
 // The spelling a fixed array type has in source, built for the length reject below
 // so it can name the type the literal is written into. ty_render answers "an array"
 // for every array alike, which says nothing about the count that failed, so the
@@ -422,6 +481,16 @@ export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) 
     nt: TyNode = ty_get((*tc).ty, target)
     if nt.kind == tyk_int() {
         check_int_lit_fits(tc, expr, target)
+        return
+    }
+    if nt.kind == tyk_char() || nt.kind == tyk_rune() {
+        check_scalar_lit_fits(tc, expr, nt.kind == tyk_rune())
+        return
+    }
+    // The value alloc copies into the object is written at the pointee's type, so a
+    // literal there is ranged against the pointee the site declares
+    if nt.kind == tyk_ptr() && e.kind == xk_call() && e.c == 1 && calls_alloc_builtin(a, e) {
+        check_alloc_operand_fits(tc, vec_get((*a).kids, e.b), nt.a)
         return
     }
     if nt.kind == tyk_array() || nt.kind == tyk_slice() {
