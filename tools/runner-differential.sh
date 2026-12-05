@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # runner-differential.sh: prove a rewrite of the test runner changed nothing the
 # suite can see. The previous release's runner source is taken from git at the
-# tag given, built with the previous release's compiler, and run over the
+# tag given, built with the previous release's compiler against that tag's own
+# stdlib and runtime, and run over the
 # current manifest beside the runner built from the current tree (each in its
 # own scratch tree, so nothing under target/ moves); both reports must be byte
 # identical and both must pass.
@@ -15,7 +16,9 @@ PREV=$(realpath "$PREV"); BIN=$(realpath "$BIN"); DAWN=$(realpath "$DAWN")
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/old/tests/runner" "$WORK/old/target/dusk-out"
 for f in $(git ls-tree --name-only "$TAG" tests/runner/); do git show "$TAG:$f" > "$WORK/old/$f"; done
-cp -r lib "$WORK/old/lib"; cp -r runtime "$WORK/old/runtime"
+# The previous runner builds against its own tag's stdlib and runtime, since the
+# tree's stdlib may use surface the previous compiler cannot read
+git archive "$TAG" lib runtime | tar x -C "$WORK/old"
 ( cd "$WORK/old" && DUSK_HOME="$WORK/old" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build tests/runner/testrun.dusk' "$PREV" ) || { echo "runner-differential: FAIL: the previous runner does not build"; exit 1; }
 OLDRUN="$WORK/old/target/dusk-out/testrun"
 mkdir -p "$WORK/new/tests" "$WORK/new/target/dusk-out"
