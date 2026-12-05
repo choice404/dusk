@@ -83,21 +83,10 @@ export func is_enum_ref(s: *GenFuncState, id: int64) -> bool {
     return vid >= 0 && tag >= 0
 }
 
-export func gen_enum_ctor(s: *GenFuncState, name: string, variant: string, args_off: int64, args_len: int64) -> Val {
-    a: *Ast = (*(*s).ctx).ast
+// Writes a variant's tag word into the first member of an enum slot
+func ge_store_tag(s: *GenFuncState, name: string, ll: string, slot: string, tag: int64) -> void {
     c: *CTyArena = genctx_ctys((*s).ctx)
-    ety: int64 = cty_intern(c, ctyk_enum(), 0, 0, name)
-    eid: int64 = cty_enum_id(c, name)
-    vid, tag := ge_variant(a, eid, variant)
-    if vid < 0 {
-        emit_error((*s).module, "unsupported enum constructor")
-        return Val { ty: ety, op: gs_copy("undef") }
-    }
-    v: VariantNode = vec_get((*a).variants, vid)
-    offsets: *Vector<int64> = ge_field_offsets(c, v)
-    slot: string = gen_alloca(s, ety)
     tp: string = next_tmp((*s).fb)
-    ll: string = cty_ll(c, ety)
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, tp)
     sb_push(b, " = getelementptr ")
@@ -122,31 +111,64 @@ export func gen_enum_ctor(s: *GenFuncState, name: string, variant: string, args_
     free(tb)
     line((*s).fb, tt)
     free(tt)
+}
+
+// The address of an enum slot's payload bytes, its second member
+func ge_payload_ptr(s: *GenFuncState, ll: string, slot: string) -> string {
+    pp: string = next_tmp((*s).fb)
+    pb: *StringBuilder = alloc(sb_new())
+    sb_push(pb, pp)
+    sb_push(pb, " = getelementptr ")
+    sb_push(pb, ll)
+    sb_push(pb, ", ptr ")
+    sb_push(pb, slot)
+    sb_push(pb, ", i32 0, i32 1")
+    pt: string = gs_built(pb)
+    sb_free(pb)
+    free(pb)
+    line((*s).fb, pt)
+    free(pt)
+    return pp
+}
+
+/** Stores one already lowered constructor argument into its payload field. An argument
+ *  past the variant's declared fields stores nothing, as the constructor always has.
+ *  @params s the function state, v the variant, offsets its field offsets, pp the
+ *  payload address, i the field index, av the lowered argument */
+func ge_store_field(s: *GenFuncState, v: VariantNode, offsets: *Vector<int64>, pp: string, i: int64, av: Val) -> void {
+    if i >= v.fields_len { return }
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    // Adapt to the declared field type, then store at the field's byte offset
+    fid: int64 = vec_get((*a).kids, v.fields_off + i)
+    f: FieldNode = vec_get((*a).fields, fid)
+    fty: int64 = cty_lower_ast(c, a, f.ty)
+    fv: Val = adapt(s, av, fty)
+    fp: string = ge_field_ptr(s, pp, vec_get(offsets, i))
+    gen_store_slot(s, fty, fv.op, fp)
+}
+
+export func gen_enum_ctor(s: *GenFuncState, name: string, variant: string, args_off: int64, args_len: int64) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ety: int64 = cty_intern(c, ctyk_enum(), 0, 0, name)
+    eid: int64 = cty_enum_id(c, name)
+    vid, tag := ge_variant(a, eid, variant)
+    if vid < 0 {
+        emit_error((*s).module, "unsupported enum constructor")
+        return Val { ty: ety, op: gs_copy("undef") }
+    }
+    v: VariantNode = vec_get((*a).variants, vid)
+    offsets: *Vector<int64> = ge_field_offsets(c, v)
+    slot: string = gen_alloca(s, ety)
+    ll: string = cty_ll(c, ety)
+    ge_store_tag(s, name, ll, slot, tag)
     if args_len > 0 {
-        pp: string = next_tmp((*s).fb)
-        pb: *StringBuilder = alloc(sb_new())
-        sb_push(pb, pp)
-        sb_push(pb, " = getelementptr ")
-        sb_push(pb, ll)
-        sb_push(pb, ", ptr ")
-        sb_push(pb, slot)
-        sb_push(pb, ", i32 0, i32 1")
-        pt: string = gs_built(pb)
-        sb_free(pb)
-        free(pb)
-        line((*s).fb, pt)
-        free(pt)
+        pp: string = ge_payload_ptr(s, ll, slot)
         for i in 0..args_len {
             aid: int64 = vec_get((*a).kids, args_off + i)
             av: Val = gen_expr(s, aid)
-            if i < v.fields_len {
-                fid: int64 = vec_get((*a).kids, v.fields_off + i)
-                f: FieldNode = vec_get((*a).fields, fid)
-                fty: int64 = cty_lower_ast(c, a, f.ty)
-                fv: Val = adapt(s, av, fty)
-                fp: string = ge_field_ptr(s, pp, vec_get(offsets, i))
-                gen_store_slot(s, fty, fv.op, fp)
-            }
+            ge_store_field(s, v, offsets, pp, i, av)
         }
     }
     out: string = gen_load_slot(s, ety, slot)

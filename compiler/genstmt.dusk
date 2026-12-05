@@ -270,14 +270,17 @@ func gen_ret_val(s: *GenFuncState, expr: int64) -> Val {
     return gen_expr(s, expr)
 }
 
-func gen_return(s: *GenFuncState, expr: int64) -> void {
-    c: *CTyArena = genctx_ctys((*s).ctx)
-    if expr < 0 {
-        gen_emit_defers(s)
-        gen_default_ret(s)
+/** Hands an already lowered value back from the current function: adapt it to the
+ *  return type, run the defers, and leave. An async body completes its future through
+ *  the frame instead of a plain ret. Every return with a value ends here, so adapt,
+ *  the defers, and the terminator run in the same order for each of them.
+ *  @params s the function state, v the value to return */
+export func gen_return_value(s: *GenFuncState, v: Val) -> void {
+    if (*s).frame_on {
+        gen_async_return_val(s, v)
         return
     }
-    v: Val = gen_ret_val(s, expr)
+    c: *CTyArena = genctx_ctys((*s).ctx)
     av: Val = adapt(s, v, (*s).ret)
     gen_emit_defers(s)
     n: CTyNode = vec_get(cty_nodes(c), (*s).ret)
@@ -291,6 +294,20 @@ func gen_return(s: *GenFuncState, expr: int64) -> void {
     ret((*s).fb, ll, out)
     free(ll)
     (*s).terminated = true
+}
+
+// Lowers a return statement's value, or its absence, and leaves the function
+func gen_return(s: *GenFuncState, expr: int64) -> void {
+    if expr >= 0 {
+        gen_return_value(s, gen_ret_val(s, expr))
+        return
+    }
+    if (*s).frame_on {
+        gen_async_return(s, -1)
+        return
+    }
+    gen_emit_defers(s)
+    gen_default_ret(s)
 }
 
 func gen_if(s: *GenFuncState, st: StmtNode) -> void {
@@ -401,22 +418,22 @@ export func gen_stmt(s: *GenFuncState, sid: int64) -> void {
     if st.kind == sk_assign_op() { gen_assign_op(s, st.a, st.b, st.c)
         return }
     if st.kind == sk_return() {
-        if (*s).frame_on {
-            if st.a >= 0 {
-                re: ExprNode = vec_get((*a).exprs, st.a)
-                if re.kind == xk_await() {
-                    take: AwaitTake = gen_await_take(s, st.a)
-                    // A void element has nothing to load; the async return
-                    // path already skips the result store for a void return.
-                    tn: CTyNode = vec_get(cty_nodes(genctx_ctys((*s).ctx)), take.elem_ty)
-                    if tn.kind == ctyk_void() {
-                        gen_async_return_val(s, Val { ty: take.elem_ty, op: gs_copy("") })
-                    } else {
-                        gen_async_return_val(s, Val { ty: take.elem_ty, op: gen_load_slot(s, take.elem_ty, take.elem_slot) })
-                    }
-                } else { gen_async_return_val(s, gen_ret_val(s, st.a)) }
-            } else { gen_async_return(s, -1) }
-        } else { gen_return(s, st.a) }
+        if (*s).frame_on && st.a >= 0 {
+            re: ExprNode = vec_get((*a).exprs, st.a)
+            if re.kind == xk_await() {
+                take: AwaitTake = gen_await_take(s, st.a)
+                // A void element has nothing to load; the async return
+                // path already skips the result store for a void return.
+                tn: CTyNode = vec_get(cty_nodes(genctx_ctys((*s).ctx)), take.elem_ty)
+                if tn.kind == ctyk_void() {
+                    gen_return_value(s, Val { ty: take.elem_ty, op: gs_copy("") })
+                } else {
+                    gen_return_value(s, Val { ty: take.elem_ty, op: gen_load_slot(s, take.elem_ty, take.elem_slot) })
+                }
+                return
+            }
+        }
+        gen_return(s, st.a)
         return }
     if st.kind == sk_defer() {
         ds2: *Vector<int64> = (*s).defers
