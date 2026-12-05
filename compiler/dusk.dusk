@@ -35,6 +35,7 @@ func usage() -> void {
     printerr("  desugar <file> load + desugar, dump the merged AST")
     printerr("  check <file>  type check a source file and report diagnostics")
     printerr("  check --json <file>  report diagnostics as JSON")
+    printerr("  check, build, run --deny-warnings  fail when the type pass warns")
     printerr("  mono <file>   check, then dump the mono-expanded ground module")
     printerr("  ir <file>     lower the mono-expanded module to LLVM IR")
     printerr("  ir --target=wasm32 <file>  cross-emit the LLVM IR for wasm32-wasip1")
@@ -52,12 +53,6 @@ func usage() -> void {
     printerr("  doc --json <file>  emit the module's doc model as JSON")
     printerr("build, run, check, and ir with no file compile the @root of the package.dawn")
     printerr("found by walking up from the working directory.")
-}
-
-// Whether a command that reached here with no file compiles a project rather than one
-// named file. build, run, and ir take a project as well, once their flags are read.
-func takes_project(cmd: string) -> bool {
-    return str_eq(cmd, "check")
 }
 
 // Reports why there is nothing to compile: the manifest's own fault when one is there
@@ -83,33 +78,25 @@ func project_build(prog: string, argv: string[], run_it: bool, bo: BuildOpts) ->
     return build_module(prog, pr.path, run_it, argv, argv.len, true, bo)
 }
 
-// Checks the project the working directory sits in. Every other
-// command is asked about one file, so it still says so; build, run, and ir read
-// their own flags first and reach the project on their own.
-func run_project_cmd(cmd: string, argv: string[]) -> int32 {
-    if !takes_project(cmd) {
-        printerr("dusk: this command needs a file argument")
-        usage()
-        return 1
-    }
-    pr: ProjectRoot = project_root()
-    if !pr.ok {
-        return no_project(pr)
-    }
-    return cmd_check(pr.path, argv[0], true)
+// Refuses a dump command given no file: every one is asked about one file. check,
+// build, run, and ir read their own flags first and reach the project on their own.
+func no_file() -> int32 {
+    printerr("dusk: this command needs a file argument")
+    usage()
+    return 1
 }
 
 // `dusk build --lib` with no file archives the project: the manifest's @root is the
 // module and @package is the stem, so the library carries the package's own name.
-func project_lib(prog: string, release: bool) -> int32 {
+func project_lib(prog: string, release: bool, deny: bool) -> int32 {
     pr: ProjectRoot = project_root()
     if !pr.ok {
         return no_project(pr)
     }
     if str_len(pr.stem) > 0 {
-        return build_lib_named(prog, pr.path, pr.stem, true, release)
+        return build_lib_named(prog, pr.path, pr.stem, true, release, deny)
     }
-    return build_lib_named(prog, pr.path, stem_of(pr.path), true, release)
+    return build_lib_named(prog, pr.path, stem_of(pr.path), true, release, deny)
 }
 
 // Dispatches `build` on the flags it was given: an archive or an executable, of a
@@ -123,9 +110,9 @@ func run_build_cmd(argv: string[]) -> int32 {
     }
     if b.lib {
         if b.has_file {
-            return build_lib(argv[0], b.file, b.release)
+            return build_lib(argv[0], b.file, b.release, b.deny_warnings)
         }
-        return project_lib(argv[0], b.release)
+        return project_lib(argv[0], b.release, b.deny_warnings)
     }
     if !b.has_file {
         return project_build(argv[0], argv, false, b)
@@ -172,11 +159,35 @@ func run_ir_cmd(argv: string[]) -> int32 {
     return cmd_ir(pr.path, argv[0], target, true, io.gen)
 }
 
+// Dispatches `check`: --json, which writes the diagnostics as one JSON document, and
+// --deny-warnings, which fails the check when the type pass warned, sit before the
+// file in any order. The first other word is the file, and with none the check takes
+// the project the working directory sits under.
+func run_check_cmd(argv: string[]) -> int32 {
+    mut json: bool = false
+    mut deny: bool = false
+    mut i: int64 = 2
+    while i < argv.len && (str_eq(argv[i], "--json") || str_eq(argv[i], "--deny-warnings")) {
+        if str_eq(argv[i], "--json") { json = true } else { deny = true }
+        i++
+    }
+    if i < argv.len {
+        if json { return cmd_check_json(argv[i], argv[0], false, deny) }
+        return cmd_check(argv[i], argv[0], false, deny)
+    }
+    pr: ProjectRoot = project_root()
+    if !pr.ok {
+        return no_project(pr)
+    }
+    if json { return cmd_check_json(pr.path, argv[0], true, deny) }
+    return cmd_check(pr.path, argv[0], true, deny)
+}
+
 // Dispatches a command that takes a source file argument, reporting a usage error
 // when the file is missing.
 func run_file_cmd(cmd: string, argv: string[]) -> int32 {
     if argv.len < 3 {
-        return run_project_cmd(cmd, argv)
+        return no_file()
     }
     path: string = argv[2]
     if str_eq(cmd, "lex") {
@@ -190,15 +201,6 @@ func run_file_cmd(cmd: string, argv: string[]) -> int32 {
     }
     if str_eq(cmd, "desugar") {
         return cmd_desugar(path, argv[0])
-    }
-    if str_eq(cmd, "check") {
-        // `check --json <file>` emits the diagnostics as JSON, mirroring
-        // `doc --json`: the flag sits at argv[2] and the file at argv[3]. Without
-        // it, the human diagnostics stream.
-        if argv.len >= 4 && str_eq(argv[2], "--json") {
-            return cmd_check_json(argv[3], argv[0])
-        }
-        return cmd_check(path, argv[0], false)
     }
     if str_eq(cmd, "mono") {
         return cmd_mono(path, argv[0])
@@ -247,7 +249,7 @@ func main(argc: int32, argv: string[]) -> int32 {
         return run_file_cmd(cmd, argv)
     }
     if str_eq(cmd, "check") {
-        return run_file_cmd(cmd, argv)
+        return run_check_cmd(argv)
     }
     if str_eq(cmd, "mono") {
         return run_file_cmd(cmd, argv)

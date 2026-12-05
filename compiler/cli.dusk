@@ -55,6 +55,26 @@ func emit_span_errors(files: *Vector<FileSrc>, errs: *Vector<SpanDiagnostic>) ->
     }
 }
 
+// Prints the type pass's warnings to stderr, each as `file: line:col: warning: message`
+// with its caret block, after every error the command printed
+func emit_warnings(files: *Vector<FileSrc>, warns: *Vector<SpanDiagnostic>) -> void {
+    for w in warns {
+        rendered: string = render_diag_as(files, w, "warning")
+        printerr(rendered)
+        free(rendered)
+    }
+}
+
+// Whether --deny-warnings turns the warnings into a failure, printing the line that
+// says so when it does
+func warnings_denied(warns: *Vector<SpanDiagnostic>, deny: bool) -> bool {
+    if !deny || vec_len(warns) == 0 {
+        return false
+    }
+    printerr("error: warnings are denied (--deny-warnings)")
+    return true
+}
+
 // The dedup key a ground diagnostic is matched against: its span and its message,
 // so an identical (lo, hi, msg) triple raised by both the mono pass and the ground
 // pass prints once, in emit order.
@@ -252,6 +272,7 @@ export func cmd_desugar(path: string, prog: string) -> int32 {
 // the deduped ground pass. A stage that a gate skipped leaves its group empty, so the
 // same outcome drives both the human renderer and the JSON face without either one
 // re-running the pipeline. files backs span rendering; has_module is the loader gate.
+// warnings are the type pass's, empty when the type pass never ran.
 struct CheckOutcome {
     load_diags: *Vector<LoadDiag>,
     has_module: bool,
@@ -260,6 +281,7 @@ struct CheckOutcome {
     type_errs: *Vector<SpanDiagnostic>,
     mono_errs: *Vector<SpanDiagnostic>,
     ground_errs: *Vector<SpanDiagnostic>,
+    warnings: *Vector<SpanDiagnostic>,
 }
 
 func no_spans() -> *Vector<SpanDiagnostic> {
@@ -305,10 +327,10 @@ func run_check_spine(path: string, prog: string, from_manifest: bool) -> CheckOu
     p: Program = load_project(path, prog, from_manifest)
     load_diags: *Vector<LoadDiag> = p.errors
     if vec_len(load_diags) > 0 {
-        return CheckOutcome { load_diags: load_diags, has_module: p.has_module, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans() }
+        return CheckOutcome { load_diags: load_diags, has_module: p.has_module, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans() }
     }
     if !p.has_module {
-        return CheckOutcome { load_diags: load_diags, has_module: false, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans() }
+        return CheckOutcome { load_diags: load_diags, has_module: false, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans() }
     }
     desugar(p.module)
     info: EscapeInfo = compute_escape_info(p.module)
@@ -319,7 +341,7 @@ func run_check_spine(path: string, prog: string, from_manifest: bool) -> CheckOu
     tc: *TypeChecker = typeck_run_with_info(p.module, info)
     type_errs: *Vector<SpanDiagnostic> = (*tc).errors
     if vec_len(resolve_errs) > 0 || vec_len(type_errs) > 0 {
-        return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: no_spans(), ground_errs: no_spans() }
+        return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: no_spans(), ground_errs: no_spans(), warnings: (*tc).warnings }
     }
     // Monomorphization contributes its inference and frame-view ban diagnostics,
     // so a type parameter no site pins down, or a channel element that would view
@@ -335,15 +357,16 @@ func run_check_spine(path: string, prog: string, from_manifest: bool) -> CheckOu
     m: *Mono = mono_expand(p.module, (*tc).ty)
     mono_errs: *Vector<SpanDiagnostic> = (*m).diags
     ground_errs: *Vector<SpanDiagnostic> = collect_ground_pass(m, mono_errs)
-    return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: mono_errs, ground_errs: ground_errs }
+    return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: mono_errs, ground_errs: ground_errs, warnings: (*tc).warnings }
 }
 
 /** Runs load with the per-file paradigm gate, desugar, name resolution, then the
  *  S3a type layer. from_manifest is passed through to the load, where it decides
  *  whether the project's own files register under a manifest relative spelling. Resolve diagnostics render first; typeck appends after. The gated
  *  spine is shared with cmd_check_json, so the two commands never diverge on which
- *  diagnostics they report; only the rendering differs. */
-export func cmd_check(path: string, prog: string, from_manifest: bool) -> int32 {
+ *  diagnostics they report; only the rendering differs. The warnings print after every
+ *  error and fail the check only when deny, --deny-warnings, is set. */
+export func cmd_check(path: string, prog: string, from_manifest: bool, deny: bool) -> int32 {
     o: CheckOutcome = run_check_spine(path, prog, from_manifest)
     ld: *Vector<LoadDiag> = o.load_diags
     emit_errors(ld)
@@ -353,46 +376,35 @@ export func cmd_check(path: string, prog: string, from_manifest: bool) -> int32 
     if !o.has_module {
         return 1
     }
-    re: *Vector<SpanDiagnostic> = o.resolve_errs
-    te: *Vector<SpanDiagnostic> = o.type_errs
-    emit_span_errors(o.files, re)
-    emit_span_errors(o.files, te)
-    if vec_len(re) > 0 {
+    // A gated stage left its group empty, so printing every group keeps the order
+    // resolve, typeck, mono, ground
+    emit_span_errors(o.files, o.resolve_errs)
+    emit_span_errors(o.files, o.type_errs)
+    emit_span_errors(o.files, o.mono_errs)
+    emit_span_errors(o.files, o.ground_errs)
+    emit_warnings(o.files, o.warnings)
+    if outcome_failed(o) {
         return 1
     }
-    if vec_len(te) > 0 {
+    if warnings_denied(o.warnings, deny) {
         return 1
     }
-    me: *Vector<SpanDiagnostic> = o.mono_errs
-    ge: *Vector<SpanDiagnostic> = o.ground_errs
-    emit_span_errors(o.files, me)
-    emit_span_errors(o.files, ge)
-    if vec_len(me) > 0 {
-        return 1
-    }
-    if vec_len(ge) > 0 {
-        return 1
-    }
-    b: *StringBuilder = alloc(sb_new())
-    sb_push(b, "ok: ")
-    sb_push(b, path)
-    out: string = substring(sb_cstr(b), 0, sb_size(b))
-    println(out)
-    sb_free(b)
-    free(b)
-    free(out)
+    println(f"ok: {path}")
     return 0
 }
 
 /** The machine face of cmd_check: runs the same gated spine and serializes its outcome
  *  as one JSON document to stdout in every case, clean or faulty, with a trailing
  *  newline and nothing on stderr. The exit code mirrors the human check, 0 clean and 1
- *  with any diagnostic, so a tool reads the code and the envelope and they agree. */
-export func cmd_check_json(path: string, prog: string) -> int32 {
-    o: CheckOutcome = run_check_spine(path, prog, false)
-    failed: bool = outcome_failed(o)
+ *  with any error, or any warning under deny, so a tool reads the code and the envelope
+ *  and they agree. */
+export func cmd_check_json(path: string, prog: string, from_manifest: bool, deny: bool) -> int32 {
+    o: CheckOutcome = run_check_spine(path, prog, from_manifest)
+    // A warning is an entry of severity warning and leaves ok true, unless deny says
+    // warnings fail the check
+    failed: bool = outcome_failed(o) || (deny && vec_len(o.warnings) > 0)
     ok: bool = !failed
-    out: string = check_json(path, ok, o.files, o.load_diags, o.resolve_errs, o.type_errs, o.mono_errs, o.ground_errs)
+    out: string = check_json(path, ok, o.files, o.load_diags, o.resolve_errs, o.type_errs, o.mono_errs, o.ground_errs, o.warnings)
     print(out)
     free(out)
     if failed {
@@ -472,8 +484,9 @@ export func cmd_mono(path: string, prog: string) -> int32 {
  *  ground module to LLVM IR. The build commands share this path so every front-end
  *  gate observes the same diagnostics before codegen runs. Under --layout-check the
  *  ground pass hands codegen the layout kind of every expression of the module it
- *  lowers, and without it no table is built. */
-export func compile_ir_text(path: string, prog: string, target: string, from_manifest: bool, opts: GenOpts) -> CliIrResult {
+ *  lowers, and without it no table is built. The type pass's warnings print after the
+ *  front end's errors, and with deny, --deny-warnings, a warning fails the build. */
+export func compile_ir_text(path: string, prog: string, target: string, from_manifest: bool, opts: GenOpts, deny: bool) -> CliIrResult {
     no_exp: *Vector<string> = alloc(vec_new())
     p: Program = load_project(path, prog, from_manifest)
     errs: *Vector<LoadDiag> = p.errors
@@ -491,10 +504,9 @@ export func compile_ir_text(path: string, prog: string, target: string, from_man
     tc: *TypeChecker = typeck_run_with_info(p.module, info)
     type_errs: *Vector<SpanDiagnostic> = (*tc).errors
     emit_span_errors(p.files, type_errs)
-    if vec_len(resolve_errs) > 0 {
-        return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
-    }
-    if vec_len(type_errs) > 0 {
+    warns: *Vector<SpanDiagnostic> = (*tc).warnings
+    if vec_len(resolve_errs) > 0 || vec_len(type_errs) > 0 {
+        emit_warnings(p.files, warns)
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
     foriter(p.module, (*tc).for_iters, (*tc).for_iter_asts)
@@ -505,10 +517,8 @@ export func compile_ir_text(path: string, prog: string, target: string, from_man
     gc: GroundCheck = run_ground_pass(ground, m, opts.layout.check)
     ground_news: *Vector<SpanDiagnostic> = new_ground_diags(gc.errors, mono_errs)
     emit_span_errors(p.files, ground_news)
-    if vec_len(mono_errs) > 0 {
-        return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
-    }
-    if vec_len(ground_news) > 0 {
+    emit_warnings(p.files, warns)
+    if vec_len(mono_errs) > 0 || vec_len(ground_news) > 0 || warnings_denied(warns, deny) {
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
     res: GenResult = gen_compile_with(ground, p.files, target, opts, gc.kinds)
@@ -522,7 +532,7 @@ export func compile_ir_text(path: string, prog: string, target: string, from_man
  *  target is the LLVM triple to emit for: the native default, or the wasm triple
  *  when `ir --target=wasm32` is used to cross-emit the compiler for the browser. */
 export func cmd_ir(path: string, prog: string, target: string, from_manifest: bool, opts: GenOpts) -> int32 {
-    res: CliIrResult = compile_ir_text(path, prog, target, from_manifest, opts)
+    res: CliIrResult = compile_ir_text(path, prog, target, from_manifest, opts, false)
     if !res.ok {
         if str_len(res.text) > 0 { printerr(res.text) }
         return 1

@@ -112,18 +112,17 @@ that does not begin with a `test` field are each named with the line they sit on
 | `out` | the exact expected stdout |
 | `ok` | `true` or `false`, the expected clean exit for `run_raw` |
 | `err_has` | a substring stderr must contain; repeatable, checked in order |
-| `err_absent` | a substring stderr must not contain; repeatable, used by `check_fail`, `run_raw`, and `build_fail` |
+| `err_absent` | a substring stderr must not contain; repeatable, used by `check_fail`, `check_ok`, `run_raw`, and `build_fail` |
 | `err_eq` | the exact expected stderr |
 | `argv` | the words passed to the compiler in `tool` mode |
 | `code` | the expected exit code in `tool` and `run_raw` mode |
 | `special` | the name of a builtin check for `special` mode |
-| `flags` | build flags placed between the subcommand and the file, split on spaces; `run`, `run_raw`, and `build_fail` only |
+| `flags` | flags placed between the subcommand and the file, split on spaces; `run`, `run_raw`, `build_fail`, `check_fail`, and `check_ok` only |
 | `env` | one `KEY=VALUE` environment variable set for the command; repeatable; `run`, `run_raw`, `build_fail`, and `tool` only |
 
 The `test` field is required and must be the first field of a record. Depending on
-the mode, `file`, `argv`, or `special` is also required. A `flags` field on a mode
-that builds nothing, `check_fail`, `check_ok`, `tool`, or `special`, is a lint
-error, since the words would have nowhere to go. An `env` field is a lint error
+the mode, `file`, `argv`, or `special` is also required. A `flags` field on `tool`
+or `special` is a lint error, since the words would have nowhere to go. An `env` field is a lint error
 on `check_fail`, `check_ok`, and `special` for the same reason, and its key must
 match `[A-Z_][A-Z0-9_]*`; the value after the `=` is free text, empty included. One
 record may set a key once, since a second would silently replace the first. A
@@ -152,7 +151,9 @@ contain any of its fragments. A single fragment that appears is a failure, and t
 report names which one. It reads the same way a Rust golden pins a diagnostic that
 must not mention a wrong cause, for instance a collect reject that must name the
 collect and must not mention a channel. `err_absent` applies to `check_fail`,
-`run_raw`, and `build_fail`, the modes that inspect stderr, and is repeatable.
+`check_ok`, `run_raw`, and `build_fail`, the modes that inspect stderr, and is
+repeatable. On `check_ok` the two read the warnings a clean check still prints, so
+a record pins a warning with `err_has` and proves a check quiet with `err_absent`.
 
 ## Modes
 
@@ -163,8 +164,8 @@ never inspects stderr, and a check mode never inspects stdout.
 |---|---|---|
 | `run` | `<bin> run <flags> <file> <args>` | exit is 0 and `out` matches when present |
 | `run_raw` | `<bin> run <flags> <file> <args>` | the clean bit matches `ok`, the exit code matches `code` when present, `out` matches when present, every `err_has` is present, no `err_absent` appears, and `err_eq` matches when present |
-| `check_fail` | `<bin> check <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
-| `check_ok` | `<bin> check <file>` | exit is 0 |
+| `check_fail` | `<bin> check <flags> <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
+| `check_ok` | `<bin> check <flags> <file>` | exit is 0, every `err_has` is present, and no `err_absent` appears |
 | `build_fail` | `<bin> build <flags> <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
 | `tool` | `<bin> <argv>` | exit matches `code` when present and `out` matches when present |
 | `special` | a builtin | the builtin reports success |
@@ -177,9 +178,10 @@ and its fault message is then matched with `err_has`.
 
 A `stdin` field writes its value to a file and redirects it into the command, for
 any mode. An `args` field appends its words to a `run` command as the program's own
-argv, after the file. A `flags` field places its words before the file, where `run`
-and `build` read their own flags, so a record can build with `--heap-sites` or a
-sanitizer and still hand the program the words after the file. Each `env` field
+argv, after the file. A `flags` field places its words before the file, where `run`,
+`build`, and `check` read their own flags, so a record can build with `--heap-sites` or a
+sanitizer and still hand the program the words after the file, or check with
+`--deny-warnings`. Each `env` field
 sets one variable as a shell assignment ahead of `timeout`, `KEY='VALUE'`, so the
 compiler and the program `run` starts both see it, `DUSK_HEAP_SIGNAL` among them,
 and a compiler path holding `=` stays the command where `env(1)` would read it as
@@ -193,7 +195,8 @@ the clean bit `ok` already checks.
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags` and `env` fields, `code` on `run_raw`, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
+the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
+`check_ok`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
 `declsig_std`, and `wasm_std_symbols` among them. Run it
@@ -526,9 +529,11 @@ over the compiler's own declaration lists.
 `tools/testrun-selftest.sh` proves the runner itself. It builds the runner and
 runs it against `tests/selftest.manifest`, which carries one passing record and one
 deliberately failing record for every mode, plus a pair each for the `err_absent`
-assertion, the `flags` field, the `env` field, and `code` on `run_raw`. The script
+assertion, the `flags` field, the `env` field, `code` on `run_raw`, and `flags` on a
+check, and for `check_ok` a passing `check_ok_err_has_selftest` beside a deliberate
+failure each for a missing `err_has` and a present `err_absent`. The script
 asserts that the failing set is exactly the deliberate one and that the tally is
-eleven passed and eleven failed, so
+thirteen passed and fourteen failed, so
 a green run means the runner accepts a correct expectation and rejects a wrong one
 across every mode.
 

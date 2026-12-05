@@ -5,7 +5,7 @@
 // hand written, the same discipline docjson holds for `dusk doc --json`:
 //
 //   {"file": <root path>, "ok": bool, "diagnostics": [<diag>, ...]}
-//   <diag> = {"file": <span's file>, "severity": "error", "message": <verbatim>,
+//   <diag> = {"file": <span's file>, "severity": "error" | "warning", "message": <verbatim>,
 //             "span": {"lo","hi","line","col","end_line","end_col"} | null,
 //             "line": <1 based line, only when there is one and no span>}
 //
@@ -16,9 +16,10 @@
 // know the key ignores it, the rule the contract states.
 //
 // lo and hi are file-local byte offsets, line and col are 1 based and count columns
-// in Unicode scalars, and every diagnostic is severity "error" today. Emission order
-// is the human check's order: the loader stream first, then resolve, typeck, mono,
-// and the ground pass, deduplicated exactly as the human path deduplicates.
+// in Unicode scalars. Emission order is the human check's order: the loader stream
+// first, then resolve, typeck, mono, and the ground pass, deduplicated exactly as the
+// human path deduplicates, all of severity "error", and then the warnings of the type
+// pass, severity "warning". A warning leaves ok true unless --deny-warnings was given.
 
 @paradigm procedural
 
@@ -57,13 +58,13 @@ func push_span_obj(b: *StringBuilder, level: int64, src: string, n: int64, t: *L
 // Appends one diagnostic object at the given element indent: file, severity, message,
 // then span, present as an object or `null`. The object is written without its own
 // leading indent; the array walker indents before the call.
-func push_diag_obj(b: *StringBuilder, level: int64, file: string, has_span: bool, src: string, n: int64, t: *LineTable, lo: int64, hi: int64, msg: string, line: int64) -> void {
+func push_diag_obj(b: *StringBuilder, level: int64, file: string, has_span: bool, src: string, n: int64, t: *LineTable, lo: int64, hi: int64, msg: string, line: int64, sev: string) -> void {
     sb_push(b, "{\n")
     push_key(b, level + 1, "file")
     push_str(b, file)
     sb_push(b, ",\n")
     push_key(b, level + 1, "severity")
-    push_str(b, "error")
+    push_str(b, sev)
     sb_push(b, ",\n")
     push_key(b, level + 1, "message")
     push_str(b, msg)
@@ -99,7 +100,7 @@ func push_load_group(b: *StringBuilder, level: int64, diags: *Vector<LoadDiag>, 
     mut idx: int64 = idx0
     for d in diags {
         ind(b, level)
-        push_diag_obj(b, level, d.path, d.has_span, d.src, d.len, d.lines, d.lo, d.hi, d.msg, d.line)
+        push_diag_obj(b, level, d.path, d.has_span, d.src, d.len, d.lines, d.lo, d.hi, d.msg, d.line, "error")
         idx++
         push_elem_sep(b, idx, total)
     }
@@ -109,17 +110,18 @@ func push_load_group(b: *StringBuilder, level: int64, diags: *Vector<LoadDiag>, 
 // Appends a group of program-wide span diagnostics, resolving each to its file by the
 // greatest-base rule and subtracting the file base to file-local offsets. A span that
 // precedes every file (unreachable for a real diagnostic) renders with the root file
-// and a null span. Returns the running element index for the next group.
-func push_span_group(b: *StringBuilder, level: int64, root_file: string, files: *Vector<FileSrc>, diags: *Vector<SpanDiagnostic>, total: int64, idx0: int64) -> int64 {
+// and a null span. Every diagnostic of the group carries the severity given. Returns
+// the running element index for the next group.
+func push_span_group(b: *StringBuilder, level: int64, root_file: string, files: *Vector<FileSrc>, diags: *Vector<SpanDiagnostic>, total: int64, idx0: int64, sev: string) -> int64 {
     mut idx: int64 = idx0
     for d in diags {
         fi: int64 = file_for_span(files, d.lo)
         ind(b, level)
         if fi < 0 {
-            push_diag_obj(b, level, root_file, false, "", 0, line_table_new(), 0, 0, d.msg, 0)
+            push_diag_obj(b, level, root_file, false, "", 0, line_table_new(), 0, 0, d.msg, 0, sev)
         } else {
             f: FileSrc = vec_get(files, fi)
-            push_diag_obj(b, level, f.path, true, f.src, f.len, f.lines, d.lo - f.base, d.hi - f.base, d.msg, 0)
+            push_diag_obj(b, level, f.path, true, f.src, f.len, f.lines, d.lo - f.base, d.hi - f.base, d.msg, 0, sev)
         }
         idx++
         push_elem_sep(b, idx, total)
@@ -128,9 +130,10 @@ func push_span_group(b: *StringBuilder, level: int64, root_file: string, files: 
 }
 
 // Appends the whole `[...]` diagnostics array in human emission order: loader stream,
-// resolve, typeck, mono, ground. Renders `[]` when there is nothing to report.
-func push_diags(b: *StringBuilder, level: int64, root_file: string, files: *Vector<FileSrc>, load_diags: *Vector<LoadDiag>, resolve_errs: *Vector<SpanDiagnostic>, type_errs: *Vector<SpanDiagnostic>, mono_errs: *Vector<SpanDiagnostic>, ground_errs: *Vector<SpanDiagnostic>) -> void {
-    total: int64 = vec_len(load_diags) + vec_len(resolve_errs) + vec_len(type_errs) + vec_len(mono_errs) + vec_len(ground_errs)
+// resolve, typeck, mono, ground, then the warnings. Renders `[]` when there is nothing
+// to report.
+func push_diags(b: *StringBuilder, level: int64, root_file: string, files: *Vector<FileSrc>, load_diags: *Vector<LoadDiag>, resolve_errs: *Vector<SpanDiagnostic>, type_errs: *Vector<SpanDiagnostic>, mono_errs: *Vector<SpanDiagnostic>, ground_errs: *Vector<SpanDiagnostic>, warnings: *Vector<SpanDiagnostic>) -> void {
+    total: int64 = vec_len(load_diags) + vec_len(resolve_errs) + vec_len(type_errs) + vec_len(mono_errs) + vec_len(ground_errs) + vec_len(warnings)
     if total == 0 {
         sb_push(b, "[]")
         return
@@ -139,18 +142,20 @@ func push_diags(b: *StringBuilder, level: int64, root_file: string, files: *Vect
     el: int64 = level + 1
     mut idx: int64 = 0
     idx = push_load_group(b, el, load_diags, total, idx)
-    idx = push_span_group(b, el, root_file, files, resolve_errs, total, idx)
-    idx = push_span_group(b, el, root_file, files, type_errs, total, idx)
-    idx = push_span_group(b, el, root_file, files, mono_errs, total, idx)
-    idx = push_span_group(b, el, root_file, files, ground_errs, total, idx)
+    idx = push_span_group(b, el, root_file, files, resolve_errs, total, idx, "error")
+    idx = push_span_group(b, el, root_file, files, type_errs, total, idx, "error")
+    idx = push_span_group(b, el, root_file, files, mono_errs, total, idx, "error")
+    idx = push_span_group(b, el, root_file, files, ground_errs, total, idx, "error")
+    idx = push_span_group(b, el, root_file, files, warnings, total, idx, "warning")
     ind(b, level)
     sb_push_char(b, 93)
 }
 
 // Builds the whole `dusk check --json` document to a fresh heap string the caller
 // owns and frees. root_file is the path as written on the command line; ok mirrors
-// the human check's clean exit; the five diagnostic vectors are the collected stream.
-export func check_json(root_file: string, ok: bool, files: *Vector<FileSrc>, load_diags: *Vector<LoadDiag>, resolve_errs: *Vector<SpanDiagnostic>, type_errs: *Vector<SpanDiagnostic>, mono_errs: *Vector<SpanDiagnostic>, ground_errs: *Vector<SpanDiagnostic>) -> string {
+// the human check's clean exit; the five diagnostic vectors are the collected error
+// stream, and warnings holds the type pass's warnings.
+export func check_json(root_file: string, ok: bool, files: *Vector<FileSrc>, load_diags: *Vector<LoadDiag>, resolve_errs: *Vector<SpanDiagnostic>, type_errs: *Vector<SpanDiagnostic>, mono_errs: *Vector<SpanDiagnostic>, ground_errs: *Vector<SpanDiagnostic>, warnings: *Vector<SpanDiagnostic>) -> string {
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, "{\n")
     push_key(b, 1, "file")
@@ -160,7 +165,7 @@ export func check_json(root_file: string, ok: bool, files: *Vector<FileSrc>, loa
     push_bool(b, ok)
     sb_push(b, ",\n")
     push_key(b, 1, "diagnostics")
-    push_diags(b, 1, root_file, files, load_diags, resolve_errs, type_errs, mono_errs, ground_errs)
+    push_diags(b, 1, root_file, files, load_diags, resolve_errs, type_errs, mono_errs, ground_errs, warnings)
     sb_push_char(b, 10)
     sb_push_char(b, 125)
     sb_push_char(b, 10)
