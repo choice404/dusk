@@ -140,6 +140,65 @@ func check_pattern_arity(tc: *TypeChecker, p: PatternNode, ename: string, lo: in
     }
 }
 
+// Whether a name starts with an upper case letter, the spelling of a variant
+func starts_upper(name: string) -> bool {
+    if str_len(name) == 0 { return false }
+    c: int64 = name[0]
+    return c >= 65 && c <= 90
+}
+
+// The refusal of a bare arm name spelled like a variant that the scrutinee's enum does
+// not declare. It would bind the whole value as a catch all, so a misspelled variant,
+// or a variant of another enum, quietly took every value the arms above it left
+func stray_arm_name_msg(tc: *TypeChecker, ename: string, name: string) -> string {
+    disp: string = base_type_name(ename)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "'")
+    sb_push(b, name)
+    sb_push(b, "' is not a variant of '")
+    sb_push(b, disp)
+    sb_push(b, "'")
+    owner: string = variant_owner_name(tc, name)
+    if str_len(owner) > 0 {
+        sb_push(b, "; it is a variant of '")
+        sb_push(b, owner)
+        sb_push(b, "'")
+    }
+    sb_push(b, ", and a name spelled like a variant is never a catch all; write '_', or a lower case name to bind the value")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The enum that declares a variant of the name, read off its display spelling, or
+// the empty string when no enum declares one
+func variant_owner_name(tc: *TypeChecker, name: string) -> string {
+    owners: *Map<string, string> = (*(*tc).sigtab).variant_owner
+    if !map_has(owners, name) { return "" }
+    return base_type_name(unwrap_or(map_get(owners, name), ""))
+}
+
+// A payload binder is a new name and never a pattern, so a binder spelled like a
+// variant, `W(X)` where X is a variant, bound the payload whatever it held and the
+// arm matched every W. Such a binder is refused
+func reject_variant_binder(tc: *TypeChecker, name: string, lo: int64, hi: int64) -> void {
+    owner: string = variant_owner_name(tc, name)
+    if str_len(owner) == 0 { return }
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "the payload binder '")
+    sb_push(b, name)
+    sb_push(b, "' is spelled like the variant '")
+    sb_push(b, name)
+    sb_push(b, "' of '")
+    sb_push(b, owner)
+    sb_push(b, "', and a binder names the payload, it does not match it; rename the binder and match the payload in the arm")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    tc_emit(tc, out, lo, hi)
+}
+
 // The ownership a managed payload binder inherits from the match subject (M2). A
 // binder owns its payload pointer exactly when the subject is a dereference of an
 // owned identifier (`match *t` where t owns), because the arm then names the fields
@@ -211,6 +270,7 @@ export func bind_match_arm(tc: *TypeChecker, pat_id: int64, st: int64, subject_i
             bty: int64 = sig_ty_at((*tc).sigtab, TyList { off: vs.off, len: vs.len }, i)
             reject_alloc_shadow(tc, bname, subj.lo, subj.hi)
             reject_enum_name_binding(tc, bname, subj.lo, subj.hi)
+            reject_variant_binder(tc, bname, subj.lo, subj.hi)
             declare(tc, bname, bty)
             if !(*tc).types_only {
                 isTextLike: bool = is_str_ty(tc, bty) || ty_get((*tc).ty, bty).kind == tyk_unknown()
@@ -246,7 +306,13 @@ export func bind_match_arm(tc: *TypeChecker, pat_id: int64, st: int64, subject_i
         // is why this is the one site that judges on either pass.
         iename: string = scrut_enum_name(tc, st, subject_id)
         if str_len(iename) > 0 && !variant_in_enum(tc, iename, iname) {
-            reject_enum_name_binding_any_pass(tc, iname, subj2.lo, subj2.hi)
+            // An enum's own name keeps its binding sentence, any other capital a variant's
+            enums: *Map<string, EnumSig> = (*tc).enums
+            if starts_upper(iname) && !map_has(enums, iname) {
+                tc_emit(tc, stray_arm_name_msg(tc, iename, iname), subj2.lo, subj2.hi)
+            } else {
+                reject_enum_name_binding_any_pass(tc, iname, subj2.lo, subj2.hi)
+            }
         }
         declare(tc, iname, st)
     }
