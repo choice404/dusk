@@ -63,7 +63,7 @@ Build one through a constructor rather than naming a variant, and dispatch throu
 | `multi_writer(m: *MultiWriter) -> Writer`                    | Fans a write out to `m`'s parts in insertion order, stopping at the first error. |
 | `multi_free(m: *MultiWriter) -> void`                        | Frees the part list; `free(m)` releases the block itself.        |
 | `write_buf(w: Writer, buf: *void, n: int64) -> (int64, error)` | Writes all `n` bytes from `buf`; the count is `n` when the error is empty. |
-| `write_string(w: Writer, s: string) -> error`                | Writes `s` up to its NUL; `s` is borrowed.                       |
+| `write_string(w: Writer, s: string) -> error`                | Writes every byte of `s`, a NUL among them; `s` is borrowed.     |
 | `write_line(w: Writer, s: string) -> error`                  | `s` and a newline, staged into one buffer and issued as one write. |
 | `write_char(w: Writer, c: char) -> error`                    | One byte.                                                         |
 | `flush(w: Writer) -> error`                                  | Flushes the C stream behind descriptor 1 or 2; every other writer is unbuffered already. |
@@ -138,7 +138,7 @@ free(text)
 free(c)
 ```
 
-`read_buf` reports a short count at the end of the data and then a count of 0 with an empty error, which is end of stream; a failure is a count of 0 with the error set. A NUL byte inside the data ends the string `read_to_end` hands back early, even though every byte read was copied in, since a string is a NUL terminated view; read through `read_buf` when the data is not text.
+`read_buf` reports a short count at the end of the data and then a count of 0 with an empty error, which is end of stream; a failure is a count of 0 with the error set. `read_to_end` hands back every byte read, a NUL among them.
 
 ### Ownership and lifetimes
 
@@ -429,8 +429,8 @@ free(b)
 
 ### Ownership
 
-Every argument is borrowed and nothing here frees one, so an `Arg.Str` never takes the string it carries. `format` returns a fresh heap string the caller frees, `format_into` allocates nothing beyond the builder's own growth, and `errorf`'s message is a heap string the error owns for as long as the error is alive, the convention every `error { message: errstr(code) }` in `std.fs` already follows. `writef` writes up to the first NUL in the rendering, the rule `write_string` follows, so a `%c` of the byte 0 ends what is written.
-Two edges worth knowing. A `%c` of the scalar 0 writes a NUL byte, and since a string ends at its first NUL, `format` measures the result up to it while `format_into` keeps every byte in the builder; `writef` stops there too, the rule its own entry states. And `%#g` follows the C standard where glibc does not: when rounding carries into a new power of ten, `%#.2g` of 99.5 prints `1.0e+02` here (C99 and Python agree) where glibc prints `1.e+02`; without `#` the two never differ, and the parity goldens cover every other flag.
+Every argument is borrowed and nothing here frees one, so an `Arg.Str` never takes the string it carries. `format` returns a fresh heap string the caller frees, `format_into` allocates nothing beyond the builder's own growth, and `errorf`'s message is a heap string the error owns for as long as the error is alive, the convention every `error { message: errstr(code) }` in `std.fs` already follows. `writef` writes every byte of the rendering, as `write_string` does.
+Two edges worth knowing. A `%c` of the scalar 0 writes a NUL byte, and `format`, `format_into`, and `writef` all keep it and every byte after it. And `%#g` follows the C standard where glibc does not: when rounding carries into a new power of ten, `%#.2g` of 99.5 prints `1.0e+02` here (C99 and Python agree) where glibc prints `1.e+02`; without `#` the two never differ, and the parity goldens cover every other flag.
 
 `std.fmtfloat` and `std.fmtbig` are the two files under the formatter: the first is the float printer (`float_to_string` and the fixed, exponent, and general layouts), the second is the exact integer arithmetic it runs on, 48 limbs of 32 bits. Both reach a program through `@import std.fmt`; neither is a module to import on its own.
 
@@ -470,17 +470,17 @@ The order is `Debug < Info < Warn < Error`, and the default threshold is `Info`.
 
 ## std.string
 
-Helpers over NUL terminated strings: length and comparison, searching, trimming, splitting, joining, replacing, ASCII case folding, signed integer parsing and formatting, substring slicing, a growable builder, and the float constant formatting the bootstrap compiler emits its IR through.
+Helpers over strings that carry their length: length and comparison, searching, trimming, splitting, joining, replacing, ASCII case folding, signed integer parsing and formatting, substring slicing, a growable builder, the C boundary copy and its validators, and the float constant formatting the bootstrap compiler emits its IR through. Every helper reads a string up to its length, so a NUL inside one is a byte like any other, and the helpers agree with `==`, `hash`, and printing on every string, one holding a NUL included.
 
 | Function                                              | Description                                 |
 | ----------------------------------------------------- | ------------------------------------------- |
-| `str_len(s: string) -> int64`                         | Length up to the NUL terminator.            |
-| `str_eq(a: string, b: string) -> bool`                | True when both strings hold the same bytes. |
-| `str_cmp(a: string, b: string) -> int32`              | Unsigned lexicographic compare: negative, zero, or positive, shaped to pass to `vec_sort`. |
+| `str_len(s: string) -> int64`                         | The byte length the string carries, the same as `s.len`, NULs included. |
+| `str_eq(a: string, b: string) -> bool`                | True when both strings hold the same bytes, exactly as `a == b`. |
+| `str_cmp(a: string, b: string) -> int32`              | Unsigned lexicographic compare, a NUL the lowest byte and a prefix first: negative, zero, or positive, shaped to pass to `vec_sort`. |
 | `starts_with(s: string, prefix: string) -> bool`      | True when `s` begins with `prefix`.         |
 | `ends_with(s: string, suffix: string) -> bool`        | True when `s` ends with `suffix`, the tail mirror of `starts_with`. |
 | `str_find(s: string, needle: string) -> int64`        | The byte offset of the first `needle` in `s`, or -1; the empty needle matches at 0. |
-| `str_rfind(s: string, needle: string) -> int64`       | The byte offset of the last `needle` in `s`, or -1; the empty needle matches at `str_len(s)`. |
+| `str_rfind(s: string, needle: string) -> int64`       | The byte offset of the last `needle` in `s`, or -1; the empty needle matches at `s.len`. |
 | `str_contains(s: string, needle: string) -> bool`     | True when `needle` occurs anywhere in `s`.  |
 | `substring(s: string, lo: int64, hi: int64) -> string`| A fresh heap string of `s[lo, hi)`, clamped to the string. |
 | `trim_start(s: string) -> string`                     | A fresh copy of `s` with leading whitespace removed: space, tab, CR, LF. |
@@ -497,7 +497,9 @@ Helpers over NUL terminated strings: length and comparison, searching, trimming,
 | `parse_int(s: string) -> (int64, error)`              | Parse a signed base 10 integer.             |
 | `parse_int_radix(s: string, base: int64) -> (int64, error)` | Parse a signed integer in a base from 2 to 36. |
 | `str_from_chars(cs: char[]) -> string`                | Copy a char slice into a fresh heap string the caller owns. |
-| `cbuf(s: string) -> *raw char`                        | Copy `s` into a fresh NUL terminated raw buffer for a foreign call to read. |
+| `cbuf(s: string) -> *raw char`                        | Copy `s` into a fresh NUL terminated raw buffer for a foreign call to read; faults on a NUL inside `s`. |
+| `cbuf_checked(s: string) -> (*raw char, error)`       | `cbuf` that answers `string holds a NUL byte at offset N` beside a null buffer where `cbuf` faults. |
+| `str_has_nul(s: string) -> bool`                      | True when a NUL byte sits inside `s`; never faults. |
 
 ```text
 @import std.string
@@ -520,7 +522,7 @@ free(s)
 
 `str_from_chars` is the bridge back to the dynamic string world: a `char[N]` slices down to a `char[]` and `str_from_chars` copies its bytes into a fresh heap allocated `string`, the same ownership `substring` hands back.
 
-`cbuf` is the bridge the other way, out to a foreign call. A `string` is a fat view typed apart from a raw pointer, so a foreign signature, which takes only a scalar, a `*raw T`, or a `*void`, cannot read one directly; `cbuf` copies the bytes into a fresh, NUL terminated, heap allocated buffer the caller owns and frees once the call that reads it has returned. `std.os`'s `run` and `env` both cross this way. Two builtins cross without the copy: `cptr(s)` hands C an owned or static string's own bytes, and `str_ptr(s)` with `s.len` hands it any string's bytes as a pointer and a count. The spec's string builtins section describes both, with `str_view`, `str_from_raw`, `str_copy_from`, and `str_adopt`.
+`cbuf` is the bridge the other way, out to a foreign call. A `string` is a fat view typed apart from a raw pointer, so a foreign signature, which takes only a scalar, a `*raw T`, or a `*void`, cannot read one directly; `cbuf` copies the bytes into a fresh, NUL terminated, heap allocated buffer the caller owns and frees once the call that reads it has returned. A C string ends at its first NUL, so a string holding a NUL byte cannot cross whole, and `cbuf` faults on one rather than hand C the bytes before it, `fatal: string holds a NUL byte at offset 3; a C string cannot carry it`. Text that comes from outside the program goes through `str_has_nul` or `cbuf_checked` first, which answer instead of faulting, and every std function that hands a caller's text to C as a path, a host, a command, or a name does that itself and returns `path holds a NUL byte`, `host holds a NUL byte`, or `command holds a NUL byte`. Two builtins cross without the copy: `cptr(s)` hands C an owned or static string's own bytes, and `str_ptr(s)` with `s.len` hands it any string's bytes as a pointer and a count. The spec's string builtins section describes both, with `str_view`, `str_from_raw`, `str_copy_from`, and `str_adopt`.
 
 `parse_int` takes a base 10 string, so a `0x`, `0o`, or `0b` prefix fails on the prefix letter. `parse_int_radix` takes the base and accepts the matching prefix, `0x` for 16, `0o` for 8, `0b` for 2, but never infers the base from the prefix. Each parser returns the value with an error you must handle.
 
@@ -530,7 +532,7 @@ Float parsing is not a `std.string` export. `parse_float(s: string) -> (float64,
 
 ### Mutable strings
 
-`StringBuilder` is a growable, heap backed string. Build it on the heap with `alloc(sb_new())` and pass it by pointer so growth persists, the same shape `std.vector` uses. The buffer keeps a NUL after the last character, so `sb_cstr` hands back a valid `string` view at no cost.
+`StringBuilder` is a growable, heap backed string. Build it on the heap with `alloc(sb_new())` and pass it by pointer so growth persists, the same shape `std.vector` uses. The buffer keeps a NUL after the last character, so C can read it in place, and `sb_cstr` views every byte built so far, a NUL pushed among them, at no cost.
 
 | Function                                           | Description                                 |
 | -------------------------------------------------- | ------------------------------------------- |
@@ -560,7 +562,7 @@ sb_free(r)
 free(r)
 ```
 
-A builder owns its buffer. `sb_free` releases the buffer and `free` releases the builder struct, so a heap builder is freed with both. `concat` returns a builder whose ownership moves to the caller. The `cstr` builtin underneath `sb_cstr` reinterprets a NUL terminated `*char` as a `string` at no runtime cost, and the view stays valid until the builder next grows or is freed. The view is a borrow of the builder's buffer, so `free(sb_cstr(b))` is refused at check; `sb_free` releases the bytes.
+A builder owns its buffer. `sb_free` releases the buffer and `free` releases the builder struct, so a heap builder is freed with both. `concat` returns a builder whose ownership moves to the caller. `sb_cstr` is `str_from_raw` over the buffer and the builder's length, so it costs nothing, holds the length the builder had at the call, and stays valid until the builder next grows or is freed. The view is a borrow of the builder's buffer, so `free(sb_cstr(b))` is refused at check; `sb_free` releases the bytes.
 
 ### Float constant tokens
 
@@ -771,12 +773,12 @@ free(s)
 
 ## std.os
 
-A thin wrapper over the process environment, the command shell, and the C library's errno. Every string argument crosses the C boundary through `std.string`'s `cbuf`, since a string is typed apart from a raw pointer.
+A thin wrapper over the process environment, the command shell, and the C library's errno. Every string argument crosses the C boundary as a NUL terminated copy, since a string is typed apart from a raw pointer, and none crosses cut short: `env` reads a name holding a NUL byte as no variable, and `run`, whose exit code leaves no room for an error, faults on a command holding one, `fatal: string holds a NUL byte at offset 10; a C string cannot carry it`, rather than run the text before it.
 
 | Function                        | Description                                                       |
 | ------------------------------- | ----------------------------------------------------------------- |
 | `run(cmd: string) -> int64`     | Run `cmd` through the C library `system` and return the exit code.|
-| `env(name: string) -> string`   | The value of an environment variable, or the empty string when unset. |
+| `env(name: string) -> string`   | The value of an environment variable, or the empty string when unset or when `name` holds a NUL byte. |
 | `os_errno() -> int64`           | The C library's errno, read right after a foreign call that may have set it. |
 | `errstr(code: int64) -> string` | The message `strerror` reports for an errno value.                |
 | `quote(arg: string) -> string`  | Wrap `arg` in single quotes so a POSIX shell reads it as one word. |
@@ -803,7 +805,7 @@ Added in 1.4.2. Runs a shell command as a child process and reads its output bac
 
 | Function                                        | Description                                                       |
 | ------------------------------------------------ | ------------------------------------------------------------------- |
-| `proc_open(cmd: string) -> (Proc, error)`       | Runs `cmd` through the platform shell and opens a readable pipe to its combined stdout. |
+| `proc_open(cmd: string) -> (Proc, error)`       | Runs `cmd` through the platform shell and opens a readable pipe to its combined stdout; a `cmd` holding a NUL byte answers `command holds a NUL byte`. |
 | `proc_read_line(p: *Proc) -> (string, bool)`    | The next line without its trailing newline; `false` once the stream is exhausted. |
 | `proc_close(p: *Proc) -> (int64, error)`        | Closes the stream, reaps the child, and decodes its exit status.  |
 | `run_capture(cmd: string) -> (string, int64, error)` | Runs `cmd` to completion and returns its whole output, its exit code, and any error. |
@@ -1025,7 +1027,7 @@ Added in 2.0.0. The fault classes, their exit statuses, and the fault hook. A fa
 | --------------------------------------------------------- | ------------------------------------------------------------------- |
 | `fault_hook_claim(limit_ms: int64) -> (FaultHook, error)` | Claims the hook, once, with a limit of 1 to 600000 milliseconds measured from the fault. |
 | `fault_wait(h: FaultHook) -> (Fault, error)`              | Waits on the calling thread for the first fault and makes this thread the hook's; the code after it is the hook. |
-| `fault_raise(c: FaultClass, message: string) -> void`     | Raises a fault of class `c` with `message` as its text; never returns. |
+| `fault_raise(c: FaultClass, message: string) -> void`     | Raises a fault of class `c` with every byte of `message` as its text, a NUL among them; never returns. |
 | `fault_status(c: FaultClass) -> int64`                    | The status a fault of class `c` ends the process with, 101 to 118.  |
 | `fault_name(c: FaultClass) -> string`                     | The class's name in lower case words, `bounds` or `out of memory`.  |
 
@@ -1080,7 +1082,7 @@ A program that ends normally never joins its waiter, which waits until the proce
 
 The statuses sit clear of the shell's 126, 127, and 128 plus a signal, and of `sysexits`' 64 to 78. `Sealed`, `Region`, `AllocRefused`, and `Hardware` are reserved: nothing raises them yet but `fault_raise`, so a fault a later release raises adds no variant. A match over `FaultClass` is exhaustive, so the variant set is a compatibility promise, and a match that leaves `Hardware` out is refused, `non exhaustive match, missing variant 'Hardware'`. `Contract` is the class for a precondition the program itself states.
 
-A `Fault` carries the `class`, the `status` the process ends with, the `location`, a `path:line` or empty when the fault names none, and the `message`. A fault from `fault_raise` names no location. `location` and `message` are borrowed views of the runtime's fault record, made with `cstr`, so reading them allocates nothing; the record is written once, by the first fault, before the waiter is released, and stays until the process ends. Never free either one: a `free` of `f.message` passes check and is a fault inside the hook, `free of a string literal or other constant`, which ends the process with the first fault's status. The message is cut to 1023 bytes and the location to 511, each before any UTF-8 sequence the cut would split, so a message that was valid UTF-8 stays valid; a second fault's own line cuts its text at 383 bytes the same way.
+A `Fault` carries the `class`, the `status` the process ends with, the `location`, a `path:line` or empty when the fault names none, and the `message`. A fault from `fault_raise` names no location. `location` and `message` are borrowed views of the runtime's fault record, made with `str_from_raw` over each text and its length, so reading them allocates nothing and a message holding a NUL byte reads back whole; the record is written once, by the first fault, before the waiter is released, and stays until the process ends. Never free either one: a `free` of `f.message` passes check and is a fault inside the hook, `free of a string literal or other constant`, which ends the process with the first fault's status. The message is cut to 1023 bytes and the location to 511, each before any UTF-8 sequence the cut would split, so a message that was valid UTF-8 stays valid; a second fault's own line cuts its text at 383 bytes the same way.
 
 The hook, in order:
 
@@ -1341,7 +1343,7 @@ free(r)
 
 ## std.fs
 
-Added in 1.4.1. Files, directories, and paths. The low level `foreign` block binds `open`, `close`, `read`, `write`, `lseek`, `mkdir`, `rmdir`, `unlink`, and `rename` straight from libc; every wrapper below that can fail returns its value alongside an `error` built from `std.os`'s `os_errno()`/`errstr`, read immediately after the call that may have set it.
+Added in 1.4.1. Files, directories, and paths. The low level `foreign` block binds `open`, `close`, `read`, `write`, `lseek`, `mkdir`, `rmdir`, `unlink`, and `rename` straight from libc; every wrapper below that can fail returns its value alongside an `error` built from `std.os`'s `os_errno()`/`errstr`, read immediately after the call that may have set it. A path holding a NUL byte is refused before any call with `path holds a NUL byte`, by `open_file`, `make_dir`, `remove_dir`, `remove_file`, `move_file` for either path, `file_stat`, and `dir_open`, since C would read it only up to the NUL and act on a different file.
 
 | Function                                                    | Description                                                       |
 | ------------------------------------------------------------ | ------------------------------------------------------------------ |
@@ -1549,14 +1551,14 @@ Without the flag the report prints the totals and `dusk heap: build with --heap-
 
 ## std.unicode
 
-UTF-8 decode, encode, and validation over the string's existing byte view. A string is bytes and a length with no encoding of its own, `s[i]` reads one byte, and this module is what walks those bytes scalar by scalar, up to the first NUL as the other `std.string` helpers do in this release. Every function is total, no fault and no unbounded read; a malformed byte or an invalid scalar resyncs to the standard replacement character U+FFFD rather than stopping the walk. Case folding, normalization, and grapheme clustering sit outside this layer.
+UTF-8 decode, encode, and validation over the string's existing byte view. A string is bytes and a length with no encoding of its own, `s[i]` reads one byte, and this module is what walks those bytes scalar by scalar, up to its length as the `std.string` helpers do, so a NUL inside it is the scalar U+0000. Every function is total, no fault and no unbounded read; a malformed byte or an invalid scalar resyncs to the standard replacement character U+FFFD rather than stopping the walk. Case folding, normalization, and grapheme clustering sit outside this layer.
 
 | Function                                            | Description                                                       |
 | ---------------------------------------------------- | ------------------------------------------------------------------ |
 | `decode_rune(s: string, i: int64) -> (rune, int64)` | Decode one scalar at byte offset `i`, returning it with its width. |
 | `encode_rune(r: rune, buf: *raw char) -> int64`     | Encode a scalar as 1 to 4 UTF-8 bytes into `buf`, sized to at least 4. |
 | `rune_len(r: rune) -> int64`                        | The encoded width of a scalar, 1 to 4, with no write.              |
-| `rune_count(s: string) -> int64`                    | The scalar count of a NUL terminated string.                       |
+| `rune_count(s: string) -> int64`                    | The scalar count of a string, a NUL inside it counting as U+0000.  |
 | `utf8_valid(s: string) -> bool`                     | Whether `s` is strict, well formed UTF-8.                          |
 | `sb_push_rune(sb: *StringBuilder, r: rune) -> void` | Append one scalar's encoded bytes to a builder.                    |
 
@@ -1564,14 +1566,14 @@ UTF-8 decode, encode, and validation over the string's existing byte view. A str
 @import std.unicode
 
 mut i: int64 = 0
-while s[i] != 0 {
+while i < s.len {
     r, w := decode_rune(s, i)
     println(r)     // the scalar's codepoint number
     i = i + w
 }
 ```
 
-`decode_rune`'s only precondition is that `i` lies in `[0, str_len(s)]`; a normal decode walk that steps by the width it gets back never leaves that range. Every rejection is strict: an overlong encoding, a surrogate, and a scalar above `0x10FFFF` are all invalid, the same as a truncated or malformed sequence, and `utf8_valid` runs the identical decode loop `decode_rune` does so the two can never disagree.
+`decode_rune` answers `(0, 0)` at the end of the string, any `i` at or past `s.len`, and decodes a NUL inside the string as U+0000, one byte wide; an `i` below 0 faults out of bounds as `s[i]` does. A normal decode walk that steps by the width it gets back never leaves the string. Every rejection is strict: an overlong encoding, a surrogate, and a scalar above `0x10FFFF` are all invalid, the same as a truncated or malformed sequence, and `utf8_valid` runs the identical decode loop `decode_rune` does so the two can never disagree.
 
 ## std.json
 
@@ -2164,7 +2166,7 @@ println(addr_port(addr_unix("/tmp/app.sock")))
 
 An `Addr` is a value and never owns heap memory, so it returns from a function, sits in a `Vector`, crosses a `spawn` and a channel, and enters or leaves an `async func` with nothing to free. `Addr.Unix` borrows the string it was built from, so keep that string alive while the address is in use; an `Addr.Unix` that comes back from an accept or an address query is the unnamed address with the empty string. `addr_string` is the one call here that hands back memory: free its result.
 
-`AddrRec` and the three helpers `addr_pack`, `addr_unpack`, and `addr_path_cbuf` are the C boundary the net modules share. `AddrRec` is a 32 byte record, `family` 4, 6, or 1 for unix, a host order `port`, and 16 `ip` bytes in network order, laid out to match the runtime's own record; a unix path crosses beside it as a NUL terminated buffer. They are exported only because the sibling modules must name them, and a program never builds a record itself.
+`AddrRec` and the four helpers `addr_pack`, `addr_unpack`, `addr_path_cbuf`, and `addr_path_has_nul` are the C boundary the net modules share. `AddrRec` is a 32 byte record, `family` 4, 6, or 1 for unix, a host order `port`, and 16 `ip` bytes in network order, laid out to match the runtime's own record; a unix path crosses beside it as a NUL terminated buffer, and a path holding a NUL byte is refused first with `path holds a NUL byte` by `net_dial`, `net_listen`, and `net_dial_async`, as a host holding one is with `host holds a NUL byte` by `resolve`, `addr_parse`, `resolve_async`, and `tcp_connect`, since C would read either only up to the NUL. They are exported only because the sibling modules must name them, and a program never builds a record itself.
 
 ### Blocking sockets
 
@@ -2485,7 +2487,7 @@ export struct Response {
 | `headers_free(h: *Vector<Header>) -> void`                      | Frees every name and value and the backing buffer; free the block with `free` after. |
 | `header_name_eq(a: string, b: string) -> bool`                  | ASCII case insensitive byte equality, no allocation.           |
 | `request_new(method: string, target: string) -> *Request`       | `method` copied, `target` split at its first `?`, `minor` 1, empty headers and body, `chunked` false. |
-| `request_text(r: *Request) -> string`                           | The body bytes up to the first NUL, a borrowed view.           |
+| `request_text(r: *Request) -> string`                           | All `body_len` bytes of the body, NULs included, a borrowed view. |
 | `request_set_body(r: *Request, text: string) -> void`           | Replaces the body with a copy of `text`; `body_len` is its byte count. |
 | `request_set_body_bytes(r: *Request, buf: *raw char, n: int64) -> void` | Replaces the body with a copy of `n` raw bytes, a NUL among them kept. |
 | `request_free(r: *Request) -> void`                             | Frees the method, path, query, headers and their list block, and body; free the block with `free` after. |
@@ -2520,7 +2522,7 @@ headers_free(h)
 free(h)
 ```
 
-A body is a raw buffer plus a length rather than a string, because a string ends at its first NUL: an image or a protobuf body carried as one would be cut there with no sign. `request_text` and `response_text` are zero copy views of the bytes up to the first NUL, the right read for a text body, while `body_len` stays the true byte count, so a binary body reads as a prefix here and arrives whole through `(*r).body` and `(*r).body_len`. `request_set_body` copies a string, `request_set_body_bytes` copies raw bytes, and each makes its copy before it frees the old body, so the new text may be a view of the current one.
+A body is a raw buffer plus a length, the shape C reads and writes, with a NUL after its bytes. `request_text` and `response_text` are zero copy views of all `body_len` bytes, NULs included, so a binary body reads whole through them as it does through `(*r).body` and `(*r).body_len`. `request_set_body` copies every byte of a string, `request_set_body_bytes` copies raw bytes, and each makes its copy before it frees the old body, so the new text may be a view of the current one.
 
 ```text
 resp := response_new(404)

@@ -3,7 +3,8 @@
 # it against tests/selftest.manifest, and asserts that the set of failing records
 # is exactly the deliberate _bad set and that the tally is eleven passed, eleven
 # failed. A green run here means the runner accepts a correct expectation and
-# rejects a wrong one across every mode and the flags, env, and code fields.
+# rejects a wrong one across every mode and the flags, env, and code fields, and
+# that it refuses a manifest holding a raw NUL byte with exit 2.
 #
 # Run from anywhere; the script places itself at the repository root, which the
 # runner requires since manifest paths are relative to it.
@@ -51,6 +52,27 @@ fi
 if ! grep -q '^testrun: 22 tests, 11 passed, 11 failed$' "$OUT"; then
     echo "selftest: FAIL: summary line is not '22 tests, 11 passed, 11 failed'" >&2
     FAILS=0
+fi
+
+# A manifest holding a raw NUL byte is refused whole with exit 2 before any record
+# runs, since the text after the NUL would otherwise parse as part of a value. The
+# fixture is one good record with a NUL inside its expected output.
+NULM=$(mktemp)
+trap 'rm -f "$OUT" "$NULM"' EXIT
+printf 'test nul_inside\nmode run\nfile examples/hello.dusk\nout Hello\000, world\\n\n' >"$NULM"
+set +e
+NULOUT=$(DUSK_HOME="$ROOT" DUSK_BIN="$DUSK" target/dusk-out/testrun "$NULM" 2>&1)
+NULCODE=$?
+set -e
+if [ "$NULCODE" -ne 2 ]; then
+    echo "selftest: FAIL: a manifest holding a raw NUL exited $NULCODE, not 2" >&2
+    FAILS=0
+elif ! printf '%s\n' "$NULOUT" | grep -q 'contains a NUL byte'; then
+    echo "selftest: FAIL: a manifest holding a raw NUL was not refused by name" >&2
+    echo "$NULOUT" >&2
+    FAILS=0
+else
+    echo "selftest: a manifest holding a raw NUL is refused with exit 2"
 fi
 
 if [ "$FAILS" -eq 1 ]; then

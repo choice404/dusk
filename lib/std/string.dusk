@@ -1,77 +1,111 @@
-/** std.string: helpers over NUL terminated strings. Length and comparison, signed integer
- *  parsing and formatting, a growable StringBuilder, the raw buffer bridge a foreign call
- *  reads, and the float constant formatting the compiler emits its IR through. The byte
- *  oriented toolkit at the end searches, trims, splits, joins, replaces, repeats, and
- *  ASCII case folds, each returning a fresh heap string the caller owns and frees. A
- *  string is a NUL terminated raw byte view, so every operation here is byte oriented and
- *  case folding is ASCII only; see std.unicode for scalar aware decoding. */
+/** std.string: helpers over strings that carry their length. Length and comparison,
+ *  signed integer parsing and formatting, a growable StringBuilder, the raw buffer bridge
+ *  a foreign call reads, and the float constant formatting the compiler emits its IR
+ *  through. The byte oriented toolkit at the end searches, trims, splits, joins, replaces,
+ *  repeats, and ASCII case folds, each returning a fresh heap string the caller owns and
+ *  frees. Every helper reads a string's bytes up to its length, so a NUL inside one is a
+ *  byte like any other, and the helpers agree with ==, hash, and printing on every
+ *  string. Every operation here is byte oriented and case folding is ASCII only; see
+ *  std.unicode for scalar aware decoding. */
 
 @import std.vector
 
 foreign "C" {
     func cool_f64_bits(x: float64) -> int64
     func cool_f32_bits(x: float64) -> int64
+    func cool_cbuf_check(p: *raw char, n: int64, loc: *raw char) -> void
 }
 
-/** Copies a string into a fresh NUL terminated raw byte buffer the C boundary can read,
- *  since a string view is typed apart from a raw pointer and a foreign signature takes
- *  only a scalar, a *raw T, or a *void. s is borrowed.
- *  @param s the string to copy
- *  @return a fresh NUL terminated buffer the caller owns and frees once the call that
- *  reads it has returned */
-export func cbuf(s: string) -> *raw char {
-    n: int64 = str_len(s)
+// Copies the n bytes at p into a fresh buffer of n + 1 bytes with a NUL after them,
+// the one copy loop cbuf, substring, and the case folds share
+func copy_bytes(p: *raw char, n: int64) -> *raw char {
     buf: *raw char = alloc_bytes(n + 1)
     for i in 0..n {
-        buf[i] = s[i]
+        buf[i] = p[i]
     }
     buf[n] = 0
     return buf
 }
 
-/** The length of s in bytes, not scalars, counting up to but not including the NUL
- *  terminator. s is borrowed.
+/** Copies a string into a fresh NUL terminated raw byte buffer the C boundary can read,
+ *  since a string view is typed apart from a raw pointer and a foreign signature takes
+ *  only a scalar, a *raw T, or a *void. A C string ends at its first NUL, so a string
+ *  holding a NUL byte cannot cross whole, and cbuf faults on one, fatal: string holds a
+ *  NUL byte at offset N; a C string cannot carry it, rather than hand C a shorter text
+ *  than the program holds. Test a string that comes from outside the program with
+ *  str_has_nul first, or use cbuf_checked. s is borrowed.
+ *  @param s the string to copy
+ *  @return a fresh NUL terminated buffer the caller owns and frees once the call that
+ *  reads it has returned */
+export func cbuf(s: string) -> *raw char {
+    p: *raw char = str_ptr(s)
+    nowhere: *raw char = zero()
+    cool_cbuf_check(p, s.len, nowhere)
+    return copy_bytes(p, s.len)
+}
+
+// The offset of the first NUL byte inside s, or -1 when s holds none
+func nul_at(s: string) -> int64 {
+    p: *raw char = str_ptr(s)
+    for i in 0..s.len {
+        if p[i] == 0 {
+            return i
+        }
+    }
+    return -1
+}
+
+/** Whether s holds a NUL byte within its length, where a C string would end it. It
+ *  never faults, so it is the test to run before a string reaches cbuf or cptr. s is
+ *  borrowed.
+ *  @param s the string to scan
+ *  @return true when a NUL sits inside s */
+export func str_has_nul(s: string) -> bool {
+    return nul_at(s) >= 0
+}
+
+/** cbuf answering an error where cbuf faults. A string holding a NUL byte comes back
+ *  as no buffer beside the error string holds a NUL byte at offset N, and any other
+ *  string as the copy cbuf makes. s is borrowed.
+ *  @param s the string to copy
+ *  @return a fresh NUL terminated buffer the caller owns and frees, paired with an
+ *  error; beside an error the buffer is null, and a free of it does nothing */
+export func cbuf_checked(s: string) -> (*raw char, error) {
+    at: int64 = nul_at(s)
+    if at >= 0 {
+        nowhere: *raw char = zero()
+        return (nowhere, error { message: f"string holds a NUL byte at offset {at}" })
+    }
+    return (copy_bytes(str_ptr(s), s.len), error {})
+}
+
+/** The length of s in bytes, not scalars: the count the string carries, every NUL
+ *  inside it included, the same as s.len. s is borrowed.
  *  @param s the string to measure
  *  @return the byte length of s */
 export func str_len(s: string) -> int64 {
-    mut n: int64 = 0
-    while s[n] != 0 {
-        n++
-    }
-    return n
+    return s.len
 }
 
-/** Whether a and b hold the same bytes, comparing up to the NUL terminator. Both are
- *  borrowed.
+/** Whether a and b hold the same bytes: the same length, then the same bytes, NULs
+ *  included, exactly as a == b answers. Both are borrowed.
  *  @param a the first string
  *  @param b the second string
  *  @return true when a and b are byte for byte equal */
 export func str_eq(a: string, b: string) -> bool {
-    mut i: int64 = 0
-    while a[i] != 0 {
-        if a[i] != b[i] {
-            return false
-        }
-        i++
-    }
-    return b[i] == 0
+    return a == b
 }
 
-/** Whether s begins with prefix, comparing NUL terminated bytes. The empty prefix is a
- *  prefix of every string. A prefix longer than s fails at the byte where s runs into its
- *  own NUL, so s is never read past its terminator. Both are borrowed.
+/** Whether s begins with prefix. The empty prefix is a prefix of every string, and a
+ *  prefix longer than s is not one. Both are borrowed.
  *  @param s the string to test
  *  @param prefix the prefix to look for
  *  @return true when s begins with prefix */
 export func starts_with(s: string, prefix: string) -> bool {
-    mut i: int64 = 0
-    while prefix[i] != 0 {
-        if s[i] != prefix[i] {
-            return false
-        }
-        i++
+    if prefix.len > s.len {
+        return false
     }
-    return true
+    return str_view(s, 0, prefix.len) == prefix
 }
 
 /** A fresh heap string of the bytes s[lo, hi), lo included and hi excluded. The range is
@@ -79,29 +113,12 @@ export func starts_with(s: string, prefix: string) -> bool {
  *  length, and a lo above hi yields the empty string; the call never faults on an out of
  *  range index. s is borrowed.
  *  @param s the source string
- *  @param lo the inclusive start byte offset, clamped to [0, str_len(s)]
- *  @param hi the exclusive end byte offset, clamped to [0, str_len(s)]
+ *  @param lo the inclusive start byte offset, clamped to [0, s.len]
+ *  @param hi the exclusive end byte offset, clamped to [0, s.len]
  *  @return a fresh NUL terminated string the caller owns and frees with free */
 export func substring(s: string, lo: int64, hi: int64) -> string {
-    n: int64 = str_len(s)
-    mut a: int64 = lo
-    mut b: int64 = hi
-    if a < 0 {
-        a = 0
-    }
-    if b > n {
-        b = n
-    }
-    if a > b {
-        a = b
-    }
-    count: int64 = b - a
-    d: *raw char = alloc_bytes(count + 1)
-    for i in 0..count {
-        d[i] = s[a + i]
-    }
-    d[count] = 0
-    return cstr(d)
+    v: string = str_view(s, lo, hi)
+    return str_adopt(copy_bytes(str_ptr(v), v.len), v.len)
 }
 
 /** The base ten text of a signed integer. The value is accumulated in the non positive
@@ -114,7 +131,7 @@ export func int_to_string(n: int64) -> string {
         d: *raw char = alloc_bytes(2)
         d[0] = 48
         d[1] = 0
-        return cstr(d)
+        return str_adopt(d, 1)
     }
     neg: bool = n < 0
     mut m: int64 = n
@@ -144,7 +161,7 @@ export func int_to_string(n: int64) -> string {
     if neg {
         d[0] = 45
     }
-    return cstr(d)
+    return str_adopt(d, total)
 }
 
 /** The 0x prefixed, 16 digit, uppercase hex text of n read as a raw 64 bit word. A
@@ -168,7 +185,7 @@ export func int_to_hex16(n: int64) -> string {
         d[2 + i] = ch
     }
     d[18] = 0
-    return cstr(d)
+    return str_adopt(d, 18)
 }
 
 /** The IR constant token for a float64 value: 0x followed by the 16 hex digits of its
@@ -269,7 +286,7 @@ export func parse_int_radix(s: string, base: int64) -> (int64, error) {
     }
     mut acc: int64 = 0
     mut count: int64 = 0
-    while s[i] != 0 {
+    while i < s.len {
         cc: int64 = s[i]
         dv: int64 = digit_val(cc, base)
         if dv < 0 {
@@ -302,8 +319,8 @@ export func parse_int(s: string) -> (int64, error) {
 
 /** A growable, heap backed string as a buffer, a length, and a capacity. data points at
  *  the backing buffer, len is the character count, and cap is the buffer size. The buffer
- *  always holds a NUL after the last character, so sb_cstr hands back a valid string view
- *  with no extra work. Build one on the heap with alloc(sb_new()) and pass it by pointer
+ *  always holds a NUL after the last character, so a C call can read it in place, and
+ *  sb_cstr views it with no copy. Build one on the heap with alloc(sb_new()) and pass it by pointer
  *  so growth persists; the builder owns data and sb_free releases it. */
 export struct StringBuilder {
     data: *raw char,
@@ -365,16 +382,17 @@ export func sb_push_char(s: *StringBuilder, c: char) -> void {
     (*s).len = n + 1
 }
 
-/** Appends every byte of t to s, up to but not including t's NUL. t is measured once and
+/** Appends every byte of t to s, NUL bytes included. t is measured once and
  *  the buffer grows once, so appending a string costs one copy rather than a grow test per
  *  byte, and the NUL lands after the last byte instead of after every byte. t is borrowed.
  *  @param s the builder to append to, borrowed and grown in place
  *  @param t the string to append */
 export func sb_push(s: *StringBuilder, t: string) -> void {
-    n: int64 = str_len(t)
+    n: int64 = t.len
     if n == 0 {
         return
     }
+    src: *raw char = str_ptr(t)
     base: int64 = (*s).len
     if base + n + 1 > (*s).cap {
         // t may be a view of this builder's own buffer (sb_cstr(s) pushed back into s),
@@ -383,7 +401,7 @@ export func sb_push(s: *StringBuilder, t: string) -> void {
         // measurable and every caller is safe from the alias.
         tmp: *raw char = alloc_bytes(n)
         for i in 0..n {
-            tmp[i] = t[i]
+            tmp[i] = src[i]
         }
         sb_grow(s, base + n)
         d0: *raw char = (*s).data
@@ -397,7 +415,7 @@ export func sb_push(s: *StringBuilder, t: string) -> void {
     }
     d: *raw char = (*s).data
     for i in 0..n {
-        d[base + i] = t[i]
+        d[base + i] = src[i]
     }
     d[base + n] = 0
     (*s).len = base + n
@@ -440,13 +458,21 @@ export func sb_size(s: *StringBuilder) -> int64 {
     return (*s).len
 }
 
-/** The built bytes viewed as a string. The buffer is always NUL terminated, so this is a
- *  zero cost reinterpret, not a copy: the view borrows s's buffer and is valid only until
- *  s next grows or is freed. Copy it with substring when it must outlive the builder.
+/** The built bytes viewed as a string, every byte pushed so far, NULs included. This is
+ *  a view, not a copy: it borrows s's buffer, holds the length s had at the call, and is
+ *  valid only until s next grows or is freed. Copy it with substring when it must
+ *  outlive the builder.
  *  @param s the builder to view, borrowed
  *  @return a borrowed string view of s's buffer, valid until s grows or is freed */
 export func sb_cstr(s: *StringBuilder) -> string {
-    return cstr((*s).data)
+    return str_from_raw((*s).data, (*s).len)
+}
+
+// The built bytes as a string that owns the builder's buffer, after which only the
+// StringBuilder allocation itself is left for the caller to free. The buffer always
+// holds a NUL after its last byte, which str_adopt asks of it
+func sb_take(s: *StringBuilder) -> string {
+    return str_adopt((*s).data, (*s).len)
 }
 
 /** Frees s's backing buffer and nothing else. After this the buffer is stale and must not
@@ -475,30 +501,33 @@ export func concat(a: string, b: string) -> *StringBuilder {
  *  @param needle the substring to find
  *  @return the byte offset of the first match, or -1 when needle is not present */
 export func str_find(s: string, needle: string) -> int64 {
-    n: int64 = str_len(s)
-    m: int64 = str_len(needle)
+    n: int64 = s.len
+    m: int64 = needle.len
     if m == 0 {
         return 0
     }
     if m > n {
         return -1
     }
-    mut i: int64 = 0
-    while i <= n - m {
-        mut j: int64 = 0
-        mut hit: bool = true
-        while j < m && hit {
-            if s[i + j] != needle[j] {
-                hit = false
-            }
-            j++
-        }
-        if hit {
+    for i in 0..n - m + 1 {
+        if bytes_at(s, i, needle) {
             return i
         }
-        i++
     }
     return -1
+}
+
+// Whether the bytes of needle sit in s at offset i, where i + needle.len is at most
+// s.len, the one comparison the searches, the split, and the replace share
+func bytes_at(s: string, i: int64, needle: string) -> bool {
+    sp: *raw char = str_ptr(s)
+    np: *raw char = str_ptr(needle)
+    for j in 0..needle.len {
+        if sp[i + j] != np[j] {
+            return false
+        }
+    }
+    return true
 }
 
 /** Whether needle occurs anywhere in s. Both are borrowed.
@@ -519,41 +548,32 @@ export func str_from_chars(cs: char[]) -> string {
     for i in 0..cs.len {
         sb_push_char(s, cs[i])
     }
-    out: string = substring(sb_cstr(s), 0, sb_size(s))
-    sb_free(s)
+    out: string = sb_take(s)
     free(s)
     return out
 }
 
-/** Whether s ends with suffix, comparing NUL terminated bytes, the tail mirror of
- *  starts_with. The empty suffix is a suffix of every string. A suffix longer than s fails
- *  without reading past either terminator. Both are borrowed.
+/** Whether s ends with suffix, the tail mirror of starts_with. The empty suffix is a
+ *  suffix of every string, and a suffix longer than s is not one. Both are borrowed.
  *  @param s the string to test
  *  @param suffix the suffix to look for
  *  @return true when s ends with suffix */
 export func ends_with(s: string, suffix: string) -> bool {
-    n: int64 = str_len(s)
-    m: int64 = str_len(suffix)
-    if m > n {
+    if suffix.len > s.len {
         return false
     }
-    for i in 0..m {
-        if s[n - m + i] != suffix[i] {
-            return false
-        }
-    }
-    return true
+    return str_view(s, s.len - suffix.len, s.len) == suffix
 }
 
 /** The byte offset of the last occurrence of needle in s, or -1 when absent. The empty
- *  needle matches at the end, str_len(s), the tail mirror of str_find returning 0 for the
+ *  needle matches at the end, s.len, the tail mirror of str_find returning 0 for the
  *  empty needle at the start. Both are borrowed.
  *  @param s the string to search
  *  @param needle the substring to find
  *  @return the byte offset of the last match, or -1 when needle is not present */
 export func str_rfind(s: string, needle: string) -> int64 {
-    n: int64 = str_len(s)
-    m: int64 = str_len(needle)
+    n: int64 = s.len
+    m: int64 = needle.len
     if m == 0 {
         return n
     }
@@ -562,15 +582,7 @@ export func str_rfind(s: string, needle: string) -> int64 {
     }
     mut i: int64 = n - m
     while i >= 0 {
-        mut j: int64 = 0
-        mut hit: bool = true
-        while j < m && hit {
-            if s[i + j] != needle[j] {
-                hit = false
-            }
-            j++
-        }
-        if hit {
+        if bytes_at(s, i, needle) {
             return i
         }
         i--
@@ -580,8 +592,9 @@ export func str_rfind(s: string, needle: string) -> int64 {
 
 /** Compares a and b as sequences of unsigned bytes, lexicographically. Bytes read
  *  unsigned, so a byte of a multibyte UTF-8 sequence orders above ASCII rather than below
- *  it, and a shorter string that is a prefix of a longer one sorts first at the NUL. It is
- *  shaped as an int32 comparator to pass straight to vec_sort. Both are borrowed.
+ *  it, a NUL is the lowest byte, and a shorter string that is a prefix of a longer one
+ *  sorts first. It is shaped as an int32 comparator to pass straight to vec_sort. Both
+ *  are borrowed.
  *  @param a the first string
  *  @param b the second string
  *  @return negative when a sorts before b, zero when the two are equal, positive when a
@@ -589,25 +602,27 @@ export func str_rfind(s: string, needle: string) -> int64 {
  *  @example
  *  vec_sort(names, str_cmp) */
 export func str_cmp(a: string, b: string) -> int32 {
-    mut i: int64 = 0
-    mut result: int32 = 0
-    mut done: bool = false
-    while !done {
+    mut n: int64 = a.len
+    if b.len < n {
+        n = b.len
+    }
+    for i in 0..n {
         ca: int64 = int64(a[i])
         cb: int64 = int64(b[i])
-        if ca != cb {
-            if ca < cb {
-                result = -1
-            } else {
-                result = 1
-            }
-            done = true
-        } else if ca == 0 {
-            done = true
+        if ca < cb {
+            return -1
         }
-        i++
+        if ca > cb {
+            return 1
+        }
     }
-    return result
+    if a.len < b.len {
+        return -1
+    }
+    if a.len > b.len {
+        return 1
+    }
+    return 0
 }
 
 // Whether c is one of the four ASCII whitespace bytes trim recognizes: space,
@@ -634,7 +649,7 @@ func is_ascii_ws(c: char) -> bool {
  *  @param s the string to trim
  *  @return the front trimmed text as a fresh heap string the caller owns and frees */
 export func trim_start(s: string) -> string {
-    n: int64 = str_len(s)
+    n: int64 = s.len
     mut lo: int64 = 0
     while lo < n && is_ascii_ws(s[lo]) {
         lo++
@@ -647,7 +662,7 @@ export func trim_start(s: string) -> string {
  *  @param s the string to trim
  *  @return the end trimmed text as a fresh heap string the caller owns and frees */
 export func trim_end(s: string) -> string {
-    n: int64 = str_len(s)
+    n: int64 = s.len
     mut hi: int64 = n
     while hi > 0 && is_ascii_ws(s[hi - 1]) {
         hi--
@@ -661,7 +676,7 @@ export func trim_end(s: string) -> string {
  *  @param s the string to trim
  *  @return the trimmed text as a fresh heap string the caller owns and frees */
 export func trim(s: string) -> string {
-    n: int64 = str_len(s)
+    n: int64 = s.len
     mut lo: int64 = 0
     while lo < n && is_ascii_ws(s[lo]) {
         lo++
@@ -691,8 +706,8 @@ export func trim(s: string) -> string {
  *  free(parts) */
 export func str_split(s: string, sep: string) -> *Vector<string> {
     v: *Vector<string> = alloc(vec_new())
-    m: int64 = str_len(sep)
-    n: int64 = str_len(s)
+    m: int64 = sep.len
+    n: int64 = s.len
     if m == 0 {
         vec_push(v, substring(s, 0, n))
         return v
@@ -700,15 +715,7 @@ export func str_split(s: string, sep: string) -> *Vector<string> {
     mut start: int64 = 0
     mut i: int64 = 0
     while i <= n - m {
-        mut j: int64 = 0
-        mut hit: bool = true
-        while j < m && hit {
-            if s[i + j] != sep[j] {
-                hit = false
-            }
-            j++
-        }
-        if hit {
+        if bytes_at(s, i, sep) {
             vec_push(v, substring(s, start, i))
             i += m
             start = i
@@ -736,8 +743,7 @@ export func str_join(parts: *Vector<string>, sep: string) -> string {
         }
         sb_push(sb, vec_get(parts, i))
     }
-    out: string = substring(sb_cstr(sb), 0, sb_size(sb))
-    sb_free(sb)
+    out: string = sb_take(sb)
     free(sb)
     return out
 }
@@ -752,26 +758,15 @@ export func str_join(parts: *Vector<string>, sep: string) -> string {
  *  @param new_s the replacement text
  *  @return the replaced text as a fresh heap string the caller owns and frees */
 export func replace_all(s: string, old: string, new_s: string) -> string {
-    m: int64 = str_len(old)
-    n: int64 = str_len(s)
+    m: int64 = old.len
+    n: int64 = s.len
     if m == 0 {
         return substring(s, 0, n)
     }
     sb: *StringBuilder = alloc(sb_new())
     mut i: int64 = 0
     while i < n {
-        mut hit: bool = false
-        if i <= n - m {
-            mut j: int64 = 0
-            hit = true
-            while j < m && hit {
-                if s[i + j] != old[j] {
-                    hit = false
-                }
-                j++
-            }
-        }
-        if hit {
+        if i <= n - m && bytes_at(s, i, old) {
             sb_push(sb, new_s)
             i += m
         } else {
@@ -779,8 +774,7 @@ export func replace_all(s: string, old: string, new_s: string) -> string {
             i++
         }
     }
-    out: string = substring(sb_cstr(sb), 0, sb_size(sb))
-    sb_free(sb)
+    out: string = sb_take(sb)
     free(sb)
     return out
 }
@@ -795,8 +789,7 @@ export func repeat(s: string, n: int64) -> string {
     for i in 0..n {
         sb_push(sb, s)
     }
-    out: string = substring(sb_cstr(sb), 0, sb_size(sb))
-    sb_free(sb)
+    out: string = sb_take(sb)
     free(sb)
     return out
 }
@@ -808,18 +801,15 @@ export func repeat(s: string, n: int64) -> string {
  *  @param s the string to uppercase
  *  @return the uppercased text as a fresh heap string the caller owns and frees */
 export func to_upper(s: string) -> string {
-    n: int64 = str_len(s)
-    d: *raw char = alloc_bytes(n + 1)
+    n: int64 = s.len
+    d: *raw char = copy_bytes(str_ptr(s), n)
     for i in 0..n {
-        c: int64 = int64(s[i])
+        c: int64 = int64(d[i])
         if c >= 97 && c <= 122 {
             d[i] = c - 32
-        } else {
-            d[i] = s[i]
         }
     }
-    d[n] = 0
-    return cstr(d)
+    return str_adopt(d, n)
 }
 
 /** Lowercases the ASCII letters A to Z of s, leaving every other byte unchanged. Only
@@ -829,16 +819,13 @@ export func to_upper(s: string) -> string {
  *  @param s the string to lowercase
  *  @return the lowercased text as a fresh heap string the caller owns and frees */
 export func to_lower(s: string) -> string {
-    n: int64 = str_len(s)
-    d: *raw char = alloc_bytes(n + 1)
+    n: int64 = s.len
+    d: *raw char = copy_bytes(str_ptr(s), n)
     for i in 0..n {
-        c: int64 = int64(s[i])
+        c: int64 = int64(d[i])
         if c >= 65 && c <= 90 {
             d[i] = c + 32
-        } else {
-            d[i] = s[i]
         }
     }
-    d[n] = 0
-    return cstr(d)
+    return str_adopt(d, n)
 }

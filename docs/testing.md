@@ -88,8 +88,11 @@ carries three escapes and no others:
 - `\\` for a backslash.
 
 Any other escape, or a backslash at the end of a value, is an error. A raw NUL
-byte anywhere in the file is rejected, since a NUL would truncate the read and
-hide the rest of the file.
+byte anywhere in the file is rejected before anything runs, the runner exiting 2
+with `testrun: manifest '<path>' contains a NUL byte`, since a value has no escape
+for one and an expected output never holds one. A manifest read shorter than its
+`wc -c` byte count is refused the same way. `tools/testrun-selftest.sh` feeds the
+runner a manifest holding a raw NUL and holds it to that exit.
 
 The parser collects every error it can find and reports them all before the runner
 executes a single command, so a malformed manifest fails loudly rather than
@@ -135,11 +138,10 @@ absent field: an empty `out` expects empty stdout, which is not the same as no
 ### Exact matches
 
 An exact match, `out`, `err_eq`, and the `out` of a `tool` record, checks two
-things: the bytes agree, and the true byte count agrees. The byte count is
-measured with `wc -c`, not read off the captured string, so a stream that ends in
-a NUL followed by more bytes never reads equal to a shorter expected value the way
-a plain C string compare would. A value the manifest expects never holds a NUL, so
-its own length is exact.
+things: the bytes agree, compared by length so a NUL in the capture is one of its
+bytes, and the capture is whole, its length equal to the byte count `wc -c`
+measures on the file. A value the manifest expects never holds a NUL, so a stream
+that holds one never reads equal to it, and a capture read short never passes.
 
 A substring match, `err_has`, runs through the standard library's substring
 search. The list is checked in order, and a failure names the first fragment that
@@ -318,8 +320,8 @@ single run line. The special's name selects its handler.
 - `stdout_hex` builds the record's `file`, runs the binary with no arguments and no
   stdin, and compares its stdout, dumped by `od` as two digit hex bytes separated
   by single spaces, with the record's `out`. A program whose output holds a NUL is
-  checked this way, since a manifest value holds no raw NUL and the runner refuses
-  a capture that hides one.
+  checked this way, since a manifest value holds no raw NUL and an exact match of
+  a capture holding one never passes.
 - `ir_links_runtime` links the record's `file`, a `.ll` an earlier compiler
   emitted, against every source `runtime/SOURCES` lists with `clang` alone, runs it
   with no arguments and no stdin, and compares its stdout with the record's `out`.
