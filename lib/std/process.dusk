@@ -1,15 +1,10 @@
-/** std.process: run a shell command as a child process and read its output. The low
- *  level foreign block binds three C runtime shims, cool_popen, cool_fgets, and
- *  cool_pclose, rather than the raw popen/fgets/pclose triplet directly, since dusk never
- *  reads FILE*'s own layout: a stream rides home as an opaque bit pattern int64 handle,
- *  the same discipline std.fs's Dir carries for DIR*. The int64 handle is not a stylistic
- *  choice: dusk's == rejects every pointer type outright, "pointers do not compare;
- *  compare the values they point to", so a dusk wrapper has no way to test a *void stream
- *  against NULL the way a C caller would test popen's own return. Every shim here that can
- *  fail hands the failure back through a separate int64 status instead of a nullable
- *  pointer, the same convention std.fs and std.os follow: read os_errno() immediately
- *  after the call that may have set it, before any other foreign call has a chance to
- *  overwrite it. */
+/** std.process: run a shell command as a child process and read its output, and the
+ *  process's own identity and exit. A stream is started by the runtime's spawn core,
+ *  the one std.command uses, and rides home as an opaque int64 handle into a table the
+ *  runtime keeps, so a closed or unknown handle is refused by lookup and never read as
+ *  memory. Every shim here that can fail hands the failure back through a separate
+ *  int64 status: read os_errno() immediately after the call that may have set it,
+ *  before any other foreign call has a chance to overwrite it. */
 
 @paradigm procedural
 
@@ -17,23 +12,33 @@
 @import std.os
 
 foreign "C" {
-    func cool_popen(cmd: *raw char, mode: *raw char, out_handle: *raw int64) -> int64
+    func cool_popen_n(cmd: *raw char, n: int64, out_handle: *raw int64) -> int64
     func cool_fgets(handle: int64, buf: *raw char, cap: int64) -> int64
     func cool_pclose(handle: int64) -> int64
+    func cool_proc_exit(code: int64) -> void
+    func cool_proc_id() -> int64
+    func cool_proc_parent_id() -> int64
+    func cool_proc_uid() -> int64
+    func cool_proc_euid() -> int64
 }
 
-/** An open child process stream. h is an opaque token, the bit pattern of the C FILE*
- *  cool_popen minted, meaningful only to proc_read_line and proc_close; dusk code never
- *  reads or compares it directly. A Proc names one OS stream and a single owner advances
- *  and closes it; proc_close zeroes h so the value cannot be closed twice. */
+/** An open child process stream. h is an opaque handle the runtime minted, meaningful
+ *  only to proc_read_line and proc_close; dusk code never reads or compares it
+ *  directly. A Proc names one OS stream and a single owner advances and closes it;
+ *  proc_close zeroes h so the value cannot be closed twice. */
 export struct Proc {
     h: int64,
 }
 
-/** Runs cmd through the platform shell, popen's own /bin/sh -c, and opens a readable pipe
- *  to its stdout in POSIX "r" mode. cmd is copied across the C boundary and the copy is
- *  freed here; the argument is borrowed. This runs a shell, so pass any untrusted text
- *  spliced into cmd through std.os quote first.
+/** Runs cmd through /bin/sh -c and opens a readable pipe to its stdout, the way the C
+ *  library's popen does in "r" mode: the shell gets this program's environment,
+ *  directory, stdin, stderr, and every descriptor not opened close on exec, and this
+ *  program's end of the pipe is close on exec, so a command started while the stream
+ *  is open never inherits it. The child starts from the signal dispositions this
+ *  program started with and an empty mask, whatever thread calls proc_open, and this
+ *  program's stdout is flushed before it starts. A command holding a NUL byte starts
+ *  nothing and is refused with command holds a NUL byte. cmd is borrowed. This runs a
+ *  shell, so pass any untrusted text spliced into cmd through std.os quote first.
  *  @param cmd the shell command line to run
  *  @return the open stream paired with an error; on success the error is empty and the
  *  Proc is ready to read, and on failure the error carries strerror's text and the Proc
@@ -53,12 +58,10 @@ export func proc_open(cmd: string) -> (Proc, error) {
         return (Proc { h: 0 }, error { message: "command holds a NUL byte" })
     }
     cmdbuf: *raw char = cbuf(cmd)
-    modebuf: *raw char = cbuf("re")
     out_handle: *raw int64 = alloc_bytes(sizeof(int64))
-    rc: int64 = cool_popen(cmdbuf, modebuf, out_handle)
+    rc: int64 = cool_popen_n(cmdbuf, cmd.len, out_handle)
     code: int64 = os_errno()
     free(cmdbuf)
-    free(modebuf)
     if rc != 0 {
         free(out_handle)
         return (Proc { h: 0 }, error { message: errstr(code) })
@@ -77,8 +80,7 @@ export func proc_open(cmd: string) -> (Proc, error) {
  *  @return the next line as a fresh heap string the caller owns paired with true, or the
  *  empty string paired with false once the stream is exhausted; a hard read error also
  *  reports the empty string and false, since proc_read_line carries no error channel of
- *  its own, and a read on an already closed Proc reports the same clean end of stream
- *  rather than dereferencing a stale FILE* */
+ *  its own, and a read on an already closed Proc reports the same clean end of stream */
 export func proc_read_line(p: *Proc) -> (string, bool) {
     if (*p).h == 0 {
         return ("", false)
@@ -126,12 +128,10 @@ export func proc_read_line(p: *Proc) -> (string, bool) {
 
 /** Closes p and reaps the child, decoding its wait status the same way std.os's run
  *  does: the low 7 bits name a terminating signal, reported as 128 plus the signal
- *  number, and a normal exit reports the shifted down exit code. pclose signals its own
- *  failure, a bad handle or a wait4 failure, by returning exactly -1, a value no real
- *  wait status equals, so that one case reports the error instead of decoding a status.
- *  p is taken by pointer so the close zeroes its handle in place: a second proc_close on
- *  the same Proc sees the zeroed handle and reports "process already closed" rather than
- *  handing an already reaped FILE* back to pclose, which would be a double close. The
+ *  number, and a normal exit reports the shifted down exit code. A failed wait, a
+ *  status taken outside the runtime say, reports the error instead of a status. p is
+ *  taken by pointer so the close zeroes its handle in place: a second proc_close on the
+ *  same Proc sees the zeroed handle and reports "process already closed". The
  *  caller still owns the Proc allocation and frees it once, after the last close.
  *  @param p the stream to close, borrowed; its handle is zeroed in place
  *  @return the decoded exit code paired with an error; on a clean close the error is
@@ -172,7 +172,7 @@ export func proc_close(p: *Proc) -> (int64, error) {
 export func run_capture(cmd: string) -> (string, int64, error) {
     pv, open_err := proc_open(cmd)
     if open_err.exists() {
-        return ("", -1, open_err)
+        return (substring("", 0, 0), -1, open_err)
     }
     p: *Proc = alloc(pv)
     b: *StringBuilder = alloc(sb_new())
@@ -197,4 +197,45 @@ export func run_capture(cmd: string) -> (string, int64, error) {
     code, close_err := proc_close(p)
     free(p)
     return (out, code, close_err)
+}
+
+/** Ends the process with status code & 255: the program's stdout is flushed and the
+ *  C library's exit handlers run, as a return from main does. Called while a claimed
+ *  fault hook runs, on the hook's own thread, it ends the process with this status in
+ *  place of the fault's; on any other thread then it parks, since the hook decides how
+ *  the process ends.
+ *  @param code the exit status; only its low 8 bits reach the parent
+ *  @example
+ *  if !ready {
+ *      printerr("not ready")
+ *      process_exit(2)
+ *  } */
+export func process_exit(code: int64) -> void {
+    cool_proc_exit(code)
+}
+
+/** This process's id, getpid(2).
+ *  @return the process id */
+export func process_id() -> int64 {
+    return cool_proc_id()
+}
+
+/** The id of this process's parent, getppid(2). A parent that exited leaves the
+ *  process to the nearest subreaper or to PID 1, whose id this then reports.
+ *  @return the parent's process id */
+export func process_parent_id() -> int64 {
+    return cool_proc_parent_id()
+}
+
+/** This process's real user id, getuid(2).
+ *  @return the real user id */
+export func process_user_id() -> int64 {
+    return cool_proc_uid()
+}
+
+/** This process's effective user id, geteuid(2), the one the kernel checks access
+ *  against; it differs from the real one under a set user id program.
+ *  @return the effective user id */
+export func process_effective_user_id() -> int64 {
+    return cool_proc_euid()
 }

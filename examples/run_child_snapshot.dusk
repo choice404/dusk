@@ -1,0 +1,101 @@
+@paradigm procedural
+
+@import std.os
+@import std.process
+@import std.signal
+@import std.string
+@import std.concurrent.pool
+
+// A child of run, run_capture, or proc_open starts from the signal dispositions this
+// program started with and an empty mask. Main blocks SIGTERM, then each of the
+// three starts a shell that reads its own signal state; a pool task, whose worker
+// blocks every signal but the fault signals, does the same. Every child shows no
+// signal ignored, so the runtime's own ignore of SIGPIPE never reaches it, and none
+// blocked. Started with SIGHUP ignored, under sh's trap, the children keep it
+// ignored, since that is how the program arrived. Each part runs in a copy of this
+// program started with SIGPIPE at its default, whatever the caller left it at
+
+// The child's own signal words, the ignored set and the blocked set, on one line
+func probe() -> string {
+    return "grep -E '^Sig(Ign|Blk)' /proc/self/status | tr '\\t\\n' '  '"
+}
+
+func show(label: string, text: string) -> void {
+    line: string = f"{label}: {text}"
+    println(line)
+    free(line)
+}
+
+func children(label: string) -> void {
+    code: int64 = run(f"echo \"{label} run: $({probe()})\"")
+    if code != 0 {
+        println(f"run answered {code}")
+    }
+    out, rc, re := run_capture(probe())
+    if re.exists() || rc != 0 {
+        println("run_capture failed")
+    }
+    show(f"{label} run_capture", out)
+    free(out)
+    pv, pe := proc_open(probe())
+    if pe.exists() {
+        println(pe.message)
+        return
+    }
+    p: *Proc = alloc(pv)
+    line, found := proc_read_line(p)
+    if found {
+        show(f"{label} proc_open", line)
+        free(line)
+    }
+    pc, ce := proc_close(p)
+    ce.ignore()
+    free(p)
+    if pc != 0 {
+        println(f"proc_close answered {pc}")
+    }
+}
+
+// Runs this program again in mode, through env so it starts with SIGPIPE at its
+// default whatever the caller left it at, under sh's trap for HUP when hup is set
+func again(self: string, mode: string, hup: bool) -> void {
+    trap: string = hup ? "trap '' HUP; " : ""
+    code: int64 = run(f"{trap}exec env --default-signal=PIPE {quote(self)} {mode}")
+    if code != 0 {
+        println(f"the {mode} run answered {code}")
+    }
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 && argv[1] == "start" {
+        return start()
+    }
+    if argc > 1 && argv[1] == "hup" {
+        children("hup ignored")
+        return 0
+    }
+    again(argv[0], "start", false)
+    again(argv[0], "hup", true)
+    return 0
+}
+
+// Main, then a pool task, each with SIGTERM blocked on main
+func start() -> int32 {
+    be := signal_block([Signal.Term])
+    if be.exists() {
+        println(be.message)
+        return 1
+    }
+    children("main")
+    pe := pool_start(1)
+    if pe.exists() {
+        println(pe.message)
+        return 1
+    }
+    se := submit(lambda () -> void {
+        children("pool task")
+    })
+    se.ignore()
+    pool_shutdown()
+    return 0
+}

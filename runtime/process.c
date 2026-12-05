@@ -181,6 +181,7 @@ typedef struct {
     int map_root;
     int64_t err_code;
     int64_t err_detail;
+    int inherit_fds;      /* the shell's commands: no descriptor closed but close on exec */
 } cool_cmd;
 
 typedef struct {
@@ -880,6 +881,7 @@ static void cool_prep_settings(cool_prep *pr, const cool_cmd *c) {
     p->umask = c->umask;
     p->unshare_flags = c->unshare_flags;
     p->map_root = c->map_root;
+    p->inherit_fds = c->inherit_fds;
 #ifdef SIGRTMIN
     p->rtmin = SIGRTMIN;
 #else
@@ -1772,6 +1774,260 @@ static int64_t cool_spawn_for(int64_t h, int purpose, int64_t *out3) {
  *  out3[1] and its detail in out3[2]. */
 int64_t cool_cmd_spawn(int64_t h, int64_t *out3) {
     return cool_spawn_for(h, COOL_FOR_SPAWN, out3);
+}
+
+/* ---- the shell: std.os's run, std.process's streams ---- */
+
+/* run holds SIGINT and SIGQUIT ignored while its command runs, the rule POSIX
+   system(3) keeps, so a terminal's interrupt ends the command and not the program
+   waiting on it. The first of several concurrent runs saves each action and sets it
+   ignored, the last puts it back. A signal signal_block claimed is left alone:
+   setting a blocked signal ignored throws away an instance already pending, and a
+   blocked signal cannot cut into the wait anyway. */
+static pthread_mutex_t cool_shell_mu = PTHREAD_MUTEX_INITIALIZER;
+static int cool_shell_runs = 0;
+static const int cool_shell_held_sig[2] = { SIGINT, SIGQUIT };
+static struct sigaction cool_shell_saved[2];
+static unsigned char cool_shell_is_held[2];
+
+static void cool_shell_hold(void) {
+    pthread_mutex_lock(&cool_shell_mu);
+    if (cool_shell_runs++ == 0) {
+        for (int i = 0; i < 2; i++) {
+            cool_shell_is_held[i] = 0;
+            if (cool_sig_is_claimed(cool_shell_held_sig[i])) {
+                continue;
+            }
+            struct sigaction ign;
+            memset(&ign, 0, sizeof ign);
+            ign.sa_handler = SIG_IGN;
+            sigemptyset(&ign.sa_mask);
+            cool_shell_is_held[i] = sigaction(cool_shell_held_sig[i], &ign, &cool_shell_saved[i]) == 0;
+        }
+    }
+    pthread_mutex_unlock(&cool_shell_mu);
+}
+
+static void cool_shell_release(void) {
+    pthread_mutex_lock(&cool_shell_mu);
+    if (--cool_shell_runs == 0) {
+        for (int i = 0; i < 2; i++) {
+            if (cool_shell_is_held[i]) {
+                sigaction(cool_shell_held_sig[i], &cool_shell_saved[i], NULL);
+                cool_shell_is_held[i] = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cool_shell_mu);
+}
+
+/* Spawns /bin/sh -c cmd: argv0 sh, this program's environment and directory, its
+   standard streams but stdout piped when pipe_out is set, and every descriptor this
+   program holds open across exec, as system(3) and popen(3) hand them on. 0 with
+   the child in out3[0], else the std.command kind with out3[1] and out3[2]. */
+static int64_t cool_shell_spawn(const char *cmd, int64_t n, int pipe_out, int64_t *out3) {
+    int64_t h = cool_cmd_new_n("/bin/sh", 7);
+    if (h < 0) {
+        out3[0] = 0;
+        out3[1] = ENOMEM;
+        out3[2] = COOL_STAGE_FORK;
+        return COOL_RUN_OS;
+    }
+    cool_cmd_argv0_n(h, "sh", 2);
+    cool_cmd_arg_n(h, "-c", 2);
+    cool_cmd_arg_n(h, cmd, n);
+    if (pipe_out) {
+        cool_cmd_stdio(h, 1, COOL_STDIO_PIPE, -1);
+    }
+    cool_cmd *c = cool_cmd_lock(h);
+    if (c) {
+        c->inherit_fds = 1;
+        cool_cmd_unlock();
+    }
+    int64_t kind = cool_spawn_for(h, COOL_FOR_SPAWN, out3);
+    cool_cmd_free(h);
+    return kind;
+}
+
+/* The wait status word system(3) and pclose(3) answer, rebuilt from a wait's three
+   words: the exit code shifted up a byte, or the signal with the core flag at bit 7.
+   -1 with errno for a wait that failed: ECHILD for a status taken outside the
+   runtime, else the wait's own errno. */
+static int64_t cool_shell_word(int64_t r, const int64_t *st) {
+    if (r != 0) {
+        errno = r == -2 ? ECHILD : r > 0 ? (int)r : EBADF;
+        return -1;
+    }
+    if (st[0] == COOL_ST_EXITED) {
+        return (st[1] & 255) << 8;
+    }
+    return (st[1] & 127) | (st[2] ? 128 : 0);
+}
+
+/* Waits for a shell child and drops its entry, answering the status word. */
+static int64_t cool_shell_reap(int64_t child) {
+    int64_t st[3] = { 0, 0, 0 };
+    int64_t r = cool_child_wait(child, 0, st);
+    cool_child_close(child);
+    return cool_shell_word(r, st);
+}
+
+/** std.os's run: cmd, n bytes, through /bin/sh -c on the spawn core, waited for
+ *  with SIGINT and SIGQUIT held ignored. The raw wait status word; 127 << 8 for a
+ *  command holding a NUL, which starts nothing, and for a /bin/sh that cannot be
+ *  started, as a shell that is not found exits; -1 with errno when no child could
+ *  be made. */
+int64_t cool_os_system_n(const char *cmd, int64_t n) {
+    if (n < 0 || (n > 0 && memchr(cmd, 0, (size_t)n) != NULL)) {
+        return 127 << 8;
+    }
+    cool_shell_hold();
+    int64_t out3[3];
+    int64_t kind = cool_shell_spawn(cmd, n, 0, out3);
+    int64_t word;
+    if (kind == COOL_RUN_OK) {
+        word = cool_shell_reap(out3[0]);
+    } else if (kind == COOL_RUN_OS && out3[2] == COOL_STAGE_EXEC) {
+        word = 127 << 8;
+    } else {
+        errno = kind == COOL_RUN_OS && out3[1] > 0 ? (int)out3[1] : ENOMEM;
+        word = -1;
+    }
+    int saved = errno;
+    cool_shell_release();
+    errno = saved;
+    return word;
+}
+
+/* An open stream of std.process: the read end of the shell's stdout and the child. */
+typedef struct {
+    FILE *fp;
+    int64_t child;
+    int64_t word;   /* the status a stream with no child closes with */
+} cool_stream_entry;
+
+static cool_htab cool_stream_tab = COOL_HTAB_INIT(cool_stream_entry);
+
+/* Takes the read end of a child's piped stdout out of its entry, so the stream owns
+   it. -1 when absent. */
+static int cool_shell_take_stdout(int64_t child) {
+    cool_ht_lock(&cool_child_tab);
+    cool_child_entry *e = cool_ht_get_locked(&cool_child_tab, child);
+    int fd = -1;
+    if (e && !e->closed) {
+        fd = e->fds[1];
+        e->fds[1] = -1;
+    }
+    cool_ht_unlock(&cool_child_tab);
+    return fd;
+}
+
+/* Records an open stream: the FILE, its child or 0, and the status a stream with no
+   child closes with. 0 with the handle in *out_handle, or -1 with errno, the FILE
+   closed and the child reaped. */
+static int64_t cool_stream_add(FILE *fp, int64_t child, int64_t word, int64_t *out_handle) {
+    if (!fp) {
+        return -1;
+    }
+    cool_stream_entry s = { fp, child, word };
+    cool_ht_lock(&cool_stream_tab);
+    int64_t h = cool_ht_add_locked(&cool_stream_tab, &s);
+    cool_ht_unlock(&cool_stream_tab);
+    if (h == 0) {
+        fclose(fp);
+        if (child != 0) {
+            cool_shell_reap(child);
+        }
+        errno = ENOMEM;
+        return -1;
+    }
+    *out_handle = h;
+    return 0;
+}
+
+/** std.process's proc_open: cmd, n bytes, through /bin/sh -c on the spawn core with
+ *  its stdout piped back, the read end close on exec. 0 with the stream's handle in
+ *  *out_handle, or -1 with errno: EINVAL for a command holding a NUL, which starts
+ *  nothing, the spawn's errno otherwise. A /bin/sh that cannot be started gives a
+ *  stream that ends at once and closes with 127 << 8, as popen(3)'s does. */
+int64_t cool_popen_n(const char *cmd, int64_t n, int64_t *out_handle) {
+    *out_handle = 0;
+    if (n < 0 || (n > 0 && memchr(cmd, 0, (size_t)n) != NULL)) {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t out3[3];
+    int64_t kind = cool_shell_spawn(cmd, n, 1, out3);
+    if (kind == COOL_RUN_OS && out3[2] == COOL_STAGE_EXEC) {
+        return cool_stream_add(fopen("/dev/null", "re"), 0, 127 << 8, out_handle);
+    }
+    if (kind != COOL_RUN_OK) {
+        errno = kind == COOL_RUN_OS && out3[1] > 0 ? (int)out3[1] : ENOMEM;
+        return -1;
+    }
+    int64_t child = out3[0];
+    int fd = cool_shell_take_stdout(child);
+    FILE *fp = fd >= 0 ? fdopen(fd, "r") : NULL;
+    if (!fp) {
+        int saved = fd >= 0 ? errno : EBADF;
+        if (fd >= 0) {
+            close(fd);
+        }
+        cool_shell_reap(child);
+        errno = saved;
+        return -1;
+    }
+    return cool_stream_add(fp, child, 0, out_handle);
+}
+
+/* The FILE a stream handle names, or NULL for a closed or unknown one. */
+static FILE *cool_stream_file(int64_t handle) {
+    cool_ht_lock(&cool_stream_tab);
+    cool_stream_entry *s = cool_ht_get_locked(&cool_stream_tab, handle);
+    FILE *fp = s ? s->fp : NULL;
+    cool_ht_unlock(&cool_stream_tab);
+    return fp;
+}
+
+/** Reads at most cap - 1 bytes, or up to and including the next newline, from the
+ *  stream handle names into buf, NUL terminated as fgets does. The byte count, 0 at
+ *  the end of the stream, or -1 for a read error, an unknown or closed handle, or a
+ *  cap outside 1 to INT_MAX. A Proc has one owner, so no close races the read. */
+int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
+    FILE *fp = cool_stream_file(handle);
+    if (!fp || cap <= 0 || cap > (int64_t)INT_MAX) {
+        errno = EBADF;
+        return -1;
+    }
+    errno = 0;
+    if (!fgets(buf, (int)cap, fp)) {
+        if (ferror(fp)) {
+            return -1;
+        }
+        buf[0] = '\0';
+        return 0;
+    }
+    return (int64_t)strlen(buf);
+}
+
+/** Closes a stream from cool_popen_n, waits for its shell, and answers the raw wait
+ *  status word as pclose(3) does; -1 with errno EBADF for an unknown or closed
+ *  handle, ECHILD for a status taken outside the runtime. */
+int64_t cool_pclose(int64_t handle) {
+    cool_ht_lock(&cool_stream_tab);
+    cool_stream_entry *s = cool_ht_get_locked(&cool_stream_tab, handle);
+    cool_stream_entry taken = { NULL, 0, 0 };
+    if (s) {
+        taken = *s;
+        cool_ht_drop_locked(&cool_stream_tab, handle);
+    }
+    cool_ht_unlock(&cool_stream_tab);
+    if (!taken.fp) {
+        errno = EBADF;
+        return -1;
+    }
+    fclose(taken.fp);
+    return taken.child != 0 ? cool_shell_reap(taken.child) : taken.word;
 }
 
 /* ---- exec ---- */

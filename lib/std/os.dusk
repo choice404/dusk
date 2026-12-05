@@ -1,5 +1,5 @@
 /** std.os: a thin wrapper over the process environment, the command shell, and errno.
- *  run shells a command out through the C library system, env reads an environment
+ *  run shells a command out through /bin/sh -c, env reads an environment
  *  variable, quote wraps an argument in single quotes so a POSIX shell reads it as one
  *  literal word, and os_errno with errstr read back the last foreign call's failure.
  *  Every string argument crosses the C boundary as a fresh NUL terminated copy, since a
@@ -9,24 +9,28 @@
 @import std.string
 
 foreign "C" {
-    func system(cmd: *void) -> int64
+    func cool_os_system_n(cmd: *raw char, n: int64) -> int64
     func cool_env(name: *void) -> *raw char
     func cool_errno() -> int64
-    func strerror(errnum: int32) -> *raw char
+    func cool_os_strerror(code: int64, buf: *raw char, cap: int64) -> int64
 }
 
-/** Runs cmd through the C library system, which hands it to /bin/sh -c, and returns the
- *  child's exit code. system returns the raw wait status word in the low 32 bits of its
- *  result: the low 7 bits hold the terminating signal, zero for a normal exit, and bits
- *  8 through 15 hold the exit code. A child killed by a signal reports 128 plus that
- *  signal, the shell convention, so a process the OS kills is never mistaken for a clean
- *  exit; a normal exit reports the status shifted down out of the signal byte. cmd is
- *  copied across the C boundary and the copy is freed here; the argument itself is
+/** Runs cmd through /bin/sh -c and returns the child's exit code, with the rules of
+ *  the C library's system: the shell gets this program's environment, directory,
+ *  standard streams, and every descriptor not opened close on exec, and while it runs
+ *  this program ignores SIGINT and SIGQUIT, so an interrupt from the terminal ends
+ *  the command and not the program. A signal claimed with std.signal's signal_block
+ *  is left as it is, so one the command sends stays queued for signal_wait. The child
+ *  starts from the signal dispositions this program started with and an empty mask,
+ *  whatever thread calls run, and this program's stdout is flushed before it starts.
+ *  A child killed by a signal reports 128 plus that signal, the shell convention, so a
+ *  process the OS kills is never mistaken for a clean exit. A /bin/sh that cannot be
+ *  started reports 127, and a child that could not be made at all reports 255. cmd is
  *  borrowed. This runs a shell, so a caller that splices untrusted text into cmd must
- *  pass it through quote first. The status has no room for an error, so a cmd holding a
- *  NUL byte faults as cbuf does, fatal: string holds a NUL byte at offset N; a C string
- *  cannot carry it, rather than run the text before the NUL; test it with str_has_nul
- *  first when it comes from outside the program.
+ *  pass it through quote first. The status has no room for an error, so a cmd holding
+ *  a NUL byte faults as cbuf does, fatal: string holds a NUL byte at offset N; a C
+ *  string cannot carry it, rather than run the text before the NUL; test it with
+ *  str_has_nul first when it comes from outside the program.
  *  @param cmd the shell command line to run
  *  @return the child exit code on a normal exit, or 128 plus the signal number when a
  *  signal killed it
@@ -37,7 +41,7 @@ foreign "C" {
  *  } */
 export func run(cmd: string) -> int64 {
     buf: *raw char = cbuf(cmd)
-    status: int64 = system(buf)
+    status: int64 = cool_os_system_n(buf, cmd.len)
     free(buf)
     term: int64 = status & 127
     if term != 0 {
@@ -74,15 +78,23 @@ export func os_errno() -> int64 {
     return cool_errno()
 }
 
-/** The message strerror reports for an errno value, for instance the result of
- *  os_errno() or a literal like 2 for ENOENT. strerror hands back a pointer into its
- *  own static buffer, good only until the next strerror call on this thread, so the
- *  bytes are copied out before returning.
+/** The message the C library gives an errno value, for instance the result of
+ *  os_errno() or a literal like 2 for ENOENT. The text is written into a buffer of
+ *  this call's own, so threads asking at once never see each other's message.
  *  @param code the errno value to describe
  *  @return the message as a fresh heap string the caller owns and frees */
 export func errstr(code: int64) -> string {
-    v: string = cstr(strerror(int32(code)))
-    return substring(v, 0, str_len(v))
+    cap: int64 = 256
+    buf: *raw char = alloc_bytes(cap)
+    n: int64 = cool_os_strerror(int64(int32(code)), buf, cap)
+    if n < 0 {
+        free(buf)
+        return substring("", 0, 0)
+    }
+    v: string = cstr(buf)
+    out: string = substring(v, 0, n)
+    free(buf)
+    return out
 }
 
 /** Wraps arg in single quotes so a POSIX shell reads it as one literal word. Every

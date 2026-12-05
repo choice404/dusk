@@ -20,28 +20,44 @@
 #ifdef __wasm__
 
 /* The fault funnel runtime.c's checks call. On wasm it writes the line and traps;
-   no hook can be claimed. Its stdlib.h declares system as returning int, which
-   would clash with the int64 one below, so that one declaration takes another
-   name while the header is read. */
-#define system cool_wasm_libc_system
+   no hook can be claimed. */
 #include "fault_impl.h"
-#undef system
 
-/* Process and shell layer: absent from wasi-libc. These back std.os.run and
-   std.process, which the playground never invokes. system returns the int64
-   std.os declares for it, so the wasm signature matches the emitted call. */
-long long system(const char *command) {
-    (void)command;
+/* Process and shell layer: absent from wasi-libc. These back std.os's run and
+   std.process, which the playground never invokes; each answers the failure its
+   native twin would, with no child started. */
+int64_t cool_os_system_n(const char *cmd, int64_t n) {
+    (void)cmd;
+    (void)n;
     return -1;
 }
-FILE *popen(const char *command, const char *type) {
-    (void)command;
-    (void)type;
-    return NULL;
-}
-int pclose(FILE *stream) {
-    (void)stream;
+int64_t cool_popen_n(const char *cmd, int64_t n, int64_t *out_handle) {
+    (void)cmd;
+    (void)n;
+    *out_handle = 0;
     return -1;
+}
+int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
+    (void)handle;
+    (void)buf;
+    (void)cap;
+    return -1;
+}
+int64_t cool_pclose(int64_t handle) {
+    (void)handle;
+    return -1;
+}
+int64_t cool_proc_id(void) {
+    return 1;
+}
+int64_t cool_proc_parent_id(void) {
+    return 0;
+}
+int64_t cool_proc_uid(void) {
+    return 0;
+}
+int64_t cool_proc_euid(void) {
+    return 0;
 }
 
 /* Collected heap: collect.c is excluded from the wasm build. The compiler never

@@ -112,6 +112,7 @@ typedef struct {
     char gid_map[48];
     int gid_map_len;
     int64_t fd_limit;  /* RLIMIT_NOFILE, for the close loop where nothing better exists */
+    int inherit_fds;   /* 1 to leave every other descriptor as it is, the shell's rule */
 } cool_child_plan;
 
 #if defined(__linux__)
@@ -372,7 +373,7 @@ static long cool_ch_descriptors(const cool_child_plan *p) {
             return r;
         }
     }
-    return cool_ch_close_others(p);
+    return p->inherit_fds ? 0 : cool_ch_close_others(p);
 }
 
 /* The credentials: the group list, then every group id, then every user id. */
@@ -518,7 +519,9 @@ __attribute__((noreturn)) static void cool_child_run(const cool_child_plan *p) {
             cool_ch_fail(p, COOL_STAGE_DESCRIPTORS, errno);
         }
     }
-    cool_ch_close_others(p);
+    if (!p->inherit_fds) {
+        cool_ch_close_others(p);
+    }
     if (p->groups_mode != 0 && setgroups(p->groups_mode == 1 ? p->ngroups : 0, p->groups) != 0) {
         cool_ch_fail(p, COOL_STAGE_CREDENTIALS, errno);
     }
