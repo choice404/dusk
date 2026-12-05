@@ -624,6 +624,25 @@ and the IR is held by the suite, the stage ladder, and the IR lints instead.
 DUSK_DUMP_NO_IR=1 tools/dump-differential.sh /path/to/v1.17.3/dusk target/dusk-out/dusk tools/dump-allow-2.0.0.txt
 ```
 
+Once the standard library reads surface the old compiler does not know, the old
+compiler refuses inside `lib/std/` for every program that imports it, and a whole
+row of that program says nothing about the program. `DUSK_DUMP_HOP_BIN` names a
+second baseline for those rows, the previous hop's binary from the seed cache,
+which reads the tree's standard library. When the old compiler's `check` of a
+source, or the row itself, is a refusal inside `lib/std/`, a row that differs from
+the old side is compared with the hop's output instead and counts as `hop` when it
+agrees. A row the hop cannot read either, or one the hop reads and the new compiler
+prints another way, falls back to the allow list, so a verdict a standard library
+importer moves is still a `DIFF` unless the allow list names it. An allow row the
+hop explains prints as `HOP-EXPLAINS-ALLOW <stem> <command>`, the sign the list can
+drop it. The script first holds its refusal test to planted outputs and exits 2
+when one is misread.
+
+```sh
+DUSK_DUMP_NO_IR=1 DUSK_DUMP_HOP_BIN=~/.cache/dusk/seeds/v2.0.0-alpha.2/dusk tools/dump-differential.sh /path/to/v1.17.3/dusk target/dusk-out/dusk tools/dump-allow-2.0.0.txt
+dump-differential: same=23562 hop=3264 allowed=630 differ=0
+```
+
 Each command runs caged, under an address space limit, a timeout, and low
 priority, and the whole script runs serially. It compiles the compiler's own
 roots many times over, so never start one beside a self build.

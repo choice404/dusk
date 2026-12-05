@@ -2415,7 +2415,7 @@ url_free(u)
 free(u)
 ```
 
-The path and the query keep their percent encoding exactly as written, because a decoded path would encode back differently and a request target goes out as the program wrote it. `url_decode` undoes the encoding on request. A `%` not followed by two hex digits is `url: bad percent escape`, and so is `%00`, since a decoded NUL would end the string early and drop what followed it with no sign. `url_decode` never turns `+` into a space: that is the form encoding rule, which belongs to a form parser. Both coding functions return a fresh heap string you free, and the one `url_decode` hands back beside an error is the empty heap string, freed the same way.
+The path and the query keep their percent encoding exactly as written, because a decoded path would encode back differently and a request target goes out as the program wrote it. `url_decode` undoes the encoding on request. A `%` not followed by two hex digits is `url: bad percent escape`. `%00` decodes to a NUL byte, which a string carries like any other, so `url_decode` undoes `url_encode` on every string; a decoded text that goes on to C as a path or a host meets that call's own NUL refusal. `url_decode` never turns `+` into a space: that is the form encoding rule, which belongs to a form parser. Both coding functions return a fresh heap string you free, and the one `url_decode` hands back beside an error is the empty heap string, freed the same way.
 
 ```text
 q := url_encode("a b/c~d%")
