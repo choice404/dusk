@@ -9,6 +9,7 @@
 @import parsety
 @import parseops
 @import parseexpr
+@import diag
 
 struct DoElemNode { kind: int64, a: int64, b: int64 }
 
@@ -86,7 +87,10 @@ func parse_stmt(p: *Parser) -> int64 {
         // keyword the fix targets rather than the whole deferred expression. t0 is the
         // keyword token captured before the keyword was eaten, so it is stable regardless
         // of argument evaluation order.
-        return ast_stmt(p_ast(p), sk_defer(), parse_expr(p), t0.lo, t0.hi, 0)
+        tries_before: int64 = (*p).try_count
+        deferred: int64 = parse_expr(p)
+        refuse_tries_since(p, tries_before, "try cannot appear under defer; a defer runs at exit and has no result to return through")
+        return ast_stmt(p_ast(p), sk_defer(), deferred, t0.lo, t0.hi, 0)
     }
     if p_kw(p, "if") { return parse_if_stmt(p) }
     if p_kw(p, "while") { return parse_while_stmt(p) }
@@ -104,6 +108,9 @@ func parse_stmt(p: *Parser) -> int64 {
     if is_binding_start(p) { return parse_let_rest(p, false, false) }
     if p_skip_stmt_decl(p) { return -1 }
     e: int64 = parse_await_or_expr(p)
+    if p_at(p, k_comma()) && !p_nl_here(p) && dassign_ahead(p) {
+        return refuse_dassign_place_target(p, e)
+    }
     if p_eat(p, k_assign()) {
         rhs: int64 = parse_expr(p)
         return ast_stmt(p_ast(p), sk_assign(), e, rhs, 0, 0)
@@ -140,8 +147,89 @@ func incdec_or_expr_stmt(p: *Parser, e: int64) -> int64 {
     return ast_stmt(a, sk_assign_op(), n.b, n.a, one, src)
 }
 
+// Refuses every `try` parsed since the count stood at before, once, at the last one's
+// keyword. The tries are taken back off the count, so a construct around this one does
+// not name the same keyword a second time.
+func refuse_tries_since(p: *Parser, before: int64, msg: string) -> void {
+    if (*p).try_count <= before { return }
+    p_error_span(p, (*p).last_try_lo, (*p).last_try_hi, msg)
+    (*p).try_count = before
+}
+
+// Whether the rest of this line, from a comma, is the tail of a destructuring
+// assignment: an `=` at bracket depth 0 before the line ends, with no `:=` ahead of it.
+// The scan reads tokens only, so nothing is parsed twice.
+func dassign_ahead(p: *Parser) -> bool {
+    toks: *Vector<Token> = (*p).toks
+    mut i: int64 = (*p).pos
+    mut depth: int64 = 0
+    while i < vec_len(toks) {
+        t: Token = vec_get(toks, i)
+        if t.kind == k_eof() { return false }
+        if i > (*p).pos && t.nl_before && depth == 0 { return false }
+        if t.kind == k_lparen() || t.kind == k_lbracket() || t.kind == k_lbrace() {
+            depth++
+        } else if t.kind == k_rparen() || t.kind == k_rbracket() || t.kind == k_rbrace() {
+            if depth == 0 { return false }
+            depth--
+        } else if depth == 0 && t.kind == k_colon_eq() {
+            return false
+        } else if depth == 0 && t.kind == k_assign() {
+            return true
+        }
+        i++
+    }
+    return false
+}
+
+// The source text of an expression, for a sentence that names what was written
+func expr_text(p: *Parser, id: int64) -> string {
+    n: ExprNode = vec_get((*p_ast(p)).exprs, id)
+    return substring((*p).src, n.lo, n.hi)
+}
+
+// Reports the place target sentence for expression id over lo..hi. A muted parser
+// keeps nothing, so no message is made for it.
+func place_target_error(p: *Parser, lo: int64, hi: int64, id: int64) -> void {
+    if p_muted(p) { return }
+    msg: string = place_target_msg(p, id)
+    vec_push((*p).errors, located(lo, hi, msg))
+}
+
+// The sentence for a destructuring assignment target that is not a name
+func place_target_msg(p: *Parser, id: int64) -> string {
+    text: string = expr_text(p, id)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "a destructuring assignment target is a name or _; assign ")
+    sb_push(b, text)
+    sb_push(b, " on its own line")
+    free(text)
+    msg: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return msg
+}
+
+// Names the target of a destructuring assignment the statement opened with when it is
+// a field, an element, or any other place than a name, as in p.x, b = f(). The rest of
+// the statement, its other targets and its value, is read and dropped, so the block
+// goes on at the next line rather than naming each leftover token.
+func refuse_dassign_place_target(p: *Parser, first: int64) -> int64 {
+    n: ExprNode = vec_get((*p_ast(p)).exprs, first)
+    place_target_error(p, n.lo, n.hi, first)
+    while p_eat(p, k_comma()) {
+        parse_expr(p)
+    }
+    if p_eat(p, k_assign()) {
+        parse_expr(p)
+    }
+    return -1
+}
+
 func is_binding_start(p: *Parser) -> bool {
-    if p_kind(p) != k_ident() { return false }
+    // A `try` where a binding's first name stands is read as one, so the keyword is named
+    // once by p_ident rather than tripping the expression grammar
+    if p_kind(p) != k_ident() && !p_kw(p, "try") { return false }
     k: int64 = p_kind2(p)
     if k == k_colon() { return true }
     if k == k_colon_eq() { return true }
@@ -149,20 +237,78 @@ func is_binding_start(p: *Parser) -> bool {
     return false
 }
 
+// One name of a binding statement as the parser read it: the bind, the name's span for
+// a destructuring assignment target, whether a `mut` was written before it, and whether
+// it was a place rather than a name.
+struct LetName { bid: int64, name: int64, lo: int64, hi: int64, written: bool, is_place: bool }
+
+// Reads one name of a binding statement, with the `mut` written before it when it is not
+// the first, and refuses `_` where `mut` or `ref` would apply to it. A name followed by a
+// field or an index, in a statement whose line goes on to a plain `=`, is a place no
+// destructuring assignment takes; it is read whole and named, and marked so the
+// statement builds nothing.
+func parse_let_name(p: *Parser, first: bool, mutable: bool, is_ref: bool) -> LetName {
+    mut written: bool = false
+    if !first && p_eat_kw(p, "mut") {
+        written = true
+    }
+    t: Token = p_tok(p)
+    name: int64 = p_ident(p)
+    if t.kind == k_ident() && is_discard(p_ast(p), name) {
+        if written || (first && mutable) {
+            p_error_span(p, t.lo, t.hi, "'_' discards a value; mut does not apply")
+        } else if first && is_ref {
+            p_error_span(p, t.lo, t.hi, "'_' discards a value; ref does not apply")
+        }
+    }
+    mut is_place: bool = false
+    // Only a statement headed for a plain `=` is read this way; a binding's `:=` keeps the
+    // sentence it always had
+    if t.kind == k_ident() && !p_nl_here(p) && (p_at(p, k_dot()) || p_at(p, k_lbracket())) && dassign_ahead(p) {
+        // Step back onto the name so the place parses whole, its links included
+        (*p).pos = (*p).pos - 1
+        place: int64 = parse_expr(p)
+        pn: ExprNode = vec_get((*p_ast(p)).exprs, place)
+        place_target_error(p, pn.lo, pn.hi, place)
+        is_place = true
+    }
+    mut ty: int64 = -1
+    if p_eat(p, k_colon()) {
+        ty = parse_type(p)
+    }
+    mut flags: int64 = 0
+    if mutable || written { flags = flags | bind_mut() }
+    if written { flags = flags | bind_mut_written() }
+    bid: int64 = ast_bind_f(p_ast(p), name, ty, flags)
+    return LetName { bid: bid, name: name, lo: t.lo, hi: t.hi, written: written, is_place: is_place }
+}
+
 func parse_let_rest(p: *Parser, mutable: bool, is_ref: bool) -> int64 {
     binds: *Vector<int64> = alloc(vec_new())
+    names: *Vector<LetName> = alloc(vec_new())
     mut missing: bool = false
+    mut any_typed: bool = false
+    mut any_written: bool = false
+    mut bad: bool = false
     mut reading: bool = true
     while reading {
-        name: int64 = p_ident(p)
-        mut ty: int64 = -1
-        if p_eat(p, k_colon()) {
-            ty = parse_type(p)
+        ln: LetName = parse_let_name(p, vec_len(names) == 0, mutable, is_ref)
+        bn: BindNode = vec_get((*p_ast(p)).binds, ln.bid)
+        if bn.ty >= 0 {
+            any_typed = true
         } else {
             missing = true
         }
-        vec_push(binds, ast_bind(p_ast(p), name, ty))
+        if ln.written { any_written = true }
+        if ln.is_place { bad = true }
+        vec_push(binds, ln.bid)
+        vec_push(names, ln)
         if !p_eat(p, k_comma()) { reading = false }
+    }
+    // Names alone, more than one, none typed or marked, and then a plain `=`: the
+    // statement assigns into bindings that already exist
+    if !mutable && !is_ref && !any_typed && !any_written && vec_len(names) > 1 && p_at(p, k_assign()) {
+        return parse_dassign_rest(p, names, bad)
     }
     mut infer: bool = false
     if p_eat(p, k_colon_eq()) {
@@ -174,12 +320,41 @@ func parse_let_rest(p: *Parser, mutable: bool, is_ref: bool) -> int64 {
         if missing { p_error(p, "destructuring binding needs ':=' or a type on each name") }
     }
     value: int64 = parse_await_or_expr(p)
+    if bad { return -1 }
     off, len := ast_kids(p_ast(p), binds)
     mut flags: int64 = 0
     if mutable { flags = flags | 1 }
     if is_ref { flags = flags | 2 }
     if infer { flags = flags | 4 }
     return ast_stmt(p_ast(p), sk_let(), off, len, value, flags)
+}
+
+// The value and the targets of a destructuring assignment, from its `=`. The value is
+// one expression: an await is refused, since the binding form is where a completer's
+// error is bound, and a comma after the value is a tuple written without its
+// parentheses. Each name becomes an identifier target carrying its own span.
+func parse_dassign_rest(p: *Parser, names: *Vector<LetName>, bad: bool) -> int64 {
+    p_expect(p, k_assign())
+    if p_ident_text_is(p, "await") && ((*p).in_async_fn || p_kind2(p) != k_lparen()) {
+        p_error(p, "'await' cannot assign into existing bindings; bind fresh names, as in v, e := await f")
+        p_bump(p)
+    }
+    value: int64 = parse_expr(p)
+    if p_at(p, k_comma()) && !p_nl_here(p) {
+        vn: ExprNode = vec_get((*p_ast(p)).exprs, value)
+        p_error_span(p, vn.lo, p_hi(p), "a destructuring assignment takes one value; write the tuple in parentheses, as in a, b = (b, a)")
+        while p_eat(p, k_comma()) {
+            parse_expr(p)
+        }
+        return -1
+    }
+    if bad { return -1 }
+    targets: *Vector<int64> = alloc(vec_new())
+    for ln in names {
+        vec_push(targets, ast_expr(p_ast(p), xk_ident(), ln.lo, ln.hi, ln.name, 0, 0, 0))
+    }
+    off, len := ast_kids(p_ast(p), targets)
+    return ast_stmt(p_ast(p), sk_dassign(), value, off, len, 0)
 }
 
 func parse_await_or_expr(p: *Parser) -> int64 {
@@ -403,9 +578,17 @@ func parse_pattern(p: *Parser) -> int64 {
     return ast_pattern(p_ast(p), pk_ident(), name, 0, 0)
 }
 
+// The sentence for a `try` among a monadic do block's steps
+func try_in_do_msg() -> string {
+    return "try cannot appear inside a do block; its steps become continuations, so handle the error in a step or before the block"
+}
+
 func parse_do_stmt(p: *Parser) -> int64 {
     lo: int64 = p_lo(p)
+    tries_before: int64 = (*p).try_count
     monad_id, elems := parse_do_block_elems(p)
+    // A do while loop is a plain loop, so a try in its body returns as any try does; the
+    // count stays raised for whatever encloses the loop to judge
     if p_kw(p, "while") && !p_nl_here(p) {
         p_bump(p)
         cond: int64 = parse_expr_no_struct(p)
@@ -421,13 +604,16 @@ func parse_do_stmt(p: *Parser) -> int64 {
         body: int64 = ast_block(p_ast(p), stmts)
         return ast_stmt(p_ast(p), sk_while(), cond, body, 1, 0)
     }
+    refuse_tries_since(p, tries_before, try_in_do_msg())
     expr: int64 = do_to_expr(p, monad_id, elems, lo)
     return ast_stmt(p_ast(p), sk_expr(), expr, 0, 0, 0)
 }
 
 export func parse_do_expr(p: *Parser) -> int64 {
     lo: int64 = p_lo(p)
+    tries_before: int64 = (*p).try_count
     monad_id, elems := parse_do_block_elems(p)
+    refuse_tries_since(p, tries_before, try_in_do_msg())
     return do_to_expr(p, monad_id, elems, lo)
 }
 
@@ -467,7 +653,11 @@ func parse_do_block_elems(p: *Parser) -> (int64, *Vector<DoElemNode>) {
             before: int64 = (*p).pos
             if p_kind(p) == k_ident() {
                 if p_kind2(p) == k_larrow() {
+                    nt: Token = p_tok(p)
                     name: int64 = p_ident(p)
+                    if is_discard(p_ast(p), name) {
+                        p_error_span(p, nt.lo, nt.hi, "a do step binds a name; write the step without '<-' to discard its value")
+                    }
                     p_bump(p)
                     e: int64 = parse_expr(p)
                     vec_push(elems, DoElemNode { kind: 0, a: name, b: e })

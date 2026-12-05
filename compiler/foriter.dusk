@@ -35,6 +35,7 @@
 @import std.functional.maybe
 @import ast
 @import intern
+@import walkfault
 
 // The two side tables the rewrite consumes, keyed by sk_for stmt id: classes maps a
 // classified for to its class (1 vector, 2 map-keys, 3 map-pairs); asts maps it to
@@ -81,10 +82,11 @@ func fi_call2(a: *Ast, fname: int64, a0: int64, a1: int64, lo: int64, hi: int64)
     return ast_expr(a, xk_call(), lo, hi, callee, off, len, 0)
 }
 
-// A single-name let. flags carry the sk_let bit field: 1 mut, 4 inferred (`:=`).
+// A single-name let. flags carry the sk_let bit field: 1 mut, 4 inferred (`:=`). The
+// one name carries the mut bit on its own bind as well, where the passes read it.
 func fi_let(a: *Ast, name: int64, value: int64, flags: int64) -> int64 {
     binds: *Vector<int64> = alloc(vec_new())
-    vec_push(binds, ast_bind(a, name, -1))
+    vec_push(binds, ast_bind_f(a, name, -1, flags & bind_mut()))
     off, len := ast_kids(a, binds)
     return ast_stmt(a, sk_let(), off, len, value, flags)
 }
@@ -99,7 +101,7 @@ func fi_let(a: *Ast, name: int64, value: int64, flags: int64) -> int64 {
 func fi_let_int64(a: *Ast, name: int64, value: int64, flags: int64) -> int64 {
     ty: int64 = ast_type(a, tk_named(), ast_intern(a, "int64"), 0, 0)
     binds: *Vector<int64> = alloc(vec_new())
-    vec_push(binds, ast_bind(a, name, ty))
+    vec_push(binds, ast_bind_f(a, name, ty, flags & bind_mut()))
     off, len := ast_kids(a, binds)
     return ast_stmt(a, sk_let(), off, len, value, flags | let_range_bound())
 }
@@ -339,7 +341,16 @@ func fi_stmt(a: *Ast, fc: ForCtx, sid: int64) -> int64 {
         if ne == s.a { return sid }
         return ast_stmt(a, sk_expr(), ne, 0, 0, 0)
     }
+    if s.kind == sk_dassign() {
+        // The targets are names, which hold no loop to splice; only the value is walked
+        nv: int64 = fi_expr(a, fc, s.a)
+        if nv == s.a { return sid }
+        return ast_stmt(a, sk_dassign(), nv, s.b, s.c, 0)
+    }
     // sk_break, sk_continue carry no rewritable child.
+    if s.kind != sk_break() && s.kind != sk_continue() {
+        walker_unknown_stmt("fi_stmt", s.kind)
+    }
     return sid
 }
 
@@ -467,6 +478,15 @@ func fi_expr(a: *Ast, fc: ForCtx, eid: int64) -> int64 {
         nb: int64 = fi_expr(a, fc, e.b)
         if nb == e.b { return eid }
         return ast_expr(a, xk_collect(), e.lo, e.hi, e.a, nb, 0, 0)
+    }
+    if e.kind == xk_try() {
+        na: int64 = fi_expr(a, fc, e.a)
+        if na == e.a { return eid }
+        return ast_expr(a, xk_try(), e.lo, e.hi, na, 0, 0, 0)
+    }
+    // A literal, a name, and a sizeof have no child that can hold a loop
+    if !is_leaf_literal(e.kind) && e.kind != xk_ident() && e.kind != xk_sizeof_type() {
+        walker_unknown_expr("fi_expr", e.kind)
     }
     return eid
 }

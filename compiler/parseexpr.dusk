@@ -206,6 +206,9 @@ func parse_unary(p: *Parser) -> int64 {
 
 func parse_unary_inner(p: *Parser) -> int64 {
     lo: int64 = p_lo(p)
+    if p_kw(p, "try") {
+        return parse_try(p)
+    }
     if p_at(p, k_star_star()) {
         p_split_starstar(p)
         e: int64 = parse_unary(p)
@@ -235,6 +238,40 @@ func parse_unary_inner(p: *Parser) -> int64 {
         return ast_expr(p_ast(p), xk_unary(), lo, n2.hi, op, e2, 0, 0)
     }
     return parse_postfix(p)
+}
+
+// `try e` at unary precedence, so `try f() + 1` adds to what the try yields. Each try
+// is one more unary level, and parse_unary charges the nesting budget per level, so a
+// long `try try try` run is named as nesting rather than walked off the stack. The
+// keyword is counted for the defer and do refusals, which read the count around their
+// own parse. An await cannot be the operand: the await binds the completer's error,
+// which a try in the same expression would have nowhere to put.
+func parse_try(p: *Parser) -> int64 {
+    lo: int64 = p_lo(p)
+    hi: int64 = p_hi(p)
+    p_bump(p)
+    // A try followed by what can only end an operand was written as a name
+    if p_nl_here(p) || try_ends_here(p) {
+        p_error_span(p, lo, hi, try_keyword_msg())
+        return ast_expr(p_ast(p), xk_ident(), lo, hi, ast_intern(p_ast(p), "try"), 0, 0, 0)
+    }
+    (*p).try_count++
+    (*p).last_try_lo = lo
+    (*p).last_try_hi = hi
+    if p_ident_text_is(p, "await") && ((*p).in_async_fn || p_kind2(p) != k_lparen()) {
+        p_error_span(p, lo, p_hi(p), "try cannot take an await; bind it first, as in v, e := await f, then try e")
+        p_bump(p)
+    }
+    operand: int64 = parse_unary(p)
+    n: ExprNode = vec_get((*p_ast(p)).exprs, operand)
+    return ast_expr(p_ast(p), xk_try(), lo, n.hi, operand, 0, 0, 0)
+}
+
+// Whether the token after a try can only follow a finished operand, so the try stood
+// where a name would
+func try_ends_here(p: *Parser) -> bool {
+    k: int64 = p_kind(p)
+    return k == k_colon_eq() || k == k_assign() || k == k_comma() || k == k_rparen() || k == k_rbracket() || k == k_rbrace() || k == k_dot() || k == k_semi() || k == k_colon() || k == k_eof()
 }
 
 // The print builtins whose first string-literal argument is a format string. Only these
@@ -654,7 +691,12 @@ func parse_lambda_expr(p: *Parser) -> int64 {
     p_expect(p, k_arrow())
     ret: int64 = parse_type(p)
     (*p).lambda_depth++
+    // A try in the body returns from the lambda, so it is no business of a defer or a do
+    // around the lambda; the count starts over inside and is put back after
+    saved_tries: int64 = (*p).try_count
+    (*p).try_count = 0
     body: int64 = parse_block(p)
+    (*p).try_count = saved_tries
     (*p).lambda_depth--
     off, len := ast_kids(p_ast(p), params)
     return ast_expr(p_ast(p), xk_lambda(), lo, p_prev_hi(p), off, len, ret, body)

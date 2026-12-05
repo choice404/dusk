@@ -29,7 +29,11 @@ export struct FuncNode {
 }
 export struct ParamNode { is_using: bool, name: int64, ty: int64 }
 export struct FieldNode { name: int64, ty: int64 }
-export struct BindNode { name: int64, ty: int64 }
+// One name a let binds. flags holds the bind_* bits: bind_mut when the name is mutable
+// and bind_mut_written when a `mut` was written before it at a place after the first
+// name, the per name form, so a dump and the checker can tell it from the statement's
+// leading `mut`.
+export struct BindNode { name: int64, ty: int64, flags: int64 }
 export struct ArmNode { pat: int64, body: int64 }
 export struct VariantNode { name: int64, fields_off: int64, fields_len: int64 }
 export struct MethodSigNode { name: int64, lo: int64, hi: int64, params_off: int64, params_len: int64, ret: int64 }
@@ -80,6 +84,9 @@ export struct Ast {
     monads: *Vector<MonadNode>,
     items: *Vector<ItemNode>,
     docs: *Vector<DocNode>,
+    // The interned id of `_`, interned when the module's arenas are made, so a binder
+    // is a discard exactly when its name id equals this one
+    discard_id: int64,
 }
 
 export func xk_int() -> int64 { return 0 }
@@ -127,6 +134,10 @@ export func xk_ifexpr() -> int64 { return 24 }
 // one, from a zero() call whose context declared the type; no surface AST holds it,
 // and code generation writes it as a constant of that type.
 export func xk_zero_type() -> int64 { return 25 }
+// The propagation operator, `try e`. a is the operand; lo and hi run from the keyword to
+// the operand's end, and b, c, and d are 0. A failed operand returns its error from the
+// enclosing function, and the value is the operand with its error member taken out.
+export func xk_try() -> int64 { return 26 }
 
 export func sk_let() -> int64 { return 0 }
 // A bit of an sk_let's d field, the binding's flags. 1 is a `mut` binding, 2 a `ref`
@@ -156,6 +167,18 @@ export func sk_match() -> int64 { return 8 }
 export func sk_expr() -> int64 { return 9 }
 export func sk_break() -> int64 { return 10 }
 export func sk_continue() -> int64 { return 11 }
+// A destructuring assignment, `a, b = f()`, into names already bound. a is the value
+// expression, b the kids offset of the targets and c their count, d 0. Each target is
+// an xk_ident, a name or `_`. The value sits in a, the field a statement walker's
+// fallthrough already reads, so a walker that missed this kind would walk the value and
+// never a stale id; every walker still names the kind.
+export func sk_dassign() -> int64 { return 12 }
+
+// The bits of a BindNode's flags. bind_mut marks a mutable name. bind_mut_written marks
+// a `mut` written before a name after the first, `a, mut b := f()`, as against the
+// statement's leading `mut`, which sets bind_mut on its names with no written bit.
+export func bind_mut() -> int64 { return 1 }
+export func bind_mut_written() -> int64 { return 2 }
 
 export func tk_named() -> int64 { return 0 }
 export func tk_ptr() -> int64 { return 1 }
@@ -244,8 +267,10 @@ export func ast_new() -> *Ast {
     monads: *Vector<MonadNode> = alloc(vec_new())
     items: *Vector<ItemNode> = alloc(vec_new())
     docs: *Vector<DocNode> = alloc(vec_new())
+    interner: *Interner = intern_new()
+    discard: int64 = intern_id(interner, "_")
     return alloc(Ast {
-        interner: intern_new(),
+        interner: interner,
         exprs: exprs, stmts: stmts, types: types, patterns: patterns,
         funcs: funcs, params: params, fields: fields, binds: binds,
         arms: arms, variants: variants, method_sigs: method_sigs, foreign_funcs: foreign_funcs,
@@ -253,6 +278,7 @@ export func ast_new() -> *Ast {
         foreigns: foreigns, do_binds: do_binds, blocks: blocks, kids: kids,
         paradigms: paradigms, imports: imports, monads: monads, items: items,
         docs: docs,
+        discard_id: discard,
     })
 }
 
@@ -319,10 +345,75 @@ export func ast_param(a: *Ast, is_using: bool, name: int64, ty: int64) -> int64 
 }
 
 export func ast_bind(a: *Ast, name: int64, ty: int64) -> int64 {
+    return ast_bind_f(a, name, ty, 0)
+}
+
+// A bind with its flags, the bind_* bits
+export func ast_bind_f(a: *Ast, name: int64, ty: int64, flags: int64) -> int64 {
     v: *Vector<BindNode> = (*a).binds
     id: int64 = vec_len(v)
-    vec_push(v, BindNode { name: name, ty: ty })
+    vec_push(v, BindNode { name: name, ty: ty, flags: flags })
     return id
+}
+
+/** Whether the i-th name an sk_let binds is mutable, read off that name's own bind
+ *  rather than the statement's flags, so a per name `mut` and the leading one read
+ *  alike.
+ *  @params a - The arenas the statement lives in
+ *  @params s - The sk_let statement
+ *  @params i - The bind's place in the statement, 0 for the first name
+ *  @returns {bool} - true when the name is mutable */
+export func bind_is_mut(a: *Ast, s: StmtNode, i: int64) -> bool {
+    b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+    return (b.flags & bind_mut()) != 0
+}
+
+// Whether any name an sk_let binds is mutable
+export func let_any_mut(a: *Ast, s: StmtNode) -> bool {
+    for i in 0..s.b {
+        if bind_is_mut(a, s, i) { return true }
+    }
+    return false
+}
+
+// Whether an sk_let wrote `mut` before some name after its first, the per name form
+export func let_has_mut_written(a: *Ast, s: StmtNode) -> bool {
+    for i in 0..s.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+        if (b.flags & bind_mut_written()) != 0 { return true }
+    }
+    return false
+}
+
+// The expression a value source reads its call from. A site that asks whether a value
+// is a call, and what the call's summary says of it, asks of the node this returns, so
+// a try over a call answers as the call one projection away.
+// TODO: answers no try, the id itself, for every expression until try is typed
+export func peel_try(a: *Ast, id: int64) -> int64 {
+    return id
+}
+
+// Whether an expression kind is a literal, a node with no child a walker descends into
+// and no name a renamer reads
+export func is_leaf_literal(kind: int64) -> bool {
+    return kind == xk_int() || kind == xk_float() || kind == xk_str() || kind == xk_char() || kind == xk_rune() || kind == xk_bool()
+}
+
+// Whether a name id is `_`, the discard
+export func is_discard(a: *Ast, name: int64) -> bool {
+    return name == (*a).discard_id
+}
+
+/** Maps member i of what a `try` yields to the operand member it comes from. The
+ *  operand is a tuple whose error member sits at err_index; the yield is that tuple
+ *  with the error taken out, so the members before the error keep their place and the
+ *  ones after it move down by one. This is the one place the mapping is written.
+ *  @params err_index - The operand's error member, 0 based
+ *  @params i - The yield member, 0 based
+ *  @returns {int64} - The operand member yield member i reads */
+export func try_operand_index(err_index: int64, i: int64) -> int64 {
+    if i < err_index { return i }
+    return i + 1
 }
 
 export func ast_field(a: *Ast, name: int64, ty: int64) -> int64 {

@@ -434,6 +434,17 @@ The project root and the environment.
 - `tools/dawn-smoke.sh` runs a project importing a root file through `dawn run` and checks the refusal of a file found in both places through `dawn build`.
 - The records: five in `tests/goldens.manifest` over the `tests/dawn` fixtures `rootimp`, `rootlink`, `rootdep`, `rootshadow`, and `rootnone`, and five over `std.os`, `examples/std_env_name_reserved_fail.dusk`, the reserved names, `env_has_eq_into_no_alloc.dusk`, which holds the live blocks and the held bytes of the heap level over ten thousand rounds of the three calls, `env_name_nul_false.dusk`, `env_into_nul_error.dusk`, and `env_into_too_long_error.dusk`, whose child reads back a value of a hundred thousand bytes and a name of five thousand; the same allocation proof in a `--heap-sites` build in `tests/gauge.manifest`; and the four `std.os` programs under the address and undefined behavior sanitizers in `tests/sanitize.manifest`.
 
+The binder's spellings.
+
+- `try` is a reserved keyword, read at unary precedence, so `try f() + 1` is `(try f()) + 1`. A `try` where a name stands is refused, `'try' is a keyword and cannot be used as a name; choose another name`.
+- `_` is the discard, written where a binder stands. It names nothing a program declares, `'_' only discards a binder; it cannot name a parameter`, the sentence naming the position, and a `mut` or a `ref` before it is refused, `'_' discards a value; mut does not apply`.
+- A list of names followed by a plain `=`, `a, b = (b, a)`, parses as a destructuring assignment, and a `mut` may stand before any name of a binding list, `a, mut b := f()`.
+- The parser refuses the misplaced forms by name: `try await f`, a `try` under a `defer` or among a `do` block's steps, a `_ <-` step, a field or an element among a destructuring assignment's targets, a value written as a tuple without its parentheses, and an await assigned into existing bindings. A `try` in a lambda body under a `defer`, and in a `do` `while` body, passes the parser. Each `try` is one more level of the nesting budget.
+- The type pass refuses the well formed forms for now, `try is not available yet`, `destructuring assignment is not available yet`, and `per name mut is not available yet`, so no program compiles with one yet. A leading `mut` still marks every name of its list.
+- A compiler pass that rewrites the tree stops on a node kind it has no arm for, naming the pass and the kind, where it built a default node and went on.
+- `dusk parse`, `load`, and `desugar` print a destructuring assignment as `DAssign`, a try as `Try`, and a name's own `mut` on its bind; every dump of a program without them is byte for byte what it was.
+- The records, twenty in `tests/goldens.manifest`: each parse refusal, the two keyword uses, the temporary refusals, and the `load` and `desugar` dumps of `examples/binder_syntax_root.dusk`, which imports a module holding a try, a `_` target, a per name `mut`, and a destructuring assignment.
+
 Breaking. Every change below is loud, a check error, a build error, or an exit status, except where it says otherwise.
 
 1. A C source's call by a name a dusk function also takes reaches the C definition, the C library's, the runtime's, or another C source's, where through 1.17.3 the dusk function's external symbol took it. Silent: such a program's output changes, and it is listed for that.
@@ -538,6 +549,8 @@ Breaking. Every change below is loud, a check error, a build error, or an exit s
 100. `build`, `run`, and `ir` print the type pass's warnings to stderr, and `check --json` writes them as entries of `"severity": "warning"` a consumer that read every entry as an error now meets. Silent for the exit status: nothing fails without `--deny-warnings`. No source in the tree warns.
 101. Inside a project with a `package.dawn`, an import that resolves beside the importing file to one file and from the project root to another is refused, `'util' resolves both beside this file (src/util.dusk) and from the project root (util.dusk); rename one`, where the file beside the importer answered. Inside a dependency the same holds against the dependency's own root, and the sentence says package root. Rename one of the two files, or reach the root one by a path that names only it.
 102. A program that imports `std.os`, directly or through another module, `std.fs`, `std.io`, `std.process`, `std.net`, `std.net.udp`, `std.async.net`, `std.signal`, `std.command`, `std.linux`, or `std.term`, cannot define a top level `env_has`, `env_eq`, or `env_into`, `duplicate definition of 'env_has'`. Rename the program's own.
+103. `try` is a reserved keyword: a program that names a binding, a parameter, a function, a field, or a type `try` is refused at check, `'try' is a keyword and cannot be used as a name; choose another name`. Rename it.
+104. `_` names nothing a program declares: a function, a field, a type, a variant, a method, a monad, a generic parameter, or a parameter named `_` is refused, `'_' only discards a binder; it cannot name a parameter`, and so are `mut _` and `ref _` in a binding and a `_ <-` step in a `do` block. Rename it.
 
 Numbers.
 
