@@ -51,6 +51,36 @@ export func is_zero_call(tc: *TypeChecker, e: ExprNode) -> bool {
     return !sig_has_fn((*tc).sigtab, "zero")
 }
 
+/** Whether an expression calls a builtin whose pointer type comes from its site, the
+ *  way zero()'s whole type does: void_to_raw, whose pointee nothing else names, and
+ *  alloc_bytes, whose bytes hold whatever the site's pointer says.
+ *  @params tc - The checker
+ *  @params e - The expression
+ *  @returns {bool} - Whether it is such a call */
+export func is_site_typed_call(tc: *TypeChecker, e: ExprNode) -> bool {
+    if e.kind != xk_call() { return false }
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return false }
+    name: string = ast_name(a, callee.a)
+    if !str_eq(name, "void_to_raw") && !str_eq(name, "alloc_bytes") { return false }
+    return !sig_has_fn((*tc).sigtab, name)
+}
+
+/** The value an if expression's branch block ends in, its last statement when that is
+ *  an expression, or -1 for a branch that ends in anything else.
+ *  @params a - The module
+ *  @params bid - The branch block
+ *  @returns {int64} - The tail expression, or -1 */
+export func branch_tail(a: *Ast, bid: int64) -> int64 {
+    if bid < 0 { return -1 }
+    b: BlockNode = vec_get((*a).blocks, bid)
+    if b.len == 0 { return -1 }
+    st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1))
+    if st.kind != sk_expr() { return -1 }
+    return st.a
+}
+
 /** Licenses a value standing where a declared type receives it. A `zero()` call takes
  *  the declared type; a tuple literal against a tuple type of its arity licenses each
  *  member against the member type. Any other value is left to its own inference.
@@ -60,9 +90,17 @@ export func is_zero_call(tc: *TypeChecker, e: ExprNode) -> bool {
 export func license_zero(tc: *TypeChecker, value_id: int64, declared: int64) -> void {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
-    if is_zero_call(tc, e) {
+    if is_zero_call(tc, e) || is_site_typed_call(tc, e) {
         ctx: *Map<int64, int64> = (*tc).zero_ctx
         map_put(ctx, value_id, declared)
+        return
+    }
+    // Either branch of an if expression is the value the site receives
+    if e.kind == xk_ifexpr() {
+        then_tail: int64 = branch_tail(a, e.b)
+        else_tail: int64 = branch_tail(a, e.c)
+        if then_tail >= 0 { license_zero(tc, then_tail, declared) }
+        if else_tail >= 0 { license_zero(tc, else_tail, declared) }
         return
     }
     if e.kind != xk_tuple() { return }
@@ -81,9 +119,16 @@ export func license_zero(tc: *TypeChecker, value_id: int64, declared: int64) -> 
 export func refuse_generic_zero(tc: *TypeChecker, value_id: int64, owner: string) -> void {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
-    if is_zero_call(tc, e) {
+    if is_zero_call(tc, e) || is_site_typed_call(tc, e) {
         gen: *Map<int64, string> = (*tc).zero_generic
         map_put(gen, value_id, owner)
+        return
+    }
+    if e.kind == xk_ifexpr() {
+        then_tail: int64 = branch_tail(a, e.b)
+        else_tail: int64 = branch_tail(a, e.c)
+        if then_tail >= 0 { refuse_generic_zero(tc, then_tail, owner) }
+        if else_tail >= 0 { refuse_generic_zero(tc, else_tail, owner) }
         return
     }
     if e.kind != xk_tuple() { return }
@@ -92,13 +137,21 @@ export func refuse_generic_zero(tc: *TypeChecker, value_id: int64, owner: string
     }
 }
 
+// Whether a branch tail, or -1 for none, holds a site typed value
+func holds_tail(tc: *TypeChecker, tail: int64) -> bool {
+    return tail >= 0 && holds_zero(tc, tail)
+}
+
 // Whether a value is a `zero()` call or a tuple literal holding one at any depth, the
 // only values a site's license can reach. Every site asks this first, so a call or a
 // literal with no `zero()` in it pays no declaration lookup.
 func holds_zero(tc: *TypeChecker, value_id: int64) -> bool {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
-    if is_zero_call(tc, e) { return true }
+    if is_zero_call(tc, e) || is_site_typed_call(tc, e) { return true }
+    if e.kind == xk_ifexpr() {
+        return holds_tail(tc, branch_tail(a, e.b)) || holds_tail(tc, branch_tail(a, e.c))
+    }
     if e.kind != xk_tuple() { return false }
     for i in 0..e.b {
         if holds_zero(tc, vec_get((*a).kids, e.a + i)) { return true }

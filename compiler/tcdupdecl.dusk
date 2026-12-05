@@ -8,8 +8,11 @@
 @import std.string
 @import std.vector
 @import std.map
+@import std.functional.maybe
 @import ast
+@import ty
 @import tcstate
+@import tcbinder
 
 func dup_msg(owner: string, what: string, name: string, fix: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -27,10 +30,13 @@ func dup_msg(owner: string, what: string, name: string, fix: string) -> string {
 }
 
 // The methods of every impl block of a struct, the block of an interface included:
-// one method name, one method, at the second declaration
+// one method name, one method, at the second declaration. When one of the two sits in
+// the root file and the other in an import, the root's is the one the program can fix,
+// so the sentence points there
 func check_dup_methods(tc: *TypeChecker) -> void {
     a: *Ast = (*tc).ast
-    seen: *Map<string, int64> = alloc(map_new())
+    seen_lo: *Map<string, int64> = alloc(map_new())
+    seen_hi: *Map<string, int64> = alloc(map_new())
     items: *Vector<ItemNode> = (*a).items
     for it in items {
         if it.kind == ik_impl() {
@@ -40,11 +46,19 @@ func check_dup_methods(tc: *TypeChecker) -> void {
                 f: FuncNode = vec_get((*a).funcs, vec_get((*a).kids, im.methods_off + j))
                 mname: string = ast_name(a, f.name)
                 key: string = tyname + "." + mname
-                if map_has(seen, key) {
-                    tc_emit(tc, dup_msg("'" + tyname + "'", "method", mname, "a struct has one method namespace across all its impl blocks, so one method serves every interface that names it; give each method its own name"), f.lo, f.hi)
-                } else {
-                    map_put(seen, key, 1)
+                if !map_has(seen_lo, key) {
+                    map_put(seen_lo, key, f.lo)
+                    map_put(seen_hi, key, f.hi)
+                    continue
                 }
+                mut lo: int64 = f.lo
+                mut hi: int64 = f.hi
+                first_lo: int64 = unwrap_or(map_get(seen_lo, key), f.lo)
+                if file_index_of(tc, first_lo) == 0 && file_index_of(tc, f.lo) > 0 {
+                    lo = first_lo
+                    hi = unwrap_or(map_get(seen_hi, key), f.hi)
+                }
+                tc_emit(tc, dup_msg("'" + source_spelling(tyname) + "'", "method", mname, "a struct has one method namespace across all its impl blocks, so no two of them declare one name, and one struct cannot implement two interfaces that both name it; rename one, or implement the other interface on a struct that wraps this one"), lo, hi)
             }
         }
     }
@@ -58,7 +72,7 @@ func check_dup_iface_methods(tc: *TypeChecker, iface: InterfaceNode) -> void {
         m: MethodSigNode = vec_get((*a).method_sigs, vec_get((*a).kids, iface.methods_off + i))
         mname: string = ast_name(a, m.name)
         if map_has(seen, mname) {
-            tc_emit(tc, dup_msg("interface '" + ast_name(a, iface.name) + "'", "method", mname, "an interface names each method once"), m.lo, m.hi)
+            tc_emit(tc, dup_msg("interface '" + source_spelling(ast_name(a, iface.name)) + "'", "method", mname, "an interface names each method once"), m.lo, m.hi)
         }
         map_put(seen, mname, 1)
     }
@@ -71,10 +85,13 @@ func check_dup_variants(tc: *TypeChecker, ed: EnumNode) -> void {
     for i in 0..ed.variants_len {
         va: VariantNode = vec_get((*a).variants, vec_get((*a).kids, ed.variants_off + i))
         vname: string = ast_name(a, va.name)
-        if map_has(seen, vname) {
-            tc_emit(tc, dup_msg("enum '" + ast_name(a, ed.name) + "'", "variant", vname, "a pattern and a constructor name a variant by its name alone, so give each variant its own name"), ed.lo, ed.hi)
+        count: int64 = unwrap_or(map_get(seen, vname), 0) + 1
+        if count > 1 {
+            // The caret sits on this declaration of the name, the count-th in the enum
+            lo, hi := nth_word_span(tc, ed.hi, vname, count, ed.lo, ed.hi)
+            tc_emit(tc, dup_msg("enum '" + source_spelling(ast_name(a, ed.name)) + "'", "variant", vname, "a pattern and a constructor name a variant by its name alone, so give each variant its own name"), lo, hi)
         }
-        map_put(seen, vname, 1)
+        map_put(seen, vname, count)
     }
 }
 
@@ -104,13 +121,13 @@ export func check_duplicate_decls(tc: *TypeChecker) -> void {
     for it in items {
         if it.kind == ik_func() {
             f: FuncNode = vec_get((*a).funcs, it.id)
-            check_dup_generics(tc, "'" + ast_name(a, f.name) + "'", f.generics_off, f.generics_len, f.lo, f.hi)
+            check_dup_generics(tc, "'" + source_spelling(ast_name(a, f.name)) + "'", f.generics_off, f.generics_len, f.lo, f.hi)
         } else if it.kind == ik_struct() {
             sd: StructNode = vec_get((*a).structs, it.id)
-            check_dup_generics(tc, "struct '" + ast_name(a, sd.name) + "'", sd.generics_off, sd.generics_len, sd.lo, sd.hi)
+            check_dup_generics(tc, "struct '" + source_spelling(ast_name(a, sd.name)) + "'", sd.generics_off, sd.generics_len, sd.lo, sd.hi)
         } else if it.kind == ik_enum() {
             ed: EnumNode = vec_get((*a).enums, it.id)
-            check_dup_generics(tc, "enum '" + ast_name(a, ed.name) + "'", ed.generics_off, ed.generics_len, ed.lo, ed.hi)
+            check_dup_generics(tc, "enum '" + source_spelling(ast_name(a, ed.name)) + "'", ed.generics_off, ed.generics_len, ed.lo, ed.hi)
             check_dup_variants(tc, ed)
         } else if it.kind == ik_interface() {
             check_dup_iface_methods(tc, vec_get((*a).interfaces, it.id))
