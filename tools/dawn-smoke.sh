@@ -327,6 +327,34 @@ run_dawn "$work/aliasapp" run
 expect_code "a root importing through an alias runs" 0 "$code"
 expect_has "the required module's value reaches the output" "dep v1" "$out"
 
+# An import found neither beside the importing file nor in the standard library
+# resolves from the directory holding package.dawn, and one that names a file in both
+# places is refused with both files named.
+root_import_root='@paradigm procedural
+
+@import config
+
+func main() -> int32 {
+    println(config_line())
+    return 0
+}
+'
+make_project "$work/rootapp" "" "$root_import_root"
+cat > "$work/rootapp/config.dusk" <<'EOF'
+@paradigm procedural
+
+export func config_line() -> string {
+    return "config from the project root"
+}
+EOF
+run_dawn "$work/rootapp" run
+expect_code "a root import from the project root runs" 0 "$code"
+expect_has "the root file's value reaches the output" "config from the project root" "$out"
+cp "$work/rootapp/config.dusk" "$work/rootapp/src/config.dusk"
+run_dawn "$work/rootapp" build
+expect_code "an import found beside the file and at the root is refused" 1 "$code"
+expect_has "the refusal names both files" "'config' resolves both beside this file (src/config.dusk) and from the project root (config.dusk); rename one" "$err"
+
 # --- refusals ----------------------------------------------------------------
 echo "refusals:"
 

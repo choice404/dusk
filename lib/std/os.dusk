@@ -2,15 +2,18 @@
  *  run shells a command out through /bin/sh -c, env reads an environment
  *  variable, quote wraps an argument in single quotes so a POSIX shell reads it as one
  *  literal word, and os_errno with errstr read back the last foreign call's failure.
- *  Every string argument crosses the C boundary as a fresh NUL terminated copy, since a
- *  string view is typed apart from a raw pointer and the C shims cannot take it
- *  directly, and a string holding a NUL byte never crosses cut short. */
+ *  env_has, env_eq, and env_into answer questions about a variable with no allocation
+ *  of their own. A command crosses the C boundary as a fresh NUL terminated copy, and a
+ *  variable name crosses as a pointer and a length the runtime copies onto its stack,
+ *  so a string holding a NUL byte never crosses cut short. */
 
 @import std.string
 
 foreign "C" {
     func cool_os_system_n(cmd: *raw char, n: int64) -> int64
-    func cool_env(name: *void) -> *raw char
+    func cool_env(name: *raw char) -> *raw char
+    func cool_env_n(p: *raw char, n: int64) -> *raw char
+    func cool_env_n_has(p: *raw char, n: int64) -> int64
     func cool_errno() -> int64
     func cool_os_strerror(code: int64, buf: *raw char, cap: int64) -> int64
 }
@@ -50,11 +53,28 @@ export func run(cmd: string) -> int64 {
     return (status & 65280) / 256
 }
 
+// The longest variable name the runtime looks up without an allocation, in bytes,
+// the runtime's own COOL_ENV_NAME_MAX
+func env_name_max() -> int64 {
+    return 4095
+}
+
+// The value of the variable name as a borrowed view of the environment, with whether
+// it is set. The view is good until the environment next changes, so every caller
+// reads it at once. A name env_has answers false for is never set.
+func env_view(name: string) -> (string, bool) {
+    if !env_has(name) {
+        return ("", false)
+    }
+    return (cstr(cool_env_n(str_ptr(name), name.len)), true)
+}
+
 /** Reads the value of the environment variable name. An unset variable reads as the
  *  empty string, never a fault, so a caller tests the result with str_len or str_eq
- *  rather than a null check. A name holding a NUL byte names no variable and reads as
- *  the empty string too, where C would read the name only up to the NUL. name is
- *  borrowed; the copy crossing the C boundary is freed here.
+ *  rather than a null check, or asks env_has when unset and empty must be told apart.
+ *  A name holding a NUL byte names no variable and reads as the empty string too,
+ *  where C would read the name only up to the NUL. name is borrowed, and the result is
+ *  the one allocation the call makes.
  *  @param name the environment variable name to read
  *  @return the variable's value as a fresh heap string the caller owns and frees, or
  *  the empty string when the variable is unset */
@@ -63,10 +83,84 @@ export func env(name: string) -> string {
     if str_has_nul(name) {
         return str_copy_from(str_ptr(name), 0)
     }
+    if name.len <= env_name_max() {
+        v, is_set := env_view(name)
+        if !is_set {
+            return str_copy_from(str_ptr(name), 0)
+        }
+        return str_copy_from(str_ptr(v), v.len)
+    }
+    // A name too long for the runtime's stack buffer crosses as a heap copy instead
     term: string = str_copy_from(str_ptr(name), name.len)
-    v: string = cstr(cool_env(cptr(term)))
+    v: string = cstr(cool_env(str_ptr(term)))
+    out: string = str_copy_from(str_ptr(v), v.len)
     free(term)
-    return v
+    return out
+}
+
+/** Whether the environment variable name is set, an empty value included. Nothing is
+ *  allocated. A name holding a NUL byte, or one longer than 4095 bytes, names no
+ *  variable the C library could hold and answers false.
+ *  @param name the environment variable name to test
+ *  @return true when the variable is set
+ *  @example
+ *  if env_has("NO_COLOR") {
+ *      println("plain output")
+ *  } */
+export func env_has(name: string) -> bool {
+    if name.len > env_name_max() || str_has_nul(name) {
+        return false
+    }
+    return cool_env_n_has(str_ptr(name), name.len) != 0
+}
+
+/** Whether the environment variable name is set to exactly value, compared byte for
+ *  byte with nothing allocated. An unset variable equals nothing, the empty string
+ *  included, so env_eq(name, "") asks for a variable set and empty. A name holding a
+ *  NUL byte or longer than 4095 bytes answers false, and so does a value holding a NUL
+ *  byte, which no environment value can.
+ *  @param name the environment variable name to read
+ *  @param value the text to compare against
+ *  @return true when the variable is set and its value is value
+ *  @example
+ *  if env_eq("DUSK_TRACE", "1") {
+ *      println("tracing")
+ *  } */
+export func env_eq(name: string, value: string) -> bool {
+    v, is_set := env_view(name)
+    if !is_set {
+        return false
+    }
+    return v == value
+}
+
+/** Appends the value of the environment variable name to sb and returns the number of
+ *  bytes appended, 0 when the variable is unset or empty; env_has tells the two apart.
+ *  The call allocates nothing of its own, and sb grows only when the value does not fit
+ *  its room. A name holding a NUL byte is an error, name holds a NUL byte, and so is a
+ *  name longer than 4095 bytes, name is too long; neither appends anything.
+ *  @param name the environment variable name to read
+ *  @param sb the builder the value is appended to
+ *  @return the bytes appended paired with an error; 0 on an error
+ *  @example
+ *  sb: *StringBuilder = alloc(sb_new())
+ *  n, e := env_into("HOME", sb)
+ *  if e.exists() {
+ *      printerr(e.message)
+ *  } */
+export func env_into(name: string, sb: *StringBuilder) -> (int64, error) {
+    if str_has_nul(name) {
+        return (0, error { message: "name holds a NUL byte" })
+    }
+    if name.len > env_name_max() {
+        return (0, error { message: "name is too long" })
+    }
+    v, is_set := env_view(name)
+    if !is_set {
+        return (0, error {})
+    }
+    sb_push(sb, v)
+    return (v.len, error {})
 }
 
 /** The C library's errno, read right after a foreign call that may have set it. dusk

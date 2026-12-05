@@ -161,6 +161,10 @@ A module is called through its full path, `std.io.println(...)`, never through i
 
 A dotted path whose first segment is an alias a `package.dawn` manifest declares resolves inside that dependency instead, by these same rules under the dependency's root directory. See [Packages](#packages).
 
+A path is looked for in three places, in order: the directory of the file that writes the import, the standard library, and, inside a project, the directory holding the project's `package.dawn`. So since 2.0.0 a file in `src/net/` reaches `config.dusk` at the project root with `@import config`, and `@import shared.text` reaches `shared/text.dusk` there, however deep the importing file sits. Inside a dependency the third place is the dependency's own directory, the one holding its own `package.dawn`, never the project's. A file with no `package.dawn` above it has no project root, so its imports resolve beside it and in the standard library alone.
+
+An import that names a file beside the importing file and a different file from the project root is refused, since neither reading is the obvious one: with `src/util.dusk` and a root `util.dusk`, `@import util` in `src/main.dusk` is `'util' resolves both beside this file (src/util.dusk) and from the project root (util.dusk); rename one`, with both files spelled from the project's directory, and inside a dependency the sentence says package root. The two places are compared by canonical path, so one file reached both ways, through a directory symlink back into the tree such as `front/lib -> ../lib`, is the same file, resolves, and loads once. A file resolved from the root registers under the importing directory's own spelling cut back to the root, `app/config.dusk` for a compile of `app/src/main.dusk`, or under its manifest relative path, `config.dusk`, when the compile started from the manifest itself, so a diagnostic and a fault location stay machine independent either way.
+
 Imports are independent of paradigm directives. Importing a module does not grant any paradigm. The two systems do not interact.
 
 > The source file extension is `.dusk`.

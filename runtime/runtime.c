@@ -1203,24 +1203,48 @@ char *cool_realpath(const char *path) {
     return cool_gen_dup(tmp, strlen(tmp));
 }
 
-/* Reads an environment variable into a generationally allocated string. An unset
-   variable comes back as the empty string, never NULL, because the language has
-   no null test and treats a returned string as always valid. The caller owns the
-   result and frees it with the language free, the same generational heap every
-   other string uses. getenv's own buffer is copied out at once, so a later setenv
-   in the same process cannot invalidate a string already handed back. */
-char *cool_env(const char *name) {
-    const char *v = getenv(name);
-    if (!v) {
-        v = "";
+/* The longest environment variable name cool_env_n looks up, in bytes. The name is
+   copied onto the stack to gain the NUL getenv reads up to, so the bound is the
+   stack buffer's size less that NUL. */
+#define COOL_ENV_NAME_MAX 4095
+
+/* Looks up an environment variable by a NUL terminated name and returns getenv's
+   own pointer, borrowed from the environment and never copied, or NULL when the
+   variable is unset. std.os takes this path only for a name too long for
+   cool_env_n's stack buffer, after copying the name onto the heap itself. */
+const char *cool_env(const char *name) {
+    return getenv(name);
+}
+
+/* Looks up the environment variable named by the n bytes at p, a string that need
+   not end in a NUL, with no heap allocation: the name is copied into a stack buffer
+   to gain its NUL, and getenv's pointer comes back borrowed, NULL when the variable
+   is unset. A name holding a NUL byte, or one longer than COOL_ENV_NAME_MAX, names
+   no variable getenv could find and answers NULL too; std.os tests both before the
+   call, so the NULL here only keeps a direct caller from a cut short lookup. The
+   pointer is good until the environment next changes, so the caller reads it at
+   once. */
+const char *cool_env_n(const char *p, int64_t n) {
+    char name[COOL_ENV_NAME_MAX + 1];
+    if (n < 0 || n > COOL_ENV_NAME_MAX || (n > 0 && !p)) {
+        return NULL;
     }
-    size_t len = strlen(v);
-    char *out = (char *)cool_gen_alloc((int64_t)len + 1);
-    if (!out) {
-        cool_fault(COOL_F_OOM, NULL, "out of memory");
+    if (n > 0 && memchr(p, 0, (size_t)n)) {
+        return NULL;
     }
-    memcpy(out, v, len + 1);
-    return out;
+    if (n > 0) {
+        memcpy(name, p, (size_t)n);
+    }
+    name[n] = 0;
+    return getenv(name);
+}
+
+/* Whether the environment variable named by the n bytes at p is set, an empty value
+   included, by cool_env_n's rules: 1 when set, 0 when not. The language has no
+   comparison on a raw pointer, so set and unset are read apart here rather than from
+   cool_env_n's NULL, which a string made over it reads as empty either way. */
+int64_t cool_env_n_has(const char *p, int64_t n) {
+    return cool_env_n(p, n) ? 1 : 0;
 }
 
 /* The C library's errno, read right after the foreign call that may have set
