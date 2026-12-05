@@ -220,6 +220,45 @@ export func reject_collector_iface_box(tc: *TypeChecker, expected: int64, actual
     }
 }
 
+// Whether a declared return type embeds an interface value anywhere: bare, in a tuple, an
+// array element, or a struct field, at any depth. An interface value is a fat pointer to
+// the boxed concrete value, and when that concrete value is a frame local the view dangles
+// once the frame is reclaimed. The bare case already rejects; this catches the aggregate
+// case (S1 gave tuples with interface members a cty_to_ast arm, so an interface in a tuple
+// now builds and would read a dead frame slot rather than dying loud). Only the interface
+// shape is walked here; a slice or closure in a return is the escape walk's job, and a
+// heap-backed one of those returns fine, so reusing async_cross_reason's slice/func arm
+// would wrongly reject them.
+export func ret_embeds_iface(tc: *TypeChecker, tyid: int64, seen: *Map<string, int64>) -> bool {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind == tyk_named() {
+        name: string = ty_name((*tc).ty, tyid)
+        if tc_has_iface(tc, name) { return true }
+        if map_has(seen, name) { return false }
+        map_put(seen, name, 1)
+        if tc_has_embed(tc, name) {
+            embeds: *Map<string, TyList> = (*tc).embed_fields
+            list: TyList = unwrap_or(map_get(embeds, name), empty_tylist())
+            for j in 0..list.len {
+                if ret_embeds_iface(tc, sig_ty_at((*tc).sigtab, list, j), seen) { return true }
+            }
+        }
+        return false
+    }
+    if n.kind == tyk_array() { return ret_embeds_iface(tc, n.a, seen) }
+    // A pointer to an interface returns a heap box whose fat-interface data field still
+    // points at the returning frame's boxed value, so `-> *Shape` dangles the same way a
+    // bare interface return does. Walked at the return position only (this runs solely on
+    // the declared return type); raise-only, since no sound *interface return exists today.
+    if n.kind == tyk_ptr() || n.kind == tyk_rawptr() { return ret_embeds_iface(tc, n.a, seen) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if ret_embeds_iface(tc, vec_get((*(*tc).ty).kids, n.off + i), seen) { return true }
+        }
+    }
+    return false
+}
+
 export func reject_iface_targ_annot(tc: *TypeChecker, tyid: int64, lo: int64, hi: int64) -> void {
     if tyid < 0 { return }
     a: *Ast = (*tc).ast
@@ -245,11 +284,64 @@ export func reject_iface_targ_annot(tc: *TypeChecker, tyid: int64, lo: int64, hi
             reject_iface_targ_annot(tc, vec_get((*a).kids, n.a + j), lo, hi)
         }
     } else if n.kind == tk_func() {
+        reject_fn_result_iface(tc, n.c, lo, hi)
         for k in 0..n.b {
             reject_iface_targ_annot(tc, vec_get((*a).kids, n.a + k), lo, hi)
         }
         reject_iface_targ_annot(tc, n.c, lo, hi)
     }
+}
+
+// The message for a function type or a lambda whose result is or holds an interface value
+func fn_result_iface_msg(what: string) -> string {
+    return what + " cannot return an interface value, since the value's box would live in the frame that returns it; return the concrete type, or take the interface as a parameter"
+}
+
+// Refuses the result of a function type when it is or holds an interface value. No
+// function of that type can be written, a named function and a lambda with that result
+// are refused, so the type is refused where it is spelled
+func reject_fn_result_iface(tc: *TypeChecker, ret_ast: int64, lo: int64, hi: int64) -> void {
+    if ret_ast < 0 { return }
+    seen: *Map<string, int64> = alloc(map_new())
+    if !ret_embeds_iface(tc, tc_raw_type(tc, ret_ast), seen) { return }
+    tc_emit(tc, fn_result_iface_msg("a function type"), lo, hi)
+}
+
+/** Refuses every function type a declared type spells whose result is or holds an
+ *  interface value, at any depth: a struct field's or a payload's type, and a lambda
+ *  parameter's
+ *  @params tc - The checker
+ *  @params tyid - The AST type
+ *  @params lo - The span start the refusal points at
+ *  @params hi - The span end */
+export func reject_fn_types_iface(tc: *TypeChecker, tyid: int64, lo: int64, hi: int64) -> void {
+    if tyid < 0 { return }
+    a: *Ast = (*tc).ast
+    n: TypeNode = vec_get((*a).types, tyid)
+    if n.kind == tk_named() {
+        for i in 0..n.c { reject_fn_types_iface(tc, vec_get((*a).kids, n.b + i), lo, hi) }
+    } else if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        reject_fn_types_iface(tc, n.a, lo, hi)
+    } else if n.kind == tk_tuple() {
+        for j in 0..n.b { reject_fn_types_iface(tc, vec_get((*a).kids, n.a + j), lo, hi) }
+    } else if n.kind == tk_func() {
+        reject_fn_result_iface(tc, n.c, lo, hi)
+        for k in 0..n.b { reject_fn_types_iface(tc, vec_get((*a).kids, n.a + k), lo, hi) }
+        reject_fn_types_iface(tc, n.c, lo, hi)
+    }
+}
+
+/** Refuses a lambda literal whose written result is or holds an interface value, the
+ *  rule a named function already answers to: the box is the lambda's own frame
+ *  @params tc - The checker
+ *  @params ret_ast - The lambda's written result type
+ *  @params lo - The lambda's span start
+ *  @params hi - The lambda's span end */
+export func reject_lambda_iface_result(tc: *TypeChecker, ret_ast: int64, lo: int64, hi: int64) -> void {
+    if ret_ast < 0 { return }
+    seen: *Map<string, int64> = alloc(map_new())
+    if !ret_embeds_iface(tc, tc_raw_type(tc, ret_ast), seen) { return }
+    tc_emit(tc, fn_result_iface_msg("a lambda"), lo, hi)
 }
 
 // An enum handed where an interface is expected. An interface is erased to the checker's
