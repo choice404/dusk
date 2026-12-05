@@ -53,9 +53,12 @@ void cool_poller_destroy(struct cool_poller *p);
    readiness (EPERM), 3 for anything else (a bad fd and the rest). */
 int cool_poller_arm(struct cool_poller *p, int fd, int for_write, void *watch);
 
-/* Disarms fd's watch. Result ignored: a watch the kernel already dropped
-   because its fd was closed is the tolerated already-gone case. */
-void cool_poller_disarm(struct cool_poller *p, int fd);
+/* Disarms fd's watch. Returns 1 when the kernel confirmed it removed a
+   registration under fd and 0 when it refused, a number already closed or one
+   that now names a file with no registration. A refusal can leave a registration
+   on a file that outlives the number, a child or a dup holding it, whose token
+   still names the watch, so only a confirmed removal lets the core free it. */
+int cool_poller_disarm(struct cool_poller *p, int fd);
 
 /* Waits for readiness into out[0..max), returning the event count (>= 0) or -1
    on a non-EINTR failure. block != 0 waits forever; block == 0 is a zero

@@ -400,11 +400,15 @@ int64_t cool_future_gen(void *f) {
    whose state it can still win writes anything, and the consume paths take only
    completed records, so the write can never race a retirement. The staged error
    is read, and a one word message measured, only once the record accepts it. */
-static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const void *err_stage, int64_t width) {
+static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const void *err_stage, int64_t width,
+                                         int is_quiet) {
     cool_loop *l = &cool_the_loop;
     pthread_mutex_lock(&l->mu);
     if (!l->running) {
         pthread_mutex_unlock(&l->mu);
+        if (is_quiet) {
+            return 2;
+        }
         cool_async_fatal(COOL_F_ASYNC, "the event loop is not running");
     }
     if (!f) {
@@ -436,7 +440,7 @@ static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const
 /* Completes from a staged error slot of the width given, 8 or 16. */
 int64_t cool_future_complete_w(void *f, int64_t gen, void *elem, void *err_stage, int64_t width) {
     cool_err_width_check(width);
-    return cool_future_complete_from(f, gen, elem, err_stage, width);
+    return cool_future_complete_from(f, gen, elem, err_stage, width, 0);
 }
 
 /* The one word completion, a width 8 slot holding the message pointer. */
@@ -448,7 +452,14 @@ int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) 
    name resolution bridges and the reactor: the message is a C string, or null
    for no error, measured when the record accepts it. */
 int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg) {
-    return cool_future_complete_from(f, gen, elem, msg, COOL_ERR_CSTR);
+    return cool_future_complete_from(f, gen, elem, msg, COOL_ERR_CSTR, 0);
+}
+
+/* cool_future_complete_c for a completer that may run after the loop was freed,
+   the reactor's unwatch under a closer's table lock: 2 with nothing written when
+   the loop is not running, where the other completers fault. */
+int64_t cool_future_complete_if_running(void *f, int64_t gen, void *elem, const char *msg) {
+    return cool_future_complete_from(f, gen, elem, msg, COOL_ERR_CSTR, 1);
 }
 
 /* Copies the element and error out and retires the record, with the loop

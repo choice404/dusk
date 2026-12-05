@@ -73,10 +73,11 @@ int cool_poller_arm(struct cool_poller *p, int fd, int for_write, void *watch) {
     return 0;
 }
 
-/* EPOLL_CTL_DEL, result ignored: a watch the kernel already dropped because
-   its fd was closed (EBADF) is the tolerated already-gone case. */
-void cool_poller_disarm(struct cool_poller *p, int fd) {
-    epoll_ctl(p->epfd, EPOLL_CTL_DEL, fd, NULL);
+/* EPOLL_CTL_DEL: 1 when the kernel removed the registration, 0 on EBADF or
+   ENOENT. An epoll registration is keyed on the open file, so a number closed
+   while the file lives on elsewhere answers EBADF and keeps its registration. */
+int cool_poller_disarm(struct cool_poller *p, int fd) {
+    return epoll_ctl(p->epfd, EPOLL_CTL_DEL, fd, NULL) == 0;
 }
 
 /* epoll_wait with a -1 (block) or 0 (poll) timeout, EINTR retried internally.

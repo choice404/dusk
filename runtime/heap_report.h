@@ -317,17 +317,10 @@ static int cool_heap_signal_usable(int sig) {
 }
 
 /* Whether a signal is one the kernel, a console, or a shutdown sends PID 1 to stop
-   it or shut the system down: TERM, INT for ctrl-alt-del, HUP, QUIT, and PWR. An
-   init taking one as the report signal would print a report where it should shut
-   down, so as PID 1 the report refuses them. */
-static int cool_heap_signal_for_pid1(int sig) {
-#ifdef SIGPWR
-    if (sig == SIGPWR) {
-        return 1;
-    }
-#endif
-    return sig == SIGTERM || sig == SIGINT || sig == SIGHUP || sig == SIGQUIT;
-}
+   it or shut the system down. An init taking one as the report signal would print a
+   report where it should shut down, so as PID 1 the report refuses them, and
+   signal.c's startup, reading the same rule, leaves them unreserved. */
+extern int cool_sig_pid1_shutdown(int sig);
 
 /* One end of the pipe at a descriptor above 2 and closed at exec. A program started
    with stdin or stdout closed gets those numbers back from pipe(), and an end left
@@ -377,7 +370,7 @@ static void cool_heap_signal_start(const char *spec) {
         fprintf(stderr, "dusk heap: DUSK_HEAP_SIGNAL '%s' names a signal the report cannot take; use USR1, USR2, HUP, INT, QUIT, or TERM\n", spec);
         return;
     }
-    if (getpid() == 1 && cool_heap_signal_for_pid1(sig)) {
+    if (getpid() == 1 && cool_sig_pid1_shutdown(sig)) {
         fprintf(stderr, "dusk heap: DUSK_HEAP_SIGNAL '%s' names a signal PID 1 is sent to stop or shut down; use USR1 or USR2\n", spec);
         return;
     }

@@ -44,7 +44,19 @@
    the retired list, which the reactor thread frees only after it finishes a
    batch. The disarm comes before the retire, so no later wait returns the
    watch, and an event of it already in a batch is handled before the free and
-   skipped, since the watch says it was removed. */
+   skipped, since the watch says it was removed.
+
+   The kernel keys a registration on the open file, not the number, so a number
+   closed while its file lives on, in a child or a dup, keeps a registration
+   whose token names the watch, and a disarm on that number is refused: the
+   number is closed, or it now names a file with no registration. Only a disarm
+   the kernel confirmed retires the watch. A refused one keeps the watch, marked
+   removed, on a kept list until the poller is destroyed at stop, so a late event
+   of it reads live memory and is skipped. A registration fires at most once, one
+   shot, so a watch an event names is freed by that event, and every watch is
+   freed exactly once: by its event, from the retired list, or from the kept list
+   at stop. The retired list wakes the reactor thread past a small bound, so a
+   program that arms and unwatches with no event anywhere does not grow it. */
 #define _GNU_SOURCE /* pipe2, accept4 */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -75,6 +87,7 @@ extern void *cool_future_new(int64_t elem_size);
 extern int64_t cool_future_gen(void *f);
 extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
 extern void cool_loop_kick(void);
+extern int64_t cool_future_complete_if_running(void *f, int64_t gen, void *elem, const char *msg);
 
 /* A fault of the reactor, Async for a misuse or a reactor that cannot go on,
    OutOfMemory for memory running out. A site under the reactor mutex unlocks it
@@ -117,7 +130,13 @@ static int64_t cool_reactor_armed_n = 0; /* the gauge, seq_cst */
    handled, and the unwatches between their unlock and their gauge drop, which a
    stop waits for before it reads the gauge. Both under the reactor mutex. */
 static cool_watch *cool_retired = NULL;
+static int64_t cool_retired_n = 0;
+static int cool_retired_woken = 0;
+static cool_watch *cool_kept = NULL;
 static int64_t cool_unwatch_busy = 0;
+
+/* The retired watches past which an unwatch wakes the reactor thread to free them */
+#define COOL_RETIRED_WAKE 64
 
 typedef struct {
     pthread_mutex_t mu;      /* lifecycle + registry; never held with the loop mutex */
@@ -255,6 +274,8 @@ static void cool_reactor_free_retired(void) {
     pthread_mutex_lock(&r->mu);
     cool_watch *w = cool_retired;
     cool_retired = NULL;
+    cool_retired_n = 0;
+    cool_retired_woken = 0;
     pthread_mutex_unlock(&r->mu);
     while (w) {
         cool_watch *next = w->next;
@@ -277,15 +298,23 @@ static void *cool_reactor_main(void *arg) {
         if (n < 0) {
             cool_reactor_fatal(COOL_F_ASYNC, "the reactor could not wait for readiness");
         }
-        int stopping = 0;
+        int is_woken = 0;
         for (int i = 0; i < n; i++) {
             if (evs[i].is_stop) {
-                stopping = 1;
+                is_woken = 1;
             } else {
                 cool_reactor_handle(evs[i].watch, evs[i].mask);
             }
         }
         cool_reactor_free_retired();
+        if (!is_woken) {
+            continue;
+        }
+        // The sentinel also wakes the thread to free retired watches; a stop sets
+        // stopping under the mutex before it fires the sentinel
+        pthread_mutex_lock(&r->mu);
+        int stopping = r->stopping;
+        pthread_mutex_unlock(&r->mu);
         if (!stopping) {
             continue;
         }
@@ -398,6 +427,12 @@ void cool_reactor_stop(void) {
     cool_reg = NULL;
     cool_reg_len = 0;
     cool_reg_cap = 0;
+    // The poller is gone, so no registration names a kept watch any more
+    while (cool_kept) {
+        cool_watch *next = cool_kept->next;
+        free(cool_kept);
+        cool_kept = next;
+    }
     r->stopped = 1;
     pthread_cond_broadcast(&r->done_cv);
     pthread_mutex_unlock(&r->mu);
@@ -474,16 +509,28 @@ int64_t cool_reactor_unwatch(int64_t fd) {
         pthread_mutex_unlock(&r->mu);
         return 0;
     }
-    cool_poller_disarm(&r->poller, (int)fd);
+    int is_gone = cool_poller_disarm(&r->poller, (int)fd);
     w->is_removed = 1;
-    w->next = cool_retired;
-    cool_retired = w;
+    if (is_gone) {
+        w->next = cool_retired;
+        cool_retired = w;
+        cool_retired_n++;
+        if (cool_retired_n >= COOL_RETIRED_WAKE && !cool_retired_woken) {
+            cool_retired_woken = cool_poller_wake(&r->poller) == 0;
+        }
+    } else {
+        // A registration may outlive the number and still name this watch
+        w->next = cool_kept;
+        cool_kept = w;
+    }
     void *fut = w->fut;
     int64_t gen = w->gen;
     cool_unwatch_busy++;
     pthread_mutex_unlock(&r->mu);
     int64_t mask = 0;
-    cool_future_complete_c(fut, gen, &mask, "the watch on this descriptor was removed before it became ready");
+    // A loop freed under an armed watch has no future left to wake; the removal
+    // still counts, and no fault is raised under a closer's table lock
+    cool_future_complete_if_running(fut, gen, &mask, "the watch on this descriptor was removed before it became ready");
     __atomic_fetch_sub(&cool_reactor_armed_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();
     pthread_mutex_lock(&r->mu);

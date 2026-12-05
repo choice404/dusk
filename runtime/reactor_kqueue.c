@@ -117,12 +117,16 @@ int cool_poller_arm(struct cool_poller *p, int fd, int for_write, void *watch) {
    armed, so this deletes both filters and tolerates the ENOENT each already
    returns. The shared fire path only calls disarm when the registry still maps
    this fd to this watch, so a reused fd's successor kevent is never touched. */
-void cool_poller_disarm(struct cool_poller *p, int fd) {
+int cool_poller_disarm(struct cool_poller *p, int fd) {
     struct kevent kev;
     EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-    kevent(p->kq, &kev, 1, NULL, 0, NULL);
+    int is_read_gone = kevent(p->kq, &kev, 1, NULL, 0, NULL) == 0;
     EV_SET(&kev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, NULL);
-    kevent(p->kq, &kev, 1, NULL, 0, NULL);
+    int is_write_gone = kevent(p->kq, &kev, 1, NULL, 0, NULL) == 0;
+    // A close removes a descriptor's kevents, so a refusal here most likely means
+    // nothing is left; the core still keeps the watch then, the epoll rule, which
+    // costs a record and never a read of freed memory. Written untested
+    return is_read_gone || is_write_gone;
 }
 
 /* Waits for readiness into out[0..max). block != 0 passes a NULL timeout (wait

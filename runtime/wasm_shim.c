@@ -14,6 +14,7 @@
    both do, compiles this file to an empty object instead of colliding with
    collect.c and libc. */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdint.h>
 
@@ -25,26 +26,31 @@
 
 /* Process and shell layer: absent from wasi-libc. These back std.os's run and
    std.process, which the playground never invokes; each answers the failure its
-   native twin would, with no child started. */
+   native twin would, with no child started and errno ENOSYS, so the error text
+   names the missing layer and never a stale errno. */
 int64_t cool_os_system_n(const char *cmd, int64_t n) {
     (void)cmd;
     (void)n;
+    errno = ENOSYS;
     return -1;
 }
 int64_t cool_popen_n(const char *cmd, int64_t n, int64_t *out_handle) {
     (void)cmd;
     (void)n;
     *out_handle = 0;
+    errno = ENOSYS;
     return -1;
 }
 int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
     (void)handle;
     (void)buf;
     (void)cap;
+    errno = EBADF;
     return -1;
 }
 int64_t cool_pclose(int64_t handle) {
     (void)handle;
+    errno = EBADF;
     return -1;
 }
 int64_t cool_proc_id(void) {

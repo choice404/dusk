@@ -45,14 +45,31 @@ int64_t cool_live_threads(void) {
     return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST);
 }
 
+/* The main thread, noted before main runs, and how many of its joins are parked in
+   pthread_join now. The gauge never counts main, so an owner on a spawned thread
+   counts it here while it is free to complete a future */
+static pthread_t cool_main_thread;
+static int cool_main_known = 0;
+static int64_t cool_main_joining_n = 0;
+
+__attribute__((constructor)) static void cool_thread_note_main(void) {
+    cool_main_thread = pthread_self();
+    cool_main_known = 1;
+}
+
 /* The live threads that can still complete a future for the loop the calling thread
-   owns: every one the gauge counts but a spawned thread parked in fault_wait, and
-   but the caller itself when it is a spawned thread, since only the loop's owner
-   asks and an owner parked in its own await completes nothing */
+   owns: every one the gauge counts but a spawned thread parked in fault_wait. Only
+   the loop's owner asks, and an owner parked in its own await completes nothing, so
+   a spawned owner leaves itself out and counts main instead, which the gauge never
+   counts, unless main is parked in a join */
 int64_t cool_idle_check_threads(void) {
-    return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST) -
-           __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST) -
-           (cool_thread_is_spawned ? 1 : 0);
+    int64_t n = __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST) -
+                __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST);
+    if (!cool_thread_is_spawned) {
+        return n;
+    }
+    int64_t is_main_free = cool_main_known && __atomic_load_n(&cool_main_joining_n, __ATOMIC_SEQ_CST) == 0;
+    return n - 1 + is_main_free;
 }
 
 int64_t cool_pool_inflight(void) {
@@ -152,10 +169,17 @@ int64_t cool_thread_join(void *rec, int64_t gen) {
     if (cool_gen_retire_checked(rec, gen, &t, (int64_t)sizeof(pthread_t))) {
         return 1;
     }
-    if (pthread_join(t, NULL) != 0) {
-        return 1;
+    // Main parked in a join completes nothing, so a spawned loop owner asks again
+    int is_main = cool_main_known && pthread_equal(pthread_self(), cool_main_thread);
+    if (is_main) {
+        __atomic_fetch_add(&cool_main_joining_n, 1, __ATOMIC_SEQ_CST);
+        cool_loop_kick();
     }
-    return 0;
+    int rc = pthread_join(t, NULL);
+    if (is_main) {
+        __atomic_fetch_sub(&cool_main_joining_n, 1, __ATOMIC_SEQ_CST);
+    }
+    return rc != 0 ? 1 : 0;
 }
 
 /* The spawn environment block. Aborts on exhaustion rather than handing back

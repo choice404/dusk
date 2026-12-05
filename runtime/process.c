@@ -1904,9 +1904,13 @@ typedef struct {
     FILE *fp;
     int64_t child;
     int64_t word;   /* the status a stream with no child closes with */
+    int users;      /* reads in flight with the table unlocked */
+    int closing;    /* a close is waiting for the reads to finish */
 } cool_stream_entry;
 
 static cool_htab cool_stream_tab = COOL_HTAB_INIT(cool_stream_entry);
+/* Signalled under the stream table's mutex when a read in flight finishes */
+static pthread_cond_t cool_stream_cv = PTHREAD_COND_INITIALIZER;
 
 /* Takes the read end of a child's piped stdout out of its entry, so the stream owns
    it. -1 when absent. */
@@ -1929,7 +1933,7 @@ static int64_t cool_stream_add(FILE *fp, int64_t child, int64_t word, int64_t *o
     if (!fp) {
         return -1;
     }
-    cool_stream_entry s = { fp, child, word };
+    cool_stream_entry s = { fp, child, word, 0, 0 };
     cool_ht_lock(&cool_stream_tab);
     int64_t h = cool_ht_add_locked(&cool_stream_tab, &s);
     cool_ht_unlock(&cool_stream_tab);
@@ -1980,13 +1984,30 @@ int64_t cool_popen_n(const char *cmd, int64_t n, int64_t *out_handle) {
     return cool_stream_add(fp, child, 0, out_handle);
 }
 
-/* The FILE a stream handle names, or NULL for a closed or unknown one. */
-static FILE *cool_stream_file(int64_t handle) {
+/* The FILE a stream handle names with a read counted against it, which
+   cool_stream_done ends, or NULL for a closed, closing, or unknown one. A close
+   through a copy of the handle waits for the count, so the FILE outlives the read. */
+static FILE *cool_stream_begin(int64_t handle) {
     cool_ht_lock(&cool_stream_tab);
     cool_stream_entry *s = cool_ht_get_locked(&cool_stream_tab, handle);
-    FILE *fp = s ? s->fp : NULL;
+    FILE *fp = NULL;
+    if (s && !s->closing) {
+        fp = s->fp;
+        s->users++;
+    }
     cool_ht_unlock(&cool_stream_tab);
     return fp;
+}
+
+/* Ends a read cool_stream_begin counted. */
+static void cool_stream_done(int64_t handle) {
+    cool_ht_lock(&cool_stream_tab);
+    cool_stream_entry *s = cool_ht_get_locked(&cool_stream_tab, handle);
+    if (s) {
+        s->users--;
+        pthread_cond_broadcast(&cool_stream_cv);
+    }
+    cool_ht_unlock(&cool_stream_tab);
 }
 
 /** Reads at most cap - 1 bytes, or up to and including the next newline, from the
@@ -1994,20 +2015,27 @@ static FILE *cool_stream_file(int64_t handle) {
  *  the end of the stream, or -1 for a read error, an unknown or closed handle, or a
  *  cap outside 1 to INT_MAX. A Proc has one owner, so no close races the read. */
 int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
-    FILE *fp = cool_stream_file(handle);
-    if (!fp || cap <= 0 || cap > (int64_t)INT_MAX) {
+    if (cap <= 0 || cap > (int64_t)INT_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    FILE *fp = cool_stream_begin(handle);
+    if (!fp) {
         errno = EBADF;
         return -1;
     }
     errno = 0;
-    if (!fgets(buf, (int)cap, fp)) {
-        if (ferror(fp)) {
-            return -1;
-        }
+    int64_t n = -1;
+    if (fgets(buf, (int)cap, fp)) {
+        n = (int64_t)strlen(buf);
+    } else if (!ferror(fp)) {
         buf[0] = '\0';
-        return 0;
+        n = 0;
     }
-    return (int64_t)strlen(buf);
+    int saved = errno;
+    cool_stream_done(handle);
+    errno = saved;
+    return n;
 }
 
 /** Closes a stream from cool_popen_n, waits for its shell, and answers the raw wait
@@ -2016,10 +2044,18 @@ int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
 int64_t cool_pclose(int64_t handle) {
     cool_ht_lock(&cool_stream_tab);
     cool_stream_entry *s = cool_ht_get_locked(&cool_stream_tab, handle);
-    cool_stream_entry taken = { NULL, 0, 0 };
-    if (s) {
-        taken = *s;
-        cool_ht_drop_locked(&cool_stream_tab, handle);
+    cool_stream_entry taken = { NULL, 0, 0, 0, 0 };
+    if (s && !s->closing) {
+        s->closing = 1;
+        // A read through a copy of the handle finishes before the FILE closes; the
+        // entry is looked up again after each wait, since an add may move it
+        while ((s = cool_ht_get_locked(&cool_stream_tab, handle)) != NULL && s->users > 0) {
+            pthread_cond_wait(&cool_stream_cv, &cool_stream_tab.mu);
+        }
+        if (s) {
+            taken = *s;
+            cool_ht_drop_locked(&cool_stream_tab, handle);
+        }
     }
     cool_ht_unlock(&cool_stream_tab);
     if (!taken.fp) {

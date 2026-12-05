@@ -1,0 +1,90 @@
+@paradigm procedural
+
+@import std.async.io
+@import std.async.future
+@import std.async.loop
+@import std.command
+@import std.linux
+@import std.vector
+@import std.concurrent.thread
+
+// The same case with no unwatch in the program at all. The program closes watched
+// pipes while they are armed, while a child still holds their files, and a timer
+// takes a closed number; timer_fd_close's own unwatch finds the stale registry
+// entry under that number and the kernel refuses the removal, so the record is kept
+// and the pipes' later events are skipped
+
+func put_byte(fd: int64) -> void {
+    buf: *raw char = alloc_bytes(1)
+    buf[0] = 'x'
+    n, we := write_nb(fd, buf, 1)
+    we.ignore()
+    free(buf)
+    if n != 1 {
+        println("the write failed")
+    }
+}
+
+func main() -> int32 {
+    le := loop_init()
+    le.ignore()
+    se := reactor_start()
+    se.ignore()
+    count: int64 = 40
+    old_r: *Vector<int64> = alloc(vec_new())
+    old_w: *Vector<int64> = alloc(vec_new())
+    stale: *Vector<Future<int64>> = alloc(vec_new())
+    c := cmd_new("sleep")
+    cmd_arg(c, "3")
+    for i in 0..count {
+        p, pe := pipe_new()
+        pe.ignore()
+        vec_push(old_r, p.r)
+        vec_push(old_w, p.w)
+        cmd_keep_fd(c, p.r)
+    }
+    ch, e := cmd_spawn(c)
+    cmd_free(c)
+    if e.exists() {
+        println(e.message)
+        return 1
+    }
+    mut reused: int64 = 0
+    for i in 0..count {
+        fd: int64 = vec_get(old_r, i)
+        vec_push(stale, readable(fd))
+        // Closed while armed; another process still holds the file
+        ce := fd_close(fd)
+        ce.ignore()
+        t, te := timer_fd(60000, 0)
+        if te.exists() {
+            println(te.message)
+            return 1
+        }
+        if timer_fd_number(t) == fd {
+            reused++
+        }
+        timer_fd_close(t)
+    }
+    println(f"{reused} timers took a closed pipe's number and were closed")
+    q, qe := pipe_new()
+    qe.ignore()
+    g := readable(q.r)
+    put_byte(q.w)
+    m2, me2 := await(g)
+    me2.ignore()
+    if m2 != 1 {
+        println("the batch watch did not fire")
+    }
+    sleep_ms(50)
+    for i in 0..count {
+        put_byte(vec_get(old_w, i))
+    }
+    sleep_ms(300)
+    println("the stale events have been handled")
+    st, we := child_wait(ch)
+    we.ignore()
+    println(f"child exit code {exit_code(st)}")
+    child_close(ch)
+    return 0
+}

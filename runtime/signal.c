@@ -178,6 +178,20 @@ static int cool_sig_report_number(const char *spec) {
 }
 #endif
 
+/** Whether sig is one the kernel, a console, or a shutdown sends PID 1 to stop it
+ *  or shut the system down: TERM, INT for ctrl-alt-del, HUP, QUIT, and PWR. As PID 1
+ *  a heap sites build refuses such a signal for its report, and the refusal leaves
+ *  it free for std.signal, so an init can claim it to shut down in order. One rule
+ *  for both, read by the report's start in heap_report.h. */
+int cool_sig_pid1_shutdown(int sig) {
+#ifdef SIGPWR
+    if (sig == SIGPWR) {
+        return 1;
+    }
+#endif
+    return sig == SIGTERM || sig == SIGINT || sig == SIGHUP || sig == SIGQUIT;
+}
+
 /* The startup snapshot and the SIGCHLD reset, before main and before every other
    runtime constructor, so the reactor's SIGPIPE ignore is not mistaken for a
    disposition the program arrived with. A library leaves its host's SIGCHLD alone. */
@@ -212,6 +226,10 @@ __attribute__((constructor(101))) static void cool_sig_startup(void) {
     const char *spec = getenv("DUSK_HEAP_SIGNAL");
     if (spec && spec[0]) {
         cool_sig_report = cool_sig_report_number(spec);
+        // As PID 1 the report refuses a shutdown signal, so it is not reserved
+        if (getpid() == 1 && cool_sig_pid1_shutdown(cool_sig_report)) {
+            cool_sig_report = 0;
+        }
     }
 #endif
     errno = saved;
