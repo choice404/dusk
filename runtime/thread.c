@@ -45,12 +45,59 @@ int64_t cool_live_threads(void) {
     return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST);
 }
 
-/* The main thread, noted before main runs, and how many of its joins are parked in
-   pthread_join now. The gauge never counts main, so an owner on a spawned thread
-   counts it here while it is free to complete a future */
+/* The main thread, noted before main runs. The gauge never counts main, so an owner
+   on a spawned thread counts it apart */
 static pthread_t cool_main_thread;
 static int cool_main_known = 0;
-static int64_t cool_main_joining_n = 0;
+
+/* One join parked in pthread_join, on the joiner's stack for the length of the join:
+   who joins, whom, and whether the joiner is main or a thread the gauge counts. A
+   pthread_t compares safely here, since a target is not reused until its join
+   returns and a joiner is alive while its node is listed */
+typedef struct cool_join_node {
+    pthread_t joiner;
+    pthread_t target;
+    int is_main;
+    int is_spawned;
+    int is_blocked;     /* scratch for the idle check, under cool_join_mu */
+    struct cool_join_node *next;
+} cool_join_node;
+
+static pthread_mutex_t cool_join_mu = PTHREAD_MUTEX_INITIALIZER;
+static cool_join_node *cool_joins = NULL;
+
+/* Marks the joins that wait, directly or through a chain of joins, on the calling
+   thread, and answers how many of them the gauge counts and whether main is one */
+static int64_t cool_joins_blocked_on_self(int *is_main_blocked) {
+    pthread_t self = pthread_self();
+    int64_t n = 0;
+    *is_main_blocked = 0;
+    pthread_mutex_lock(&cool_join_mu);
+    for (cool_join_node *j = cool_joins; j; j = j->next) {
+        j->is_blocked = 0;
+    }
+    int is_changed = 1;
+    while (is_changed) {
+        is_changed = 0;
+        for (cool_join_node *j = cool_joins; j; j = j->next) {
+            if (j->is_blocked) {
+                continue;
+            }
+            int is_on_blocked = pthread_equal(j->target, self);
+            for (cool_join_node *b = cool_joins; b && !is_on_blocked; b = b->next) {
+                is_on_blocked = b->is_blocked && pthread_equal(b->joiner, j->target);
+            }
+            if (is_on_blocked) {
+                j->is_blocked = 1;
+                is_changed = 1;
+                n += j->is_spawned;
+                *is_main_blocked |= j->is_main;
+            }
+        }
+    }
+    pthread_mutex_unlock(&cool_join_mu);
+    return n;
+}
 
 __attribute__((constructor)) static void cool_thread_note_main(void) {
     cool_main_thread = pthread_self();
@@ -59,17 +106,35 @@ __attribute__((constructor)) static void cool_thread_note_main(void) {
 
 /* The live threads that can still complete a future for the loop the calling thread
    owns: every one the gauge counts but a spawned thread parked in fault_wait. Only
-   the loop's owner asks, and an owner parked in its own await completes nothing, so
-   a spawned owner leaves itself out and counts main instead, which the gauge never
-   counts, unless main is parked in a join */
+   the loop's owner asks, parked in its own await, so it completes nothing.
+
+   An owner on main counts the gauge as it stands; no spawned thread can join main.
+   An owner on a spawned thread leaves itself out, and by the state of each other
+   thread, where counted means it may still complete the future:
+   - main running, in a channel or a sleep, or in fault_wait: counted, the gate
+     cannot prove main will never complete, so an await waits rather than faults
+   - main in a join of the owner, or of a thread whose join chain reaches the owner:
+     not counted, it returns only after the owner's await has ended
+   - main in a join of any other thread: counted, it runs again once that thread
+     ends, and that thread's gauge drop wakes the owner before the join returns
+   - main returned: the process is ending, nothing is asked
+   - a spawned thread running: counted by the gauge
+   - a spawned thread parked in fault_wait: left out by the parked count
+   - a spawned thread joining the owner, directly or through a chain: left out
+   - a spawned thread joining any other thread: counted, as main is
+   - a pool worker: never in the gauge; cool_pool_inflight holds the gate open
+     while its task runs, and its join, if any, only links a chain
+   Each join start kicks the loop, so an owner already parked asks again. */
 int64_t cool_idle_check_threads(void) {
     int64_t n = __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST) -
                 __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST);
     if (!cool_thread_is_spawned) {
         return n;
     }
-    int64_t is_main_free = cool_main_known && __atomic_load_n(&cool_main_joining_n, __ATOMIC_SEQ_CST) == 0;
-    return n - 1 + is_main_free;
+    int is_main_blocked = 0;
+    int64_t blocked = cool_joins_blocked_on_self(&is_main_blocked);
+    int64_t is_main_free = cool_main_known && !is_main_blocked;
+    return n - 1 - blocked + is_main_free;
 }
 
 int64_t cool_pool_inflight(void) {
@@ -169,16 +234,22 @@ int64_t cool_thread_join(void *rec, int64_t gen) {
     if (cool_gen_retire_checked(rec, gen, &t, (int64_t)sizeof(pthread_t))) {
         return 1;
     }
-    // Main parked in a join completes nothing, so a spawned loop owner asks again
-    int is_main = cool_main_known && pthread_equal(pthread_self(), cool_main_thread);
-    if (is_main) {
-        __atomic_fetch_add(&cool_main_joining_n, 1, __ATOMIC_SEQ_CST);
-        cool_loop_kick();
-    }
+    // Listed for the idle check while parked, and the loop asks again
+    cool_join_node node = { pthread_self(), t, 0, cool_thread_is_spawned, 0, NULL };
+    node.is_main = cool_main_known && pthread_equal(node.joiner, cool_main_thread);
+    pthread_mutex_lock(&cool_join_mu);
+    node.next = cool_joins;
+    cool_joins = &node;
+    pthread_mutex_unlock(&cool_join_mu);
+    cool_loop_kick();
     int rc = pthread_join(t, NULL);
-    if (is_main) {
-        __atomic_fetch_sub(&cool_main_joining_n, 1, __ATOMIC_SEQ_CST);
+    pthread_mutex_lock(&cool_join_mu);
+    cool_join_node **at = &cool_joins;
+    while (*at != &node) {
+        at = &(*at)->next;
     }
+    *at = node.next;
+    pthread_mutex_unlock(&cool_join_mu);
     return rc != 0 ? 1 : 0;
 }
 
