@@ -45,11 +45,14 @@ int64_t cool_live_threads(void) {
     return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST);
 }
 
-/* The live threads that can still complete a future: every one the gauge counts but
-   a spawned thread parked in fault_wait */
+/* The live threads that can still complete a future for the loop the calling thread
+   owns: every one the gauge counts but a spawned thread parked in fault_wait, and
+   but the caller itself when it is a spawned thread, since only the loop's owner
+   asks and an owner parked in its own await completes nothing */
 int64_t cool_idle_check_threads(void) {
     return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST) -
-           __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST);
+           __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST) -
+           (cool_thread_is_spawned ? 1 : 0);
 }
 
 int64_t cool_pool_inflight(void) {

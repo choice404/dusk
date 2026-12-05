@@ -65,6 +65,11 @@ extern char **environ;
 extern void *cool_gen_alloc(int64_t n);
 extern void cool_gen_free(void *p);
 extern int64_t cool_sig_snapshot_ignored(int64_t number);
+extern int64_t cool_sig_is_claimed(int64_t number);
+/* Weak, so a library archive that never arms a watch does not pull the reactor,
+   and its constructor's SIGPIPE ignore, into a host linking only this object;
+   with no reactor linked no watch can exist to remove */
+extern int64_t cool_reactor_unwatch(int64_t fd) __attribute__((weak));
 
 /* waitid(2)'s idtype for a pidfd, Linux 5.4; a C library may name it only in its
    enum. */
@@ -1479,6 +1484,9 @@ void cool_child_close_end(int64_t child, int64_t which) {
     cool_ht_lock(&cool_child_tab);
     cool_child_entry *e = cool_ht_get_locked(&cool_child_tab, child);
     if (e && !e->closed && which >= 0 && which < 3 && e->fds[which] >= 0) {
+        if (cool_reactor_unwatch) {
+            cool_reactor_unwatch(e->fds[which]);
+        }
         close(e->fds[which]);
         e->fds[which] = -1;
     }
@@ -1496,8 +1504,11 @@ int64_t cool_child_pid(int64_t child) {
 
 /** Closes a child's handle: its piped ends at once, its exit descriptor and entry
  *  once its status is recorded. A child not yet reaped is forgotten, and a later
- *  spawn's or reap_orphans' sweep reaps it. A closed handle, or a copy of one, is a
- *  no op. */
+ *  spawn's or reap_orphans' sweep reaps it. A watch armed on any of its
+ *  descriptors is removed first, so an await on one wakes with an error rather
+ *  than waiting on a descriptor the handle no longer offers. A closed handle, or a
+ *  copy of one, is a no op. The reactor's mutex nests inside the table's here and
+ *  the reactor never takes the table's, so the order is one way. */
 void cool_child_close(int64_t child) {
     cool_ht_lock(&cool_child_tab);
     cool_child_entry *e = cool_ht_get_locked(&cool_child_tab, child);
@@ -1505,8 +1516,14 @@ void cool_child_close(int64_t child) {
         cool_ht_unlock(&cool_child_tab);
         return;
     }
+    if (e->xfd >= 0 && cool_reactor_unwatch) {
+        cool_reactor_unwatch(e->xfd);
+    }
     for (int w = 0; w < 3; w++) {
         if (e->fds[w] >= 0) {
+            if (cool_reactor_unwatch) {
+                cool_reactor_unwatch(e->fds[w]);
+            }
             close(e->fds[w]);
             e->fds[w] = -1;
         }

@@ -60,6 +60,11 @@
 #include "ctext.h"
 #include "handle_table.h"
 
+/* Weak, so a library archive that never arms a watch does not pull the reactor,
+   and its constructor's SIGPIPE ignore, into a host linking only this object;
+   with no reactor linked no watch can exist to remove */
+extern int64_t cool_reactor_unwatch(int64_t fd) __attribute__((weak));
+
 /* The refusal codes std.linux and std.term turn into sentences. */
 #define COOL_LX_ERRNO (-1)    /* the call failed; errno says why */
 #define COOL_LX_NUL (-2)      /* a text holds a NUL byte */
@@ -784,12 +789,16 @@ int64_t cool_linux_timer_number(int64_t h) {
     return fd;
 }
 
-/** Closes a timer descriptor and releases its handle; a handle that is already
+/** Closes a timer descriptor and releases its handle, removing a watch armed on it
+ *  first, so an await on that watch wakes with an error; a handle that is already
  *  closed, or a copy of one, is a no op. */
 void cool_linux_timer_close(int64_t h) {
     cool_ht_lock(&cool_timer_tab);
     cool_timer_entry *e = cool_ht_get_locked(&cool_timer_tab, h);
     if (e) {
+        if (cool_reactor_unwatch) {
+            cool_reactor_unwatch(e->fd);
+        }
         close(e->fd);
         cool_ht_drop_locked(&cool_timer_tab, h);
     }

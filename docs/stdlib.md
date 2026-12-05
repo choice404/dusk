@@ -833,7 +833,7 @@ Added in 2.0.0. Signals as values. A program blocks the signals it means to take
 | `signal_unblock(set: Signal[]) -> error`                        | Unblocks every signal of `set` on the calling thread; a pending one is delivered as it unblocks. |
 | `signal_fd(set: Signal[]) -> (SignalFd, error)`                 | Opens a close on exec, nonblocking descriptor that reads the signals of `set`, each already blocked. |
 | `signal_fd_number(s: SignalFd) -> int64`                        | The descriptor number behind `s`, borrowed until the close; -1 once closed. |
-| `signal_fd_close(s: SignalFd) -> void`                          | Closes the descriptor; a second close, through any copy, does nothing. |
+| `signal_fd_close(s: SignalFd) -> void`                          | Closes the descriptor, removing a watch armed on it first; a second close, through any copy, does nothing. |
 | `signal_read(s: SignalFd) -> (Maybe<SignalEvent>, error)`       | Takes one pending signal without waiting, `None` when nothing is pending. |
 | `signal_wait(set: Signal[], timeout_ms: int64) -> (Maybe<SignalEvent>, error)` | Waits for one signal of `set`, each already blocked: `None` when the time runs out, 0 polls, a negative value waits with no limit. |
 | `signal_send(pid: int64, s: Signal) -> error`                   | Sends `s` to the one process `pid` with `kill(2)`; a pid of 0 or below, a group or every process to `kill(2)`, is refused, and so is a pid past the largest process id. |
@@ -1001,7 +1001,7 @@ A `Child` is a handle into a table in the runtime, which owns the pid, the exit 
 
 `child_kill` sends through the child's pidfd, which names the process itself, so a signal never reaches another process that took the number after the child was reaped; once the child is waited for, the answer is `No such process`. A child whose status a C library's own wait took first answers `child status was taken outside dusk`, at once and every time. A child closed without a wait is not killed; the runtime reaps it once it exits, at the next `cmd_spawn` or `reap_orphans`, so it never stays a zombie past the next spawn. `reap_orphans` reaps every exited child: one std.command started has its status recorded for its handle, and any other, an orphan adopted as PID 1 or a subreaper, is reaped and counted. That includes a child a C library started and meant to wait for itself, which then loses its status, and a child of `run`, `run_capture`, or `proc_open` in progress on another thread, which then answers a wrong status. In a library built with `build --lib` the host's children are the host's, so `reap_orphans` reaps only the children std.command started and answers 0, and a host that ignores SIGCHLD makes every wait answer `child status was taken outside dusk` rather than block, since a library leaves the host's SIGCHLD as it is.
 
-`child_exit_fd` lends the pidfd for a poll or the event loop's `readable`. Close the child only after a `readable` armed on it has completed: `child_close` closes the descriptor, and a watch still armed on a closed descriptor never fires, so its await never returns and `reactor_stop` reports `fatal: the reactor stopped while a watch is still armed`.
+`child_exit_fd` lends the pidfd for a poll or the event loop's `readable`. `child_close` removes a watch still armed on the pidfd, or on a piped stream's end, before it closes, and `child_close_stdin` and its siblings do the same for their end, so an await on it wakes with `the watch on this descriptor was removed before it became ready` rather than waiting for good, and the reactor stops clean.
 
 A pidfd needs Linux 5.3. Where `pidfd_open` is missing, on an older kernel, or refused, by a seccomp profile that predates it, every child goes without one: `child_exit_fd` answers `this child has no exit descriptor; this system has no pidfd_open, Linux 5.3 or later, or a filter refuses it`, waits use the pid, and a signal goes to the pid only while the child's status has not been recorded, and only to that one process, never to a group. Where pidfds work, a spawn that cannot open one, with the descriptor table full say, fails at stage `fork`, `could not start 'true': Too many open files (fork)`, with the child killed and reaped, so no child is ever kept without the pidfd its signals and waits rely on.
 
@@ -1139,7 +1139,7 @@ Added in 2.0.0. The Linux system calls a PID 1, a service manager, or a sandbox 
 | `timer_fd(first_ms: int64, every_ms: int64) -> (TimerFd, error)` | Opens a monotonic timer descriptor, close on exec and nonblocking, first expiry then period; 0 for `every_ms` fires once. |
 | `timer_fd_read(t: TimerFd) -> (int64, error)`             | The expirations since the last read, without waiting.               |
 | `timer_fd_number(t: TimerFd) -> int64`                    | The descriptor number behind `t`, borrowed until the close; -1 once closed. |
-| `timer_fd_close(t: TimerFd) -> void`                      | Closes the descriptor; a second close, through any copy, does nothing. |
+| `timer_fd_close(t: TimerFd) -> void`                      | Closes the descriptor, removing a watch armed on it first; a second close, through any copy, does nothing. |
 
 `RebootCmd` is `Restart`, `Halt`, `PowerOff`, `CadOn`, `CadOff`, `Kexec`, or `RestartWith(command: string)`, the restart with an argument for the firmware. In a PID namespace other than the first, `reboot` ends that namespace's init instead of the machine, by SIGINT for `Halt` and `PowerOff` and SIGHUP for `Restart` and `RestartWith`, and answers `Invalid argument` for the other commands.
 
@@ -2065,6 +2065,7 @@ The readiness reactor and the non blocking byte surface it watches. The reactor 
 | `reactor_start() -> error`                                   | Start the reactor thread; errors on a double start, an OS refusal, or a start while a stop is still in flight. |
 | `reactor_stop() -> void`                                     | Stop the thread; faults if a watch is still armed. Restartable after. |
 | `readable(fd: int64) -> Future<int64>`                       | Arm a one shot watch for readability; completes with the readiness mask. |
+| `unwatch(fd: int64) -> void`                                 | Remove the watch armed on fd; its await wakes with an error. A no op with no watch. |
 | `writable(fd: int64) -> Future<int64>`                       | Arm a one shot watch for writability; same mask and rules as `readable`. |
 | `pipe_new() -> (Pipe, error)`                                 | Create a close on exec, blocking by default pipe.      |
 | `fd_nonblock(fd: int64) -> error`                             | Set a descriptor non blocking.                         |
@@ -2113,7 +2114,7 @@ reactor_stop()
 loop_free()
 ```
 
-The readiness mask is 1 for readable, 2 for writable, 4 for hangup, and 8 for error, ORed together. Only one watch may be armed on a file descriptor at a time; a second watch on an already armed fd is a fault. `future_free` on a readiness future does not disarm its watch. Stage `read_nb` and `write_nb` buffers through `alloc_bytes`, the same idiom `Pipe`'s own two fds use internally. Writing to a pipe whose read end is closed delivers `SIGPIPE` and kills the process; do not write to a pipe with no reader.
+The readiness mask is 1 for readable, 2 for writable, 4 for hangup, and 8 for error, ORed together. Only one watch may be armed on a file descriptor at a time; a second watch on an already armed fd is a fault. `future_free` on a readiness future does not disarm its watch; `unwatch(fd)` does. It completes the watch's future at once with the error `the watch on this descriptor was removed before it became ready` and the mask 0, so call it before closing a descriptor an await may still be waiting on, never after, since the closed number can name a new descriptor whose watch it would remove. `child_close`, `signal_fd_close`, and `timer_fd_close` call it themselves. Importing `std.async.io` reserves the name `unwatch`. Stage `read_nb` and `write_nb` buffers through `alloc_bytes`, the same idiom `Pipe`'s own two fds use internally. Writing to a pipe whose read end is closed delivers `SIGPIPE` and kills the process; do not write to a pipe with no reader.
 
 ## std.net
 

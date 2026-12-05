@@ -43,6 +43,10 @@
 #include "handle_table.h"
 
 extern int64_t cool_live_threads(void);
+/* Weak, so a library archive that never arms a watch does not pull the reactor,
+   and its constructor's SIGPIPE ignore, into a host linking only this object;
+   with no reactor linked no watch can exist to remove */
+extern int64_t cool_reactor_unwatch(int64_t fd) __attribute__((weak));
 
 /* The refusals cool_sig_refusal and the set entries answer. std.signal turns each
    into its own sentence. */
@@ -522,12 +526,16 @@ int64_t cool_sig_read(int64_t h, int64_t *out5) {
 #endif
 }
 
-/** Closes a descriptor and releases its handle. A handle that is already closed, or
- *  a copy of one, is a no op. */
+/** Closes a descriptor and releases its handle, removing a watch armed on it first,
+ *  so an await on that watch wakes with an error. A handle that is already closed,
+ *  or a copy of one, is a no op. */
 void cool_sig_fd_close(int64_t h) {
     cool_ht_lock(&cool_sigfd_tab);
     cool_sigfd_entry *e = cool_ht_get_locked(&cool_sigfd_tab, h);
     if (e) {
+        if (cool_reactor_unwatch) {
+            cool_reactor_unwatch(e->fd);
+        }
         close(e->fd);
         cool_ht_drop_locked(&cool_sigfd_tab, h);
     }

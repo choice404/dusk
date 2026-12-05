@@ -1,0 +1,83 @@
+@paradigm procedural
+
+@import std.async.io
+@import std.async.future
+@import std.async.loop
+@import std.concurrent.thread
+
+// unwatch racing the watch's own fire, 300 rounds. One byte reaches the pipe while
+// main removes the watch on the read end, so the reactor may be handling
+// the event in the very batch the removal lands in. Every await answers exactly
+// once, either readable or with the removal error, and never waits for good; the
+// removed watch is freed only after the reactor's batch, never under it
+
+// Writes one byte to fd
+func put_byte(fd: int64) -> void {
+    buf: *raw char = alloc_bytes(1)
+    buf[0] = 'x'
+    n, we := write_nb(fd, buf, 1)
+    we.ignore()
+    free(buf)
+    if n != 1 {
+        println("the write failed")
+    }
+}
+
+func main() -> int32 {
+    le := loop_init()
+    le.ignore()
+    se := reactor_start()
+    se.ignore()
+    mut fired: int64 = 0
+    mut removed: int64 = 0
+    mut other: int64 = 0
+    for i in 0..300 {
+        p, pe := pipe_new()
+        if pe.exists() {
+            println(pe.message)
+            return 1
+        }
+        ne := fd_nonblock(p.r)
+        ne.ignore()
+        wfd: int64 = p.w
+        f := readable(p.r)
+        // Even rounds write from main, odd rounds from a thread of their own, and a
+        // spin longer each round comes before the removal, so some removals land
+        // before the reactor sees the byte and some while it handles it
+        if i % 2 == 0 {
+            put_byte(wfd)
+        }
+        t, te := spawn(lambda () -> void {
+            if i % 2 == 1 {
+                put_byte(wfd)
+            }
+        })
+        te.ignore()
+        mut spin: int64 = 0
+        for k in 0..(i % 50) * 400 {
+            spin = spin + k
+        }
+        if spin < 0 {
+            println(spin)
+        }
+        unwatch(p.r)
+        m, me := await(f)
+        if me.exists() {
+            removed++
+        } else if m & 1 == 1 {
+            fired++
+        } else {
+            other++
+        }
+        je := join(t)
+        je.ignore()
+        ce := fd_close(p.r)
+        ce.ignore()
+        ce2 := fd_close(p.w)
+        ce2.ignore()
+    }
+    reactor_stop()
+    loop_free()
+    println(f"300 rounds, each await answered once: {fired + removed == 300 && other == 0}")
+    return 0
+}

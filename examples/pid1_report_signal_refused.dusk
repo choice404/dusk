@@ -1,0 +1,118 @@
+@paradigm procedural
+
+@import std.command
+@import std.string
+
+// A heap sites build run as PID 1 refuses a report signal that PID 1 is sent to stop
+// or shut down. This program runs itself in a new user and PID namespace, and that
+// run starts it once more as the namespace's PID 1 with DUSK_HEAP_SIGNAL naming
+// TERM: the runtime says so on stderr, takes no handler, and the run prints its pid.
+// Its twins, USR1 as PID 1 and TERM outside a PID namespace, are taken without a
+// word. A kernel or a policy that refuses an unprivileged user namespace, EPERM or
+// ENOSPC, skips the run, and so does a run as root, which this test never makes;
+// any other failure exits 1
+
+foreign "C" {
+    func getpid() -> int32
+    func geteuid() -> int32
+}
+
+// CLONE_NEWUSER | CLONE_NEWPID
+func namespaces() -> int64 {
+    return 268435456 + 536870912
+}
+
+// Runs this program with the arguments given and the extra environment entry, in a
+// new user and PID namespace when is_ns is set. Its stdout and stderr and its exit
+// code in one text; an empty text after printing that the run was skipped; false
+// when the run failed
+func run_self(self: string, args: string[], key: string, value: string, is_ns: bool) -> (string, bool) {
+    c := cmd_new(self)
+    cmd_args(c, args)
+    cmd_env(c, "DUSK_HEAP_EXIT", "0")
+    cmd_env_remove(c, "DUSK_HEAP_SIGNAL")
+    if key != "" {
+        cmd_env(c, key, value)
+    }
+    if is_ns {
+        cmd_unshare(c, namespaces())
+        cmd_map_root(c)
+    }
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    if e.exists() {
+        free(out)
+        free(err)
+        if ends_with(e.message, "Operation not permitted (namespaces)") || ends_with(e.message, "No space left on device (namespaces)") {
+            println(f"skipped: {e.message}")
+            return ("", true)
+        }
+        println(e.message)
+        return ("", false)
+    }
+    text: string = f"{out}{err}exit {exit_code(st)}"
+    free(out)
+    free(err)
+    return (text, true)
+}
+
+// The namespace's first process: starts the PID 1 run with the signal named and
+// prints what it wrote
+func middle(self: string, sig: string) -> int32 {
+    text, ok := run_self(self, ["child"], "DUSK_HEAP_SIGNAL", sig, false)
+    if !ok {
+        return 1
+    }
+    println(text)
+    free(text)
+    return 0
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argc > 1 && argv[1] == "child" {
+        println(f"pid {getpid()}")
+        return 0
+    }
+    if argc > 2 && argv[1] == "middle" {
+        return middle(argv[0], argv[2])
+    }
+    if geteuid() == 0 {
+        println("skipped: this test never runs as root")
+        return 0
+    }
+    mut is_right: bool = true
+    for sig in ["TERM", "USR1"] {
+        text, ok := run_self(argv[0], ["middle", sig], "", "", true)
+        if !ok {
+            return 1
+        }
+        if text == "" {
+            return 0
+        }
+        is_refused: bool = str_contains(text, "names a signal PID 1 is sent to stop or shut down")
+        if !starts_with(text, "pid 1\n") || is_refused != (sig == "TERM") {
+            is_right = false
+        }
+        line: string = f"{sig} as PID 1: {text}"
+        println(line)
+        free(line)
+        free(text)
+    }
+    plain, pok := run_self(argv[0], ["child"], "DUSK_HEAP_SIGNAL", "TERM", false)
+    if !pok {
+        return 1
+    }
+    if starts_with(plain, "pid ") && !str_contains(plain, "dusk heap") {
+        println("TERM outside a PID namespace: taken without a word")
+    } else {
+        is_right = false
+        line: string = f"TERM outside a PID namespace: {plain}"
+        println(line)
+        free(line)
+    }
+    free(plain)
+    if !is_right {
+        return 1
+    }
+    return 0
+}
