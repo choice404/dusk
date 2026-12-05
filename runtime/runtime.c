@@ -547,6 +547,10 @@ static void *cool_gen_alloc_parked(int64_t size) {
     }
     int64_t cls = cool_gen_class(size);
     pthread_mutex_lock(&cool_heap_lock);
+    // The site is interned before a parked block changes, so its out of memory
+    // fault, which gives the heap lock up, finds every block and counter as it was
+    const char *site = NULL;
+    int64_t chain = cool_site_take_locked(&site);
     void *p = cool_gen_unpark_locked(cls);
     if (p) {
         /* Writing the new tenant's size clears the parked bit, so the block is
@@ -554,7 +558,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
            class guarantees the block's capacity covers the size. */
         cool_str_stamp_bump(p);
         *COOL_GEN_SIZE_WORD(p) = size;
-        cool_site_record_locked(p);
+        cool_site_put(p, site, chain);
         cool_heap_blocks += 1;
         cool_heap_bytes += size;
         pthread_mutex_unlock(&cool_heap_lock);
@@ -572,7 +576,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
     __atomic_store_n(&hdr[1], cool_gen_first(), __ATOMIC_SEQ_CST);
     cool_gen_mark_record(q);
     pthread_mutex_lock(&cool_heap_lock);
-    cool_site_record_locked(q);
+    cool_site_put(q, site, chain);
     cool_reg_add_locked(q, room);
     cool_heap_blocks += 1;
     cool_heap_bytes += size;
@@ -590,9 +594,9 @@ void *cool_gen_alloc(int64_t size) {
 }
 
 /* The retire path with the heap lock already held. loc names the free in the
-   double free fault, or is null for a caller with no location. The fault unlocks
-   the heap lock first and comes before any write, so the fault hook finds the
-   heap whole and free. */
+   double free fault, or is null for a caller with no location. The double free
+   fault unlocks the heap lock first and comes before any write to the block, so
+   the fault hook finds the heap whole and free. */
 static void cool_gen_free_locked(void *p, const char *loc) {
     // Double free guard: a block already parked must not be parked again, or a
     // later allocation could hand the same address out twice. The parked bit in

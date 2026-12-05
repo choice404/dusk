@@ -173,18 +173,34 @@ static int64_t cool_chain_intern_locked(const char **locs, int64_t n) {
     return cool_chain_add(h, locs, n);
 }
 
-/* Records where a block was allocated: the top of this thread's stack, at most
-   eight locations innermost first, interned as a chain. Held with the heap lock,
-   on a block handed out by a mint or a reuse alike. */
-static void cool_site_record_locked(void *p) {
+/* Where the next block is allocated: the top of this thread's stack, at most eight
+   locations innermost first, interned as a chain whose id it answers, with the
+   innermost location in *site. Held with the heap lock. It touches no block, so a
+   caller interns before it changes one, and an out of memory fault in the intern
+   leaves every block as it was. */
+static int64_t cool_site_take_locked(const char **site) {
     int64_t top = cool_site_depth < COOL_SITE_CAP ? cool_site_depth : COOL_SITE_CAP;
     int64_t k = top < COOL_SITE_CHAIN ? top : COOL_SITE_CHAIN;
     const char *locs[COOL_SITE_CHAIN];
     for (int64_t i = 0; i < k; i++) {
         locs[i] = cool_site_stack[top - 1 - i];
     }
-    *COOL_GEN_SITE_WORD(p) = k > 0 ? locs[0] : NULL;
-    *COOL_GEN_CHAIN_WORD(p) = cool_chain_intern_locked(locs, k);
+    *site = k > 0 ? locs[0] : NULL;
+    return cool_chain_intern_locked(locs, k);
+}
+
+/* Writes a site and chain cool_site_take_locked answered into a block's prefix. */
+static void cool_site_put(void *p, const char *site, int64_t chain) {
+    *COOL_GEN_SITE_WORD(p) = site;
+    *COOL_GEN_CHAIN_WORD(p) = chain;
+}
+
+/* Records where a fresh block, one no other thread can see yet, was allocated.
+   Held with the heap lock. */
+static inline void cool_site_record_locked(void *p) {
+    const char *site = NULL;
+    int64_t chain = cool_site_take_locked(&site);
+    cool_site_put(p, site, chain);
 }
 
 /* The innermost recorded call site of the calling thread, the location a fault
@@ -205,6 +221,17 @@ const char *cool_site_top(void) {
 
 static inline void cool_site_record_locked(void *p) {
     (void)p;
+}
+
+static inline int64_t cool_site_take_locked(const char **site) {
+    *site = NULL;
+    return 0;
+}
+
+static inline void cool_site_put(void *p, const char *site, int64_t chain) {
+    (void)p;
+    (void)site;
+    (void)chain;
 }
 
 #endif

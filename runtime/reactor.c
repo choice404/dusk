@@ -325,6 +325,9 @@ void cool_reactor_stop(void) {
     r->stopping = 1;
     r->stopped = 0;
     if (cool_poller_wake(&r->poller) != 0) {
+        // The reactor still runs, so the stop is undone before the fault
+        r->running = 1;
+        r->stopping = 0;
         pthread_mutex_unlock(&r->mu);
         cool_reactor_fatal(COOL_F_ASYNC, "the reactor could not be signalled to stop");
     }
@@ -332,6 +335,13 @@ void cool_reactor_stop(void) {
     pthread_mutex_unlock(&r->mu);
     pthread_join(t, NULL);
     if (cool_reactor_armed() != 0) {
+        // The thread is joined, so the stop is finished before the fault, and a hook
+        // that stops the reactor again returns at once; the poller and the registry
+        // stay as they are, since a watch still names them
+        pthread_mutex_lock(&r->mu);
+        r->stopped = 1;
+        pthread_cond_broadcast(&r->done_cv);
+        pthread_mutex_unlock(&r->mu);
         cool_reactor_fatal(COOL_F_ASYNC, "the reactor stopped while a watch is still armed");
     }
     pthread_mutex_lock(&r->mu);
@@ -349,8 +359,9 @@ void cool_reactor_stop(void) {
    thread. The reactor mutex spans the running check through the arm, so an
    arm cannot interleave with stop's teardown; the gauge is raised before the
    poller arm. Every refusal is a fault by design (the watch signatures carry no
-   error channel), so a refused arm aborts with the count left high, which the
-   abort makes moot; no non-fatal path leaks a raise. */
+   error channel); a refused arm drops the count again under the mutex before its
+   fault, since no watch was armed for the reactor to report, so a hook that stops
+   the reactor finds no watch. */
 void *cool_fd_ready(int64_t fd, int64_t for_write) {
     void *fut = cool_future_new(8);
     int64_t gen = cool_future_gen(fut);
@@ -371,6 +382,7 @@ void *cool_fd_ready(int64_t fd, int64_t for_write) {
     __atomic_fetch_add(&cool_reactor_armed_n, 1, __ATOMIC_SEQ_CST);
     int armed = cool_poller_arm(&r->poller, (int)fd, (int)for_write, w);
     if (armed != 0) {
+        __atomic_fetch_sub(&cool_reactor_armed_n, 1, __ATOMIC_SEQ_CST);
         pthread_mutex_unlock(&r->mu);
         if (armed == 1) {
             cool_reactor_fatal(COOL_F_ASYNC, "the file descriptor already has an armed watch");

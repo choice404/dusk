@@ -32,20 +32,39 @@ extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const ch
 static int64_t cool_live_threads_n = 0;
 static int64_t cool_pool_inflight_n = 0;
 
+/* Spawned threads parked as the fault hook's waiter, at most one. The event loop's
+   idle check leaves them out, since no completion can come out of fault_wait, while
+   signal_block still counts them, since a parked waiter is alive with its mask open */
+static int64_t cool_parked_waiters_n = 0;
+
+/* Set on a thread spawn started, the only kind of thread the live gauge counts that
+   may wait for a fault */
+static __thread int cool_thread_is_spawned = 0;
+
 int64_t cool_live_threads(void) {
     return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST);
+}
+
+/* The live threads that can still complete a future: every one the gauge counts but
+   a spawned thread parked in fault_wait */
+int64_t cool_idle_check_threads(void) {
+    return __atomic_load_n(&cool_live_threads_n, __ATOMIC_SEQ_CST) -
+           __atomic_load_n(&cool_parked_waiters_n, __ATOMIC_SEQ_CST);
 }
 
 int64_t cool_pool_inflight(void) {
     return __atomic_load_n(&cool_pool_inflight_n, __ATOMIC_SEQ_CST);
 }
 
-/* Moves the live thread gauge by delta and kicks the loop, so a parked await
-   looks again. The fault hook's waiter lowers it while it waits in fault_wait,
-   which no completion can come out of, and raises it again before the hook runs,
-   so the event loop's check for an idle loop with work pending still fires. */
-void cool_live_threads_add(int64_t delta) {
-    __atomic_fetch_add(&cool_live_threads_n, delta, __ATOMIC_SEQ_CST);
+/* Marks the calling thread parked in fault_wait (delta 1) or released from it
+   (delta -1) and kicks the loop, so a parked await looks again. Only a spawned
+   thread counts, since main and the threads the gauge leaves out were never in it,
+   so the idle count never drops below the threads that can complete a future. */
+void cool_fault_waiter_parked(int64_t delta) {
+    if (!cool_thread_is_spawned) {
+        return;
+    }
+    __atomic_fetch_add(&cool_parked_waiters_n, delta, __ATOMIC_SEQ_CST);
     cool_loop_kick();
 }
 
@@ -57,6 +76,7 @@ typedef struct {
 static void *cool_thread_tramp(void *arg) {
     cool_task t = *(cool_task *)arg;
     free(arg);
+    cool_thread_is_spawned = 1;
     t.fn(t.env);
     free(t.env);
     // Blocked before the count drops, so a signal_block that reads the count as zero

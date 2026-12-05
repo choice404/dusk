@@ -20,7 +20,7 @@
 
 extern void *cool_handle_alloc(int64_t size);
 extern int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t n);
-extern int64_t cool_live_threads(void);
+extern int64_t cool_idle_check_threads(void);
 extern int64_t cool_pool_inflight(void);
 extern int64_t cool_reactor_armed(void);
 
@@ -538,7 +538,7 @@ void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
             return;
         }
         if (l->tlen == 0) {
-            if (cool_live_threads() == 0 && cool_pool_inflight() == 0 && cool_reactor_armed() == 0) {
+            if (cool_idle_check_threads() == 0 && cool_pool_inflight() == 0 && cool_reactor_armed() == 0) {
                 pthread_mutex_unlock(&l->mu);
                 cool_async_fatal(COOL_F_ASYNC, "the event loop is idle but work is still pending");
             }
@@ -861,7 +861,7 @@ void cool_loop_run(void *f, int64_t gen, void *out, int64_t n) {
         if (l->tlen > 0) {
             struct timespec until = cool_abs_deadline(l->timers[0].deadline - cool_mono_ms());
             pthread_cond_timedwait(&l->wake, &l->mu, &until);
-        } else if (cool_live_threads() + cool_pool_inflight() + cool_reactor_armed() > 0) {
+        } else if (cool_idle_check_threads() + cool_pool_inflight() + cool_reactor_armed() > 0) {
             pthread_cond_wait(&l->wake, &l->mu);
         } else {
             l->cranking = 0;

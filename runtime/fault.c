@@ -1,8 +1,9 @@
 #define _GNU_SOURCE
 /* fault.c: the home of the runtime's fault funnel, the one path every fault takes
    to end the process, and of the fault hook std.fault claims. The body is
-   fault_impl.h, which only this file compiles; the wasm playground links runtime.c
-   and wasm_shim.c alone and reaches no fault entry. This file adds the constructor.
+   fault_impl.h, which this file compiles for native targets and wasm_shim.c for the
+   wasm playground, where a fault writes its line and traps. This file adds the
+   constructor.
 
    The constructor runs at priority 102, after signal.c's startup snapshot at 101 and
    before every runtime constructor at the default priority. It reads DUSK_FAULT once,

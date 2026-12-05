@@ -612,16 +612,22 @@ void cool_cmd_map_root(int64_t h) {
  *  to free: empty for a freed command or one whose path was refused, NULL only
  *  when memory runs out. */
 char *cool_cmd_path(int64_t h) {
+    // Copied out under the table's lock and allocated after it, so a fault inside
+    // the generational heap never leaves the table locked for the hook
     cool_cmd *c = cool_cmd_lock(h);
-    const char *src = c && c->path ? c->path : "";
-    size_t len = strlen(src);
-    char *out = cool_gen_alloc((int64_t)len + 1);
-    if (out) {
-        memcpy(out, src, len + 1);
-    }
+    char *copy = strdup(c && c->path ? c->path : "");
     if (c) {
         cool_cmd_unlock();
     }
+    if (!copy) {
+        return NULL;
+    }
+    size_t len = strlen(copy);
+    char *out = cool_gen_alloc((int64_t)len + 1);
+    if (out) {
+        memcpy(out, copy, len + 1);
+    }
+    free(copy);
     return out;
 }
 

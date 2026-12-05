@@ -20,7 +20,8 @@
                            changed
 
    The report holds the heap lock while it prints, so a report written into a pipe
-   nobody reads stalls every allocation. A fault aborts and prints no report. */
+   nobody reads stalls every allocation. A fault ends the process through the fault
+   funnel and prints no report. */
 
 #include <errno.h>
 #include <fcntl.h>

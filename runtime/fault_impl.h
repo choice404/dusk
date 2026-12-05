@@ -180,16 +180,17 @@ static const char *cool_fault_site(void) {
 }
 
 #ifdef COOL_FAULT_HOOK
-/* thread.c's live thread gauge, moved with a kick of the event loop, and its pool
-   worker query. */
-extern void cool_live_threads_add(int64_t delta);
+/* thread.c's count of spawned threads parked as the waiter, moved with a kick of
+   the event loop, and its pool worker query. */
+extern void cool_fault_waiter_parked(int64_t delta);
 extern int64_t cool_thread_on_pool_worker(void);
 
-/* Lowers (delta -1) or raises (delta +1) the live thread gauge around the wait, so
-   a waiter parked in fault_wait does not keep the event loop's deadlock check from
-   firing, and kicks the loop to look again. */
+/* Marks the calling thread parked (delta 1) or released (delta -1) around the wait,
+   so a spawned waiter does not keep the event loop's deadlock check from firing;
+   the live thread gauge signal_block reads is left alone. Called with no fault lock
+   held, since the loop kick takes the loop's mutex. */
 static void cool_fault_gauge(int64_t delta) {
-    cool_live_threads_add(delta);
+    cool_fault_waiter_parked(delta);
 }
 
 /* Whether the calling thread runs pool tasks, which fault_wait refuses, since a
@@ -927,9 +928,12 @@ int64_t cool_fault_wait(int64_t token) {
         return -3;
     }
     cool_fault_warm();
+    // Marked before the fault lock, so the loop kick never nests inside it
+    cool_fault_gauge(1);
     pthread_mutex_lock(&cool_fault_mu);
     if (__atomic_load_n(&cool_fault_waiter_known, __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&cool_fault_mu);
+        cool_fault_gauge(-1);
         return -2;
     }
     if (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) >= COOL_FS_ENDING) {
@@ -939,14 +943,13 @@ int64_t cool_fault_wait(int64_t token) {
     cool_fault_waiter = pthread_self();
     __atomic_store_n(&cool_fault_waiter_known, 1, __ATOMIC_RELEASE);
     pthread_setspecific(cool_fault_key, &cool_fault_rec);
-    cool_fault_gauge(-1);
     cool_fault_arrived = 1;
     pthread_cond_broadcast(&cool_fault_cv);
     while (__atomic_load_n(&cool_fault_state, __ATOMIC_SEQ_CST) < COOL_FS_HOOK) {
         pthread_cond_wait(&cool_fault_cv, &cool_fault_mu);
     }
     pthread_mutex_unlock(&cool_fault_mu);
-    cool_fault_gauge(1);
+    cool_fault_gauge(-1);
     return cool_fault_rec.cls;
 #endif
 }
