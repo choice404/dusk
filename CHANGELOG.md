@@ -461,6 +461,7 @@ The type rules.
 - A type parameter never binds `void`: a call that would instantiate a generic at `void` is refused there, `'T' would be void for this use of 'run'; a type parameter stands for a value type, and void has no value`, where it checked clean and failed in `clang`. The compiler's own `Future<void>`, an async function with no result, stays. `examples/void_typaram_fail.dusk` pins it.
 - A method name declared twice for one struct, across its own `impl` and its interface `impl` blocks, is refused at the second, `'S' declares the method 'g' twice; a struct has one method namespace across all its impl blocks`, where the build failed in `clang` with a redefinition. So is an interface that names one method twice, an enum that declares one variant twice, and a declaration that names one type parameter twice, each of which built with the second shadowing the first. `examples/decl_dup_ok.dusk` and `decl_dup_fail.dusk` pin them.
 - A field read on an enum value or a tuple is refused at check, `'E' is an enum, and an enum value has no field 'x'; read a payload with match` and `a tuple has no field 'len'; take its members with a destructure`, where the build failed. `examples/value_field_fail.dusk` pins both.
+- Every function the compiler emits carries `"probe-stack"="inline-asm"`, so a frame grows a page at a time and touches each page as it goes, and a deep recursion or a frame larger than a page stops at the guard page where a frame of 64 KiB could step past it. Running out of stack still ends the process by SIGSEGV, 139 from a shell: a recursion through a 512 byte frame and one through a 64 KiB frame each end with 139 at `-O0`, the second with 139 at `--release` too, and the first runs until killed at `--release`, where the optimizer turns its recursion into a loop, as through 2.0.0-alpha.2. A named fault for it is later work. Every emitted function head gains the attribute, so the IR of every program changes on that line and nowhere else; the code differs only in functions whose frame passes a page. `examples/stack_probe_frame_ok.dusk` recurses twenty deep through 64 KiB frames at `-O0` and, in `tests/gauge.manifest`, at `--release`.
 
 Breaking. Every change below is loud, a check error, a build error, or an exit status, except where it says otherwise.
 
@@ -580,6 +581,7 @@ Breaking. Every change below is loud, a check error, a build error, or an exit s
 106. A call that would instantiate a generic with a type parameter bound to `void` is refused at check, where it failed in `clang`.
 107. A method name declared twice for one struct across its `impl` blocks, an interface naming one method twice, an enum declaring one variant twice, and a declaration naming one type parameter twice are refused at check, where the first failed in `clang` and the others built with the second shadowing the first.
 108. A field read on an enum value or a tuple is refused at check, where the build failed.
+109. Every emitted function head carries the stack probe attribute. Silent: a tool that compares emitted IR or object code sees every function change, and a frame larger than a page costs a probe loop.
 
 Numbers.
 
