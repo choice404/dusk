@@ -224,6 +224,7 @@ func parse_unary_inner(p: *Parser) -> int64 {
         p_bump(p)
         e1: int64 = parse_unary(p)
         n1: ExprNode = vec_get((*p_ast(p)).exprs, e1)
+        if n1.kind == xk_try() { p_error_span(p, n1.lo, n1.hi, try_place_msg()) }
         return ast_expr(p_ast(p), xk_incdec(), lo, n1.hi, e1, pre, incdec_pre(), op_lo)
     }
     mut op: int64 = -1
@@ -250,8 +251,14 @@ func parse_try(p: *Parser) -> int64 {
     lo: int64 = p_lo(p)
     hi: int64 = p_hi(p)
     p_bump(p)
-    // A try followed by what can only end an operand was written as a name
-    if p_nl_here(p) || try_ends_here(p) {
+    // A try with its operand on the next line is named as such, since the line break
+    // ended the expression; one followed by what can only end an operand was written as
+    // a name
+    if p_nl_here(p) {
+        p_error_span(p, lo, hi, "try needs its operand on the same line; 'try' is a keyword and cannot stand alone as a name")
+        return ast_expr(p_ast(p), xk_ident(), lo, hi, ast_intern(p_ast(p), "try"), 0, 0, 0)
+    }
+    if try_ends_here(p) {
         p_error_span(p, lo, hi, try_keyword_msg())
         return ast_expr(p_ast(p), xk_ident(), lo, hi, ast_intern(p_ast(p), "try"), 0, 0, 0)
     }
@@ -264,13 +271,39 @@ func parse_try(p: *Parser) -> int64 {
     }
     operand: int64 = parse_unary(p)
     n: ExprNode = vec_get((*p_ast(p)).exprs, operand)
+    // An increment binds tighter than the try, so try y++ tries the number y++ yields,
+    // which is never fallible, and reads besides as an increment of what the try yields
+    if n.kind == xk_incdec() {
+        p_error_span(p, lo, n.hi, "try cannot take an increment or decrement; ++ and -- yield a number, never a fallible value")
+    }
     return ast_expr(p_ast(p), xk_try(), lo, n.hi, operand, 0, 0, 0)
+}
+
+/** The sentence for a try written where a place stands: an assignment's target, a
+ *  compound assignment's, or an increment's operand
+ *  @returns {string} - The sentence */
+export func try_place_msg() -> string {
+    return "try yields a value, not a place; it cannot be assigned, incremented, or decremented"
+}
+
+/** Whether the token here is a try at work as an operator: the keyword with an operand
+ *  after it on the same line, not one written where a name stands
+ *  @params p - The parser
+ *  @returns {bool} - True when a try expression starts here */
+export func try_operator_here(p: *Parser) -> bool {
+    if !p_kw(p, "try") { return false }
+    t: Token = p_tok2(p)
+    return !t.nl_before && !ends_operand(t.kind)
 }
 
 // Whether the token after a try can only follow a finished operand, so the try stood
 // where a name would
 func try_ends_here(p: *Parser) -> bool {
-    k: int64 = p_kind(p)
+    return ends_operand(p_kind(p))
+}
+
+// Whether a token kind can only follow a finished operand
+func ends_operand(k: int64) -> bool {
     return k == k_colon_eq() || k == k_assign() || k == k_comma() || k == k_rparen() || k == k_rbracket() || k == k_rbrace() || k == k_dot() || k == k_semi() || k == k_colon() || k == k_eof()
 }
 
@@ -330,6 +363,7 @@ func parse_postfix_link(p: *Parser, e: int64) -> int64 {
         op_lo: int64 = p_lo(p)
         p_bump(p)
         n0: ExprNode = vec_get((*p_ast(p)).exprs, e)
+        if n0.kind == xk_try() { p_error_span(p, n0.lo, n0.hi, try_place_msg()) }
         return ast_expr(p_ast(p), xk_incdec(), n0.lo, p_prev_hi(p), e, post, incdec_post(), op_lo)
     }
     if p_at(p, k_lparen()) {
@@ -694,9 +728,13 @@ func parse_lambda_expr(p: *Parser) -> int64 {
     // A try in the body returns from the lambda, so it is no business of a defer or a do
     // around the lambda; the count starts over inside and is put back after
     saved_tries: int64 = (*p).try_count
+    saved_lo: int64 = (*p).last_try_lo
+    saved_hi: int64 = (*p).last_try_hi
     (*p).try_count = 0
     body: int64 = parse_block(p)
     (*p).try_count = saved_tries
+    (*p).last_try_lo = saved_lo
+    (*p).last_try_hi = saved_hi
     (*p).lambda_depth--
     off, len := ast_kids(p_ast(p), params)
     return ast_expr(p_ast(p), xk_lambda(), lo, p_prev_hi(p), off, len, ret, body)

@@ -111,11 +111,12 @@ func parse_stmt(p: *Parser) -> int64 {
     if p_at(p, k_comma()) && !p_nl_here(p) && dassign_ahead(p) {
         return refuse_dassign_place_target(p, e)
     }
+    op: int64 = compound_op(p_kind(p))
+    if p_at(p, k_assign()) || op >= 0 { refuse_try_place(p, e) }
     if p_eat(p, k_assign()) {
         rhs: int64 = parse_expr(p)
         return ast_stmt(p_ast(p), sk_assign(), e, rhs, 0, 0)
     }
-    op: int64 = compound_op(p_kind(p))
     if op >= 0 {
         p_bump(p)
         rhs2: int64 = parse_expr(p)
@@ -147,6 +148,14 @@ func incdec_or_expr_stmt(p: *Parser, e: int64) -> int64 {
     return ast_stmt(a, sk_assign_op(), n.b, n.a, one, src)
 }
 
+// Refuses a try written where an assignment or a compound assignment needs a place. The
+// statement parses on, so the rest of the line is read as written.
+func refuse_try_place(p: *Parser, e: int64) -> void {
+    n: ExprNode = vec_get((*p_ast(p)).exprs, e)
+    if n.kind != xk_try() { return }
+    p_error_span(p, n.lo, n.hi, try_place_msg())
+}
+
 // Refuses every `try` parsed since the count stood at before, once, at the last one's
 // keyword. The tries are taken back off the count, so a construct around this one does
 // not name the same keyword a second time.
@@ -158,28 +167,60 @@ func refuse_tries_since(p: *Parser, before: int64, msg: string) -> void {
 
 // Whether the rest of this line, from a comma, is the tail of a destructuring
 // assignment: an `=` at bracket depth 0 before the line ends, with no `:=` ahead of it.
-// The scan reads tokens only, so nothing is parsed twice.
+// The scan reads tokens only, so nothing is parsed twice, and its answer is kept: an ask
+// from a token the last scan passed at its own depth 0 reads the same tokens to the same
+// end, so it takes the kept answer, and a malformed line of many commas is scanned once.
 func dassign_ahead(p: *Parser) -> bool {
+    pos: int64 = (*p).pos
+    if pos > (*p).da_lo && pos < (*p).da_hi && pos >= (*p).da_cur {
+        da_advance(p, pos)
+        if (*p).da_depth == 0 { return (*p).da_answer }
+    }
+    answer, stop := dassign_scan(p, pos)
+    (*p).da_lo = pos
+    (*p).da_hi = stop
+    (*p).da_answer = answer
+    (*p).da_cur = pos
+    (*p).da_depth = 0
+    return answer
+}
+
+// Walks the kept scan's depth cursor forward to the token at pos
+func da_advance(p: *Parser, pos: int64) -> void {
     toks: *Vector<Token> = (*p).toks
-    mut i: int64 = (*p).pos
+    while (*p).da_cur < pos {
+        k: int64 = vec_get(toks, (*p).da_cur).kind
+        if k == k_lparen() || k == k_lbracket() || k == k_lbrace() {
+            (*p).da_depth++
+        } else if k == k_rparen() || k == k_rbracket() || k == k_rbrace() {
+            (*p).da_depth--
+        }
+        (*p).da_cur++
+    }
+}
+
+// The lookahead itself, from the token at start: its answer and the token it stopped at
+func dassign_scan(p: *Parser, start: int64) -> (bool, int64) {
+    toks: *Vector<Token> = (*p).toks
+    mut i: int64 = start
     mut depth: int64 = 0
     while i < vec_len(toks) {
         t: Token = vec_get(toks, i)
-        if t.kind == k_eof() { return false }
-        if i > (*p).pos && t.nl_before && depth == 0 { return false }
+        if t.kind == k_eof() { return (false, i) }
+        if i > start && t.nl_before && depth == 0 { return (false, i) }
         if t.kind == k_lparen() || t.kind == k_lbracket() || t.kind == k_lbrace() {
             depth++
         } else if t.kind == k_rparen() || t.kind == k_rbracket() || t.kind == k_rbrace() {
-            if depth == 0 { return false }
+            if depth == 0 { return (false, i) }
             depth--
         } else if depth == 0 && t.kind == k_colon_eq() {
-            return false
+            return (false, i)
         } else if depth == 0 && t.kind == k_assign() {
-            return true
+            return (true, i)
         }
         i++
     }
-    return false
+    return (false, i)
 }
 
 // The source text of an expression, for a sentence that names what was written
@@ -196,18 +237,36 @@ func place_target_error(p: *Parser, lo: int64, hi: int64, id: int64) -> void {
     vec_push((*p).errors, located(lo, hi, msg))
 }
 
-// The sentence for a destructuring assignment target that is not a name
+// The sentence for a destructuring assignment target that is not a name: a place is
+// assigned on its own line, a name in parentheses is written without them, and anything
+// else, a call, a literal, an increment, or a try, is a value no assignment takes
 func place_target_msg(p: *Parser, id: int64) -> string {
+    n: ExprNode = vec_get((*p_ast(p)).exprs, id)
     text: string = expr_text(p, id)
     b: *StringBuilder = alloc(sb_new())
-    sb_push(b, "a destructuring assignment target is a name or _; assign ")
-    sb_push(b, text)
-    sb_push(b, " on its own line")
+    sb_push(b, "a destructuring assignment target is a name or _; ")
+    if n.kind == xk_ident() {
+        sb_push(b, "write ")
+        sb_push(b, ast_name(p_ast(p), n.a))
+        sb_push(b, " without the parentheses")
+    } else if is_place_shape(n) {
+        sb_push(b, "assign ")
+        sb_push(b, text)
+        sb_push(b, " on its own line")
+    } else {
+        sb_push(b, text)
+        sb_push(b, " is a value, not a place")
+    }
     free(text)
     msg: string = substring(sb_cstr(b), 0, sb_size(b))
     sb_free(b)
     free(b)
     return msg
+}
+
+// Whether an expression is written as a place: a field, an element, or a dereference
+func is_place_shape(n: ExprNode) -> bool {
+    return n.kind == xk_field() || n.kind == xk_index() || (n.kind == xk_unary() && n.a == uop_deref())
 }
 
 // Names the target of a destructuring assignment the statement opened with when it is
@@ -253,6 +312,11 @@ func parse_let_name(p: *Parser, first: bool, mutable: bool, is_ref: bool) -> Let
         written = true
     }
     t: Token = p_tok(p)
+    // A later target opening with a dereference or a parenthesis, in a statement whose line
+    // goes on to a plain `=`, is read whole and named like a field or element target
+    if !first && (t.kind == k_star() || t.kind == k_lparen()) && dassign_ahead(p) {
+        return let_place_target(p, t, written)
+    }
     name: int64 = p_ident(p)
     if t.kind == k_ident() && is_discard(p_ast(p), name) {
         if written || (first && mutable) {
@@ -283,6 +347,17 @@ func parse_let_name(p: *Parser, first: bool, mutable: bool, is_ref: bool) -> Let
     if written { flags = flags | bind_mut_written() }
     bid: int64 = ast_bind_f(p_ast(p), name, ty, flags)
     return LetName { bid: bid, name: name, lo: t.lo, hi: t.hi, written: written, is_place: is_place }
+}
+
+// A destructuring assignment target that is no name, read whole from t and named, and
+// marked so the statement builds nothing
+func let_place_target(p: *Parser, t: Token, written: bool) -> LetName {
+    place: int64 = parse_expr(p)
+    pn: ExprNode = vec_get((*p_ast(p)).exprs, place)
+    place_target_error(p, pn.lo, pn.hi, place)
+    name: int64 = ast_intern(p_ast(p), "")
+    bid: int64 = ast_bind_f(p_ast(p), name, -1, 0)
+    return LetName { bid: bid, name: name, lo: t.lo, hi: t.hi, written: written, is_place: true }
 }
 
 func parse_let_rest(p: *Parser, mutable: bool, is_ref: bool) -> int64 {
@@ -364,6 +439,11 @@ func parse_await_or_expr(p: *Parser) -> int64 {
         if (*p).in_async_fn && (*p).lambda_depth == 0 {
             lo: int64 = p_lo(p)
             p_bump(p)
+            // The pair of try's own refusal of an await: the completer's error the await
+            // binds has nowhere to go under a try in the same expression
+            if try_operator_here(p) {
+                p_error_span(p, lo, p_hi(p), "await cannot take a try; bind it first, as in v, e := await f, then try e")
+            }
             op: int64 = parse_expr(p)
             n: ExprNode = vec_get((*p_ast(p)).exprs, op)
             return ast_expr(p_ast(p), xk_await(), lo, n.hi, op, -1, 0, 0)
