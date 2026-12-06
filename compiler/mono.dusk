@@ -61,27 +61,33 @@ export func report_missing(m: *Mono, missing: *Vector<string>, what: string, lo:
 // void where a value lives. A parameter that only rides inside another generic's
 // arguments, as future_free's T does inside Future<T>, leaves that instance to be
 // judged on its own, and an async func's Future<void> holds no value of T at all
+// The type parameter list of a generic function, struct, or enum, and where it is declared
+struct GenericDecl { off: int64, len: int64, lo: int64, hi: int64 }
+
+func generic_decl(m: *Mono, name: string) -> GenericDecl {
+    a: *Ast = (*m).ast
+    if map_has(m_gfuncs(m), name) {
+        gf: FuncNode = vec_get((*a).funcs, unwrap_or(map_get(m_gfuncs(m), name), -1))
+        return GenericDecl { off: gf.generics_off, len: gf.generics_len, lo: gf.lo, hi: gf.hi }
+    }
+    if map_has(m_gstructs(m), name) {
+        gs: StructNode = vec_get((*a).structs, unwrap_or(map_get(m_gstructs(m), name), -1))
+        return GenericDecl { off: gs.generics_off, len: gs.generics_len, lo: gs.lo, hi: gs.hi }
+    }
+    if map_has(m_genums(m), name) {
+        ge: EnumNode = vec_get((*a).enums, unwrap_or(map_get(m_genums(m), name), -1))
+        return GenericDecl { off: ge.generics_off, len: ge.generics_len, lo: ge.lo, hi: ge.hi }
+    }
+    return GenericDecl { off: -1, len: 0, lo: -1, hi: -1 }
+}
+
 // The type parameter names of a generic function, struct, or enum
 func own_type_params(m: *Mono, name: string) -> *Map<string, int64> {
     a: *Ast = (*m).ast
     out: *Map<string, int64> = alloc(map_new())
-    mut off: int64 = -1
-    mut len: int64 = 0
-    if map_has(m_gfuncs(m), name) {
-        gf: FuncNode = vec_get((*a).funcs, unwrap_or(map_get(m_gfuncs(m), name), -1))
-        off = gf.generics_off
-        len = gf.generics_len
-    } else if map_has(m_gstructs(m), name) {
-        gs: StructNode = vec_get((*a).structs, unwrap_or(map_get(m_gstructs(m), name), -1))
-        off = gs.generics_off
-        len = gs.generics_len
-    } else if map_has(m_genums(m), name) {
-        ge: EnumNode = vec_get((*a).enums, unwrap_or(map_get(m_genums(m), name), -1))
-        off = ge.generics_off
-        len = ge.generics_len
-    }
-    for i in 0..len {
-        map_put(out, ast_name(a, vec_get((*a).kids, off + i)), 1)
+    g: GenericDecl = generic_decl(m, name)
+    for i in 0..g.len {
+        map_put(out, ast_name(a, vec_get((*a).kids, g.off + i)), 1)
     }
     return out
 }
@@ -90,7 +96,47 @@ func report_void_hit(m: *Mono, name: string, lo: int64, hi: int64) -> void {
     hit: string = (*m).void_hit
     (*m).void_hit = ""
     if str_len(hit) == 0 { return }
-    mono_diag(m, "'" + hit + "' would be void for this use of '" + source_spelling(name) + "'; a type parameter stands for a value type, and void has no value", lo, hi)
+    g: GenericDecl = generic_decl(m, name)
+    // A root file name keeps its whole spelling, __ and all
+    isRoot: bool = g.lo >= 0 && g.lo < (*m).root_end
+    shown: string = isRoot ? base_type_name(name) : source_spelling(name)
+    mono_diag(m, "'" + hit + "' would be void for this use of '" + shown + "'; a type parameter stands for a value type, and void has no value", lo, hi)
+    vec_push((*m).void_spans, g.lo)
+    vec_push((*m).void_spans, decl_end(m, g.lo))
+}
+
+// Where the declaration starting at lo ends: before the next declaration starts, since a
+// function's span covers only its name and its body runs on to whatever follows it
+func decl_end(m: *Mono, lo: int64) -> int64 {
+    a: *Ast = (*m).ast
+    mut end: int64 = 9223372036854775807
+    for f in (*a).funcs {
+        if f.lo > lo && f.lo < end { end = f.lo }
+    }
+    for sd in (*a).structs {
+        if sd.lo > lo && sd.lo < end { end = sd.lo }
+    }
+    for ed in (*a).enums {
+        if ed.lo > lo && ed.lo < end { end = ed.lo }
+    }
+    for fc in (*a).interfaces {
+        if fc.lo > lo && fc.lo < end { end = fc.lo }
+    }
+    return end
+}
+
+/** Whether a ground diagnostic stands inside a generic already refused at void, where
+ *  the instance repeats the one cause the refusal named.
+ *  @params m - The monomorphizer
+ *  @params lo - The diagnostic's start
+ *  @returns {bool} - Whether it echoes a void refusal */
+export func mono_echoes_void(m: *Mono, lo: int64) -> bool {
+    spans: *Vector<int64> = (*m).void_spans
+    n: int64 = vec_len(spans) / 2
+    for i in 0..n {
+        if lo >= vec_get(spans, 2 * i) && lo <= vec_get(spans, 2 * i + 1) { return true }
+    }
+    return false
 }
 
 /** Requests one instantiation of a generic name at a concrete type-argument set,
@@ -476,7 +522,18 @@ func mono_run(m: *Mono) -> void {
  *  `out` holds the ground items, `diags` the inference and ban diagnostics, and
  *  `future_table` the mangled Future to element map. */
 export func mono_expand(a: *Ast, tyarena: *TyArena) -> *Mono {
+    return mono_expand_at(a, tyarena, -1)
+}
+
+/** Runs monomorphization knowing where the root file ends, so a sentence names a root
+ *  declaration by its whole spelling.
+ *  @params a - The checked module
+ *  @params tyarena - The type arena
+ *  @params rootEnd - The first offset past the root file, or -1
+ *  @returns {*Mono} - The monomorphizer */
+export func mono_expand_at(a: *Ast, tyarena: *TyArena, rootEnd: int64) -> *Mono {
     m: *Mono = mono_new(a, tyarena)
+    (*m).root_end = rootEnd
     mono_run(m)
     return m
 }
