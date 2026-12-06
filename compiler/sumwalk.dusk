@@ -230,13 +230,7 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
             record_store(c, s.a, rv, false)
         }
     } else if s.kind == sk_dassign() {
-        // TODO: each target takes its own member once the form is judged; until then the
-        // whole value raises each named target, the reading that misses no alias
-        dv: SumVal = sum_eval(c, s.a)
-        for i in 0..s.c {
-            target: ExprNode = vec_get((*a).exprs, kid(a, s.b, i))
-            if !is_discard(a, target.a) { raise_env(c, ast_name(a, target.a), dv) }
-        }
+        sum_dassign(c, s)
     } else if s.kind == sk_assign_op() {
         sum_eval(c, s.c)
         sum_eval(c, s.b)
@@ -274,12 +268,15 @@ func sum_stmt(c: *SumCtx, sid: int64) -> void {
         it: SumVal = sum_eval(c, s.b)
         vname: string = ast_name(a, s.a)
         iterand_ty: int64 = sum_chain_ty(c, s.b)
-        sum_bind_value(c, vname, sum_for_binder_ty(c, iterand_ty, false), it)
-        map_put((*c).locals, vname, 1)
+        // A `_` binder binds nothing
+        if !is_discard(a, s.a) {
+            sum_bind_value(c, vname, sum_for_binder_ty(c, iterand_ty, false), it)
+            map_put((*c).locals, vname, 1)
+        }
         // `for k, v in m` binds a second name, the interned name plus one in d. Left
         // unbound it read as a free use of whatever the enclosing frame calls v, so a
         // closure that only walks the map was charged with capturing that frame value.
-        if s.d != 0 {
+        if s.d != 0 && !is_discard(a, s.d - 1) {
             vname2: string = ast_name(a, s.d - 1)
             sum_bind_value(c, vname2, sum_for_binder_ty(c, iterand_ty, true), it)
             map_put((*c).locals, vname2, 1)
@@ -313,6 +310,7 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
         awaited: int64 = sum_temp_base_ty(c, val.a)
         for i in 0..s.b {
             mut bound: BindNode = vec_get((*a).binds, kid(a, s.a, i))
+            if is_discard(a, bound.name) { continue }
             written: int64 = bound.ty
             // Each binder holds the awaited value or its member, an array copied here if
             // the binder takes it as a slice
@@ -334,10 +332,12 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
         raise_env(c, ast_name(a, b.name), held_value(c, written, v))
         return
     }
+    // A `_` member is still evaluated, and binds nothing: no local, no edge, no view
     if val.kind == xk_tuple() && val.b == s.b {
         for i in 0..s.b {
             mut b: BindNode = vec_get((*a).binds, kid(a, s.a, i))
             mv: SumVal = landed_value(c, kid(a, val.a, i), b.ty, sum_eval(c, kid(a, val.a, i)))
+            if is_discard(a, b.name) { continue }
             written: int64 = b.ty
             if b.ty < 0 { b.ty = sum_chain_ty(c, kid(a, val.a, i)) }
             note_local(c, b)
@@ -349,12 +349,42 @@ func sum_let(c: *SumCtx, s: StmtNode) -> void {
     tuple: TypeNode = vec_get((*a).types, sum_chain_ty(c, s.c))
     for j in 0..s.b {
         mut b2: BindNode = vec_get((*a).binds, kid(a, s.a, j))
+        if is_discard(a, b2.name) { continue }
         written: int64 = b2.ty
         mut member: int64 = -1
         if tuple.kind == tk_tuple() && j < tuple.b { member = kid(a, tuple.a, j) }
         if b2.ty < 0 { b2.ty = member }
         note_local(c, b2)
         raise_env(c, ast_name(a, b2.name), held_value(c, written, landed_member(c, s.c, member, written, v2)))
+    }
+}
+
+// Each target of a destructuring assignment takes its own member: a tuple literal's
+// member expression, or the member of the whole value its position names, landing as a
+// view of the frame where an array meets a slice target. The value is read once, every
+// member before any target takes one, so a member that names a target reads its old
+// value
+func sum_dassign(c: *SumCtx, s: StmtNode) -> void {
+    a: *Ast = (*(*c).t).ast
+    val: ExprNode = vec_get((*a).exprs, s.a)
+    takes: *Vector<SumVal> = alloc(vec_new())
+    if val.kind == xk_tuple() && val.b == s.c {
+        for i in 0..s.c {
+            member_id: int64 = kid(a, val.a, i)
+            vec_push(takes, landed_value(c, member_id, sum_chain_ty(c, kid(a, s.b, i)), sum_eval(c, member_id)))
+        }
+    } else {
+        whole: SumVal = sum_eval(c, s.a)
+        tuple: TypeNode = vec_get((*a).types, sum_chain_ty(c, s.a))
+        for j in 0..s.c {
+            mut member: int64 = -1
+            if tuple.kind == tk_tuple() && j < tuple.b { member = kid(a, tuple.a, j) }
+            vec_push(takes, landed_member(c, s.a, member, sum_chain_ty(c, kid(a, s.b, j)), whole))
+        }
+    }
+    for k in 0..s.c {
+        target: ExprNode = vec_get((*a).exprs, kid(a, s.b, k))
+        if !is_discard(a, target.a) { raise_env(c, ast_name(a, target.a), vec_get(takes, k)) }
     }
 }
 
@@ -415,6 +445,7 @@ func bind_arm(c: *SumCtx, pat_id: int64, subject_id: int64, scrut: SumVal) -> vo
     p: PatternNode = vec_get((*a).patterns, pat_id)
     if p.kind == pk_variant() {
         for i in 0..p.c {
+            if is_discard(a, kid(a, p.b, i)) { continue }
             name: string = ast_name(a, kid(a, p.b, i))
             sum_bind_value(c, name, arm_binder_ty(c, subject_id, p.a, i), scrut)
             map_put((*c).locals, name, 1)

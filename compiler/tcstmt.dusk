@@ -36,6 +36,8 @@
 @import tcbranch
 @import tcloopview
 @import tcarrlit
+@import tcdiscard
+@import tcdassign
 
 func cannot_iterate_msg(rendered: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -338,9 +340,14 @@ func check_for_stmt(tc: *TypeChecker, id: int64, s: StmtNode) -> void {
         }
     }
     push_scope(tc)
-    reject_alloc_shadow(tc, ast_name(a, s.a), subject.lo, subject.hi)
-    reject_enum_name_binding(tc, ast_name(a, s.a), subject.lo, subject.hi)
-    if s.d != 0 { reject_enum_name_binding(tc, ast_name(a, s.d - 1), subject.lo, subject.hi) }
+    // A `_` binder binds nothing: it declares no name and is judged only by what it lets go
+    isFirstKept: bool = !is_discard(a, s.a)
+    isSecondKept: bool = s.d != 0 && !is_discard(a, s.d - 1)
+    if isFirstKept {
+        reject_alloc_shadow(tc, ast_name(a, s.a), subject.lo, subject.hi)
+        reject_enum_name_binding(tc, ast_name(a, s.a), subject.lo, subject.hi)
+    }
+    if isSecondKept { reject_enum_name_binding(tc, ast_name(a, s.d - 1), subject.lo, subject.hi) }
     // The binder carries its element type, not the permissive wildcard the for
     // loop used to declare. For an array, slice, or string that is elem_of; for a
     // container it is the classifier's type argument, T for a vector and K for a
@@ -383,28 +390,35 @@ func check_for_stmt(tc: *TypeChecker, id: int64, s: StmtNode) -> void {
     // name of the iterand reads the binding the iterand means
     carriesView: bool = member_carries_view(tc, elem)
     mut esc3: EscPair = EscPair { slice: false, closure: false }
-    if carriesView { esc3 = value_escape(tc, s.b) }
-    declare(tc, ast_name(a, s.a), elem)
-    if key_ast >= 0 { declare_binding_ast(tc, ast_name(a, s.a), key_ast) }
-    set_esc(tc, ast_name(a, s.a), false, false)
-    if is_container || is_managed_ty(tc, elem) { declare_own(tc, ast_name(a, s.a), own_borrow()) }
-    // A tuple the binder reads lends its members, which the iterand still owns, and an
-    // array the binder reads is a copy each pass writes again
-    note_tuple_binder(tc, ast_name(a, s.a), elem, false)
-    note_each_binder(tc, ast_name(a, s.a), elem)
+    if carriesView && isFirstKept { esc3 = value_escape(tc, s.b) }
+    if isFirstKept {
+        declare(tc, ast_name(a, s.a), elem)
+        if key_ast >= 0 { declare_binding_ast(tc, ast_name(a, s.a), key_ast) }
+        set_esc(tc, ast_name(a, s.a), false, false)
+        if is_container || is_managed_ty(tc, elem) { declare_own(tc, ast_name(a, s.a), own_borrow()) }
+        // A tuple the binder reads lends its members, which the iterand still owns, and an
+        // array the binder reads is a copy each pass writes again
+        note_tuple_binder(tc, ast_name(a, s.a), elem, false)
+        note_each_binder(tc, ast_name(a, s.a), elem)
+    } else {
+        // Every binder of a for borrows from the iterand, so only an obligation is refused
+        refuse_discard(tc, elem, false, subject.lo, subject.hi)
+    }
     // The optional second binder is the map-pair form's value, typed V when the
     // iterand's AST type is known and a borrow for the same reason the key is:
     // map_val_at hands back a view the map still owns. It is only reachable
     // through the map-pair rewrite; every other two-binder iterand is rejected
     // above, where it stays a plain wildcard so its uses still resolve.
-    if s.d != 0 {
+    if isSecondKept {
         declare(tc, ast_name(a, s.d - 1), second)
         if val_ast >= 0 { declare_binding_ast(tc, ast_name(a, s.d - 1), val_ast) }
         set_esc(tc, ast_name(a, s.d - 1), false, false)
         if forclass == fc_mappairs() || is_managed_ty(tc, second) { declare_own(tc, ast_name(a, s.d - 1), own_borrow()) }
+    } else if s.d != 0 {
+        refuse_discard(tc, second, false, subject.lo, subject.hi)
     }
-    if carriesView { set_esc(tc, ast_name(a, s.a), esc3.slice, esc3.closure) }
-    if links_as_alias(tc, elem) {
+    if carriesView && isFirstKept { set_esc(tc, ast_name(a, s.a), esc3.slice, esc3.closure) }
+    if links_as_alias(tc, elem) && isFirstKept {
         link_binding_aliases(tc, ast_name(a, s.a), s.b, false)
     }
     loop_body_fixpoint(tc, s.c)
@@ -422,13 +436,7 @@ func check_stmt(tc: *TypeChecker, id: int64) -> void {
             check_let(tc, s)
         }
     } else if s.kind == sk_dassign() {
-        // TODO: destructuring assignment is typed by its own rules once they land; until
-        // then it is refused, and the value is still checked, so a fault inside it is named
-        // as well
-        infer_expr(tc, s.a)
-        first: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, s.b))
-        dv: ExprNode = vec_get((*a).exprs, s.a)
-        tc_emit(tc, "destructuring assignment is not available yet", first.lo, dv.hi)
+        check_dassign(tc, s)
     } else if s.kind == sk_assign() {
         lt: int64 = infer_expr(tc, s.a)
         license_zero(tc, s.b, lt)

@@ -1,0 +1,126 @@
+// tcdiscard: what `_` may discard. A discard binds nothing and declares nothing, so a
+// value it takes is gone at once: an error or a Result would lose its obligation, and
+// an owned pointer its only owner. Each is refused by name; a plain value or a borrow is
+// discarded freely.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcown
+
+/** Whether a type holds an error by value: the error itself, or one in a tuple member,
+ *  an array element, a struct field, or an enum payload, at any depth. A pointer, a
+ *  slice, and a function stop the walk, since the error they reach is held elsewhere. A
+ *  generic instance is erased on the surface, so an error among its type arguments is
+ *  not seen here
+ *  @params tc - The surface checker
+ *  @params tyid - The type
+ *  @returns {bool} - True when a value of the type carries an error */
+export func ty_holds_error(tc: *TypeChecker, tyid: int64) -> bool {
+    seen: *Map<string, int64> = alloc(map_new())
+    return holds_error_walk(tc, tyid, seen)
+}
+
+func holds_error_walk(tc: *TypeChecker, tyid: int64, seen: *Map<string, int64>) -> bool {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind == tyk_error() { return true }
+    if n.kind == tyk_array() { return holds_error_walk(tc, n.a, seen) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if holds_error_walk(tc, vec_get((*(*tc).ty).kids, n.off + i), seen) { return true }
+        }
+        return false
+    }
+    if n.kind != tyk_named() { return false }
+    name: string = ty_name((*tc).ty, tyid)
+    if map_has(seen, name) { return false }
+    map_put(seen, name, 1)
+    record: StructSig = sig_struct((*tc).sigtab, name)
+    for i in 0..record.len {
+        field: FieldSig = vec_get((*(*tc).sigtab).fields, record.off + i)
+        if holds_error_walk(tc, field.ty, seen) { return true }
+    }
+    variants: EnumSig = unwrap_or(map_get((*tc).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..variants.len {
+        variant: VariantSig = sig_variant_at((*tc).sigtab, variants.off + i)
+        for j in 0..variant.len {
+            if holds_error_walk(tc, sig_ty_at((*tc).sigtab, TyList { off: variant.off, len: variant.len }, j), seen) { return true }
+        }
+    }
+    return false
+}
+
+/** Whether a type is a Result, the enum std declares for a stored outcome
+ *  @params tc - The surface checker
+ *  @params tyid - The type
+ *  @returns {bool} - True for a Result at any instance */
+export func is_result_ty(tc: *TypeChecker, tyid: int64) -> bool {
+    // TODO: tell std's Result from a user enum of the same name by its declaring module
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind != tyk_named() { return false }
+    name: string = ty_name((*tc).ty, tyid)
+    return str_eq(name, "Result") && map_has((*tc).enums, name)
+}
+
+/** Judges one value a `_` discards, a member of a destructure, a destructuring
+ *  assignment target, a payload binder, or a for binder: an error, a value holding
+ *  one, a Result, and an owned value are refused, and anything else is let go. Surface
+ *  only, since the obligations it guards are the surface pass's
+ *  @params tc - The surface checker
+ *  @params tyid - The discarded value's type
+ *  @params is_owned - Whether the value's ownership verdict is owner
+ *  @params lo - The span start to report at
+ *  @params hi - The span end
+ *  @returns {bool} - True when the discard was refused */
+export func refuse_discard(tc: *TypeChecker, tyid: int64, is_owned: bool, lo: int64, hi: int64) -> bool {
+    if (*tc).types_only { return false }
+    msg: string = discard_refusal(tc, tyid, is_owned)
+    if str_len(msg) == 0 { return false }
+    tc_emit(tc, msg, lo, hi)
+    return true
+}
+
+// The sentence a refused discard reports, or empty when the value may be discarded
+func discard_refusal(tc: *TypeChecker, tyid: int64, is_owned: bool) -> string {
+    if ty_get((*tc).ty, tyid).kind == tyk_error() {
+        return "cannot discard an error with _; bind it and handle it with exists, check, or ignore"
+    }
+    if is_result_ty(tc, tyid) {
+        return "cannot discard a Result with _; bind it and match on it, or call ignore()"
+    }
+    if ty_holds_error(tc, tyid) {
+        return "cannot discard a value that holds an error with _; bind it and handle the error with exists, check, or ignore"
+    }
+    if is_owned {
+        return "cannot discard an owned value with _; bind it and free it"
+    }
+    return ""
+}
+
+/** Whether a value a `_` discards is an owner by its own expression: a call handing
+ *  back a managed pointer, an owning call, a move, an alloc, or a branch whose join
+ *  owns. A name hands a borrow, since its binding keeps what it owns
+ *  @params tc - The surface checker
+ *  @params value_id - The discarded value expression
+ *  @params tyid - Its type
+ *  @returns {bool} - True when discarding it would drop an owner */
+export func discarded_expr_owns(tc: *TypeChecker, value_id: int64, tyid: int64) -> bool {
+    if (*tc).types_only || value_id < 0 { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, peel_try(a, value_id))
+    if e.kind == xk_call() {
+        if is_owning_call(tc, e) { return true }
+        return is_managed_ty(tc, tyid)
+    }
+    if e.kind == xk_match() || e.kind == xk_ifexpr() {
+        return match_own_of(tc, value_id) == own_owner()
+    }
+    return false
+}

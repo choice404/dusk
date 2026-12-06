@@ -1,0 +1,396 @@
+// tcdassign: destructuring assignment, `a, b = v`, typed and judged. Each named target
+// takes one member of the value through the rules a plain assignment of that member
+// follows. A tuple literal value hands each target its own member expression; any other
+// value hands each target a member of the whole, borrowed unless the value is a call.
+// Every reading of the value is taken before any target is written, so a member that
+// names a target, as a swap does, is judged against the target's old value.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tycompat
+@import tcstate
+@import tcscope
+@import tcfit
+@import tcexpr
+@import tccharlit
+@import tciface
+@import tcown
+@import tcstrown
+@import tcplace
+@import tcesc
+@import tcesccap
+@import tcesc3
+@import tczero
+@import tcarrview
+@import tcviewinst
+@import tctuple
+@import tcloopview
+@import tcarrlit
+@import tclitconv
+@import tcdiscard
+@import temparm
+
+// What one target takes, read before any target of the statement is written
+struct DassignTake {
+    is_refused: bool,
+    verdict: int64,
+    is_text: bool,
+    esc: EscPair,
+    view: int64,
+    is_pass: bool,
+    hand: int64,
+    is_linked: bool,
+    revive: int64,
+}
+
+func kid_at(a: *Ast, off: int64, i: int64) -> int64 { return vec_get((*a).kids, off + i) }
+
+func arity_msg(targets: int64, members: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "this destructuring assignment has ")
+    sb_push_int(b, targets)
+    sb_push(b, " targets but the value has ")
+    sb_push_int(b, members)
+    sb_push(b, " members")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func not_tuple_msg(targets: int64, rendered: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "this destructuring assignment has ")
+    sb_push_int(b, targets)
+    sb_push(b, " targets but the value is ")
+    sb_push(b, rendered)
+    sb_push(b, ", not a tuple")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+/** Checks a destructuring assignment: its targets' types, the value against them, and
+ *  then, on the surface pass, what each target takes
+ *  @params tc - The checker
+ *  @params s - The statement */
+export func check_dassign(tc: *TypeChecker, s: StmtNode) -> void {
+    a: *Ast = (*tc).ast
+    value: ExprNode = vec_get((*a).exprs, s.a)
+    isLiteral: bool = value.kind == xk_tuple() && value.b == s.c
+    // Each target's type is read before the value, as a plain assignment reads its target
+    slots: *Vector<int64> = alloc(vec_new())
+    for i in 0..s.c {
+        target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
+        if is_discard(a, target.a) {
+            vec_push(slots, ty_unknown((*tc).ty))
+        } else {
+            vec_push(slots, infer_expr(tc, kid_at(a, s.b, i)))
+        }
+    }
+    // A literal's members are licensed against their own targets, so a zero() or a branch
+    // there takes the target's type
+    if isLiteral {
+        for j in 0..s.c {
+            if ty_get((*tc).ty, vec_get(slots, j)).kind == tyk_unknown() { continue }
+            license_zero(tc, kid_at(a, value.a, j), vec_get(slots, j))
+            hint_branching_value(tc, kid_at(a, value.a, j), vec_get(slots, j))
+        }
+    }
+    // What each target owned before the value ran, so a swap that moves an owner out
+    // through its own member is told from a target moved earlier
+    befores: *Vector<int64> = alloc(vec_new())
+    handsOwner: *Vector<bool> = alloc(vec_new())
+    for b in 0..s.c {
+        target2: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, b))
+        mut before: int64 = 0
+        if !is_discard(a, target2.a) { before = own_of(tc, ast_name(a, target2.a)) }
+        vec_push(befores, before)
+        vec_push(handsOwner, isLiteral && member_hands_owner(tc, kid_at(a, value.a, b)))
+    }
+    vt: int64 = infer_expr(tc, s.a)
+    parts: *Vector<int64> = dassign_parts(tc, s, vt, value)
+    for k in 0..s.c { judge_member_type(tc, s, k, vec_get(slots, k), vec_get(parts, k), isLiteral) }
+    if (*tc).types_only { return }
+    // A value that may read a target is judged against the targets' old values, and no
+    // target drops the aliases it had, since a member may still reach them through it
+    isHazard: bool = value_reads_targets(tc, s)
+    takes: *Vector<DassignTake> = alloc(vec_new())
+    if isLiteral {
+        for m in 0..s.c {
+            mut take: DassignTake = literal_take(tc, s, m, vec_get(slots, m), vec_get(parts, m))
+            take.revive = revived_own(tc, s, m, vec_get(befores, m), vec_get(handsOwner, m))
+            vec_push(takes, take)
+        }
+    } else {
+        whole_takes(tc, s, slots, parts, takes)
+    }
+    for w in 0..s.c { write_target(tc, s, w, vec_get(slots, w), vec_get(takes, w), isLiteral, isHazard) }
+}
+
+// The value's member types, one per target: its tuple members, or the surface wildcard
+// for each when the value's type is open or the shape is refused here
+func dassign_parts(tc: *TypeChecker, s: StmtNode, vt: int64, value: ExprNode) -> *Vector<int64> {
+    a: *Ast = (*tc).ast
+    parts: *Vector<int64> = alloc(vec_new())
+    n: TyNode = ty_get((*tc).ty, vt)
+    if n.kind == tyk_tuple() && n.len == s.c {
+        for i in 0..n.len { vec_push(parts, vec_get((*(*tc).ty).kids, n.off + i)) }
+        return parts
+    }
+    first: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, 0))
+    if n.kind == tyk_tuple() {
+        tc_emit(tc, arity_msg(s.c, n.len), first.lo, value.hi)
+    } else if n.kind != tyk_unknown() {
+        tc_emit(tc, not_tuple_msg(s.c, ty_render((*tc).ty, vt)), first.lo, value.hi)
+    }
+    for j in 0..s.c { vec_push(parts, ty_unknown((*tc).ty)) }
+    return parts
+}
+
+// One member against its target's declared type, by plain assignment's compatibility,
+// width, and covariance rules; a literal member is judged as the expression it is
+func judge_member_type(tc: *TypeChecker, s: StmtNode, i: int64, lt: int64, rt: int64, isLiteral: bool) -> void {
+    a: *Ast = (*tc).ast
+    target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
+    if is_discard(a, target.a) { return }
+    mut member_id: int64 = -1
+    if isLiteral { member_id = kid_at(a, vec_get((*a).exprs, s.a).a, i) }
+    if member_id >= 0 {
+        if !compat((*tc).ty, lt, rt) && !check_char_array_lit(tc, lt, member_id) && !literal_takes(tc, lt, member_id) {
+            tc_emit(tc, mismatch_or_nested_view(tc, lt, rt, member_id, "assignment type mismatch"), target.lo, target.hi)
+        }
+        check_int_fits(tc, member_id, lt)
+    } else if !compat((*tc).ty, lt, rt) {
+        tc_emit(tc, mismatch_or_nested_view(tc, lt, rt, -1, "assignment type mismatch"), target.lo, target.hi)
+    }
+    raw: int64 = slice_iface_of(tc, ast_name(a, target.a))
+    if raw < 0 { return }
+    if member_id >= 0 {
+        member: ExprNode = vec_get((*a).exprs, member_id)
+        check_slice_covariance(tc, raw, rt, member_id, member.lo, member.hi)
+    } else {
+        check_slice_covariance(tc, raw, rt, -1, target.lo, target.hi)
+    }
+}
+
+// Whether the value may read any named target, by the conservative reading that counts
+// a lambda, a branch, or any form with a scope of its own as a reader
+func value_reads_targets(tc: *TypeChecker, s: StmtNode) -> bool {
+    a: *Ast = (*tc).ast
+    names: *Map<string, int64> = alloc(map_new())
+    for i in 0..s.c {
+        target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
+        if !is_discard(a, target.a) { map_put(names, ast_name(a, target.a), 1) }
+    }
+    if map_len(names) == 0 { return false }
+    return reads_name(a, s.a, names)
+}
+
+// Whether a literal member is exactly `move(name)`
+func moves_name(a: *Ast, member_id: int64, name: string) -> bool {
+    e: ExprNode = vec_get((*a).exprs, member_id)
+    if e.kind != xk_call() || e.c != 1 { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() || !str_eq(ast_name(a, callee.a), "move") { return false }
+    arg: ExprNode = vec_get((*a).exprs, kid_at(a, e.b, 0))
+    return arg.kind == xk_ident() && str_eq(ast_name(a, arg.a), name)
+}
+
+// What a target that owned a pointer takes when the literal moves that pointer out
+// through one of its own members, as a swap `p, q = (move(q), move(p))` does: the old
+// allocation lives on in the target it moved to, so the target owns its new member when
+// that member is owned and borrows it otherwise. Any other target answers -1
+func revived_own(tc: *TypeChecker, s: StmtNode, i: int64, before: int64, isOwnedMember: bool) -> int64 {
+    a: *Ast = (*tc).ast
+    target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
+    if is_discard(a, target.a) || before != own_owner() { return -1 }
+    name: string = ast_name(a, target.a)
+    if own_of(tc, name) != own_moved() { return -1 }
+    value: ExprNode = vec_get((*a).exprs, s.a)
+    mut isMovedHere: bool = false
+    for j in 0..s.c {
+        if moves_name(a, kid_at(a, value.a, j), name) { isMovedHere = true }
+    }
+    if !isMovedHere { return -1 }
+    if isOwnedMember { return own_owner() }
+    return own_borrow()
+}
+
+// Whether a literal member hands its target an owner it is sure of, read before the
+// value runs: `move(x)` of a name that owns, or a fresh `alloc`
+func member_hands_owner(tc: *TypeChecker, member_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, member_id)
+    if e.kind != xk_call() || e.c != 1 { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return false }
+    if str_eq(ast_name(a, callee.a), "alloc") { return true }
+    if !str_eq(ast_name(a, callee.a), "move") { return false }
+    arg: ExprNode = vec_get((*a).exprs, kid_at(a, e.b, 0))
+    return arg.kind == xk_ident() && own_of(tc, ast_name(a, arg.a)) == own_owner()
+}
+
+// Writes an ownership record in the scope that declares the name
+func restore_own(tc: *TypeChecker, name: string, own: int64) -> void {
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    mut i: int64 = vec_len(owns) - 1
+    while i >= 0 {
+        m: *Map<string, int64> = vec_get(owns, i)
+        if map_has(m, name) {
+            map_put(m, name, own)
+            return
+        }
+        i--
+    }
+}
+
+func no_take() -> DassignTake {
+    return DassignTake { is_refused: true, verdict: 0, is_text: false, esc: EscPair { slice: false, closure: false }, view: view_none(), is_pass: false, hand: -1, is_linked: false, revive: -1 }
+}
+
+// What a target takes from its own member expression of a tuple literal, as a plain
+// assignment of that expression reads it. A `_` member is judged as a discard instead
+func literal_take(tc: *TypeChecker, s: StmtNode, i: int64, lt: int64, rt: int64) -> DassignTake {
+    a: *Ast = (*tc).ast
+    target_id: int64 = kid_at(a, s.b, i)
+    target: ExprNode = vec_get((*a).exprs, target_id)
+    member_id: int64 = kid_at(a, vec_get((*a).exprs, s.a).a, i)
+    if is_discard(a, target.a) {
+        refuse_discard(tc, rt, discarded_expr_owns(tc, member_id, rt), target.lo, target.hi)
+        return no_take()
+    }
+    name: string = ast_name(a, target.a)
+    isRefused: bool = refuse_owner_reassign(tc, target_id, member_id, lt)
+    isTextLike: bool = is_str_ty(tc, lt) || ty_get((*tc).ty, lt).kind == tyk_unknown()
+    mut verdict: int64 = 0
+    mut isText: bool = false
+    if isTextLike {
+        isText = may_be_lambda_text(tc, member_id)
+        verdict = str_value_verdict(tc, member_id)
+    }
+    esc: EscPair = value_escape(tc, member_id)
+    // An array the target takes as a slice is a copy in this frame, viewed there
+    mut view: int64 = array_view_kind(tc, member_id, rt, lt)
+    if view == view_none() { view = alloc_view_kind(tc, member_id, lt) }
+    if view == view_none() && instance_shape(tc, member_id) { view = instance_view_kind(tc, member_id, binding_ast_of(tc, name)) }
+    if view == view_none() { view = open_assign_view(tc, name, member_id, rt, lt) }
+    if carries_past_pass(tc, member_id, view, name) { refuse_loop_carry(tc, target.lo, target.hi) }
+    isPass: bool = pass_view_now(tc, member_id, view, -1)
+    mut hand: int64 = -1
+    if ty_get((*tc).ty, lt).kind == tyk_tuple() { hand = tuple_hand_over(tc, member_id) }
+    isLinked: bool = links_as_alias(tc, lt) || links_as_alias(tc, chain_ty(tc, member_id))
+    return DassignTake { is_refused: isRefused, verdict: verdict, is_text: isText, esc: esc, view: view, is_pass: isPass, hand: hand, is_linked: isLinked, revive: -1 }
+}
+
+// What each target takes from a member of a value that is no tuple literal. A call's
+// member takes the verdict a destructure of the call gives it; any other value is a place
+// or a branch that may yield one, so every member it hands out is borrowed
+func whole_takes(tc: *TypeChecker, s: StmtNode, slots: *Vector<int64>, parts: *Vector<int64>, takes: *Vector<DassignTake>) -> void {
+    a: *Ast = (*tc).ast
+    value: ExprNode = vec_get((*a).exprs, peel_try(a, s.a))
+    isCall: bool = value.kind == xk_call()
+    mut lent: int64 = 0
+    mut callOwn: int64 = 0
+    if isCall {
+        lent = take_tuple_members(tc, s.a)
+        callOwn = str_call_verdict(tc, value)
+    }
+    whole: EscPair = value_escape(tc, s.a)
+    isTextValue: bool = isCall && may_be_lambda_text(tc, s.a)
+    for i in 0..s.c {
+        target_id: int64 = kid_at(a, s.b, i)
+        target: ExprNode = vec_get((*a).exprs, target_id)
+        rt: int64 = vec_get(parts, i)
+        if is_discard(a, target.a) {
+            refuse_discard(tc, rt, isCall && lent == 0 && is_managed_ty(tc, rt), target.lo, target.hi)
+            vec_push(takes, no_take())
+            continue
+        }
+        vec_push(takes, whole_take(tc, s, i, vec_get(slots, i), rt, isCall, lent, callOwn, whole, isTextValue))
+    }
+}
+
+func whole_take(tc: *TypeChecker, s: StmtNode, i: int64, lt: int64, rt: int64, isCall: bool, lent: int64, callOwn: int64, whole: EscPair, isTextValue: bool) -> DassignTake {
+    a: *Ast = (*tc).ast
+    target_id: int64 = kid_at(a, s.b, i)
+    target: ExprNode = vec_get((*a).exprs, target_id)
+    name: string = ast_name(a, target.a)
+    isRefused: bool = refuse_owner_reassign(tc, target_id, s.a, lt)
+    mut verdict: int64 = own_borrow()
+    if isCall {
+        verdict = 0
+        value: ExprNode = vec_get((*a).exprs, peel_try(a, s.a))
+        if lent != 0 || callOwn == own_borrow() || (callOwn != 0 && is_reduce_value_member(tc, value, i)) { verdict = own_borrow() }
+    }
+    isTextLike: bool = is_str_ty(tc, lt) || ty_get((*tc).ty, lt).kind == tyk_unknown()
+    isText: bool = isTextLike && isTextValue && is_str_ty(tc, rt)
+    // A member carries the whole value's views when its type may hold one, and an array
+    // member the target takes as a slice is a copy in this frame
+    isCarried: bool = member_carries_view(tc, rt)
+    view: int64 = member_view_kind(tc, s.a, declared_member_ty(tc, s.a, i, rt), lt)
+    esc: EscPair = EscPair { slice: (whole.slice && isCarried) || view != view_none(), closure: whole.closure && isCarried }
+    isPass: bool = pass_view_now(tc, s.a, view, rt)
+    if isPass && carries_past_pass(tc, s.a, view, name) { refuse_loop_carry(tc, target.lo, target.hi) }
+    mut hand: int64 = -1
+    if ty_get((*tc).ty, lt).kind == tyk_tuple() {
+        hand = own_borrow()
+        if isCall && lent == 0 { hand = own_owner() }
+    }
+    isLinked: bool = links_as_alias(tc, lt) || links_as_alias(tc, rt)
+    return DassignTake { is_refused: isRefused, verdict: verdict, is_text: isText, esc: esc, view: view, is_pass: isPass, hand: hand, is_linked: isLinked, revive: -1 }
+}
+
+// Writes what a target took, in target order, after every target's take was read
+func write_target(tc: *TypeChecker, s: StmtNode, i: int64, lt: int64, take: DassignTake, isLiteral: bool, isHazard: bool) -> void {
+    a: *Ast = (*tc).ast
+    target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
+    if is_discard(a, target.a) { return }
+    name: string = ast_name(a, target.a)
+    mut source: int64 = s.a
+    if isLiteral { source = kid_at(a, vec_get((*a).exprs, s.a).a, i) }
+    if !take.is_refused { demote_target(tc, name, target.lo, target.hi, lt, take.verdict, take.is_text) }
+    if take.revive >= 0 { restore_own(tc, name, take.revive) }
+    assign_esc(tc, name, take.esc.slice || take.view != view_none(), take.esc.closure)
+    set_pass_view(tc, name, take.is_pass)
+    if take.hand >= 0 { note_tuple_whole(tc, name, lt, take.hand) }
+    record_lambda_assign(tc, name, source)
+    if take.is_linked { link_binding_aliases(tc, name, source, !isHazard) }
+    // An error target holds a new error, which must be examined in its turn
+    if ty_get((*tc).ty, lt).kind == tyk_error() { rearm_error(tc, name, target.lo, target.hi) }
+}
+
+// A string target assigned a borrowed member holds a borrow from here on, the rule a
+// plain assignment applies to its target, from a verdict read before any write
+func demote_target(tc: *TypeChecker, name: string, lo: int64, hi: int64, lt: int64, verdict: int64, isText: bool) -> void {
+    isTextLike: bool = is_str_ty(tc, lt) || ty_get((*tc).ty, lt).kind == tyk_unknown()
+    if isTextLike && isText { note_lambda_text_name(tc, name) }
+    if !isTextLike || verdict != own_borrow() { return }
+    mut noun: string = "value"
+    if is_str_ty(tc, lt) { noun = "string" }
+    refusal: string = defer_release_msg(tc, name, noun)
+    if str_len(refusal) > 0 { tc_emit(tc, refusal, lo, hi) }
+    demote_str_binding(tc, name)
+}
+
+// Arms an error binding again with the error just assigned to it, in the scope that
+// declares it, so the new error is examined before the scope ends
+func rearm_error(tc: *TypeChecker, name: string, lo: int64, hi: int64) -> void {
+    err_binds: *Vector<*Map<string, ErrBind>> = (*tc).err_binds
+    mut i: int64 = vec_len(err_binds) - 1
+    while i >= 0 {
+        m: *Map<string, ErrBind> = vec_get(err_binds, i)
+        if map_has(m, name) {
+            map_put(m, name, ErrBind { lo: lo, hi: hi, pending: true })
+            return
+        }
+        i--
+    }
+}
