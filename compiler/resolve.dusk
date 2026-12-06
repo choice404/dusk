@@ -167,15 +167,7 @@ func declare(r: *Resolver, name: string, mutable: bool, is_let: bool, lo: int64,
 // Declares one binding in the innermost scope. lit is true only for an immutable
 // single binder whose initializer is literal valued, see lit_valued.
 func declare_var(r: *Resolver, name: string, mutable: bool, is_let: bool, lit: bool, lo: int64, hi: int64) -> void {
-    if str_len(name) == 0 {
-        return
-    }
-    scopes: *Vector<*Map<string, Var>> = (*r).scopes
-    scope: *Map<string, Var> = vec_get(scopes, vec_len(scopes) - 1)
-    if map_has(scope, name) {
-        emit(r, quoted_msg("", name, " is already declared in this scope"), lo, hi)
-    }
-    map_put(scope, name, Var {
+    declare_entry(r, name, Var {
         mutable: mutable,
         depth: (*r).depth,
         used: false,
@@ -183,11 +175,36 @@ func declare_var(r: *Resolver, name: string, mutable: bool, is_let: bool, lit: b
         lit: lit,
         lo: lo,
         hi: hi,
+        lead_mut: false,
+        lead_stmt: -1,
     })
+}
+
+// Puts one binding in the innermost scope. `_` is the discard and names nothing, so it
+// is never put: two of them never collide, and none is reported unused.
+func declare_entry(r: *Resolver, name: string, v: Var) -> void {
+    if str_len(name) == 0 || is_discard_name(name) {
+        return
+    }
+    scopes: *Vector<*Map<string, Var>> = (*r).scopes
+    scope: *Map<string, Var> = vec_get(scopes, vec_len(scopes) - 1)
+    if map_has(scope, name) {
+        emit(r, quoted_msg("", name, " is already declared in this scope"), v.lo, v.hi)
+    }
+    map_put(scope, name, v)
+}
+
+// Whether a name is `_`, the discard
+func is_discard_name(name: string) -> bool {
+    return str_eq(name, "_")
 }
 
 func use_name(r: *Resolver, name: string, lo: int64, hi: int64) -> void {
     if str_len(name) == 0 {
+        return
+    }
+    if is_discard_name(name) {
+        emit(r, "'_' discards a value and cannot be read", lo, hi)
         return
     }
     scopes: *Vector<*Map<string, Var>> = (*r).scopes
@@ -241,32 +258,49 @@ func assign_target(r: *Resolver, lhs: int64) -> void {
         return
     }
     name: string = ast_name(a, e.a)
-    mut found: bool = false
-    mut mutable: bool = false
-    mut depth: int64 = 0
-    scopes: *Vector<*Map<string, Var>> = (*r).scopes
-    mut i: int64 = vec_len(scopes) - 1
-    while i >= 0 {
-        scope: *Map<string, Var> = vec_get(scopes, i)
-        if map_has(scope, name) {
-            v: Var = unwrap_or(map_get(scope, name), zero_var())
-            found = true
-            mutable = v.mutable
-            depth = v.depth
-            i = -1
-        } else {
-            i--
-        }
+    // A compound assignment or an increment reads its target before it writes it
+    if is_discard(a, e.a) {
+        emit(r, "'_' discards a value and cannot be read", e.lo, e.hi)
+        return
     }
-    if found {
-        if depth < (*r).depth {
-            emit(r, quoted_msg("cannot mutate ", name, " from an inner scope"), e.lo, e.hi)
-        } else if !mutable {
-            emit(r, quoted_msg("cannot assign to immutable ", name, ""), e.lo, e.hi)
-        }
-    } else {
+    v, found := find_local(r, name)
+    if !found {
         emit(r, quoted_msg("cannot assign to undefined name ", name, ""), e.lo, e.hi)
+        return
     }
+    if v.depth < (*r).depth {
+        emit(r, quoted_msg("cannot mutate ", name, " from an inner scope"), e.lo, e.hi)
+    } else if v.lead_mut {
+        emit(r, lead_mut_msg(r, v.lead_stmt, name), e.lo, e.hi)
+    } else if !v.mutable {
+        emit(r, quoted_msg("cannot assign to immutable ", name, ""), e.lo, e.hi)
+    }
+}
+
+/** The sentence for a write to a name a leading `mut` no longer covers, as in
+ *  `mut a, b := f()` then `b = 7`. It writes the statement's names back with a `mut`
+ *  before the first, before each name already marked, and before the one written to,
+ *  so the fix reads off the sentence.
+ *  @params r - The resolver, for the arenas
+ *  @params stmt - The binding statement that declared the name
+ *  @params name - The name written to
+ *  @returns {string} - The sentence */
+func lead_mut_msg(r: *Resolver, stmt: int64, name: string) -> string {
+    a: *Ast = (*r).ast
+    s: StmtNode = vec_get((*a).stmts, stmt)
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, quoted_msg("", name, " is not mutable; since 2.0 a leading mut covers the first name only, so write "))
+    for i in 0..s.b {
+        bind: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+        bname: string = ast_name(a, bind.name)
+        if i > 0 { sb_push(b, ", ") }
+        if bind_is_mut(a, s, i) || str_eq(bname, name) { sb_push(b, "mut ") }
+        sb_push(b, bname)
+    }
+    msg: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return msg
 }
 
 func resolve_block(r: *Resolver, id: int64) -> void {
@@ -282,13 +316,16 @@ func resolve_block(r: *Resolver, id: int64) -> void {
 func resolve_match(r: *Resolver, scrut: int64, off: int64, len: int64) -> void {
     resolve_expr(r, scrut)
     a: *Ast = (*r).ast
+    // A payload binder keeps no span of its own, so a clash between two is reported at
+    // the value matched on rather than at the file's first byte
+    sn: ExprNode = vec_get((*a).exprs, scrut)
     for i in 0..len {
         arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
         push_scope(r)
         p: PatternNode = vec_get((*a).patterns, arm.pat)
         if p.kind == pk_variant() {
             for j in 0..p.c {
-                declare(r, ast_name(a, vec_get((*a).kids, p.b + j)), false, false, 0, 0)
+                declare(r, ast_name(a, vec_get((*a).kids, p.b + j)), false, false, sn.lo, sn.hi)
             }
         } else if p.kind == pk_ident() {
             pname: string = ast_name(a, p.a)
@@ -546,29 +583,77 @@ func resolve_expr(r: *Resolver, id: int64) -> void {
     }
 }
 
+// Declares the names a binding statement binds, each with its own bind's mutability. A
+// lone `_` binds nothing and is refused; a `_` among several names is skipped. A name
+// after the first in a binding written with a leading `mut` is marked, since that `mut`
+// covers the first name only, so a write to it names the change.
+func resolve_let(r: *Resolver, id: int64, s: StmtNode) -> void {
+    a: *Ast = (*r).ast
+    resolve_expr(r, s.c)
+    val: ExprNode = vec_get((*a).exprs, s.c)
+    b0: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a))
+    if s.b == 1 && is_discard(a, b0.name) {
+        emit(r, "a lone '_' binds nothing; write the expression as a statement", val.lo, val.hi)
+        return
+    }
+    lit: bool = s.b == 1 && !bind_is_mut(a, s, 0) && lit_valued(a, s.c)
+    is_lead: bool = bind_is_mut(a, s, 0)
+    for i in 0..s.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+        mutable: bool = bind_is_mut(a, s, i)
+        lead_mut: bool = i > 0 && is_lead && !mutable
+        mut lead_stmt: int64 = -1
+        if lead_mut { lead_stmt = id }
+        declare_entry(r, ast_name(a, b.name), Var {
+            mutable: mutable,
+            depth: (*r).depth,
+            used: false,
+            is_let: true,
+            lit: lit,
+            lo: val.lo,
+            hi: val.hi,
+            lead_mut: lead_mut,
+            lead_stmt: lead_stmt,
+        })
+    }
+}
+
+// Resolves a destructuring assignment: the value first, then each named target as an
+// assignment target, so it must be a mutable binding in reach. `_` is skipped. A name
+// written twice is refused, since the statement would store into it twice.
+func resolve_dassign(r: *Resolver, s: StmtNode) -> void {
+    a: *Ast = (*r).ast
+    resolve_expr(r, s.a)
+    seen: *Map<string, int64> = new_set()
+    for i in 0..s.c {
+        target_id: int64 = vec_get((*a).kids, s.b + i)
+        target: ExprNode = vec_get((*a).exprs, target_id)
+        if is_discard(a, target.a) { continue }
+        name: string = ast_name(a, target.a)
+        if map_has(seen, name) {
+            emit(r, quoted_msg("", name, " is assigned twice in one destructuring assignment"), target.lo, target.hi)
+            continue
+        }
+        map_put(seen, name, 1)
+        assign_target(r, target_id)
+    }
+}
+
 func resolve_stmt(r: *Resolver, id: int64) -> void {
     a: *Ast = (*r).ast
     s: StmtNode = vec_get((*a).stmts, id)
     if s.kind == sk_let() {
-        resolve_expr(r, s.c)
-        val: ExprNode = vec_get((*a).exprs, s.c)
-        lit: bool = s.b == 1 && !bind_is_mut(a, s, 0) && lit_valued(a, s.c)
-        for i in 0..s.b {
-            b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
-            declare_var(r, ast_name(a, b.name), bind_is_mut(a, s, i), true, lit, val.lo, val.hi)
-        }
+        resolve_let(r, id, s)
     } else if s.kind == sk_assign() {
         resolve_expr(r, s.b)
-        assign_target(r, s.a)
-    } else if s.kind == sk_dassign() {
-        // TODO: the targets are judged as assignment targets once the form lands; until
-        // then the value and each named target resolve as reads, and `_` names nothing
-        resolve_expr(r, s.a)
-        for i in 0..s.c {
-            target_id: int64 = vec_get((*a).kids, s.b + i)
-            target: ExprNode = vec_get((*a).exprs, target_id)
-            if !is_discard(a, target.a) { resolve_expr(r, target_id) }
+        target: ExprNode = vec_get((*a).exprs, s.a)
+        if target.kind == xk_ident() && is_discard(a, target.a) {
+            emit(r, "cannot assign to '_'; write the expression as a statement", target.lo, target.hi)
+        } else {
+            assign_target(r, s.a)
         }
+    } else if s.kind == sk_dassign() {
+        resolve_dassign(r, s)
     } else if s.kind == sk_assign_op() {
         resolve_expr(r, s.c)
         assign_target(r, s.b)

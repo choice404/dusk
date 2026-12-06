@@ -734,6 +734,16 @@ x: int32 = 5       // immutable, cannot be reassigned
 mut y: int32 = 5   // mutable, can be reassigned
 ```
 
+Each name of a binding list carries its own `mut`. A leading `mut` covers the first name only, and a `mut` written before a later name marks that name:
+
+```text
+a, mut b := pair()       // a immutable, b mutable
+mut c, d := pair()       // c mutable, d immutable
+mut e, mut f := pair()   // both mutable
+```
+
+Through 1.17.3 a leading `mut` marked every name of its list. Since 2.0.0 a write to a later name it no longer covers is refused with a sentence that writes the list back with the marks it needs, `'d' is not mutable; since 2.0 a leading mut covers the first name only, so write mut c, mut d`; a compound assignment and an increment get the same sentence. A store through a field or an element of such a name keeps the projection rule's sentence, `cannot assign through immutable 'd'; declare it 'mut'`. A `mut` on any name of the list needs the procedural paradigm.
+
 Function scope restriction on mutability.
 
 A mutable variable is only mutable within the function it was declared in. A lambda created inside that function can read it but cannot mutate it. The language has lambdas, not nested function declarations, so there is no inner `func` to reach back and write the outer local.
@@ -1056,7 +1066,20 @@ Since 2.0.0 `try` is a reserved keyword, so it names no binding, parameter, func
 
 `_` is the discard. It stands only where a binder does, and the parser refuses it where a name is declared, `'_' only discards a binder; it cannot name a parameter`, with the sentence naming the position, a function, a field, a type, a variant, a method, a monad, a generic parameter, or a parameter. A `mut` or a `ref` before it marks nothing, `'_' discards a value; mut does not apply` and `'_' discards a value; ref does not apply`, and a `do` step written `_ <- m` is refused, `a do step binds a name; write the step without '<-' to discard its value`.
 
-A list of names followed by a plain `=`, `a, b = (b, a)`, parses as a destructuring assignment into bindings that already exist. Its targets are names or `_`, and its value is one expression, so three shapes are refused as it is read: a field or an element among the targets, `a destructuring assignment target is a name or _; assign p.x on its own line`, a value written as a tuple without its parentheses, `a destructuring assignment takes one value; write the tuple in parentheses, as in a, b = (b, a)`, and an await as the value, `'await' cannot assign into existing bindings; bind fresh names, as in v, e := await f`.
+The discard binds nothing. Any number of `_` may stand in one binding list, one pattern, or one `for` head without colliding, and none is reported unused:
+
+```text
+a, _ := pair()             // a is bound, the second member is dropped
+match shape {
+    Box(_, h, _) => h,     // two discards in one pattern
+    Dot => 0,
+}
+for _ in 0..3 { tick() }
+```
+
+Nothing reads `_` back, `'_' discards a value and cannot be read`, and that covers a compound assignment and an increment of it, since each reads its target first. A plain assignment to it is refused, `cannot assign to '_'; write the expression as a statement`, and so is a binding whose one name is `_`, `a lone '_' binds nothing; write the expression as a statement`. A `_` that stands for the error member of a binding list is refused too, since nothing could examine the error it drops; see [Error Handling](#error-handling).
+
+A list of names followed by a plain `=`, `a, b = (b, a)`, parses as a destructuring assignment into bindings that already exist. Its targets are names or `_`, and its value is one expression, so three shapes are refused as it is read: a field or an element among the targets, `a destructuring assignment target is a name or _; assign p.x on its own line`, a value written as a tuple without its parentheses, `a destructuring assignment takes one value; write the tuple in parentheses, as in a, b = (b, a)`, and an await as the value, `'await' cannot assign into existing bindings; bind fresh names, as in v, e := await f`. Each named target is judged as the left side of a plain assignment, a mutable binding of the enclosing function, `cannot assign to immutable 'b'`, and is named once, `'a' is assigned twice in one destructuring assignment`; a `_` target stores nothing. Until the release that types the statement, a well formed one is refused at check after those rules, `destructuring assignment is not available yet`.
 
 ### Compound assignment
 
@@ -1915,7 +1938,7 @@ y, e := x.pop_back()
 e.ignore()   // explicit, visible, greppable suppression
 ```
 
-Unlike Go, there is no `_` suppression. `ignore()` replaces it. The difference is that `ignore()` is a visible, searchable acknowledgement in the source, while `_` hides the decision. An unhandled error binding is a compile error.
+Unlike Go, `_` does not suppress an error. dusk has the discard `_` since 2.0.0, but a `_` that stands for the error member of a binding list is refused, so `ignore()` stays the one way to drop one. The difference is that `ignore()` is a visible, searchable acknowledgement in the source, while `_` would hide the decision. An unhandled error binding is a compile error.
 
 Added in 0.5.3, a fourth way to use a bound error is to hand it to a parameter declared `error`.
 
