@@ -83,3 +83,41 @@ int64_t rt_leak_race(void) {
 int64_t rt_same(void *a, void *b) {
     return a == b;
 }
+
+void *cool_gen_leak_gen_at(void *p, int64_t gen, const char *loc);
+void cool_gen_free_at(void *p, const char *loc);
+
+/* The generation word in front of a payload, the one a managed pointer carries */
+static int64_t rt_gen_of(void *p) {
+    return ((int64_t *)p)[-1];
+}
+
+/* A leak that carries the block's own generation marks it static; 1 when it did */
+int64_t rt_leak_gen_ok(void) {
+    void *p = cool_gen_alloc(32);
+    void *back = cool_gen_leak_gen_at(p, rt_gen_of(p), "tests/runtime/rt_leak.c");
+    void *again = cool_gen_leak_gen_at(p, rt_gen_of(p), "tests/runtime/rt_leak.c");
+    return back == p && again == p && cool_gen_is_static(p) == 1;
+}
+
+/* A leak through a pointer whose block was freed since, and handed out again when
+   the size class reuses it, is the stale fault; answers only if it was not */
+int64_t rt_leak_gen_stale(void) {
+    void *p = cool_gen_alloc(32);
+    int64_t gen = rt_gen_of(p);
+    cool_gen_free_at(p, NULL);
+    void *q = cool_gen_alloc(32);
+    cool_gen_leak_gen_at(p, gen, "tests/runtime/rt_leak.c");
+    return q == p;
+}
+
+/* A leak of an address sixteen bytes into a block, carrying the block's generation,
+   reads the owner's payload where a generation would be and is the stale fault;
+   answers only if it was not */
+int64_t rt_leak_gen_interior(void) {
+    int64_t *p = cool_gen_alloc(64);
+    int64_t gen = rt_gen_of(p);
+    p[1] = gen + 1;
+    cool_gen_leak_gen_at(p + 2, gen, "tests/runtime/rt_leak.c");
+    return 0;
+}

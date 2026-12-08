@@ -110,9 +110,16 @@ static void *cool_asan_alloc(int64_t size) {
    reported by AddressSanitizer there, in cool_gen_free_at, before this runs.
    The generation and the string stamp still move, so a stale reference that reads
    the word before libc reuses the address still mismatches. */
-static void cool_asan_free(void *p) {
+static void cool_asan_free(void *p, const char *loc) {
     pthread_mutex_lock(&cool_free_gate);
     pthread_mutex_lock(&cool_heap_lock);
+    // A leak may set the static bit between the caller's unlocked test and this
+    // lock, so the bit is tested again before any prefix word is read
+    if (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_STATIC_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        pthread_mutex_unlock(&cool_free_gate);
+        cool_const_free_fault(loc);
+    }
     if (*COOL_GEN_FLAGS_WORD(p) & COOL_GEN_RECORD) {
         pthread_mutex_unlock(&cool_heap_lock);
         pthread_mutex_unlock(&cool_free_gate);
@@ -126,6 +133,10 @@ static void cool_asan_free(void *p) {
         cool_heap_internal("the heap registry does not hold a block being freed");
     }
     int64_t size = *COOL_GEN_SIZE_WORD(p);
+    // The parked bit goes on before the heap lock is given up, so a leak that takes
+    // the lock before libc has the block back finds it freed and faults stale
+    // rather than marking it and counting it out a second time
+    __atomic_store_n(COOL_GEN_SIZE_WORD(p), size | COOL_GEN_FREED_TAG, __ATOMIC_RELAXED);
     __atomic_fetch_add(COOL_GEN_GEN_WORD(p), 1, __ATOMIC_SEQ_CST);
     cool_str_stamp_bump(p);
     cool_heap_blocks -= 1;

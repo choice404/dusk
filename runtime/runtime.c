@@ -600,6 +600,12 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     // free this is the only guard for.
     int64_t *hdr = COOL_GEN_SIZE_WORD(p);
     int64_t size = *hdr;
+    // A leak may set the static bit between a caller's unlocked test and this
+    // lock, so the bit is tested again here, where no leak can move it
+    if (size & COOL_GEN_STATIC_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_const_free_fault(loc);
+    }
     if (size & COOL_GEN_FREED_TAG) {
         pthread_mutex_unlock(&cool_heap_lock);
         cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
@@ -657,14 +663,16 @@ void cool_gen_free_at(void *p, const char *loc) {
         return;
     }
     // The size word is the one header word read before the free proper. It is
-    // written only under the heap lock, by an allocation or a free of this same
-    // block, so a read here races only a second free of it.
-    if (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_STATIC_TAG) {
+    // written only under the heap lock, by an allocation, a free, or a leak of
+    // this same block. This unlocked read is the fast path for a constant, an argv
+    // string or a block leaked earlier; a leak that lands after it is caught by
+    // the same test under the lock. The read is atomic, as the leak's write of
+    // the bit is, so the two never race.
+    if (__atomic_load_n(COOL_GEN_SIZE_WORD(p), __ATOMIC_RELAXED) & COOL_GEN_STATIC_TAG) {
         cool_const_free_fault(loc);
     }
 #ifdef COOL_ASAN
-    (void)loc;
-    cool_asan_free(p);
+    cool_asan_free(p, loc);
 #else
     pthread_mutex_lock(&cool_heap_lock);
     cool_gen_free_locked(p, loc);
@@ -683,10 +691,40 @@ __attribute__((noreturn)) static void cool_interior_leak_fault(const char *loc) 
     cool_fault(COOL_F_BAD_FREE, loc, "leak of a pointer into the middle of a block");
 }
 
+/* The leak of a block that passed the null, image, alignment, and collected tests,
+   with the heap lock held; unlocks it. A block already static is left as it is,
+   and a parked one is a stale pointer. The bit is stored atomically, since the
+   free path's fast test reads it with no lock. */
+static void *cool_gen_leak_locked(void *p, const char *loc) {
+    int64_t *hdr = COOL_GEN_SIZE_WORD(p);
+    int64_t size = *hdr;
+    if (size & COOL_GEN_STATIC_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        return p;
+    }
+    if (size & COOL_GEN_FREED_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_fault(COOL_F_STALE, loc, "use of a freed or stale pointer");
+    }
+    __atomic_store_n(hdr, size | COOL_GEN_STATIC_TAG, __ATOMIC_RELAXED);
+    cool_heap_blocks -= 1;
+    if (size >= 0) {
+        cool_heap_bytes -= size;
+    }
+    pthread_mutex_unlock(&cool_heap_lock);
+    return p;
+}
+
 /* Gives up ownership of a generational block for good: its size word takes the
    static bit, so the block is never released, never parked, and never handed out
    again. loc is the "path:line" of the leak, or null. Returns p, so a caller can
    use the result where it used the argument.
+
+   This entry trusts p the way a free of a raw pointer does, the honor system: a
+   stale pointer to a block handed out again marks the new tenant, and an interior
+   pointer on a sixteen byte boundary marks the owner's bytes. It is for the
+   runtime's own C callers; a leak of a managed pointer goes through
+   cool_gen_leak_gen_at, which checks the generation the pointer carries.
 
    What is already static comes back unchanged with nothing written: null, an
    address in the program image (a literal), a block the collector owns, which the
@@ -696,9 +734,10 @@ __attribute__((noreturn)) static void cool_interior_leak_fault(const char *loc) 
 
    Once the bit is set:
 
-     - a free of the block is the named constant fault, the test every free runs
-       before it reads anything else of the header, so the free never reaches the
-       heap, the parked list, or libc in any build;
+     - a free of the block is the named constant fault, tested before any other
+       word of the header is read and again under the heap lock, so the free
+       never reaches the heap, the parked list, or libc in any build, even when
+       it races the leak;
      - the block leaves the live counters, and the heap report and the report of a
        --heap-sites build skip it, so a leaked block is never listed as a leak;
      - the block stays in the registry, which is the collector's root set, so a
@@ -719,23 +758,37 @@ void *cool_gen_leak_at(void *p, const char *loc) {
         return p;
     }
     pthread_mutex_lock(&cool_heap_lock);
-    int64_t *hdr = COOL_GEN_SIZE_WORD(p);
-    int64_t size = *hdr;
-    if (size & COOL_GEN_STATIC_TAG) {
-        pthread_mutex_unlock(&cool_heap_lock);
+    return cool_gen_leak_locked(p, loc);
+}
+
+/* The leak of a managed pointer: p with the generation gen it carries, the word
+   the dereference check compares. The generation is read under the heap lock, so
+   a pointer to a block freed, or freed and handed out again, is the stale fault
+   rather than a mark on whatever block holds the address now, and an interior
+   pointer, whose word eight bytes ahead is the owner's payload, fails the same
+   test. A generation of 0 is the untracked layer, which carries no generation to
+   compare, and leaks on the honor system cool_gen_leak_at keeps. A collected
+   block is checked the same way and handed back, the collector's to keep. */
+void *cool_gen_leak_gen_at(void *p, int64_t gen, const char *loc) {
+    if (!p || cool_in_image(p)) {
         return p;
     }
-    if (size & COOL_GEN_FREED_TAG) {
+    if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0) {
+        cool_interior_leak_fault(loc);
+    }
+    int64_t *g = COOL_GEN_GEN_WORD(p);
+    if (cool_gc_is_collected(p)) {
+        if (gen != 0 && __atomic_load_n(g, __ATOMIC_SEQ_CST) != gen) {
+            cool_fault(COOL_F_STALE, loc, "use of a freed or stale pointer");
+        }
+        return p;
+    }
+    pthread_mutex_lock(&cool_heap_lock);
+    if (gen != 0 && __atomic_load_n(g, __ATOMIC_SEQ_CST) != gen) {
         pthread_mutex_unlock(&cool_heap_lock);
         cool_fault(COOL_F_STALE, loc, "use of a freed or stale pointer");
     }
-    *hdr = size | COOL_GEN_STATIC_TAG;
-    cool_heap_blocks -= 1;
-    if (size >= 0) {
-        cool_heap_bytes -= size;
-    }
-    pthread_mutex_unlock(&cool_heap_lock);
-    return p;
+    return cool_gen_leak_locked(p, loc);
 }
 
 /* The leak with no location. */
