@@ -541,7 +541,15 @@ func note_member_landings(tc: *TypeChecker, literal_id: int64) -> void {
         member: int64 = vec_get((*a).kids, off + i)
         prior: int64 = unwrap_or(map_get((*tc).tail_escapes, member), 0)
         kind: int64 = landing_in_branch(tc, member)
-        map_put((*tc).tail_escapes, member, prior % tail_kind_unit() + kind * tail_kind_unit() + prior / 16 * 16)
+        mut bits: int64 = prior % tail_kind_unit()
+        // A tuple member's own escape is read while the branch's names are live, so a
+        // destructure of the branch can judge each member alone
+        if e.kind == xk_tuple() {
+            esc: EscPair = value_escape(tc, member)
+            if esc.slice { bits = bits | 1 }
+            if esc.closure { bits = bits | 2 }
+        }
+        map_put((*tc).tail_escapes, member, bits + kind * tail_kind_unit() + prior / 16 * 16)
         note_member_landings(tc, member)
         i += step
     }
@@ -580,6 +588,45 @@ func value_escape_ifexpr(tc: *TypeChecker, e: ExprNode) -> EscPair {
         i++
     }
     return out
+}
+
+/** The escape of one member of a value a destructure takes apart. A branch joins that
+ *  member of each of its tails; any other value answers whole
+ *  @params tc - The surface checker
+ *  @params value_id - The value taken apart
+ *  @params i - The member index
+ *  @returns {EscPair} - What the member may carry out of the frame */
+export func member_escape(tc: *TypeChecker, value_id: int64, i: int64) -> EscPair {
+    if (*tc).types_only { return esc_none() }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    try_unrouted(e.kind, "member_escape")
+    if e.kind != xk_match() && e.kind != xk_ifexpr() { return value_escape(tc, value_id) }
+    mut out: EscPair = esc_none()
+    for k in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, k)
+        if tail >= 0 { out = esc_or(out, tail_member_escape(tc, e, k, tail, i)) }
+    }
+    return out
+}
+
+// Member i of one branch tail: a literal's member as its branch recorded it, a nested
+// branch's in turn, and any other tail whole, a payload binder of the arm's pattern
+// answering for the subject. Only the tail's own member type masks the whole, since an
+// open type may hold anything
+func tail_member_escape(tc: *TypeChecker, e: ExprNode, k: int64, tail: int64, i: int64) -> EscPair {
+    a: *Ast = (*tc).ast
+    t: ExprNode = vec_get((*a).exprs, tail)
+    if t.kind == xk_tuple() && i < t.b { return tail_escape(tc, vec_get((*a).kids, t.a + i)) }
+    if t.kind == xk_match() || t.kind == xk_ifexpr() { return member_escape(tc, tail, i) }
+    mut whole: EscPair = tail_escape(tc, tail)
+    if e.kind == xk_match() && t.kind == xk_ident() {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + k))
+        if pat_binds_name(tc, arm.pat, ast_name(a, t.a)) { whole = value_escape(tc, e.a) }
+    }
+    n: TyNode = ty_get((*tc).ty, chain_ty(tc, tail))
+    if n.kind == tyk_tuple() && i < n.len && !member_carries_view(tc, vec_get((*(*tc).ty).kids, n.off + i)) { return esc_none() }
+    return whole
 }
 
 export func value_escape(tc: *TypeChecker, expr_id: int64) -> EscPair {

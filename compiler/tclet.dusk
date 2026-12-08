@@ -35,6 +35,7 @@
 @import tcloopview
 @import tcarrlit
 @import tcdiscard
+@import tctuplefit
 
 func annot_mismatch_msg(name: string) -> string {
     b: *StringBuilder = alloc(sb_new())
@@ -482,6 +483,8 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     tyids: *Vector<int64> = alloc(vec_new())
     texts: *Vector<bool> = alloc(vec_new())
     own_writes: *Vector<int64> = alloc(vec_new())
+    // Each binder's declared type, open where it has none, for ranging a branch's tails
+    annots: *Vector<int64> = alloc(vec_new())
     // A destructure of a place lends its members, unless it is the first of a tuple
     // binding that owns them, which hands them over and leaves the tuple lending
     mut borrow_why: int64 = 0
@@ -489,9 +492,11 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
     for m in 0..stmt.b {
         b: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + m))
         mut tyid: int64 = vec_get(parts, m)
+        mut annot: int64 = ty_unknown((*tc).ty)
         if b.ty >= 0 {
             reject_iface_targ_annot(tc, b.ty, value.lo, value.hi)
             lt: int64 = tc_type(tc, b.ty)
+            annot = lt
             // The annotation must match the tuple member it binds; without
             // this check a mismatched binder reaches codegen, which stores the
             // member as the annotated type.
@@ -511,6 +516,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         } else {
             tyid = harden((*tc).ty, tyid)
         }
+        vec_push(annots, annot)
         // A `_` member declares nothing, so no name keyed record is written for it
         isDiscard: bool = is_discard(a, b.name)
         if !isDiscard { reject_binder_name(tc, ast_name(a, b.name), tyid, value.lo, value.hi) }
@@ -602,6 +608,7 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
         }
         vec_push(own_writes, own_write)
     }
+    check_branch_tuple_fits(tc, stmt.c, annots)
     record_destructure_owns(tc, stmt, own_writes, tyids)
     isLiteral: bool = value.kind == xk_tuple() && value.b == stmt.b
     escs: *Vector<EscPair> = alloc(vec_new())
@@ -632,17 +639,26 @@ func destructure_bind(tc: *TypeChecker, stmt: StmtNode, vt: int64) -> void {
             record_ptr_borrow_member(tc, ast_name(a, b2.name), member_id)
         }
     } else {
+        isBranch: bool = value.kind == xk_match() || value.kind == xk_ifexpr()
         for q in 0..stmt.b {
             b3: BindNode = vec_get((*a).binds, vec_get((*a).kids, stmt.a + q))
             if is_discard(a, b3.name) { continue }
             part: int64 = vec_get(parts, q)
-            if (whole.slice || whole.closure) && member_carries_view(tc, part) {
-                set_esc(tc, ast_name(a, b3.name), whole.slice, whole.closure)
+            // A branch answers member by member through its tails; any other value whole,
+            // where the member's type may hold a view
+            mut memberEsc: EscPair = EscPair { slice: false, closure: false }
+            if isBranch {
+                memberEsc = member_escape(tc, stmt.c, q)
+            } else if member_carries_view(tc, part) {
+                memberEsc = whole
+            }
+            if memberEsc.slice || memberEsc.closure {
+                set_esc(tc, ast_name(a, b3.name), memberEsc.slice, memberEsc.closure)
             }
             // A member array the binder's annotation takes as a slice is a copy in this frame
             member_view: int64 = vec_get(views, q)
             if member_view != view_none() {
-                set_esc(tc, ast_name(a, b3.name), true, whole.closure && member_carries_view(tc, part))
+                set_esc(tc, ast_name(a, b3.name), true, memberEsc.closure)
             }
             note_member_pass_view(tc, ast_name(a, b3.name), stmt.c, member_view, part)
             if links_as_alias(tc, part) {
