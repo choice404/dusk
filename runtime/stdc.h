@@ -9,7 +9,7 @@
    reaches C shorter than the program holds it. An entry answers its value on
    success or -1 with errno set, and errno stays as the failing call left it through
    the cleanup after it, so std.os's os_errno reads it at once. A call a signal
-   interrupts is made again, but close, which never is.
+   interrupts is made again, all but close, which never is.
 
    dusk's open flags and seek whence values are the Linux numbers, its portable
    encoding. A host whose numbers are dusk's takes every flag as it is; any other
@@ -20,7 +20,7 @@
 
    Not a standalone header: runtime.c includes it once, so the wasm playground,
    which links runtime.c and wasm_shim.c alone, compiles it too. The BSD and macOS
-   branches are written and untested. */
+   branches are written and untested */
 
 #ifndef COOL_STDC_H
 #define COOL_STDC_H
@@ -63,7 +63,7 @@
 
 /* Whether the host's open flag numbers are dusk's, so a flag passes as it is.
    Compared in C rather than by the preprocessor, since a C library may spell an
-   O_ value with a cast or an enum. */
+   O_ value with a cast or an enum */
 static int cool_stdc_host_flags(void) {
     return O_RDONLY == 0 && O_WRONLY == COOL_DO_WRONLY && O_RDWR == COOL_DO_RDWR && O_CREAT == COOL_DO_CREAT &&
            O_EXCL == COOL_DO_EXCL && O_TRUNC == COOL_DO_TRUNC && O_APPEND == COOL_DO_APPEND;
@@ -110,7 +110,7 @@ static size_t cool_stdc_count(int64_t n) {
 
 /** Opens the n bytes at p as a path with dusk's open flags and the create mode,
  *  close on exec. The descriptor, -1 with errno set, or -2 for a path holding a
- *  NUL byte. */
+ *  NUL byte */
 int32_t cool_fs_open_n(const char *p, int64_t n, int32_t flags, int32_t mode) {
     char stack[COOL_STDC_STACK];
     char *path = cool_ct_text(stack, sizeof stack, p, n);
@@ -132,7 +132,7 @@ int32_t cool_fs_open_n(const char *p, int64_t n, int32_t flags, int32_t mode) {
 
 /** Closes fd. 0, or -1 with errno set. Never made again: an EINTR return counts as
  *  closed, the Linux rule, since the descriptor is gone and its number may already
- *  be another thread's. */
+ *  be another thread's */
 int32_t cool_fs_close(int32_t fd) {
     if (close(fd) < 0 && errno != EINTR) {
         return -1;
@@ -141,7 +141,7 @@ int32_t cool_fs_close(int32_t fd) {
 }
 
 /** Reads up to n bytes from fd into buf: the count read, 0 at the end of the file,
- *  or -1 with errno set, EINVAL for a negative n. */
+ *  or -1 with errno set, EINVAL for a negative n */
 int64_t cool_fs_read(int32_t fd, void *buf, int64_t n) {
     if (n < 0) {
         errno = EINVAL;
@@ -158,7 +158,7 @@ int64_t cool_fs_read(int32_t fd, void *buf, int64_t n) {
 }
 
 /** Writes up to n bytes from buf to fd: the count written, which a short write
- *  leaves below n, or -1 with errno set, EINVAL for a negative n. */
+ *  leaves below n, or -1 with errno set, EINVAL for a negative n */
 int64_t cool_fs_write(int32_t fd, const void *buf, int64_t n) {
     if (n < 0) {
         errno = EINVAL;
@@ -176,7 +176,7 @@ int64_t cool_fs_write(int32_t fd, const void *buf, int64_t n) {
 
 /* The host's whence for dusk's: 0, 1, and 2 everywhere, and on Linux any other
    value as it is, SEEK_DATA and SEEK_HOLE among them. -1 for one the host does not
-   read the same way. */
+   read the same way */
 static int cool_stdc_whence(int32_t whence) {
     if (whence == 0) {
         return SEEK_SET;
@@ -196,7 +196,7 @@ static int cool_stdc_whence(int32_t whence) {
 
 /** Moves fd's offset by off from whence: the offset from the start of the file, or
  *  -1 with errno set, EINVAL for a whence the host does not read as dusk does and
- *  EOVERFLOW for an offset the host's off_t cannot hold. */
+ *  EOVERFLOW for an offset the host's off_t cannot hold */
 int64_t cool_fs_seek(int32_t fd, int64_t off, int32_t whence) {
     int host = cool_stdc_whence(whence);
     if (host < 0) {
@@ -211,7 +211,7 @@ int64_t cool_fs_seek(int32_t fd, int64_t off, int32_t whence) {
 }
 
 /** Makes the directory the n bytes at p name, with mode. 0, -1 with errno set, or
- *  -2 for a path holding a NUL byte. */
+ *  -2 for a path holding a NUL byte */
 int32_t cool_fs_mkdir_n(const char *p, int64_t n, int32_t mode) {
     char stack[COOL_STDC_STACK];
     char *path = cool_ct_text(stack, sizeof stack, p, n);
@@ -224,7 +224,7 @@ int32_t cool_fs_mkdir_n(const char *p, int64_t n, int32_t mode) {
 }
 
 /** Removes the empty directory the n bytes at p name. 0, -1 with errno set, or -2
- *  for a path holding a NUL byte. */
+ *  for a path holding a NUL byte */
 int32_t cool_fs_rmdir_n(const char *p, int64_t n) {
     char stack[COOL_STDC_STACK];
     char *path = cool_ct_text(stack, sizeof stack, p, n);
@@ -237,7 +237,7 @@ int32_t cool_fs_rmdir_n(const char *p, int64_t n) {
 }
 
 /** Removes the file the n bytes at p name, a symlink itself and never its target.
- *  0, -1 with errno set, or -2 for a path holding a NUL byte. */
+ *  0, -1 with errno set, or -2 for a path holding a NUL byte */
 int32_t cool_fs_unlink_n(const char *p, int64_t n) {
     char stack[COOL_STDC_STACK];
     char *path = cool_ct_text(stack, sizeof stack, p, n);
@@ -250,7 +250,7 @@ int32_t cool_fs_unlink_n(const char *p, int64_t n) {
 }
 
 /** Renames the path the on bytes at o name to the one the nn bytes at nw name. 0,
- *  -1 with errno set, or -2 when either path holds a NUL byte. */
+ *  -1 with errno set, or -2 when either path holds a NUL byte */
 int32_t cool_fs_rename_n(const char *o, int64_t on, const char *nw, int64_t nn) {
     char old_stack[COOL_STDC_STACK];
     char new_stack[COOL_STDC_STACK];
@@ -270,7 +270,7 @@ int32_t cool_fs_rename_n(const char *o, int64_t on, const char *nw, int64_t nn) 
 }
 
 /** Sets fd's close on exec flag when on is not 0 and clears it when it is. 0, or -1
- *  with errno set. */
+ *  with errno set */
 int32_t cool_fs_set_cloexec(int32_t fd, int32_t on) {
     int flags = fcntl(fd, F_GETFD);
     if (flags < 0) {
@@ -288,7 +288,7 @@ int32_t cool_fs_set_cloexec(int32_t fd, int32_t on) {
 
 /** Copies n bytes from src to dst, the two allowed to overlap. A count of 0 or
  *  below copies nothing; a null pointer beside a positive count is the null
- *  fault, and a count past the target's memory is a CBoundary fault. */
+ *  fault, and a count past the target's memory is a CBoundary fault */
 void cool_mem_copy(void *dst, const void *src, int64_t n) {
     if (n <= 0) {
         return;
@@ -307,7 +307,7 @@ void cool_mem_copy(void *dst, const void *src, int64_t n) {
 
 /* Fills the len bytes at p from the system's entropy source, getrandom on Linux and
    getentropy elsewhere, a call made again when a signal interrupts it or hands back
-   fewer bytes. 0, or -1 with errno set. */
+   fewer bytes. 0, or -1 with errno set */
 static int cool_stdc_entropy(unsigned char *p, size_t len) {
     size_t done = 0;
     while (done < len) {
@@ -339,7 +339,7 @@ static int cool_stdc_entropy(unsigned char *p, size_t len) {
 
 /** Fills the n bytes at buf with entropy from the system. n, 0 for a count of 0 or
  *  below, or -1 with errno set, EINVAL for a count past the target's memory. A
- *  null buf beside a positive count is the null fault. */
+ *  null buf beside a positive count is the null fault */
 int64_t cool_os_random(void *buf, int64_t n) {
     if (n <= 0) {
         return 0;
