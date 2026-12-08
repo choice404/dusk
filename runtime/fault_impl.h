@@ -19,8 +19,9 @@
      3. The winner writes the class, the status, the location, and the text into the
         static record, which the hook later reads in place.
      4. Write the line, "fatal: <text>[ at <loc>]", with write(2), then flush stdout
-        when its descriptor has room and no other thread holds its lock, never
-        waiting on either.
+        when its descriptor has room within a quarter second and no other thread
+        holds its lock, never waiting on the lock and never longer than that for
+        the room.
      5. Run the runtime's fault actions in the order they were added.
      6. A library build aborts here; the wasm build traps.
      7. With no hook claimed, end the process.
@@ -212,26 +213,51 @@ __attribute__((noreturn)) static void cool_fault_park(void) {
 }
 
 #ifdef COOL_FAULT_NATIVE
-/* Whether descriptor 1 takes a write now, asked with a poll that never waits. A pipe
-   whose reader stopped, or a terminal held by flow control, answers no. */
+/* The longest the funnel waits for room on descriptor 1 before it gives up on the
+   buffered lines, in milliseconds */
+#define COOL_FAULT_FLUSH_WAIT_MS 250
+
+/* The milliseconds left until the CLOCK_MONOTONIC deadline, 0 once it has passed */
+static int cool_fault_ms_left(const struct timespec *deadline) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t ns = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000000000 + (deadline->tv_nsec - now.tv_nsec);
+    if (ns <= 0) {
+        return 0;
+    }
+    return (int)((ns + 999999) / 1000000);
+}
+
+/* Whether descriptor 1 takes a write within COOL_FAULT_FLUSH_WAIT_MS, so a slow
+   reader that drains the pipe gets the buffered lines. A pipe whose reader stopped,
+   or a terminal held by flow control, answers no once the wait runs out, and an
+   interrupted poll waits only for what is left of it. */
 static int cool_fault_stdout_room(void) {
+    struct timespec deadline;
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    deadline.tv_nsec += (long)COOL_FAULT_FLUSH_WAIT_MS * 1000000L;
+    if (deadline.tv_nsec >= 1000000000L) {
+        deadline.tv_sec += deadline.tv_nsec / 1000000000L;
+        deadline.tv_nsec %= 1000000000L;
+    }
     struct pollfd p;
     p.fd = 1;
     p.events = POLLOUT;
     p.revents = 0;
     int rc;
     do {
-        rc = poll(&p, 1, 0);
+        rc = poll(&p, 1, cool_fault_ms_left(&deadline));
     } while (rc < 0 && errno == EINTR);
     return rc == 1 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLNVAL));
 }
 #endif
 
-/* Flushes stdout when its descriptor has room and no other thread holds its lock:
-   a thread blocked writing a full pipe holds it, a reader that stopped leaves the
-   pipe full, and the funnel must never wait on either. A pipe with room takes at
-   least a page, more than stdio holds for a pipe, so the flush does not wait. The
-   lock is recursive, so a flush under it is legal. */
+/* Flushes stdout when its descriptor has room within a quarter second and no other
+   thread holds its lock: a thread blocked writing a full pipe holds it, a reader
+   that stopped leaves the pipe full, and the funnel must never wait on either for
+   longer than that. A pipe with room takes at least a page, more than stdio holds
+   for a pipe, so the flush does not wait. The lock is recursive, so a flush under
+   it is legal. */
 static void cool_fault_flush_try(void) {
 #ifdef COOL_FAULT_NATIVE
     if (!cool_fault_stdout_room()) {
