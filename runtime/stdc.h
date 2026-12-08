@@ -1,8 +1,10 @@
 /* stdc.h: the C library calls the standard library reaches through cool_ names,
    std.fs's file and directory calls, std.io's and std.bufio's byte copy, and
    std.rand's entropy. Each entry is a shim over the C call it names, so a program
-   that imports one of those modules reserves no C library name and may declare,
-   define, or call open, write, memcpy, or getrandom itself.
+   that imports one of those modules reserves no C library name: it may declare or
+   call open, write, memcpy, or getrandom itself, and a dusk function of its own may
+   take the name. An export "C" function may not, since the runtime calls each of
+   them and an export would answer the runtime's call too.
 
    A path crosses as a pointer and a byte count and is copied into a terminated
    buffer here, ctext.h's, so a path holding a NUL byte is refused with -2 and never

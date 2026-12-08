@@ -201,7 +201,7 @@ the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
-`declsig_std`, and `wasm_std_symbols` among them. Run it
+`declsig_std`, `wasm_std_symbols`, and `export_table_runtime` among them. Run it
 the same way:
 
 ```sh
@@ -367,6 +367,17 @@ single run line. The special's name selects its handler.
   declaration nothing calls leaves no reference in the object and needs no
   definition. It needs a wasi sysroot like `wasm_image_guard`, and without one it
   prints `wasm_std_symbols: skipped, no wasi sysroot at <path>` and passes.
+- `export_table_runtime` compiles every source `runtime/SOURCES` names three
+  ways, plain, with `-DCOOL_HEAP_SITES`, and with `-DCOOL_LIB_BUILD`, each at
+  `-O2 -pthread` as the driver does, into `target/testrun/export_table/`, and
+  collects every name the objects import and none of them defines (`llvm-nm -u`
+  against `llvm-nm --defined-only`). It compares that set with the names between
+  the `Runtime imports begin` and `Runtime imports end` comments in
+  `compiler/libcalls.dusk`, the list an `export "C"` function's name is refused
+  against, and fails naming each name the runtime imports and the list lacks and
+  each name the list holds and nothing imports. Fewer than 100 imports fails too,
+  since the compile then produced nothing it was meant to. The list is this
+  host's, Linux with glibc, so another C library fails the record by name.
 - The `dawn_*` family drives the dawn package tool against a project, a directory
   holding a `package.dawn` manifest. Each of these builds its own git fixture
   repositories and its own consuming project under `target/testrun/dawn_<name>/`,

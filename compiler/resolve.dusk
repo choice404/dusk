@@ -10,6 +10,7 @@
 @import diag
 @import resolveexpr
 @import resolvenames
+@import resolveforeign
 @import sizeofspell
 @import rtdecl
 @import tcown
@@ -50,6 +51,7 @@ func collect_globals(r: *Resolver) -> void {
         if it.kind == ik_func() {
             f: FuncNode = vec_get((*a).funcs, it.id)
             fname: string = ast_name(a, f.name)
+            libcall: string = export_libcall_refusal(a, f)
             // The primitive width names double as the cast builtins, so a
             // function cannot take one: the call form would be ambiguous
             // between the cast and the user function.
@@ -71,6 +73,11 @@ func collect_globals(r: *Resolver) -> void {
                 // function the compiler declares itself, strlen, would be both
                 // defined and declared in the module.
                 emit(r, export_runtime_msg(fname), f.lo, f.hi)
+            } else if str_len(libcall) > 0 {
+                // One named for a C function the runtime or the compiled code calls
+                // would answer those calls too, so only C's own prototype of a
+                // freestanding function, memcpy or fmod, keeps the name
+                emit(r, libcall, f.lo, f.hi)
             } else if map_has(foreigns, fname) {
                 // A call of the name could mean the foreign function or this one, and
                 // dusk has no overloading. A private function in an imported file
@@ -735,6 +742,51 @@ func item_name(a: *Ast, it: ItemNode) -> string {
     return ""
 }
 
+// The span of a named top level item, a function, struct, enum, or interface
+func named_item_span(a: *Ast, it: ItemNode) -> (int64, int64) {
+    if it.kind == ik_func() {
+        f: FuncNode = vec_get((*a).funcs, it.id)
+        return (f.lo, f.hi)
+    }
+    if it.kind == ik_struct() {
+        s: StructNode = vec_get((*a).structs, it.id)
+        return (s.lo, s.hi)
+    }
+    if it.kind == ik_enum() {
+        e: EnumNode = vec_get((*a).enums, it.id)
+        return (e.lo, e.hi)
+    }
+    iface: InterfaceNode = vec_get((*a).interfaces, it.id)
+    return (iface.lo, iface.hi)
+}
+
+// What a named top level item is, with its article, for a sentence
+func item_kind_phrase(it: ItemNode) -> string {
+    if it.kind == ik_func() { return "a function" }
+    if it.kind == ik_struct() { return "a struct" }
+    if it.kind == ik_enum() { return "an enum" }
+    return "an interface"
+}
+
+// Reports a second item of one name at the program's own item, never inside the
+// standard library: the later one, unless it is the standard library's and the
+// earlier one is not. The text names where the other one is, the module that
+// exports it or the file and line that define it
+func report_duplicate(r: *Resolver, name: string, first: ItemNode, later: ItemNode) -> void {
+    files: *Vector<FileSrc> = (*r).files
+    flo, fhi := named_item_span((*r).ast, first)
+    llo, lhi := named_item_span((*r).ast, later)
+    if span_is_std(files, llo) && !span_is_std(files, flo) {
+        early: string = duplicate_where(files, llo, flo, item_kind_phrase(later))
+        emit(r, quoted_msg("duplicate definition of ", name, early), flo, fhi)
+        free(early)
+        return
+    }
+    where: string = duplicate_where(files, flo, llo, item_kind_phrase(first))
+    emit(r, quoted_msg("duplicate definition of ", name, where), llo, lhi)
+    free(where)
+}
+
 func resolver_run(r: *Resolver) -> void {
     a: *Ast = (*r).ast
     seen: *Map<string, int64> = new_set()
@@ -744,9 +796,11 @@ func resolver_run(r: *Resolver) -> void {
         name: string = item_name(a, it)
         if str_len(name) > 0 {
             if map_has(seen, name) {
-                emit(r, quoted_msg("duplicate definition of ", name, ""), 0, 0)
+                first: ItemNode = vec_get(items, unwrap_or(map_get(seen, name), 0))
+                report_duplicate(r, name, first, it)
+            } else {
+                map_put(seen, name, i)
             }
-            map_put(seen, name, 1)
         }
     }
 
