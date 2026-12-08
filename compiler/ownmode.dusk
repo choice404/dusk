@@ -25,6 +25,7 @@
 @import ownbind
 @import ownleaf
 @import owncall
+@import ownplace
 
 /** The environment of the judgment. expr_ty is the ground type of each expression id,
  *  written by the type pass; binds the bindings in scope by binding key (own_bind_key; a
@@ -299,7 +300,7 @@ func judge_binary(env: *OwnModeEnv, e: ExprNode, ty: int64) -> OwnModeTree {
 // typed member keeps the provenance of what it was read from (RL8)
 func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnModeTree {
     ot: *OwnTypes = (*env).ot
-    if own_expr_shape(e.kind) == xs_index() && is_range_index(env, e) { return one(judge_slice(env, id, e)) }
+    if own_expr_shape(e.kind) == xs_index() && is_range_index(env, e) { return one(own_judge_slice(env, id, e)) }
     is_raw: bool = ty >= 0 && own_class(ot, ty) == oc_raw()
     if ty >= 0 && !is_raw && !own_has_mode(ot, ty) { return one(no_mode_member(env, id, e, ty)) }
     if ty >= 0 && ty_get((*ot).ty, ty).kind == tyk_tuple() { return tuple_member(env, id, e, ty) }
@@ -310,7 +311,7 @@ func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMod
     } else if ok && vec_len(p.steps) == 1 && own_expr_shape(e.kind) == xs_field() {
         return one(free_name(env, ast_name((*env).ast, e.b), ty))
     } else {
-        m = member_of_value(env, e, ty)
+        m = own_member_of_value(env, e, ty)
     }
     if !is_raw { return one(m) }
     mut r: OwnMode = own_mode_raw(m.d, m.roots)
@@ -342,7 +343,7 @@ func no_mode_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnM
     if ok && map_has((*env).binds, p.root) { return own_mode_none() }
     base: OwnMode = own_tree_whole(own_judge(env, e.b))
     if base.kind == om_none() && vec_len(base.roots) == 0 { return own_mode_none() }
-    m: OwnMode = deref_of_value(env, base, e.b, ty)
+    m: OwnMode = own_deref_of_value(env, base, e.b, ty)
     return own_mode_raw(m.d, m.roots)
 }
 
@@ -365,7 +366,7 @@ func tuple_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMod
         } else if is_bound {
             vec_push(out, member_leaf(env, own_place_member(p, leaf.path), b, leaf.ty))
         } else {
-            vec_push(out, member_of_value(env, e, leaf.ty))
+            vec_push(out, own_member_of_value(env, e, leaf.ty))
         }
     }
     return OwnModeTree { leaves: out, paths: paths }
@@ -381,262 +382,6 @@ func member_leaf(env: *OwnModeEnv, q: OwnPlace, b: OwnBind, ty: int64) -> OwnMod
 func is_range_index(env: *OwnModeEnv, e: ExprNode) -> bool {
     ix: ExprNode = vec_get((*(*env).ast).exprs, e.b)
     return own_expr_shape(ix.kind) == xs_range()
-}
-
-/** The mode of reading a place rooted at a binding (MD3, 1.3, GV1, RF4, RL8, S5a): a
- *  static binding read whole is static, its sharing kept; a parameter's place is P(i);
- *  a plain or raw binding's place (a raw buffer read through a by value container) is
- *  rooted at the binding, P(i) for a parameter and L(x) otherwise; a view or handle
- *  binding's place inherits the binding's D and R while the hops of both stay within the
- *  first; an owner's place is L(x) at hop count 0, and at hop count 1 for a fresh
- *  unshared owner; any deeper place, any hop through an arrived, shared, or static
- *  handle, and any hop to a leaked holder is H(holder), D naming the binding. The leaf
- *  carries the anchor of the slot the place sits in, which a pointer binding keeps.
- *  @params env - The environment
- *  @params p - The place
- *  @params b - The root binding's facts
- *  @returns {OwnMode} - The leaf */
-export func own_place_mode(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
-    mut m: OwnMode = place_mode_of(env, p, b)
-    m.slot = place_slot(env, p, b)
-    return m
-}
-
-// The anchor of the slot a place sits in; an element read through a buffer view sits in
-// a slot of the buffer's holder, elem(holder)
-func place_slot(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnAnchor {
-    is_elem: bool = vec_len(p.steps) == 1 && vec_get(p.steps, 0).kind == pe_elem()
-    if is_elem && inherits_key(p, b) && b.key.kind == bk_buffer() && b.key.holder >= 0 { return own_anchor_elem(b.key.holder) }
-    return own_place_walk((*env).ot, p, b.ty, own_bind_anchor(env, p.root, b)).slot
-}
-
-func place_mode_of(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
-    ot: *OwnTypes = (*env).ot
-    hops: int64 = own_place_hops(p)
-    key: OwnViewKey = own_bind_place_key(env, p, b, false)
-    named: *Vector<string> = own_dset_with(own_dset_empty(), p.root)
-    if b.kind == bf_static() && hops == 0 { return own_mode_of(om_static(), b.share) }
-    if b.kind == bf_param() { return own_mode_borrowed(named, own_roots_one(own_root_param(b.param, p.root)), key) }
-    if b.kind == bf_plain() || b.kind == bf_raw() { return plain_place(p, b, key) }
-    if b.kind == bf_view() || b.kind == bf_handle() { return derived_place(p, b, key, hops) }
-    heap: *Vector<OwnRoot> = own_roots_one(own_root_heap(holder_or(key, b.ty)))
-    if hops > 0 && key.holder >= 0 && own_is_leaked(ot, key.holder) { return own_mode_borrowed(own_dset_union(b.d, named), heap, key) }
-    is_fresh: bool = b.kind == bf_owner() && own_bind_fresh(env, b)
-    if b.kind == bf_owner() && (hops == 0 || (hops == 1 && is_fresh)) {
-        return with_hops(own_mode_borrowed(named, own_roots_one(own_root_local(p.root)), key), hops)
-    }
-    return own_mode_borrowed(own_dset_union(b.d, named), heap, key)
-}
-
-// B4's root for a plain or raw binding: its own provenance, then the binding itself
-func plain_place(p: OwnPlace, b: OwnBind, key: OwnViewKey) -> OwnMode {
-    d: *Vector<string> = own_dset_union(b.d, own_dset_with(own_dset_empty(), p.root))
-    if b.param >= 0 { return own_mode_borrowed(d, own_roots_with(b.roots, own_root_param(b.param, p.root)), key) }
-    if vec_len(b.roots) > 0 { return own_mode_borrowed(d, b.roots, key) }
-    return own_mode_borrowed(d, own_roots_one(own_root_local(p.root)), key)
-}
-
-// A place read through a view or handle binding: its D and R while the binding's hops and
-// the place's stay within one; past that, H at the holder in place of the binding L roots
-func derived_place(p: OwnPlace, b: OwnBind, key: OwnViewKey, hops: int64) -> OwnMode {
-    d: *Vector<string> = derived_d(p, b)
-    total: int64 = b.hops + hops
-    if hops == 0 || total <= 1 { return with_hops(own_mode_borrowed(d, b.roots, key), total) }
-    deep: *Vector<OwnRoot> = own_roots_with(own_roots_past_first_hop(b.roots), own_root_heap(holder_or(key, b.ty)))
-    return own_mode_borrowed(d, deep, key)
-}
-
-// A view binding's D, inherited; a handle binding's D, which names the handle
-func derived_d(p: OwnPlace, b: OwnBind) -> *Vector<string> {
-    if b.kind == bf_handle() { return own_dset_with(b.d, p.root) }
-    return own_dset_union(b.d, own_dset_empty())
-}
-
-func holder_or(key: OwnViewKey, ty: int64) -> int64 {
-    if key.holder >= 0 { return key.holder }
-    return ty
-}
-
-// A field or element of a value that is no place (S8): by value, a static value's member
-// is static, a borrowed one's keeps its D, R, and key, an owned temporary's is a view of
-// its slot; through a dereference, see deref_of_value
-func member_of_value(env: *OwnModeEnv, e: ExprNode, ty: int64) -> OwnMode {
-    is_deref: bool = own_expr_shape(e.kind) == xs_unary()
-    mut base_id: int64 = e.a
-    if is_deref { base_id = e.b }
-    base: OwnMode = own_tree_whole(own_judge(env, base_id))
-    if is_deref { return deref_of_value(env, base, base_id, ty) }
-    bty: int64 = own_expr_ty(env, base_id)
-    if base.kind == om_static() { return own_mode_of(om_static(), base.share) }
-    if base.kind == om_borrowed() { return with_hops(own_mode_borrowed(base.d, base.roots, base.key), base.hops) }
-    if base.kind == om_owned() && str_len(base.named) > 0 { return own_mode_borrowed(base.d, base.roots, own_key_unknown(bty)) }
-    if base.kind == om_none() && vec_len(base.roots) > 0 { return own_mode_borrowed(base.d, base.roots, own_key_unknown(bty)) }
-    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_frame(fo_temp(), base_id, "")), own_key_unknown(bty))
-}
-
-// GV1: a pointer hop out of a value reaches a heap object, H(pointee) at ?, whatever the
-// pointer's own mode; a static pointer's pointee is immortal but not frozen, so a view of
-// it is H rooted like any heap view. An owned temporary pointer also roots it at its slot
-func deref_of_value(env: *OwnModeEnv, base: OwnMode, base_id: int64, ty: int64) -> OwnMode {
-    bty: int64 = own_expr_ty(env, base_id)
-    if ty < 0 { return own_mode_borrowed(base.d, base.roots, own_key_unknown(bty)) }
-    key: OwnViewKey = own_key(bk_content(), ty, own_anchor_unknown(), bty)
-    heap: OwnRoot = own_root_heap(ty)
-    if base.kind == om_owned() && str_len(base.named) == 0 {
-        tmp: *Vector<OwnRoot> = own_roots_one(own_root_frame(fo_temp(), base_id, ""))
-        return own_mode_borrowed(own_dset_empty(), own_roots_with(tmp, heap), key)
-    }
-    if base.kind == om_static() { return own_mode_borrowed(own_dset_empty(), own_roots_one(heap), key) }
-    return own_mode_borrowed(base.d, own_roots_with(own_roots_past_first_hop(base.roots), heap), key)
-}
-
-// MD3: a slice expression is borrowed; over a fixed array it converts the array; over a
-// raw buffer it is the buffer view of the buffer's holder (1.7)
-func judge_slice(env: *OwnModeEnv, id: int64, e: ExprNode) -> OwnMode {
-    base_ty: int64 = own_expr_ty(env, e.a)
-    if base_ty >= 0 && ty_get((*(*env).ot).ty, base_ty).kind == tyk_array() { return own_array_to_slice(env, e.a, id) }
-    m: OwnMode = own_mode_as_borrow(own_tree_whole(own_judge(env, e.a)), e.a)
-    if base_ty < 0 || ty_get((*(*env).ot).ty, base_ty).kind != tyk_rawptr() { return m }
-    ok, p := own_env_place(env, e.a)
-    if !ok || !map_has((*env).binds, p.root) { return m }
-    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
-    raw: OwnStep = OwnStep { kind: pe_raw(), name: "", idx: -1 }
-    return own_mode_borrowed(m.d, m.roots, own_bind_place_key(env, own_place_then(p, raw), b, true))
-}
-
-/** The view key of a place rooted at a binding (1.7): a place read through a view or
- *  handle binding with no dereference on its path takes the binding's own key, since it
- *  reads what the binding reads. Only storage still inside a slot is of the buffer kind:
- *  a raw step turns a storage read to it, and a value read out of a slot through a buffer
- *  view (the fat value or pointer copied out) is content, the holder kept, which a
- *  reallocation leaves alone. Any other place walks its path from the binding's type.
- *  @params env - The environment
- *  @params p - The place
- *  @params b - The root binding's facts
- *  @params is_storage - Whether the view reads the place's own storage (a slice of an
- *    array, a ref alias) rather than what its slot points to
- *  @returns {OwnViewKey} - The key */
-export func own_bind_place_key(env: *OwnModeEnv, p: OwnPlace, b: OwnBind, is_storage: bool) -> OwnViewKey {
-    if inherits_key(p, b) {
-        mut k: OwnViewKey = b.key
-        if is_storage && has_step(p, pe_raw()) { k.kind = bk_buffer() }
-        // A value copied out of a slot a buffer view reads is what the slot points to
-        if !is_storage && vec_len(p.steps) > 0 { return own_key_as_content(k) }
-        return k
-    }
-    anchor: OwnAnchor = own_bind_anchor(env, p.root, b)
-    if is_storage { return own_place_storage_key((*env).ot, p, b.ty, anchor) }
-    return own_place_key((*env).ot, p, b.ty, anchor)
-}
-
-/** A key read as a value copied out of a slot (1.7): every buffer kind, its own and each
- *  part's, turned to content, holders and anchors kept.
- *  @params k - The key
- *  @returns {OwnViewKey} - The content key */
-export func own_key_as_content(k: OwnViewKey) -> OwnViewKey {
-    if k.kind != bk_buffer() { return k }
-    mut out: OwnViewKey = own_key(bk_content(), k.holder, k.anchor, k.root_ty)
-    for i in 0..vec_len(k.alts) {
-        vec_push(out.alts, vec_get(k.alts, i))
-    }
-    for i in 0..vec_len(k.parts) {
-        mut part: OwnKeyPart = vec_get(k.parts, i)
-        part.kind = bk_content()
-        if !has_key_part(out.parts, part) { vec_push(out.parts, part) }
-    }
-    return out
-}
-
-func has_key_part(ps: *Vector<OwnKeyPart>, q: OwnKeyPart) -> bool {
-    for i in 0..vec_len(ps) {
-        p: OwnKeyPart = vec_get(ps, i)
-        if p.kind == q.kind && p.holder == q.holder && p.root_ty == q.root_ty && own_anchor_eq(p.anchor, q.anchor) { return true }
-    }
-    return false
-}
-
-func inherits_key(p: OwnPlace, b: OwnBind) -> bool {
-    // A raw binding passes on only the buffer key of a block it was read pointing into
-    if b.kind == bf_raw() && b.key.kind != bk_buffer() { return false }
-    if b.kind != bf_view() && b.kind != bf_handle() && b.kind != bf_raw() { return false }
-    if b.key.kind == bk_none() || has_step(p, pe_deref()) { return false }
-    return vec_len(own_key_types(b.key)) > 0 || b.key.holder >= 0
-}
-
-func has_step(p: OwnPlace, kind: int64) -> bool {
-    for i in 0..vec_len(p.steps) {
-        if vec_get(p.steps, i).kind == kind { return true }
-    }
-    return false
-}
-
-/** A leaf read as a borrow of it (MD4: passing borrows): a named owner becomes a view
- *  of the binding, an owned temporary a view of its slot, a static value a view no
- *  event ends; a borrowed leaf is itself; a leaf of no mode that carries raw provenance
- *  becomes a view rooted there (RL1).
- *  @params m - The leaf
- *  @params site - The expression that made it, which names a temporary's slot
- *  @returns {OwnMode} - The borrowed leaf, or m when it has no mode and no provenance */
-export func own_mode_as_borrow(m: OwnMode, site: int64) -> OwnMode {
-    if m.kind == om_none() && vec_len(m.roots) > 0 { return own_mode_borrowed(m.d, m.roots, m.key) }
-    if m.kind == om_none() || m.kind == om_refused() || m.kind == om_borrowed() { return m }
-    if m.kind == om_static() { return own_mode_borrowed(own_dset_empty(), own_roots_none(), m.key) }
-    if str_len(m.named) > 0 { return own_mode_borrowed(m.d, m.roots, m.key) }
-    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_frame(fo_temp(), site, "")), m.key)
-}
-
-/** An implicit conversion of a fixed array to a slice (MD3, V4a, B3): the view reads
- *  the array's own storage, a buffer key when it lies inline in a raw buffer. At hop
- *  count 0 it is rooted at the array's binding and keeps what the binding derives from:
- *  a local's L(x); a by value parameter's slot and P(i); a view binding's D and R with
- *  L(c); a handle's D and R with L(c) and the handle in D. Behind a hop it is the place
- *  read's root; a temporary array is its slot, with what a borrowed value views.
- *  @params env - The environment
- *  @params array_id - The array expression
- *  @params site - The conversion's node, naming a temporary's slot
- *  @returns {OwnMode} - The borrowed leaf */
-export func own_array_to_slice(env: *OwnModeEnv, array_id: int64, site: int64) -> OwnMode {
-    ok, p := own_env_place(env, array_id)
-    if !ok || !map_has((*env).binds, p.root) { return temp_array_slice(env, array_id, site) }
-    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
-    key: OwnViewKey = own_bind_place_key(env, p, b, true)
-    if own_place_hops(p) > 0 {
-        m: OwnMode = own_place_mode(env, p, b)
-        return with_hops(own_mode_borrowed(m.d, m.roots, key), m.hops)
-    }
-    named: *Vector<string> = own_dset_with(own_dset_empty(), p.root)
-    local: OwnRoot = own_root_local(p.root)
-    if b.kind == bf_param() {
-        slot: *Vector<OwnRoot> = own_roots_one(own_root_frame(fo_param_slot(), -1, p.root))
-        return own_mode_borrowed(named, own_roots_with(slot, own_root_param(b.param, p.root)), key)
-    }
-    // TODO: an array reached through a slice view binding (se[0].cells) lies in the
-    // buffer, not the binding's frame, so L(c) is one root too many; over only
-    if b.kind == bf_view() { return own_mode_borrowed(b.d, own_roots_with(b.roots, local), key) }
-    if b.kind == bf_handle() { return own_mode_borrowed(own_dset_union(b.d, named), own_roots_with(b.roots, local), key) }
-    return own_mode_borrowed(named, own_roots_one(local), key)
-}
-
-func temp_array_slice(env: *OwnModeEnv, array_id: int64, site: int64) -> OwnMode {
-    tmp: OwnRoot = own_root_frame(fo_temp(), site, "")
-    m: OwnMode = own_tree_whole(own_judge(env, array_id))
-    key: OwnViewKey = own_key_unknown(own_expr_ty(env, array_id))
-    if m.kind == om_borrowed() || vec_len(m.roots) > 0 { return own_mode_borrowed(m.d, own_roots_with(m.roots, tmp), key) }
-    return own_mode_borrowed(own_dset_empty(), own_roots_one(tmp), key)
-}
-
-/** A conversion of a value to an interface value (OP6): a view rooted at the box the
- *  conversion makes, a frame object of the block holding it, plus the source's roots: a
- *  borrowed source's, and a named owner's L(x), since the box is a shallow copy that
- *  points into the owner's storage.
- *  @params m - The converted value's leaf
- *  @params site - The conversion's node
- *  @params src_ty - The converted value's type, which stands in for the key's holder
- *  @returns {OwnMode} - The borrowed leaf */
-export func own_to_interface(m: OwnMode, site: int64, src_ty: int64) -> OwnMode {
-    box: *Vector<OwnRoot> = own_roots_one(own_root_frame(fo_iface_box(), site, ""))
-    if m.kind == om_borrowed() || str_len(m.named) > 0 { return own_mode_borrowed(m.d, own_roots_union(box, m.roots), m.key) }
-    return own_mode_borrowed(m.d, box, own_key_unknown(src_ty))
 }
 
 /** The leaf of an expression read where a value of type want is expected, with the
