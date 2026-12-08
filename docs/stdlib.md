@@ -693,7 +693,7 @@ vec_free(v)
 free(v)
 ```
 
-`vec_append` moves the elements rather than copying them: they arrive in `dst` bitwise, in order, the way a push stores one, so an owned string or a managed pointer element changes owner and nothing is freed twice. `dst` grows once, to the first doubling of its capacity that holds both, and `src` is left an empty vector with no buffer, which a push grows again and which `vec_free` and `free` release safely. Appending a vector to itself changes nothing, and an empty `src` only gives up its buffer.
+`vec_append` moves the elements rather than copying them: they arrive in `dst` bitwise, in order, the way a push stores one, so an owned string or a managed pointer element changes owner and nothing is freed twice. `dst` grows once, to the first doubling of its capacity that holds both, and `src` is left an empty vector with no buffer, which a push grows again and which `vec_free` and `free` release safely. Appending a vector to itself, one `Vector` reached through two pointers, changes nothing, and an empty `src` only gives up its buffer. `dst` and `src` must not be two `Vector` values over one buffer, a copy such as `alloc(*v)` beside `v`: the append frees that buffer as `src`'s while `dst` still holds it, and nothing checks for it, the same as a push or a free through such a copy.
 
 ```text
 vec_append(all, batch)       // batch's elements now belong to all
