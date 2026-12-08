@@ -1,0 +1,138 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+
+/** Completes entries the ground checker deliberately bypasses while checking a body
+ *  G1: tccall reads direct signatures without infer_expr, print skips format literals,
+ *  and tclet checks alloc() directly against its annotation without memoizing the call
+ *  Context-typed allocations and literal slots retain their checked written types
+ *  @params types - Signatures collected in the real ground arena
+ *  @params module - The checked ground module
+ *  @params table - The real memo with its written interface types restored
+ *  @returns {void} - Adds only those omitted, exactly typed entries */
+export func own_sum_ground_complete(types: *OwnTypes, module: *Ast, table: *Map<int64, int64>) -> void {
+    env: *OwnModeEnv = own_env_new(types, module, table)
+    graph: *OwnSumGraph = own_sum_inventory(env)
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id >= 0 { continue }
+        events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+        for j in 0..vec_len(events) { complete_event(env, vec_get(events, j)) }
+        own_sum_drop_events(node)
+    }
+}
+
+func complete_event(env: *OwnModeEnv, event: OwnSumEvent) -> void {
+    if event.kind == ev_enter_expr() { complete_expression(env, event.id); return }
+    if event.kind == ev_enter_stmt() { complete_statement(env, event.id); return }
+    if event.kind == ev_leave_expr() || event.kind == ev_leave_stmt() { return }
+    if event.kind == ev_enter_scope() || event.kind == ev_leave_scope() { return }
+    if event.kind == ev_enter_lambda() || event.kind == ev_leave_lambda() { return }
+    if event.kind == ev_pattern() || event.kind == ev_for() { return }
+    fault_raise(FaultClass.Internal, "internal: ground memo completion met an unknown walk event")
+}
+
+func complete_expression(env: *OwnModeEnv, id: int64) -> void {
+    expression: ExprNode = vec_get((*(*env).ast).exprs, id)
+    shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_call() {
+        // G1: an unvisited async operand can hide a local with a declaration's name
+        if map_has((*env).expr_ty, id) { complete_callee(env, expression.a) }
+        return
+    }
+    if shape == xs_struct() { complete_fields(env, expression); return }
+    if shape == xs_str() {
+        if !map_has((*env).expr_ty, id) { map_put((*env).expr_ty, id, ty_str((*(*env).ot).ty)) }
+        return
+    }
+    if shape == xs_literal() || shape == xs_ident() || shape == xs_unary() || shape == xs_binary() { return }
+    if shape == xs_field() || shape == xs_index() || shape == xs_range() || shape == xs_tuple() { return }
+    if shape == xs_array() || shape == xs_lambda() || shape == xs_match() { return }
+    if shape == xs_ifexpr() || shape == xs_do() || shape == xs_await() || shape == xs_sizeof() { return }
+    if shape == xs_collect() || shape == xs_fstr() || shape == xs_incdec() || shape == xs_zero() { return }
+    if expression.kind == xk_try() { return }
+    fault_raise(FaultClass.Internal, "internal: ground memo completion met an unknown expression kind")
+}
+
+func complete_callee(env: *OwnModeEnv, id: int64) -> void {
+    if map_has((*env).expr_ty, id) { return }
+    callee: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if callee.kind != xk_ident() { return }
+    signatures: *TypeSigs = (*(*env).ot).sigs
+    name: string = ast_name((*env).ast, callee.a)
+    if !sig_has_fn(signatures, name) { return }
+    // A local callee is always inferred by tccall; only a direct declaration bypasses its memo
+    signature: FnSig = sig_fn(signatures, name)
+    parameters: *Vector<int64> = alloc(vec_new())
+    for i in 0..signature.raw_params.len { vec_push(parameters, sig_ty_at(signatures, signature.raw_params, i)) }
+    mut result: int64 = signature.raw_ret
+    if signature.is_async { result = ty_future((*(*env).ot).ty, result) }
+    map_put((*env).expr_ty, id, ty_func((*(*env).ot).ty, parameters, result))
+}
+
+func complete_statement(env: *OwnModeEnv, id: int64) -> void {
+    statement: StmtNode = vec_get((*(*env).ast).stmts, id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { complete_allocation(env, statement); return }
+    if kind == sk_assign() { complete_context(env, statement.b, own_expr_ty(env, statement.a)); return }
+    if kind == sk_assign_op() || kind == sk_dassign() { return }
+    if kind == sk_return() || kind == sk_expr() || kind == sk_defer() { return }
+    if kind == sk_if() || kind == sk_while() || kind == sk_for() || kind == sk_match() { return }
+    if kind == sk_break() || kind == sk_continue() { return }
+    fault_raise(FaultClass.Internal, "internal: ground memo completion met an unknown statement kind")
+}
+
+func complete_allocation(env: *OwnModeEnv, statement: StmtNode) -> void {
+    if statement.b != 1 { return }
+    module: *Ast = (*env).ast
+    binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a))
+    if binding.ty < 0 { return }
+    complete_context(env, statement.c, own_sum_type(env, binding.ty))
+}
+
+func complete_fields(env: *OwnModeEnv, expression: ExprNode) -> void {
+    module: *Ast = (*env).ast
+    name: string = ast_name(module, expression.a)
+    mut i: int64 = 0
+    while i < expression.c {
+        field: string = ast_name(module, vec_get((*module).kids, expression.b + i))
+        declared: int64 = own_field_type((*env).ot, name, field)
+        complete_context(env, vec_get((*module).kids, expression.b + i + 1), declared)
+        i = i + 2
+    }
+}
+
+func complete_context(env: *OwnModeEnv, id: int64, declared: int64) -> void {
+    if id < 0 || declared < 0 { return }
+    module: *Ast = (*env).ast
+    value: ExprNode = vec_get((*module).exprs, id)
+    // MD3: literal slots convert to their written aggregate type; inputs keep theirs
+    if is_literal_context(value, ty_get((*(*env).ot).ty, declared).kind) {
+        map_put((*env).expr_ty, id, declared)
+        return
+    }
+    if value.kind != xk_call() { return }
+    callee: ExprNode = vec_get((*module).exprs, value.a)
+    if callee.kind != xk_ident() { return }
+    name: string = ast_name(module, callee.a)
+    if sig_has_fn((*(*env).ot).sigs, name) { return }
+    // G1: tclet skips alloc(); tcsitecall deliberately leaves alloc_bytes open
+    if (str_eq(name, "alloc") && value.c == 0) || str_eq(name, "alloc_bytes") {
+        map_put((*env).expr_ty, id, declared)
+    }
+}
+
+func is_literal_context(value: ExprNode, kind: int64) -> bool {
+    return (value.kind == xk_array() && kind == tyk_array()) || (value.kind == xk_tuple() && kind == tyk_tuple())
+}

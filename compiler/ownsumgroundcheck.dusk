@@ -1,0 +1,96 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownrec
+@import ownsum
+@import ownsumdata
+@import ownsumground
+
+/** Exercises the real memo, declaration omissions, and nested written interfaces
+ *  @returns {string} - A module accepted by the surface and ground type passes */
+export func own_sum_ground_source() -> string {
+    return "@paradigm procedural\n" +
+        "interface Reader { text() -> string }\n" +
+        "struct Rec { name: string }\n" +
+        "impl Reader for Rec { func text() -> string { return self.name } }\n" +
+        "struct Readers { values: Reader[1] }\n" +
+        "func direct(reader: Reader) -> string { return reader.text() }\n" +
+        "func nested(readers: Readers) -> string { return readers.values[0].text() }\n" +
+        "func callback(read: (Reader) -> string, reader: Reader) -> string { return read(reader) }\n" +
+        "func identity<T>(value: T) -> T { return value }\n" +
+        "func instances() -> void { identity(1); identity(\"text\") }\n" +
+        "func error_message(problem: error) -> string { return problem.message }\n" +
+        "func allocation() -> *Rec { pointer: *Rec = alloc(); return pointer }\n" +
+        "func bytes(count: int64) -> void { pointer: *raw char = alloc_bytes(count); free(pointer) }\n" +
+        "func local(identity: (string) -> string, value: string) -> string { return identity(value) }\n" +
+        "struct Future<T> { h: *void, gen: int64 }\n" +
+        "async func task(value: string) -> void {}\n" +
+        "func skipped(local: (string) -> string, value: string) -> void { async_run(task(local(value))) }\n"
+}
+
+/** Checks that summaries consume the checked arena and preserve interface dispatch
+ *  @params typed - The real ground inputs
+ *  @params result - Summaries of those inputs
+ *  @returns {void} - Faults on a lost type, mode, or opaque-call bound */
+export func own_sum_check_ground(typed: OwnSumGround, result: *OwnSumModule) -> void {
+    require(vec_len(typed.errors) == 0, "the fixture failed the ground pass")
+    for i in 0..map_len(typed.table) {
+        actual: int64 = map_val_at(typed.table, i)
+        require(actual >= 0 && actual < vec_len((*(*typed.types).ty).nodes), "a memo type belongs to another arena")
+    }
+    message: OwnResultRec = own_rec_result(record_at(result, "error_message"), 0)
+    // S5a: error's builtin storage has no declared owning field path in K
+    require(message.mode == om_borrowed() && vec_contains(message.views, 0), "error.message lost its typed view")
+    require(own_rec_result(record_at(result, "identity$string"), 0).mode == om_borrowed(), "the string instance lost its view")
+    require(own_rec_result(record_at(result, "identity$int64"), 0).mode == om_none(), "the integer instance acquired a mode")
+    require(own_rec_result(record_at(result, "allocation"), 0).mode == om_owned(), "annotated alloc lost its owner")
+    bytes: OwnParamRec = own_rec_param(record_at(result, "bytes"), 0)
+    require(!bytes.mutates && !bytes.releases_top, "fresh bytes invented a caller release")
+    require(map_has((*result).recs, "Reader.text#dispatch"), "written interface dispatch disappeared")
+    require((*record_at(result, "direct")).pumps && (*record_at(result, "nested")).pumps, "an interface call acquired a concrete body")
+    require(own_rec_param(record_at(result, "callback"), 0).calls, "a written function type lost its call")
+    require(own_rec_param(record_at(result, "local"), 0).calls, "a local callable acquired the same-spelled declaration")
+    check_skipped_callee(typed, result)
+}
+
+func check_skipped_callee(typed: OwnSumGround, result: *OwnSumModule) -> void {
+    index: int64 = unwrap_or(map_get((*(*result).graph).indices, "skipped"), -1)
+    require(index >= 0, "the skipped-operand fixture has no body")
+    node: OwnSumNode = vec_get((*(*result).graph).nodes, index)
+    module: *Ast = (*(*result).env).ast
+    function: FuncNode = vec_get((*module).funcs, node.function_id)
+    block: BlockNode = vec_get((*module).blocks, function.body)
+    require(block.len == 1, "the skipped-operand fixture changed its body")
+    statement: StmtNode = vec_get((*module).stmts, vec_get((*module).kids, block.off))
+    require(statement.kind == sk_expr(), "the skipped-operand fixture changed its statement")
+    pump: ExprNode = vec_get((*module).exprs, statement.a)
+    task: ExprNode = first_argument(module, pump)
+    callback: ExprNode = first_argument(module, task)
+    require(callback.kind == xk_call(), "the skipped-operand fixture changed its callback")
+    require(!map_has(typed.table, callback.a), "an unvisited local callee acquired a global signature")
+    require(own_rec_param(record_at(result, "skipped"), 0).calls, "an untyped local callable lost its call bound")
+}
+
+func first_argument(module: *Ast, call: ExprNode) -> ExprNode {
+    require(call.kind == xk_call() && call.c == 1, "the skipped-operand fixture changed its call")
+    return vec_get((*module).exprs, vec_get((*module).kids, call.b))
+}
+
+func record_at(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: ground summary fixture has no record for " + name) }
+    }
+    return own_rec_bodyless((*(*result).env).ot, name, alloc(vec_new()), -1)
+}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: ground summary fixture failed: " + message) }
+}
