@@ -14,6 +14,7 @@
 @import tysigs
 @import ast
 @import ownclass
+@import ownreach
 
 // The kinds of a root, 1.3: L a fresh local or frame object, P a parameter, H a heap
 // object of a type, G a guard, R a raw local buffer
@@ -177,6 +178,20 @@ func push_new_roots(out: *Vector<OwnRoot>, src: *Vector<OwnRoot>) -> void {
 export func own_roots_one(r: OwnRoot) -> *Vector<OwnRoot> {
     out: *Vector<OwnRoot> = alloc(vec_new())
     vec_push(out, r)
+    return out
+}
+
+/** The roots of a set that a read below the first pointer hop keeps (S5a, I2): every
+ *  root but L(x) of a binding, which stands only for hop counts 0 and 1. Frame objects
+ *  (a temporary, a box, an environment) stay, since they own what lies below them.
+ *  @params rs - The set
+ *  @returns {*Vector<OwnRoot>} - A new set without binding L roots */
+export func own_roots_past_first_hop(rs: *Vector<OwnRoot>) -> *Vector<OwnRoot> {
+    out: *Vector<OwnRoot> = alloc(vec_new())
+    for i in 0..vec_len(rs) {
+        r: OwnRoot = vec_get(rs, i)
+        if r.kind != rk_local() || r.idx != fo_binding() { vec_push(out, r) }
+    }
     return out
 }
 
@@ -344,6 +359,18 @@ export func own_place_then(p: OwnPlace, s: OwnStep) -> OwnPlace {
     return OwnPlace { root: p.root, steps: steps }
 }
 
+/** The place with every step of a path appended, a new place.
+ *  @params p - The place
+ *  @params steps - The steps, in order
+ *  @returns {OwnPlace} - The extended place */
+export func own_place_then_all(p: OwnPlace, steps: *Vector<OwnStep>) -> OwnPlace {
+    mut q: OwnPlace = p
+    for i in 0..vec_len(steps) {
+        q = own_place_then(q, vec_get(steps, i))
+    }
+    return q
+}
+
 /** The place naming a binding, with an empty path.
  *  @params name - The binding
  *  @returns {OwnPlace} - The place */
@@ -413,7 +440,9 @@ func step_text(base: string, s: OwnStep) -> string {
     return out
 }
 
-/** The place an expression names, or false for a value (1.3). self.f is read as
+/** The place an expression names, or false for a value (1.3). An identifier's root is
+ *  the binding key the owner pass mapped it to in idents, or its spelling when idents
+ *  has no entry for it (a name no binding shadows). self.f is read as
  *  (*self).f (S6a); an index into a value whose type the table gives as *raw T is a raw
  *  slot. An index whose value is not an integer literal is [*], and a slice
  *  expression (an index by a range) is a value. A try is no place; any kind the shape
@@ -421,22 +450,23 @@ func step_text(base: string, s: OwnStep) -> string {
  *  @params a - The module
  *  @params t - The type arena the table's ids index
  *  @params expr_ty - The type of each expression id, or an empty table
+ *  @params idents - The binding key of each identifier expression, or an empty table
  *  @params id - The expression
  *  @returns {(bool, OwnPlace)} - Whether it is a place, and the place */
-export func own_place_of(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, id: int64) -> (bool, OwnPlace) {
+export func own_place_of(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, idents: *Map<int64, string>, id: int64) -> (bool, OwnPlace) {
     none: OwnPlace = own_place_root("")
     if id < 0 { return (false, none) }
     e: ExprNode = vec_get((*a).exprs, id)
     shape: int64 = own_expr_shape(e.kind)
-    if shape == xs_ident() { return (true, own_place_root(ast_name(a, e.a))) }
-    if shape == xs_field() { return place_of_field(a, t, expr_ty, e) }
-    if shape == xs_unary() && e.a == uop_deref() { return place_of_deref(a, t, expr_ty, e.b) }
-    if shape == xs_index() { return place_of_index(a, t, expr_ty, e) }
+    if shape == xs_ident() { return (true, own_place_root(unwrap_or(map_get(idents, id), ast_name(a, e.a)))) }
+    if shape == xs_field() { return place_of_field(a, t, expr_ty, idents, e) }
+    if shape == xs_unary() && e.a == uop_deref() { return place_of_deref(a, t, expr_ty, idents, e.b) }
+    if shape == xs_index() { return place_of_index(a, t, expr_ty, idents, e) }
     return (false, none)
 }
 
-func place_of_field(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, e: ExprNode) -> (bool, OwnPlace) {
-    ok, base := own_place_of(a, t, expr_ty, e.a)
+func place_of_field(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, idents: *Map<int64, string>, e: ExprNode) -> (bool, OwnPlace) {
+    ok, base := own_place_of(a, t, expr_ty, idents, e.a)
     if !ok { return (false, base) }
     field: OwnStep = OwnStep { kind: pe_field(), name: ast_name(a, e.b), idx: -1 }
     if vec_len(base.steps) == 0 && str_eq(base.root, "self") {
@@ -446,14 +476,14 @@ func place_of_field(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, e: ExprNo
     return (true, own_place_then(base, field))
 }
 
-func place_of_deref(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, inner: int64) -> (bool, OwnPlace) {
-    ok, base := own_place_of(a, t, expr_ty, inner)
+func place_of_deref(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, idents: *Map<int64, string>, inner: int64) -> (bool, OwnPlace) {
+    ok, base := own_place_of(a, t, expr_ty, idents, inner)
     if !ok { return (false, base) }
     return (true, own_place_then(base, OwnStep { kind: pe_deref(), name: "", idx: -1 }))
 }
 
-func place_of_index(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, e: ExprNode) -> (bool, OwnPlace) {
-    ok, base := own_place_of(a, t, expr_ty, e.a)
+func place_of_index(a: *Ast, t: *TyArena, expr_ty: *Map<int64, int64>, idents: *Map<int64, string>, e: ExprNode) -> (bool, OwnPlace) {
+    ok, base := own_place_of(a, t, expr_ty, idents, e.a)
     if !ok { return (false, base) }
     ix: ExprNode = vec_get((*a).exprs, e.b)
     if own_expr_shape(ix.kind) == xs_range() { return (false, base) }
@@ -564,232 +594,6 @@ export func own_anchor_text(t: *TyArena, a: OwnAnchor) -> string {
     sb_free(b)
     free(b)
     return out
-}
-
-// The backing kinds of 1.7: the content an owning slot holds, or the buffer of the holder
-export func bk_content() -> int64 { return 1 }
-export func bk_buffer() -> int64 { return 2 }
-
-/** What a view reads, for the hit test (1.7): the backing kind, the holder type (-1
- *  unknown, when a far summary hides it), the holder's anchor, and the type of the
- *  view's root, whose reach stands in for an unknown holder. */
-export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64 }
-
-/** A release class (1.7), the quadruple (kind, holder, anchor, σ): σ is the type of the
- *  slot's content; holder -1 with anchor ? is the class (content, ?, ?, τ) a taken
- *  parameter adds. */
-export struct OwnRelClass { kind: int64, holder: int64, anchor: OwnAnchor, sigma: int64 }
-
-// The verdicts of the hit test: no hit, a direct hit, a closure hit
-export func hit_none() -> int64 { return 0 }
-export func hit_direct() -> int64 { return 1 }
-export func hit_closure() -> int64 { return 2 }
-
-/** The hit test of 1.7: whether a release class may end a view. Direct: the holders
- *  agree (or the view's holder is unknown and the class's holder is in the reach of
- *  the view's root type, or the class's holder is unknown), the anchors overlap, and
- *  either the class releases content or the view reads a buffer. Closure: the class
- *  releases content of type σ and the view's holder lies in oreach(σ) at any anchor,
- *  or the holder is unknown and the root's reach meets oreach(σ).
- *  @params ot - The class tables
- *  @params w - The view
- *  @params c - The release class
- *  @returns {int64} - hit_none, hit_direct, or hit_closure */
-export func own_hit(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> int64 {
-    if hits_direct(ot, w, c) { return hit_direct() }
-    if hits_closure(ot, w, c) { return hit_closure() }
-    return hit_none()
-}
-
-func hits_direct(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> bool {
-    if c.kind != bk_content() && w.kind != bk_buffer() { return false }
-    if !own_anchors_overlap(w.anchor, c.anchor) { return false }
-    if c.holder < 0 { return true }
-    if w.holder >= 0 { return w.holder == c.holder }
-    return own_reach_has(own_reach(ot, w.root_ty), c.holder)
-}
-
-func hits_closure(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> bool {
-    if c.kind != bk_content() { return false }
-    sigma: OwnReach = own_oreach(ot, c.sigma)
-    if w.holder >= 0 { return own_reach_has(sigma, w.holder) }
-    return own_reach_meets(own_reach(ot, w.root_ty), sigma)
-}
-
-/** Whether the release of a whole object of type τ ends a view (1.7, I6): the view's
- *  holder lies in oreach(τ), at any anchor, or the holder is unknown and the root's
- *  reach meets oreach(τ). The same statement as the closure arm, for an object.
- *  @params ot - The class tables
- *  @params w - The view
- *  @params tau - The released object's type
- *  @returns {bool} - true when the view ends */
-export func own_release_hits(ot: *OwnTypes, w: OwnViewKey, tau: int64) -> bool {
-    c: OwnRelClass = OwnRelClass { kind: bk_content(), holder: -1, anchor: own_anchor_unknown(), sigma: tau }
-    return hits_closure(ot, w, c)
-}
-
-/** A callee's release class seen at a call (1.7): param(i) replaced by the anchor of
- *  argument i, local(x) for a fresh unshared local, ? when the argument has none. Other
- *  anchors pass through.
- *  @params c - The callee's class
- *  @params args - The anchor of each argument, by parameter index
- *  @returns {OwnRelClass} - The class at the call */
-export func own_relclass_at_call(c: OwnRelClass, args: *Vector<OwnAnchor>) -> OwnRelClass {
-    if c.anchor.kind != ak_param() { return c }
-    mut a: OwnAnchor = own_anchor_unknown()
-    if c.anchor.idx >= 0 && c.anchor.idx < vec_len(args) { a = vec_get(args, c.anchor.idx) }
-    return OwnRelClass { kind: c.kind, holder: c.holder, anchor: a, sigma: c.sigma }
-}
-
-/** The text of a release class: (content, Rec, Bag.rec, string).
- *  @params t - The type arena
- *  @params c - The class
- *  @returns {string} - Its text */
-export func own_relclass_text(t: *TyArena, c: OwnRelClass) -> string {
-    mut kind: string = "content"
-    if c.kind == bk_buffer() { kind = "buffer" }
-    mut holder: string = "?"
-    if c.holder >= 0 { holder = ty_src(t, c.holder) }
-    return "(" + kind + ", " + holder + ", " + own_anchor_text(t, c.anchor) + ", " + ty_src(t, c.sigma) + ")"
-}
-
-/** Where a walk down a place's path stands (1.7): the type of the storage reached, the
- *  holder of that storage and the holder's anchor, and the anchor of the slot the
- *  storage sits in, which becomes the anchor of the next holder a dereference reaches. */
-export struct OwnPathWalk { ty: int64, holder: int64, anchor: OwnAnchor, slot: OwnAnchor }
-
-/** The view key of a place (1.7): its holder, the type whose slot owns the backing,
- *  and that holder's anchor. A by value step (a field, an array element) stays in the
- *  holder's block; a dereference reaches a new holder, anchored at the slot the pointer
- *  was read from, ? through a Ref, a raw pointer, a slice element, a tuple member, or a
- *  holder of a leaked type (GV1).
- *  @params ot - The class tables
- *  @params p - The place
- *  @params root_ty - The type of the place's root binding
- *  @params root_anchor - The anchor of the root's object: local(x) for a fresh unshared
- *    local, param(i) for a parameter, the place's anchor for a handle binding, else ?
- *  @returns {OwnViewKey} - The content key; holder -1 when the path leaves the types */
-export func own_place_key(ot: *OwnTypes, p: OwnPlace, root_ty: int64, root_anchor: OwnAnchor) -> OwnViewKey {
-    mut w: OwnPathWalk = OwnPathWalk { ty: root_ty, holder: root_ty, anchor: root_anchor, slot: root_anchor }
-    for i in 0..vec_len(p.steps) {
-        w = own_walk_step(ot, w, vec_get(p.steps, i))
-    }
-    return OwnViewKey { kind: bk_content(), holder: w.holder, anchor: own_anchor_for_holder(ot, w.holder, w.anchor), root_ty: root_ty }
-}
-
-/** One step of a path walk (1.7).
- *  @params ot - The class tables
- *  @params w - Where the walk stands
- *  @params s - The step
- *  @returns {OwnPathWalk} - Where it stands after the step */
-export func own_walk_step(ot: *OwnTypes, w: OwnPathWalk, s: OwnStep) -> OwnPathWalk {
-    lost: OwnPathWalk = OwnPathWalk { ty: -1, holder: -1, anchor: own_anchor_unknown(), slot: own_anchor_unknown() }
-    if w.ty < 0 { return lost }
-    n: TyNode = ty_get((*ot).ty, w.ty)
-    if s.kind == pe_deref() { return walk_deref(ot, w, n, lost) }
-    if s.kind == pe_field() { return walk_field(ot, w, n, s.name, lost) }
-    if s.kind == pe_raw() && n.kind == tyk_rawptr() {
-        mut slot: OwnAnchor = own_anchor_unknown()
-        if w.holder >= 0 { slot = own_anchor_elem(w.holder) }
-        return OwnPathWalk { ty: n.a, holder: w.holder, anchor: w.anchor, slot: slot }
-    }
-    if n.kind == tyk_array() {
-        return OwnPathWalk { ty: n.a, holder: w.holder, anchor: w.anchor, slot: own_anchor_elem(w.ty) }
-    }
-    // An element through a slice views storage another slot owns, which the slice hides
-    if n.kind == tyk_slice() { return OwnPathWalk { ty: n.a, holder: -1, anchor: own_anchor_unknown(), slot: own_anchor_unknown() } }
-    return lost
-}
-
-// A managed pointer reaches its pointee, a new holder anchored at the slot it was read
-// from; *raw T and anything else hides it
-func walk_deref(ot: *OwnTypes, w: OwnPathWalk, n: TyNode, lost: OwnPathWalk) -> OwnPathWalk {
-    if n.kind == tyk_ptr() && own_class(ot, w.ty) == oc_owned() {
-        a: OwnAnchor = own_anchor_for_holder(ot, n.a, w.slot)
-        return OwnPathWalk { ty: n.a, holder: n.a, anchor: a, slot: a }
-    }
-    if n.kind == tyk_rawptr() { return OwnPathWalk { ty: n.a, holder: -1, anchor: own_anchor_unknown(), slot: own_anchor_unknown() } }
-    if n.kind == tyk_named() && own_is_ref_type(ot, w.ty) {
-        // TODO: Ref<T> has no pointee in ty.dusk yet; its target type comes with the type pass's kind
-        return lost
-    }
-    return lost
-}
-
-// A field of a struct is a slot S.f inside the holder's block; a tuple member's slot is ?
-func walk_field(ot: *OwnTypes, w: OwnPathWalk, n: TyNode, f: string, lost: OwnPathWalk) -> OwnPathWalk {
-    if n.kind == tyk_tuple() {
-        k: int64 = tuple_member_index(f)
-        if k < 0 || k >= n.len { return lost }
-        mty: int64 = vec_get((*(*ot).ty).kids, n.off + k)
-        return OwnPathWalk { ty: mty, holder: w.holder, anchor: w.anchor, slot: own_anchor_unknown() }
-    }
-    if n.kind != tyk_named() { return lost }
-    fty: int64 = own_field_type(ot, ty_name((*ot).ty, w.ty), f)
-    if fty < 0 { return lost }
-    return OwnPathWalk { ty: fty, holder: w.holder, anchor: w.anchor, slot: own_anchor_field(w.ty, f) }
-}
-
-func tuple_member_index(f: string) -> int64 {
-    n: int64 = str_len(f)
-    if n == 0 { return -1 }
-    mut v: int64 = 0
-    for i in 0..n {
-        c: int64 = f[i]
-        if c < 48 || c > 57 { return -1 }
-        v = v * 10 + c - 48
-    }
-    return v
-}
-
-/** The type of a struct's field, interface names intact and a mangled future restored.
- *  @params ot - The class tables
- *  @params sname - The struct
- *  @params f - The field
- *  @returns {int64} - The field's type, -1 when the struct declares no such field */
-export func own_field_type(ot: *OwnTypes, sname: string, f: string) -> int64 {
-    s: *TypeSigs = (*ot).sigs
-    k: int64 = sig_field_index(s, sname, f)
-    if k < 0 { return -1 }
-    st: StructSig = sig_struct(s, sname)
-    fs: FieldSig = vec_get((*s).fields, st.off + k)
-    return unmangle((*ot).ty, fs.raw, (*s).future_elems)
-}
-
-/** Whether a type is Ref<T>, by its reserved name, when the module declares no type of
- *  that name. TODO: a kind of its own once the type pass types Ref<T>.
- *  @params ot - The class tables
- *  @params id - The type
- *  @returns {bool} - true for a Ref */
-export func own_is_ref_type(ot: *OwnTypes, id: int64) -> bool {
-    n: TyNode = ty_get((*ot).ty, id)
-    if n.kind != tyk_named() { return false }
-    name: string = ty_name((*ot).ty, id)
-    s: *TypeSigs = (*ot).sigs
-    if map_has((*s).structs, name) || map_has((*s).enums, name) { return false }
-    base: string = base_type_name(name)
-    is_ref: bool = str_eq(base, "Ref")
-    free(base)
-    return is_ref
-}
-
-/** The text of a view key: content Rec at Bag.rec.
- *  @params t - The type arena
- *  @params w - The view
- *  @returns {string} - Its text */
-export func own_viewkey_text(t: *TyArena, w: OwnViewKey) -> string {
-    mut kind: string = "content"
-    if w.kind == bk_buffer() { kind = "buffer" }
-    mut holder: string = "?"
-    if w.holder >= 0 { holder = ty_src(t, w.holder) }
-    return kind + " " + holder + " at " + own_anchor_text(t, w.anchor)
-}
-
-/** The view key of nothing known: holder unknown, anchor ?.
- *  @params root_ty - The root's type, whose reach stands in, or -1
- *  @returns {OwnViewKey} - The key */
-export func own_key_unknown(root_ty: int64) -> OwnViewKey {
-    return OwnViewKey { kind: bk_content(), holder: -1, anchor: own_anchor_unknown(), root_ty: root_ty }
 }
 
 /** The empty root set.
