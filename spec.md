@@ -1729,6 +1729,8 @@ An interface declaration takes no type parameters of its own. `interface Speaker
 
 A method takes no type parameters of its own either, in a plain `impl` and in an interface `impl` alike. `func pick<T>(xs: T[]) -> T` inside an `impl` is refused at its declaration, whether or not anything calls it, `the method 'pick' on 'M' declares its own type parameter 'T', and a method cannot take type parameters, since it compiles to one body for every call; write it as a free function that takes the receiver as its first parameter, as in 'func pick<T>(recv: M, ...)', or spell the parameter as a concrete type`. Monomorphization makes one copy of a generic function per set of type arguments, but a method keeps one body, so a type parameter of its own would be read at whatever layout each call's arguments carry. Through 2.0.0-alpha.2 the declaration passed check, `m.pick(fs)` over a `float64[]` printed the bits of 2.5 as an integer, and a pointer and an integer bound to one such parameter failed in `clang`. The free function `func pick<T>(m: M, xs: T[]) -> T` is monomorphized per call like any other.
 
+A method call has the result its method declares, on every receiver form: a binding, a pointer, a field, an element, a dereference, a struct temporary, and another call's result, so `c.me().get()` has the type `get` declares. Through an interface value it has the result the interface declares, and a call through a field of function type has the field's result. A method's result therefore meets every rule a named function's result meets, an annotation, a width, an argument, and the must handle rule of [Every Error Must Be Handled](#every-error-must-be-handled): `x := c.fail()` with `fail() -> error` binds an error that must be handled, and `x: int8 = c.get()` over an `int64` result is refused at the annotation. A method called on a value whose type is a type parameter has its result on each instance of the generic.
+
 An enum value cannot stand where an interface is expected. Handing one to an interface parameter, binding one to an interface annotation, and returning one as an interface are each rejected, `cannot use the enum 'Opt' as interface 'Sized'; only a struct can implement an interface, so wrap the enum in one`, which names the fix. An interface value is a data pointer paired with a vtable pointer, only a struct can carry the `impl` that fills the vtable, and an enum named as an impl's receiver is refused where it is written, so an enum reaching an interface slot has nothing to dispatch through. Before 1.13.3 the pairing went unjudged, since the interface erases to a wildcard every ordinary comparison agrees with, and the value reached code generation where the dispatched call had no vtable to read.
 
 ### Structs
@@ -1974,6 +1976,8 @@ The tuple return is destructured at the call site. Both values must be bound to 
 y, e := x.pop_back()
 e.ignore()   // explicit, visible, greppable suppression
 ```
+
+The rule reads a binding's value by the type of the call that produced it, whatever the callee: a named function, a function value, a method on any receiver, an interface method, a field of function type, and `fold`, `map`, and `reduce`. So `x := c.fail()`, `v, e := s.get()` through an interface value `s`, and `r := fold(xs, e0, keep)` each bind an error that must be handled, where through 2.0.0-alpha.2 a method's or a higher order builtin's error bound this way was never held to the rule. Inside a generic body, a method called on a value of a type parameter is typed only on each instance, where the rule does not run, so an error bound from such a call is not yet held to it.
 
 Unlike Go, `_` does not suppress an error. dusk has the discard `_` since 2.0.0, but a `_` that stands for the error member of a binding list is refused, so `ignore()` stays the one way to drop one. The difference is that `ignore()` is a visible, searchable acknowledgement in the source, while `_` would hide the decision. An unhandled error binding is a compile error.
 
@@ -2693,6 +2697,8 @@ A `string` hashes by its content, not its pointer, so two strings with the same 
 | reduce  | reduces a collection to one value  |
 | fold    | fold left or right                 |
 | foreach | iterates for side effects          |
+
+Each call has a type where it is written: `map` gives a slice of the callback's result, `filter` a slice of the collection's element, `fold` the callback's result, `reduce` the element beside an `error`, `(T, error)`, and `foreach` no value. So a binding of the result meets every rule a binding of a named function's result meets, `r := fold(xs, e0, f)` over a callback returning `error` binds an error that must be handled, and `n: int8 = fold(xs, 0, add)` over an `int64` callback is refused at its annotation. A collection or a callback whose type is a type parameter gives its result on each instance of the generic.
 
 ### Procedural Builtins (require `@paradigm procedural`)
 
