@@ -1,0 +1,587 @@
+/** ownselftest: the self test of the owner base, a root of its own that no pass calls.
+ *  `dusk run compiler/ownselftest.dusk <section>` parses a small module held in this
+ *  file, builds its signature tables, and prints what the owner base answers for it:
+ *  classes prints the type classes, the owned reach, and the leaked types; modes the
+ *  mode tree of every binding's initializer; anchors the place keys and the hit test;
+ *  records the summary record's text, join, and the bodyless and foreign records. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import lex
+@import lexcore
+@import dump
+@import parse
+@import parseitem
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import owntestty
+
+func src_of(lines: string[]) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    for i in 0..lines.len {
+        sb_push(b, lines[i])
+        sb_push_char(b, 10)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// Parses a module held as text, reporting any lexer or parser error
+func parse_src(src: string) -> *Ast {
+    n: int64 = str_len(src)
+    lx: *Lexer = lex(src, n)
+    p: *Parser = parser_new(lx_tokens(lx), src, lx_raw(lx), n)
+    a: *Ast = parse_module(p)
+    print_errors(src, lx_errors(lx))
+    print_errors(src, p_errors(p))
+    return a
+}
+
+func print_errors(src: string, errs: *Vector<Located>) -> void {
+    for i in 0..vec_len(errs) {
+        e: Located = vec_get(errs, i)
+        println("selftest: the module does not parse: " + e.msg + " at '" + substring(src, e.lo, e.hi) + "'")
+    }
+}
+
+func sigs_of(a: *Ast) -> *TypeSigs {
+    fe: *Map<string, int64> = alloc(map_new())
+    s: *TypeSigs = tysigs_new(a, ty_arena_new(), fe)
+    collect_sigs(s)
+    return s
+}
+
+func types_src() -> string {
+    lines: string[] = [
+        "@paradigm procedural",
+        "interface Show { show() -> void }",
+        "interface Drop { drop() -> void }",
+        "struct P { x: int64, y: float64 }",
+        "struct Named { name: string, n: int64 }",
+        "struct Win { rows: int64[], n: int64 }",
+        "struct Both { rows: int64[], name: string }",
+        "struct Handle { p: *raw int64, q: *void }",
+        "struct Box { b: *Named }",
+        "struct Fv { f: (int64) -> int64 }",
+        "struct FvOwned { f: (int64) -> int64, s: string }",
+        "struct Gen<T> { v: T }",
+        "struct GenView<T> { v: T, rows: int64[] }",
+        "struct Holder { s: Show }",
+        "struct Node { next: *Node, v: int64 }",
+        "struct Fd { fd: int64 }",
+        "struct Rows { rows: int64[] }",
+        "struct Ref { p: *int64 }",
+        "struct Vec2 { data: *raw string, len: int64 }",
+        "struct Buf { data: *raw string, len: int64 }",
+        "struct Bag { rec: *Named, list: *Buf }",
+        "enum Shape { Dot, Circle(r: float64) }",
+        "enum Msg { Quit, Text(s: string) }",
+        "enum Peek { Nothing, Slice(xs: int64[]) }",
+        "enum Tree { Leaf, Fork(l: *Tree, r: *Tree) }",
+        "impl Drop for Fd { func drop() -> void { } }",
+        "impl Drop for Rows { func drop() -> void { } }",
+        "impl Drop for Buf { func drop() -> void { } }",
+        "func main() -> void { }"
+    ]
+    return src_of(lines)
+}
+
+func print_class(ot: *OwnTypes, label: string, id: int64) -> void {
+    mut line: string = label + ": " + oc_name(own_class(ot, id))
+    if own_has_drop(ot, id) { line = line + " drop" }
+    if own_frame_bound(ot, id) { line = line + " frame_bound" }
+    println(line)
+}
+
+// The class of every struct, enum, and interface the module declares, in source order
+func print_declared(ot: *OwnTypes, a: *Ast) -> void {
+    t: *TyArena = (*ot).ty
+    items: *Vector<ItemNode> = (*a).items
+    for i in 0..vec_len(items) {
+        it: ItemNode = vec_get(items, i)
+        mut name: string = ""
+        if it.kind == ik_struct() { name = ast_name(a, vec_get((*a).structs, it.id).name) }
+        if it.kind == ik_enum() { name = ast_name(a, vec_get((*a).enums, it.id).name) }
+        if it.kind == ik_interface() { name = ast_name(a, vec_get((*a).interfaces, it.id).name) }
+        if str_len(name) > 0 { print_class(ot, name, ty_named(t, name)) }
+    }
+}
+
+func one_ty(x: int64) -> *Vector<int64> {
+    v: *Vector<int64> = alloc(vec_new())
+    vec_push(v, x)
+    return v
+}
+
+func two_tys(x: int64, y: int64) -> *Vector<int64> {
+    v: *Vector<int64> = one_ty(x)
+    vec_push(v, y)
+    return v
+}
+
+func print_built(ot: *OwnTypes) -> void {
+    t: *TyArena = (*ot).ty
+    i64: int64 = ty_int(t, 64)
+    str: int64 = ty_str(t)
+    fn: int64 = ty_func(t, one_ty(i64), i64)
+    built: int64[] = [
+        i64, ty_uint(t, 8), ty_float(t, 64), ty_bool(t), ty_char(t), ty_rune(t), ty_unit(t),
+        str, ty_error(t), ty_thread(t), ty_ptr(t, ty_named(t, "Named")), ty_ptr(t, ty_unit(t)),
+        ty_rawptr(t, i64), ty_slice(t, i64), ty_slice(t, str), ty_array(t, str, 2), ty_array(t, i64, 3),
+        ty_array(t, ty_slice(t, i64), 2), ty_tuple(t, two_tys(i64, str)), ty_tuple(t, two_tys(i64, ty_slice(t, i64))),
+        ty_tuple(t, two_tys(i64, ty_rawptr(t, i64))), fn, ty_tuple(t, two_tys(fn, i64)), ty_array(t, fn, 2),
+        ty_future(t, i64), ty_collector(t, i64), ty_unknown(t), ty_named(t, "Ref$Named"), ty_named(t, "Atom"),
+        ty_named(t, "Locked$Named"), ty_named(t, "Guard$Named"), ty_named(t, "Bytes"), ty_named(t, "Secret")
+    ]
+    for i in 0..built.len {
+        print_class(ot, ty_src(t, built[i]), built[i])
+    }
+}
+
+func reach_text(t: *TyArena, r: OwnReach) -> string {
+    if r.all { return "everything" }
+    xs: *Vector<int64> = own_reach_sorted(r)
+    names: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(xs) {
+        vec_push(names, ty_src(t, vec_get(xs, i)))
+    }
+    return own_braced(own_sorted_strings(names))
+}
+
+func print_reach(ot: *OwnTypes) -> void {
+    t: *TyArena = (*ot).ty
+    names: string[] = ["Node", "Box", "Bag", "Vec2", "Tree", "Holder", "Handle", "Named"]
+    for i in 0..names.len {
+        id: int64 = ty_named(t, names[i])
+        println("oreach " + names[i] + ": " + reach_text(t, own_oreach(ot, id)))
+        println("reach " + names[i] + ": " + reach_text(t, own_reach(ot, id)))
+    }
+    println("drop on a view Rows: " + bool_text(own_drop_on_view(ot, "Rows")))
+    println("drop on a view Fd: " + bool_text(own_drop_on_view(ot, "Fd")))
+}
+
+func bool_text(b: bool) -> string {
+    if b { return "yes" }
+    return "no"
+}
+
+func print_leaks(ot: *OwnTypes) -> void {
+    t: *TyArena = (*ot).ty
+    println("leaked before: " + reach_text(t, OwnReach { all: false, ids: (*ot).leaked }))
+    own_leak_arg(ot, ty_named(t, "Named"))
+    println("leak of a Named by value: " + reach_text(t, OwnReach { all: false, ids: (*ot).leaked }))
+    own_leak_arg(ot, ty_ptr(t, ty_named(t, "Named")))
+    println("leaked after leak(*Named): " + reach_text(t, OwnReach { all: false, ids: (*ot).leaked }))
+    names: string[] = ["Box", "Bag", "P", "Win"]
+    for i in 0..names.len {
+        println("meets leaked " + names[i] + ": " + bool_text(own_meets_leaked(ot, ty_named(t, names[i]))))
+    }
+    a: OwnAnchor = own_anchor_for_holder(ot, ty_named(t, "Named"), own_anchor_field(ty_named(t, "Box"), "b"))
+    b: OwnAnchor = own_anchor_for_holder(ot, ty_named(t, "Box"), own_anchor_field(ty_named(t, "Bag"), "list"))
+    println("anchor of a Named holder: " + own_anchor_text(t, a) + "; of a Box holder: " + own_anchor_text(t, b))
+}
+
+func section_classes() -> void {
+    a: *Ast = parse_src(types_src())
+    s: *TypeSigs = sigs_of(a)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    print_declared(ot, a)
+    print_built(ot)
+    print_reach(ot)
+    print_leaks(ot)
+}
+
+func modes_src() -> string {
+    lines: string[] = [
+        "@paradigm procedural",
+        "interface Drop { drop() -> void }",
+        "interface Show { show() -> void }",
+        "struct Named { name: string, n: int64 }",
+        "struct Holder { s: Show }",
+        "struct Win { rows: int64[], n: int64 }",
+        "struct Pair { a: string, b: string }",
+        "struct Mixed { s: string, v: int64[] }",
+        "struct Box { b: *Named }",
+        "struct Fd { fd: int64 }",
+        "struct Rows { rows: int64[] }",
+        "enum Msg { Quit, Text(s: string) }",
+        "impl Drop for Fd { func drop() -> void { } }",
+        "impl Drop for Rows { func drop() -> void { } }",
+        "impl Show for Named { func show() -> void { } }",
+        "func name_of(x: *Named) -> string { return (*x).name }",
+        "func pick(a: string, b: string) -> string { return a }",
+        "func make() -> *Named { return alloc(Named { name: \"m\", n: 1 }) }",
+        "func head(v: int64[]) -> int64[] { return v }",
+        "func split(v: int64[]) -> (string, int64[]) { return (f\"{1}\", v) }",
+        "func md1() -> void {",
+        "    s: string = \"lit\"",
+        "    n: int64 = 4",
+        "    q: Msg = Quit",
+        "    p: Pair = Pair { a: \"x\", b: \"y\" }",
+        "    f: (int64) -> int64 = lambda (x: int64) -> int64 { return x }",
+        "    z: Named = zero()",
+        "    a: int64[3] = [1, 2, 3]",
+        "}",
+        "func md2() -> void {",
+        "    a: *Named = alloc(Named { name: \"a\", n: 1 })",
+        "    b: string = f\"{1}\"",
+        "    c: string = \"a\" + \"b\"",
+        "    d: *Named = move(a)",
+        "    e: string = move(b)",
+        "    m: Msg = Text(c)",
+        "    r: *Named = make()",
+        "    l: *Named = leak(alloc(Named { name: \"l\", n: 2 }))",
+        "    fd: Fd = zero()",
+        "    g: Fd = Fd { fd: 3 }",
+        "}",
+        "func md3(v: int64[], x: *Named, bx: Box, ss: string[], nn: Named[]) -> void {",
+        "    s: int64[] = v[0..1]",
+        "    arr: int64[3] = [1, 2, 3]",
+        "    w: int64[] = arr[0..2]",
+        "    nm: string = (*x).name",
+        "    sv: string = str_view(nm)",
+        "    k: string = name_of(x)",
+        "    pk: string = pick(nm, \"z\")",
+        "    h: int64[] = head(v)",
+        "    deep: string = (*bx.b).name",
+        "    o: *Named = alloc(Named { name: \"o\", n: 3 })",
+        "    on: string = (*o).name",
+        "    ok: string = name_of(o)",
+        "    ha: int64[] = head(arr)",
+        "    hn: Holder = Holder { s: *x }",
+        "    e0: string = ss[0]",
+        "    e1: int64 = v[0]",
+        "    e2: string = nn[1].name",
+        "    e3: int64 = nn[1].n",
+        "}",
+        "func md5(v: int64[]) -> void {",
+        "    o: string = f\"{1}\"",
+        "    mx: Mixed = Mixed { s: o, v: v }",
+        "    rw: Rows = Rows { rows: v }",
+        "    w: Win = Win { rows: v, n: 1 }",
+        "    st: Win = Win { rows: [1, 2], n: 1 }",
+        "    sa: int64[3] = [4, 5, 6]",
+        "    sw: Win = Win { rows: sa, n: 2 }",
+        "}",
+        "func md7(c: bool, v: int64[]) -> void {",
+        "    a: string = f\"{1}\"",
+        "    j1: string = if c { \"x\" } else { f\"{2}\" }",
+        "    j2: int64[] = if c { v } else { v[0..1] }",
+        "    j3: string = if c { f\"{1}\" } else { pick(\"a\", \"b\") }",
+        "    t: (string, int64[]) = (a, v)",
+        "    u: (string, int64[]) = split(v)",
+        "    m: Msg = Quit",
+        "    j4: string = match m { Quit => { \"q\" } Text(s) => { f\"{3}\" } }",
+        "}",
+        "func caps(v: int64[]) -> void {",
+        "    n: int64 = 3",
+        "    s: string = f\"{1}\"",
+        "    f: (int64) -> int64 = lambda (x: int64) -> int64 { return x + n }",
+        "    g: (int64) -> int64 = lambda (x: int64) -> int64 { return v[x] }",
+        "    h: (int64) -> int64 = lambda (x: int64) -> int64 { return str_len(s) + x }",
+        "}",
+        "func main() -> void { }"
+    ]
+    return src_of(lines)
+}
+
+func near_step(kind: int64, name: string) -> OwnStep {
+    return OwnStep { kind: kind, name: name, idx: -1 }
+}
+
+func steps_of(a: OwnStep, b: OwnStep, n: int64) -> *Vector<OwnStep> {
+    out: *Vector<OwnStep> = alloc(vec_new())
+    if n > 0 { vec_push(out, a) }
+    if n > 1 { vec_push(out, b) }
+    return out
+}
+
+// The records a summary pass would write for the helper functions of the modes module
+func helper_records(tt: *OwnTestTy) -> void {
+    env: *OwnModeEnv = (*tt).env
+    t: *TyArena = (*(*env).ot).ty
+    s: *TypeSigs = (*tt).sigs
+    names: string[] = ["name_of", "pick", "make", "head", "split"]
+    for i in 0..names.len {
+        f: FnSig = sig_fn(s, names[i])
+        tys: *Vector<int64> = alloc(vec_new())
+        pnames: *Vector<string> = alloc(vec_new())
+        for k in 0..f.params.len {
+            vec_push(tys, sig_ty_at(s, f.params, k))
+            vec_push(pnames, "p" + int_to_string(k))
+        }
+        map_put((*env).recs, names[i], own_rec_new(t, names[i], pnames, tys, f.ret))
+    }
+    fill_helper_records(env)
+}
+
+func rec_of(env: *OwnModeEnv, name: string) -> *OwnRec {
+    return unwrap_or(map_get((*env).recs, name), own_rec_new((*(*env).ot).ty, name, no_strs(), no_ints(), -1))
+}
+
+func no_strs() -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    return out
+}
+
+func no_ints() -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    return out
+}
+
+func fill_helper_records(env: *OwnModeEnv) -> void {
+    name_of: *OwnRec = rec_of(env, "name_of")
+    own_rec_join_result_mode(name_of, 0, om_borrowed())
+    own_rec_add_result_view(name_of, 0, OwnNearPath { param: 0, steps: steps_of(near_step(pe_deref(), ""), near_step(pe_field(), "name"), 2), unknown: false }, true)
+    pick: *OwnRec = rec_of(env, "pick")
+    own_rec_join_result_mode(pick, 0, om_borrowed())
+    own_rec_add_result_view(pick, 0, OwnNearPath { param: 0, steps: no_steps(), unknown: true }, false)
+    own_rec_add_result_view(pick, 0, OwnNearPath { param: 1, steps: no_steps(), unknown: true }, false)
+    make: *OwnRec = rec_of(env, "make")
+    own_rec_join_result_mode(make, 0, om_owned())
+    head: *OwnRec = rec_of(env, "head")
+    own_rec_join_result_mode(head, 0, om_borrowed())
+    own_rec_add_result_view(head, 0, OwnNearPath { param: 0, steps: no_steps(), unknown: false }, true)
+    split: *OwnRec = rec_of(env, "split")
+    own_rec_join_result_mode(split, 0, om_owned())
+    own_rec_join_result_mode(split, 1, om_borrowed())
+    own_rec_add_result_view(split, 1, OwnNearPath { param: 0, steps: no_steps(), unknown: false }, true)
+}
+
+func no_steps() -> *Vector<OwnStep> {
+    out: *Vector<OwnStep> = alloc(vec_new())
+    return out
+}
+
+func section_modes() -> void {
+    a: *Ast = parse_src(modes_src())
+    s: *TypeSigs = sigs_of(a)
+    funcs: string[] = ["md1", "md2", "md3", "md5", "md7", "caps"]
+    for i in 0..funcs.len {
+        tt: *OwnTestTy = own_test_ty_new(s)
+        helper_records(tt)
+        f: FuncNode = func_named(a, funcs[i])
+        println("func " + funcs[i])
+        own_test_bind_params(tt, f)
+        own_test_judge_lets(tt, f)
+    }
+    print_stores(s, a)
+}
+
+func func_named(a: *Ast, name: string) -> FuncNode {
+    for i in 0..vec_len((*a).funcs) {
+        f: FuncNode = vec_get((*a).funcs, i)
+        if str_eq(ast_name(a, f.name), name) { return f }
+    }
+    return vec_get((*a).funcs, 0)
+}
+
+// MD6 and MD6a: what a store may write through a view and through a slice
+func print_stores(s: *TypeSigs, a: *Ast) -> void {
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    t: *TyArena = (*s).ty
+    view: OwnMode = own_mode_borrowed(own_dset_empty(), own_roots_none(), own_key_unknown(-1))
+    owned: OwnMode = own_mode_of(om_owned(), sh_fresh())
+    println("store a string into a borrowed aggregate: " + refused_text(own_view_member_store_refused(ot, view, ty_str(t), false)))
+    println("store an int into a borrowed aggregate: " + refused_text(own_view_member_store_refused(ot, view, ty_int(t, 64), false)))
+    println("store a string through self: " + refused_text(own_view_member_store_refused(ot, view, ty_str(t), true)))
+    println("store a string into an owned aggregate: " + refused_text(own_view_member_store_refused(ot, owned, ty_str(t), false)))
+    tt: *OwnTestTy = own_test_ty_new(s)
+    f: FuncNode = func_named(a, "md3")
+    own_test_bind_params(tt, f)
+    own_test_judge_lets_quiet(tt, f)
+    blk: BlockNode = vec_get((*a).blocks, f.body)
+    for i in 0..blk.len {
+        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
+        bn: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a))
+        if st.kind == sk_let() && st.b == 1 && is_store_probe(ast_name(a, bn.name)) {
+            line: string = "store at the place of " + ast_name(a, bn.name) + "'s initializer through a slice: "
+            println(line + refused_text(own_slice_store_refused(ot, a, (*(*tt).env).expr_ty, st.c)))
+        }
+    }
+}
+
+func is_store_probe(name: string) -> bool {
+    probes: string[] = ["nm", "deep", "e0", "e1", "e2", "e3"]
+    for i in 0..probes.len {
+        if str_eq(probes[i], name) { return true }
+    }
+    return false
+}
+
+func refused_text(b: bool) -> string {
+    if b { return "refused" }
+    return "allowed"
+}
+
+func key_of(ot: *OwnTypes, root: string, root_ty: int64, anchor: OwnAnchor, steps: *Vector<OwnStep>) -> OwnViewKey {
+    mut p: OwnPlace = own_place_root(root)
+    for i in 0..vec_len(steps) {
+        p = own_place_then(p, vec_get(steps, i))
+    }
+    println("place " + own_place_text(p) + " from " + own_anchor_text((*ot).ty, anchor) + ": " + own_viewkey_text((*ot).ty, own_place_key(ot, p, root_ty, anchor)))
+    return own_place_key(ot, p, root_ty, anchor)
+}
+
+func hit_text(h: int64) -> string {
+    if h == hit_direct() { return "direct" }
+    if h == hit_closure() { return "closure" }
+    return "none"
+}
+
+func print_hit(ot: *OwnTypes, label: string, w: OwnViewKey, c: OwnRelClass) -> void {
+    println("hit " + label + " " + own_relclass_text((*ot).ty, c) + ": " + hit_text(own_hit(ot, w, c)))
+}
+
+func rel(kind: int64, holder: int64, anchor: OwnAnchor, sigma: int64) -> OwnRelClass {
+    return OwnRelClass { kind: kind, holder: holder, anchor: anchor, sigma: sigma }
+}
+
+func section_anchors() -> void {
+    a: *Ast = parse_src(types_src())
+    s: *TypeSigs = sigs_of(a)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    t: *TyArena = (*s).ty
+    named: int64 = ty_named(t, "Named")
+    box: int64 = ty_named(t, "Box")
+    bag: int64 = ty_named(t, "Bag")
+    buf: int64 = ty_named(t, "Buf")
+    fb: OwnStep = near_step(pe_field(), "b")
+    dr: OwnStep = near_step(pe_deref(), "")
+    fname: OwnStep = near_step(pe_field(), "name")
+    in_box: OwnViewKey = key_of(ot, "x", box, own_anchor_local("x"), steps3(fb, dr, fname))
+    key_of(ot, "x", box, own_anchor_local("x"), steps_of(fb, dr, 2))
+    in_bag: OwnViewKey = key_of(ot, "g", bag, own_anchor_param(0), steps3(near_step(pe_field(), "list"), dr, near_step(pe_field(), "data")))
+    key_of(ot, "g", bag, own_anchor_param(0), steps3(near_step(pe_field(), "list"), dr, near_step(pe_raw(), "")))
+    key_of(ot, "y", ty_ptr(t, named), own_anchor_unknown(), steps_of(dr, fname, 2))
+    print_hit(ot, "release x.b", in_box, rel(bk_content(), box, own_anchor_local("x"), ty_ptr(t, named)))
+    print_hit(ot, "release x.b.name", in_box, rel(bk_content(), named, own_anchor_field(box, "b"), ty_str(t)))
+    print_hit(ot, "release another Named's name", in_box, rel(bk_content(), named, own_anchor_field(bag, "rec"), ty_str(t)))
+    print_hit(ot, "release g.list", in_box, rel(bk_content(), bag, own_anchor_param(0), ty_ptr(t, buf)))
+    print_hit(ot, "release an unknown Named", in_box, rel(bk_content(), named, own_anchor_unknown(), ty_str(t)))
+    print_hit(ot, "release a Buf buffer", in_bag, rel(bk_buffer(), buf, own_anchor_field(bag, "list"), ty_str(t)))
+    print_hit(ot, "release a Buf buffer elsewhere", in_bag, rel(bk_buffer(), buf, own_anchor_field(box, "b"), ty_str(t)))
+    print_hit(ot, "a taken parameter", own_key_unknown(bag), rel(bk_content(), -1, own_anchor_unknown(), ty_ptr(t, named)))
+    print_hit(ot, "a taken Box", own_key_unknown(ty_ptr(t, buf)), rel(bk_content(), -1, own_anchor_unknown(), ty_ptr(t, box)))
+    println("free a *Box ends the box view: " + bool_text(own_release_hits(ot, in_box, ty_ptr(t, box))))
+    println("free a *Buf ends the box view: " + bool_text(own_release_hits(ot, in_box, ty_ptr(t, buf))))
+    args: *Vector<OwnAnchor> = alloc(vec_new())
+    vec_push(args, own_anchor_local("b"))
+    c: OwnRelClass = own_relclass_at_call(rel(bk_content(), bag, own_anchor_param(0), ty_ptr(t, buf)), args)
+    println("class at a call: " + own_relclass_text(t, c))
+    c2: OwnRelClass = own_relclass_at_call(rel(bk_content(), bag, own_anchor_param(3), ty_ptr(t, buf)), args)
+    println("class at a call with no argument: " + own_relclass_text(t, c2))
+    print_overlaps()
+}
+
+func steps3(a: OwnStep, b: OwnStep, c: OwnStep) -> *Vector<OwnStep> {
+    out: *Vector<OwnStep> = steps_of(a, b, 2)
+    vec_push(out, c)
+    return out
+}
+
+func print_overlaps() -> void {
+    xf: OwnPlace = own_place_then(own_place_root("x"), near_step(pe_field(), "f"))
+    xg: OwnPlace = own_place_then(own_place_root("x"), near_step(pe_field(), "g"))
+    xfd: OwnPlace = own_place_then(xf, near_step(pe_deref(), ""))
+    e1: OwnPlace = own_place_then(own_place_root("x"), OwnStep { kind: pe_elem(), name: "", idx: 1 })
+    e2: OwnPlace = own_place_then(own_place_root("x"), OwnStep { kind: pe_elem(), name: "", idx: 2 })
+    en: OwnPlace = own_place_then(own_place_root("x"), OwnStep { kind: pe_elem(), name: "", idx: -1 })
+    println("overlap x.f x.g: " + bool_text(own_places_overlap(xf, xg)))
+    println("overlap x.f (*x.f): " + bool_text(own_places_overlap(xf, xfd)))
+    println("overlap x[1] x[2]: " + bool_text(own_places_overlap(e1, e2)))
+    println("overlap x[1] x[i]: " + bool_text(own_places_overlap(e1, en)))
+    println("overlap x y: " + bool_text(own_places_overlap(own_place_root("x"), own_place_root("y"))))
+    println("anchors overlap local(x) ?: " + bool_text(own_anchors_overlap(own_anchor_local("x"), own_anchor_unknown())))
+    println("anchors overlap local(x) local(y): " + bool_text(own_anchors_overlap(own_anchor_local("x"), own_anchor_local("y"))))
+}
+
+func section_records() -> void {
+    a: *Ast = parse_src(modes_src())
+    s: *TypeSigs = sigs_of(a)
+    tt: *OwnTestTy = own_test_ty_new(s)
+    helper_records(tt)
+    env: *OwnModeEnv = (*tt).env
+    ot: *OwnTypes = (*env).ot
+    t: *TyArena = (*ot).ty
+    names: string[] = ["name_of", "pick", "make", "head", "split"]
+    for i in 0..names.len {
+        print(own_rec_text(t, rec_of(env, names[i])))
+    }
+    print_written_record(ot, s)
+    print_join(env)
+    tys: *Vector<int64> = alloc(vec_new())
+    vec_push(tys, ty_ptr(t, ty_named(t, "Named")))
+    vec_push(tys, ty_int(t, 64))
+    print(own_rec_text(t, own_rec_bodyless(ot, "ext", tys, ty_ptr(t, ty_named(t, "Named")))))
+    print(own_rec_text(t, own_rec_foreign(ot, "c_call", tys, ty_rawptr(t, ty_int(t, 64)))))
+    print(own_rec_text(t, own_rec_new(t, "nothing", no_strs(), no_ints(), ty_unit(t))))
+}
+
+// A record with every parameter fact written, then the hit test it answers at a call
+func print_written_record(ot: *OwnTypes, s: *TypeSigs) -> void {
+    t: *TyArena = (*ot).ty
+    bag: int64 = ty_named(t, "Box")
+    pnames: *Vector<string> = alloc(vec_new())
+    vec_push(pnames, "g")
+    vec_push(pnames, "h")
+    tys: *Vector<int64> = alloc(vec_new())
+    vec_push(tys, ty_ptr(t, bag))
+    vec_push(tys, ty_ptr(t, ty_named(t, "Named")))
+    r: *OwnRec = own_rec_new(t, "consume", pnames, tys, ty_ptr(t, ty_named(t, "Named")))
+    own_rec_set_take(r, 1)
+    own_rec_add_dest(r, 1, dest_result(), -1)
+    own_rec_add_dest(r, 0, dest_unknown(), -1)
+    own_rec_set_mutates(r, 0)
+    own_rec_add_release(r, 0, rel(bk_content(), bag, own_anchor_param(0), ty_ptr(t, ty_named(t, "Named"))))
+    own_rec_add_releases_reach(r, 1, ty_str(t))
+    own_rec_set_calls(r, 0)
+    own_rec_set_refs(r, 1)
+    own_rec_set_raw(r, 0)
+    own_rec_set_pumps(r)
+    own_rec_join_result_mode(r, 0, om_owned())
+    own_rec_set_shared_result(r, 0)
+    own_rec_add_allocs_from(r, 0, 1)
+    print(own_rec_text(t, r))
+    args: *Vector<OwnAnchor> = alloc(vec_new())
+    vec_push(args, own_anchor_local("b"))
+    vec_push(args, own_anchor_unknown())
+    w: OwnViewKey = OwnViewKey { kind: bk_content(), holder: ty_named(t, "Named"), anchor: own_anchor_field(bag, "b"), root_ty: bag }
+    w2: OwnViewKey = OwnViewKey { kind: bk_content(), holder: ty_named(t, "Named"), anchor: own_anchor_local("q"), root_ty: bag }
+    println("param 0 ends a view of b.b's Named: " + bool_text(own_rec_param_hits(ot, r, 0, w, args)))
+    println("param 1 ends a view of a Named at local(q): " + bool_text(own_rec_param_hits(ot, r, 1, w2, args)))
+    println("same as itself: " + bool_text(own_rec_same(t, r, r)))
+}
+
+func print_join(env: *OwnModeEnv) -> void {
+    t: *TyArena = (*(*env).ot).ty
+    j: *OwnRec = own_rec_join(rec_of(env, "pick"), rec_of(env, "name_of"))
+    print(own_rec_text(t, j))
+    println("join same as pick: " + bool_text(own_rec_same(t, j, rec_of(env, "pick"))))
+    m: *OwnRec = own_rec_join(rec_of(env, "make"), rec_of(env, "make"))
+    println("join of make with itself same: " + bool_text(own_rec_same(t, m, rec_of(env, "make"))))
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 2 {
+        println("usage: ownselftest classes|modes|anchors|records")
+        return 2
+    }
+    what: string = argv[1]
+    if str_eq(what, "classes") { section_classes() }
+    if str_eq(what, "modes") { section_modes() }
+    if str_eq(what, "anchors") { section_anchors() }
+    if str_eq(what, "records") { section_records() }
+    return 0
+}

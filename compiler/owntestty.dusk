@@ -1,0 +1,344 @@
+/** owntestty: the small typer and binding harness the owner base's self test runs on.
+ *  The self test has no type pass to lean on, so this file types the expressions of a
+ *  small test module itself, enough for the judgment: literals, names, fields, elements,
+ *  calls of declared functions and of the builtins the rules name, aggregates, lambdas,
+ *  and the tails of if and match. It then walks each function's top level lets in order,
+ *  judges each initializer, prints the tree, and binds the name the way an owner pass
+ *  would, so a later let reads it. Every expression the judgment reads has a type here,
+ *  or -1 where the test module leaves it unknown. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+
+/** The typer's state: the judgment's environment, the signatures, and the type of each
+ *  local name in scope. */
+export struct OwnTestTy {
+    env: *OwnModeEnv,
+    sigs: *TypeSigs,
+    locals: *Map<string, int64>,
+}
+
+/** A typer over a module whose signatures are collected.
+ *  @params s - The signature tables
+ *  @returns {*OwnTestTy} - The typer, its environment empty */
+export func own_test_ty_new(s: *TypeSigs) -> *OwnTestTy {
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    types: *Map<int64, int64> = alloc(map_new())
+    locals: *Map<string, int64> = alloc(map_new())
+    return alloc(OwnTestTy { env: own_env_new(ot, (*s).ast, types), sigs: s, locals: locals })
+}
+
+func arena(tt: *OwnTestTy) -> *TyArena {
+    return (*(*tt).sigs).ty
+}
+
+func tast(tt: *OwnTestTy) -> *Ast {
+    return (*(*tt).sigs).ast
+}
+
+func type_node(tt: *OwnTestTy, node: int64) -> int64 {
+    if node < 0 { return ty_unit(arena(tt)) }
+    gens: *Map<string, int64> = alloc(map_new())
+    return lower(arena(tt), tast(tt), node, gens)
+}
+
+/** The type of an expression, typing its parts first and recording every one in the
+ *  environment's table.
+ *  @params tt - The typer
+ *  @params id - The expression
+ *  @returns {int64} - Its type, -1 when the test module leaves it unknown */
+export func own_test_type(tt: *OwnTestTy, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    table: *Map<int64, int64> = (*(*tt).env).expr_ty
+    if map_has(table, id) { return unwrap_or(map_get(table, id), -1) }
+    got: int64 = type_of(tt, id)
+    map_put(table, id, got)
+    return got
+}
+
+func type_of(tt: *OwnTestTy, id: int64) -> int64 {
+    t: *TyArena = arena(tt)
+    e: ExprNode = vec_get((*tast(tt)).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if e.kind == xk_int() || s == xs_sizeof() { return ty_int(t, 64) }
+    if e.kind == xk_float() { return ty_float(t, 64) }
+    if e.kind == xk_bool() { return ty_bool(t) }
+    if e.kind == xk_char() { return ty_char(t) }
+    if e.kind == xk_rune() { return ty_rune(t) }
+    if s == xs_str() || s == xs_fstr() { return ty_str(t) }
+    if s == xs_ident() { return type_of_name(tt, ast_name(tast(tt), e.a)) }
+    if s == xs_unary() { return type_of_unary(tt, e) }
+    if s == xs_binary() { return type_of_binary(tt, e) }
+    if s == xs_call() { return type_of_call(tt, id, e) }
+    if s == xs_field() { return type_of_field(tt, e) }
+    if s == xs_index() { return type_of_index(tt, e) }
+    return type_of_rest(tt, id, e, s)
+}
+
+func type_of_rest(tt: *OwnTestTy, id: int64, e: ExprNode, s: int64) -> int64 {
+    t: *TyArena = arena(tt)
+    a: *Ast = tast(tt)
+    if s == xs_tuple() { return ty_tuple(t, types_of(tt, own_kid_ids(a, e.a, e.b, 1))) }
+    if s == xs_array() { return type_of_array(tt, e) }
+    if s == xs_struct() {
+        types_of(tt, own_kid_ids(a, e.b + 1, e.c, 2))
+        return ty_named(t, ast_name(a, e.a))
+    }
+    if s == xs_lambda() { return type_of_lambda(tt, id, e) }
+    if s == xs_match() || s == xs_ifexpr() { return type_of_branches(tt, e, s) }
+    if s == xs_zero() { return type_node(tt, e.a) }
+    if s == xs_collect() {
+        own_test_type(tt, e.b)
+        return ty_collector(t, type_node(tt, e.a))
+    }
+    if s == xs_await() { return ty_get(t, own_test_type(tt, e.a)).a }
+    if s == xs_incdec() || s == xs_range() { return ty_int(t, 64) }
+    // A do and a try never reach the owner base: the selftest module writes neither
+    fault_raise(FaultClass.Internal, "internal: the self test typer met a do or a try")
+    return -1
+}
+
+func types_of(tt: *OwnTestTy, ids: *Vector<int64>) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(ids) {
+        vec_push(out, own_test_type(tt, vec_get(ids, i)))
+    }
+    return out
+}
+
+func type_of_name(tt: *OwnTestTy, name: string) -> int64 {
+    if map_has((*tt).locals, name) { return unwrap_or(map_get((*tt).locals, name), -1) }
+    s: *TypeSigs = (*tt).sigs
+    if sig_has_fn(s, name) { return fn_type(tt, name) }
+    owner: string = variant_owner(s, name)
+    if str_len(owner) > 0 { return ty_named(arena(tt), owner) }
+    return -1
+}
+
+func fn_type(tt: *OwnTestTy, name: string) -> int64 {
+    s: *TypeSigs = (*tt).sigs
+    f: FnSig = sig_fn(s, name)
+    ps: *Vector<int64> = alloc(vec_new())
+    for i in 0..f.params.len {
+        vec_push(ps, sig_ty_at(s, f.params, i))
+    }
+    return ty_func(arena(tt), ps, f.ret)
+}
+
+func type_of_unary(tt: *OwnTestTy, e: ExprNode) -> int64 {
+    inner: int64 = own_test_type(tt, e.b)
+    if e.a != uop_deref() || inner < 0 { return inner }
+    return ty_get(arena(tt), inner).a
+}
+
+// A comparison or a logical operator gives bool; any other gives its left side's type
+func type_of_binary(tt: *OwnTestTy, e: ExprNode) -> int64 {
+    left: int64 = own_test_type(tt, e.b)
+    own_test_type(tt, e.c)
+    if e.a >= bop_eq() && e.a <= bop_or() { return ty_bool(arena(tt)) }
+    return left
+}
+
+func type_of_field(tt: *OwnTestTy, e: ExprNode) -> int64 {
+    t: *TyArena = arena(tt)
+    a: *Ast = tast(tt)
+    name: string = ast_name(a, e.b)
+    callee_owner: string = variant_owner((*tt).sigs, name)
+    mut base: int64 = own_test_type(tt, e.a)
+    if base < 0 && str_len(callee_owner) > 0 { return ty_named(t, callee_owner) }
+    if base < 0 { return -1 }
+    if ty_get(t, base).kind == tyk_ptr() { base = ty_get(t, base).a }
+    if ty_get(t, base).kind != tyk_named() { return -1 }
+    return own_field_type((*(*tt).env).ot, base_type_name(ty_name(t, base)), name)
+}
+
+func type_of_index(tt: *OwnTestTy, e: ExprNode) -> int64 {
+    t: *TyArena = arena(tt)
+    base: int64 = own_test_type(tt, e.a)
+    own_test_type(tt, e.b)
+    if base < 0 { return -1 }
+    elem: int64 = ty_get(t, base).a
+    ix: ExprNode = vec_get((*tast(tt)).exprs, e.b)
+    if own_expr_shape(ix.kind) == xs_range() { return ty_slice(t, elem) }
+    return elem
+}
+
+func type_of_array(tt: *OwnTestTy, e: ExprNode) -> int64 {
+    tys: *Vector<int64> = types_of(tt, own_kid_ids(tast(tt), e.a, e.b, 1))
+    if vec_len(tys) == 0 { return -1 }
+    return ty_array(arena(tt), vec_get(tys, 0), e.b)
+}
+
+// The builtins the rules name, a declared function by its signature, and a variant by
+// its enum; a method call is left unknown
+func type_of_call(tt: *OwnTestTy, id: int64, e: ExprNode) -> int64 {
+    t: *TyArena = arena(tt)
+    args: *Vector<int64> = types_of(tt, own_kid_ids(tast(tt), e.b, e.c, 1))
+    name: string = own_callee_name((*tt).env, id)
+    s: *TypeSigs = (*tt).sigs
+    mut first: int64 = -1
+    if vec_len(args) > 0 { first = vec_get(args, 0) }
+    if sig_has_fn(s, name) { return sig_fn(s, name).ret }
+    owner: string = variant_owner(s, name)
+    if str_len(owner) > 0 { return ty_named(t, owner) }
+    if str_eq(name, "alloc") { return ty_ptr(t, first) }
+    if str_eq(name, "move") || str_eq(name, "leak") { return first }
+    if str_eq(name, "str_leak") || str_eq(name, "str_view") || str_eq(name, "cstr") { return ty_str(t) }
+    if str_eq(name, "free") { return ty_unit(t) }
+    return -1
+}
+
+// A lambda's type from its written signature; its captures are the outer names its
+// body reads, found by source span so no walker is needed
+func type_of_lambda(tt: *OwnTestTy, id: int64, e: ExprNode) -> int64 {
+    a: *Ast = tast(tt)
+    ps: *Vector<int64> = alloc(vec_new())
+    params: *Vector<string> = alloc(vec_new())
+    for i in 0..e.b {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + i))
+        vec_push(ps, type_node(tt, p.ty))
+        vec_push(params, ast_name(a, p.name))
+    }
+    map_put((*(*tt).env).captures, id, captures_of(tt, e, params))
+    own_test_type(tt, own_block_tail(a, e.d))
+    return ty_func(arena(tt), ps, type_node(tt, e.c))
+}
+
+func captures_of(tt: *OwnTestTy, lam: ExprNode, params: *Vector<string>) -> *Vector<string> {
+    a: *Ast = tast(tt)
+    out: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len((*a).exprs) {
+        x: ExprNode = vec_get((*a).exprs, i)
+        if x.kind == xk_ident() && x.lo > lam.lo && x.hi <= lam.hi {
+            name: string = ast_name(a, x.a)
+            if map_has((*tt).locals, name) && !own_dset_has(params, name) && !own_dset_has(out, name) { vec_push(out, name) }
+        }
+    }
+    return own_sorted_strings(out)
+}
+
+func type_of_branches(tt: *OwnTestTy, e: ExprNode, s: int64) -> int64 {
+    a: *Ast = tast(tt)
+    own_test_type(tt, e.a)
+    if s == xs_ifexpr() {
+        then_ty: int64 = own_test_type(tt, own_block_tail(a, e.b))
+        own_test_type(tt, own_block_tail(a, e.c))
+        return then_ty
+    }
+    mut out: int64 = -1
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        got: int64 = own_test_type(tt, own_block_tail(a, arm.body))
+        if out < 0 { out = got }
+    }
+    return out
+}
+
+/** Binds a function's parameters as an owner pass would: a parameter whose type has a
+ *  mode is borrowed P(i), a raw one raw, any other plain.
+ *  @params tt - The typer
+ *  @params f - The function */
+export func own_test_bind_params(tt: *OwnTestTy, f: FuncNode) -> void {
+    a: *Ast = tast(tt)
+    ot: *OwnTypes = (*(*tt).env).ot
+    for i in 0..f.params_len {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, f.params_off + i))
+        name: string = ast_name(a, p.name)
+        ty: int64 = type_node(tt, p.ty)
+        map_put((*tt).locals, name, ty)
+        mut b: OwnBind = own_bind(bf_plain(), ty)
+        if own_has_mode(ot, ty) { b = own_bind(bf_param(), ty) }
+        if own_class(ot, ty) == oc_raw() { b = own_bind(bf_raw(), ty) }
+        b.param = i
+        map_put((*(*tt).env).binds, name, b)
+    }
+}
+
+/** Binds a name to a judged leaf as an owner pass would: owned to an owner with the
+ *  leaf's sharing, static to static, borrowed to a view binding with its D, R, and
+ *  key, or a handle binding for a ref alias; no mode to raw or plain by class.
+ *  @params tt - The typer
+ *  @params name - The binding, "t.0" for a tuple leaf
+ *  @params ty - Its type
+ *  @params m - The leaf
+ *  @params is_ref - Whether the let is a ref alias */
+export func own_test_bind(tt: *OwnTestTy, name: string, ty: int64, m: OwnMode, is_ref: bool) -> void {
+    ot: *OwnTypes = (*(*tt).env).ot
+    mut b: OwnBind = own_bind(bf_plain(), ty)
+    if m.kind == om_owned() {
+        b = own_bind(bf_owner(), ty)
+        b.share = m.share
+    }
+    if m.kind == om_static() { b = own_bind(bf_static(), ty) }
+    if m.kind == om_borrowed() {
+        b = own_bind(bf_view(), ty)
+        if is_ref { b = own_bind(bf_handle(), ty) }
+        b.d = m.d
+        b.roots = m.roots
+        b.key = m.key
+        b.anchor = m.key.anchor
+    }
+    if m.kind == om_none() && ty >= 0 && own_class(ot, ty) == oc_raw() { b = own_bind(bf_raw(), ty) }
+    map_put((*(*tt).env).binds, name, b)
+}
+
+/** Judges each top level let of a function in order and prints "name: leaf" for each
+ *  leaf of its tree, then binds it; a let of a tuple binds "t.0", "t.1".
+ *  @params tt - The typer
+ *  @params f - The function */
+export func own_test_judge_lets(tt: *OwnTestTy, f: FuncNode) -> void {
+    judge_lets(tt, f, true)
+}
+
+/** The same walk with nothing printed, to fill the type table and the bindings.
+ *  @params tt - The typer
+ *  @params f - The function */
+export func own_test_judge_lets_quiet(tt: *OwnTestTy, f: FuncNode) -> void {
+    judge_lets(tt, f, false)
+}
+
+func judge_lets(tt: *OwnTestTy, f: FuncNode, is_loud: bool) -> void {
+    a: *Ast = tast(tt)
+    blk: BlockNode = vec_get((*a).blocks, f.body)
+    for i in 0..blk.len {
+        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
+        if st.kind == sk_let() && st.b == 1 { judge_let(tt, st, is_loud) }
+    }
+}
+
+func judge_let(tt: *OwnTestTy, st: StmtNode, is_loud: bool) -> void {
+    a: *Ast = tast(tt)
+    bn: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a))
+    name: string = ast_name(a, bn.name)
+    mut ty: int64 = own_test_type(tt, st.c)
+    // A written type types the initializer too, as the type pass does for zero()
+    if bn.ty >= 0 {
+        ty = type_node(tt, bn.ty)
+        map_put((*(*tt).env).expr_ty, st.c, ty)
+    }
+    tree: OwnModeTree = own_judge((*tt).env, st.c)
+    map_put((*tt).locals, name, ty)
+    leaves: *Vector<OwnResultRec> = own_result_leaves(arena(tt), ty)
+    for k in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, k)
+        m: OwnMode = vec_get(tree.leaves, k)
+        mut label: string = name
+        if str_len(path) > 0 { label = name + "." + path }
+        if is_loud { println("  " + label + ": " + own_mode_text(arena(tt), m)) }
+        mut leaf_ty: int64 = ty
+        if str_len(path) > 0 && k < vec_len(leaves) { leaf_ty = vec_get(leaves, k).ty }
+        own_test_bind(tt, label, leaf_ty, m, (st.d & 2) != 0)
+    }
+}
