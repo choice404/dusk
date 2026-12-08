@@ -127,15 +127,17 @@ export func check_dassign(tc: *TypeChecker, s: StmtNode) -> void {
     isHazard: bool = value_reads_targets(tc, s)
     takes: *Vector<DassignTake> = alloc(vec_new())
     if isLiteral {
-        for m in 0..s.c {
-            mut take: DassignTake = literal_take(tc, s, m, vec_get(slots, m), vec_get(parts, m))
-            take.revive = revived_own(tc, s, m, vec_get(befores, m), vec_get(handsOwner, m))
-            vec_push(takes, take)
-        }
+        for m in 0..s.c { vec_push(takes, literal_take(tc, s, m, vec_get(slots, m), vec_get(parts, m))) }
     } else {
         whole_takes(tc, s, slots, parts, takes)
     }
-    for w in 0..s.c { write_target(tc, s, w, vec_get(slots, w), vec_get(takes, w), isLiteral, isHazard) }
+    revives: *Vector<int64> = alloc(vec_new())
+    for r in 0..s.c { vec_push(revives, revived_own(tc, s, r, vec_get(befores, r), vec_get(handsOwner, r))) }
+    for w in 0..s.c {
+        mut take: DassignTake = vec_get(takes, w)
+        take.revive = vec_get(revives, w)
+        write_target(tc, s, w, vec_get(slots, w), take, isLiteral, isHazard)
+    }
 }
 
 // The value's member types, one per target: its tuple members, or the surface wildcard
@@ -200,6 +202,7 @@ func value_reads_targets(tc: *TypeChecker, s: StmtNode) -> bool {
 // Whether a literal member is exactly `move(name)`
 func moves_name(a: *Ast, member_id: int64, name: string) -> bool {
     e: ExprNode = vec_get((*a).exprs, member_id)
+    try_unrouted(e.kind, "moves_name")
     if e.kind != xk_call() || e.c != 1 { return false }
     callee: ExprNode = vec_get((*a).exprs, e.a)
     if callee.kind != xk_ident() || !str_eq(ast_name(a, callee.a), "move") { return false }
@@ -207,10 +210,12 @@ func moves_name(a: *Ast, member_id: int64, name: string) -> bool {
     return arg.kind == xk_ident() && str_eq(ast_name(a, arg.a), name)
 }
 
-// What a target that owned a pointer takes when the literal moves that pointer out
-// through one of its own members, as a swap `p, q = (move(q), move(p))` does: the old
-// allocation lives on in the target it moved to, so the target owns its new member when
-// that member is owned and borrows it otherwise. Any other target answers -1
+// What a target that owned a pointer takes when the literal moves that pointer straight
+// into a target, as a swap `p, q = (move(q), move(p))` does: the old allocation lives on
+// in the target it moved to, so the target owns its new member when that member hands it
+// an owner directly. A target the value moves any other way, or whose member hands it no
+// owner, is refused, since nothing could free it or read it again. Any other target
+// answers -1
 func revived_own(tc: *TypeChecker, s: StmtNode, i: int64, before: int64, isOwnedMember: bool) -> int64 {
     a: *Ast = (*tc).ast
     target: ExprNode = vec_get((*a).exprs, kid_at(a, s.b, i))
@@ -219,12 +224,25 @@ func revived_own(tc: *TypeChecker, s: StmtNode, i: int64, before: int64, isOwned
     if own_of(tc, name) != own_moved() { return -1 }
     value: ExprNode = vec_get((*a).exprs, s.a)
     mut isMovedHere: bool = false
-    for j in 0..s.c {
-        if moves_name(a, kid_at(a, value.a, j), name) { isMovedHere = true }
+    if value.kind == xk_tuple() && value.b == s.c {
+        for j in 0..s.c {
+            if moves_name(a, kid_at(a, value.a, j), name) { isMovedHere = true }
+        }
     }
-    if !isMovedHere { return -1 }
-    if isOwnedMember { return own_owner() }
-    return own_borrow()
+    if isMovedHere && isOwnedMember { return own_owner() }
+    tc_emit(tc, moved_target_msg(name), target.lo, target.hi)
+    return -1
+}
+
+func moved_target_msg(name: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "'")
+    sb_push(b, name)
+    sb_push(b, "' is moved by this destructuring assignment and does not take back an owner; a swap moves each pointer directly into a target, as (move(q), move(p)) does")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
 }
 
 // Whether a literal member hands its target an owner it is sure of, read before the
@@ -232,6 +250,7 @@ func revived_own(tc: *TypeChecker, s: StmtNode, i: int64, before: int64, isOwned
 func member_hands_owner(tc: *TypeChecker, member_id: int64) -> bool {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, member_id)
+    try_unrouted(e.kind, "member_hands_owner")
     if e.kind != xk_call() || e.c != 1 { return false }
     callee: ExprNode = vec_get((*a).exprs, e.a)
     if callee.kind != xk_ident() { return false }
