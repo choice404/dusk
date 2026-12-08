@@ -40,8 +40,8 @@ static const char *cool_heap_plural(int64_t n, const char *one, const char *many
 #include "heap_report.h"
 #else
 /* Prints the heap's live totals to stderr. The totals are recomputed from a walk of
-   the registry, every entry whose size word has no parked bit, and compared with
-   the counters, so every report is also the standing check that the counters
+   the registry, every entry whose size word has neither the parked nor the static
+   bit, and compared with the counters, so every report is also the standing check that the counters
    agree with the heap: a disagreement prints one drift line. A build without
    allocation sites has no per site table, so the report says how to get one.
    stdout is flushed first so the report lands after everything the program
@@ -53,7 +53,8 @@ void cool_heap_report(void) {
     int64_t bytes = 0;
     for (int64_t i = 0; i < cool_reg_n; i++) {
         int64_t size = *COOL_GEN_SIZE_WORD(cool_reg_ptr[i]);
-        if (size & COOL_GEN_FREED_TAG) {
+        // A parked block is not live, and a leaked one is no longer the program's
+        if (size & (COOL_GEN_FREED_TAG | COOL_GEN_STATIC_TAG)) {
             continue;
         }
         blocks++;

@@ -131,7 +131,8 @@ static int cool_reg_del_locked(void *p) {
    scan past the block, and a size the header cannot hold reads as the whole
    capacity, over retaining rather than dropping a root. */
 static int64_t cool_reg_scan_len_locked(void *p, int64_t room) {
-    int64_t size = *COOL_GEN_SIZE_WORD(p);
+    // A leaked block keeps its size under the static bit and stays a root
+    int64_t size = *COOL_GEN_SIZE_WORD(p) & ~COOL_GEN_STATIC_TAG;
     if (size < 0 || size > room) {
         return room;
     }

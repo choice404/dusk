@@ -3,7 +3,7 @@
    counters, and the chain table from the files that include it.
 
    The report walks the registry under the heap lock, keeps every block whose size
-   word has no parked bit, groups the blocks by the chain of call sites recorded
+   word has neither the parked nor the static bit, groups the blocks by the chain of call sites recorded
    when each was allocated, and prints the groups by bytes, largest first. It prints
    at exit when anything is still live, and whenever the program calls heap_report.
    Three environment variables, read once at startup, adjust it:
@@ -194,7 +194,8 @@ static void cool_heap_report_locked(void) {
     for (int64_t i = 0; i < n; i++) {
         void *p = cool_reg_ptr[i];
         int64_t size = *COOL_GEN_SIZE_WORD(p);
-        if (size & COOL_GEN_FREED_TAG) {
+        // A parked block is not live, and a leaked one is no longer the program's
+        if (size & (COOL_GEN_FREED_TAG | COOL_GEN_STATIC_TAG)) {
             continue;
         }
         int64_t counted = size > 0 ? size : 0;

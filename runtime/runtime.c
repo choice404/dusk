@@ -507,8 +507,8 @@ void cool_free(void *p) {
    parked on a free list and cleared when a later allocation hands the block back
    out, so a free of an already parked block is one load and one test rather than
    a walk of the list. Bit 61 marks a block the runtime minted as a constant, an
-   argv string: it is never counted, registered, or freed, and a free of it is the
-   named constant fault. Bits 56 to 60 are reserved for a size class. A payload
+   argv string, or a block the program leaked through cool_gen_leak_at: it is never
+   counted or freed, and a free of it is the named constant fault. Bits 56 to 60 are reserved for a size class. A payload
    size is bounded below them all, which puts the ceiling sixty four petabytes,
    still past anything malloc can answer. */
 #define COOL_GEN_FREED_TAG ((int64_t)1 << 62)
@@ -675,6 +675,91 @@ void cool_gen_free_at(void *p, const char *loc) {
 /* The free with no location, kept for IR that calls it by this name. */
 void cool_gen_free(void *p) {
     cool_gen_free_at(p, NULL);
+}
+
+/* Reports a leak of an address off the payload boundary, which no allocation
+   handed out, so no header sits in front of it to carry the static bit. */
+__attribute__((noreturn)) static void cool_interior_leak_fault(const char *loc) {
+    cool_fault(COOL_F_BAD_FREE, loc, "leak of a pointer into the middle of a block");
+}
+
+/* Gives up ownership of a generational block for good: its size word takes the
+   static bit, so the block is never released, never parked, and never handed out
+   again. loc is the "path:line" of the leak, or null. Returns p, so a caller can
+   use the result where it used the argument.
+
+   What is already static comes back unchanged with nothing written: null, an
+   address in the program image (a literal), a block the collector owns, which the
+   collector already keeps for as long as anything reaches it, and a block whose
+   static bit is set, an argv string or a block leaked before. So a second leak is
+   a no op, and a leak never writes into read only memory.
+
+   Once the bit is set:
+
+     - a free of the block is the named constant fault, the test every free runs
+       before it reads anything else of the header, so the free never reaches the
+       heap, the parked list, or libc in any build;
+     - the block leaves the live counters, and the heap report and the report of a
+       --heap-sites build skip it, so a leaked block is never listed as a leak;
+     - the block stays in the registry, which is the collector's root set, so a
+       collected block it points at is still marked, and the collector never
+       reclaims a generational block in any case.
+
+   The bit is written under the heap lock, the lock every other writer of the size
+   word holds, so two threads leaking one block at once agree: the first sets the
+   bit and the second finds it set. A block already freed is a stale pointer. */
+void *cool_gen_leak_at(void *p, const char *loc) {
+    if (!p || cool_in_image(p)) {
+        return p;
+    }
+    if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0) {
+        cool_interior_leak_fault(loc);
+    }
+    if (cool_gc_is_collected(p)) {
+        return p;
+    }
+    pthread_mutex_lock(&cool_heap_lock);
+    int64_t *hdr = COOL_GEN_SIZE_WORD(p);
+    int64_t size = *hdr;
+    if (size & COOL_GEN_STATIC_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        return p;
+    }
+    if (size & COOL_GEN_FREED_TAG) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_fault(COOL_F_STALE, loc, "use of a freed or stale pointer");
+    }
+    *hdr = size | COOL_GEN_STATIC_TAG;
+    cool_heap_blocks -= 1;
+    if (size >= 0) {
+        cool_heap_bytes -= size;
+    }
+    pthread_mutex_unlock(&cool_heap_lock);
+    return p;
+}
+
+/* The leak with no location. */
+void *cool_gen_leak(void *p) {
+    return cool_gen_leak_at(p, NULL);
+}
+
+/* Whether p names memory no free releases: an address in the program image, or a
+   generational block whose size word carries the static bit. Null and a collected
+   block answer 0. */
+int64_t cool_gen_is_static(void *p) {
+    if (!p) {
+        return 0;
+    }
+    if (cool_in_image(p)) {
+        return 1;
+    }
+    if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0 || cool_gc_is_collected(p)) {
+        return 0;
+    }
+    pthread_mutex_lock(&cool_heap_lock);
+    int64_t size = *COOL_GEN_SIZE_WORD(p);
+    pthread_mutex_unlock(&cool_heap_lock);
+    return (size & COOL_GEN_STATIC_TAG) ? 1 : 0;
 }
 
 /* The runtime's own generation checked records, a future or a thread's join
