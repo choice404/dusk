@@ -25,12 +25,13 @@
 
 // Why a binder borrows what a destructure handed it: an earlier destructure took the
 // tuple's members, the tuple binding only borrows them, a place holds the tuple, a
-// lambda borrows its capture, or a move took the members
+// lambda borrows its capture, a move took the members, or a try reads a move
 func borrow_taken() -> int64 { return 1 }
 func borrow_binding() -> int64 { return 2 }
 func borrow_place() -> int64 { return 3 }
 func borrow_captured() -> int64 { return 4 }
 func borrow_moved() -> int64 { return 5 }
+export func borrow_try_move() -> int64 { return 6 }
 
 // The record a move leaves on a tuple binding whose members it took, beside the
 // own_moved a destructure leaves
@@ -114,7 +115,8 @@ export func tuple_value_owns(tc: *TypeChecker, value_id: int64) -> bool {
 func moved_tuple_name(tc: *TypeChecker, value_id: int64) -> string {
     if value_id < 0 { return "" }
     a: *Ast = (*tc).ast
-    // A try over a move of a tuple binding takes the binding's members as the move does
+    // The peel keeps a try over a move, which lends what it yields, so only a bare move
+    // names the binding it takes
     e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
     if e.kind != xk_call() || e.c != 1 { return "" }
     callee: ExprNode = vec_get((*a).exprs, e.a)
@@ -236,6 +238,7 @@ export func take_tuple_members(tc: *TypeChecker, value_id: int64) -> int64 {
     e: ExprNode = vec_get((*a).exprs, value_id)
     moved: string = moved_tuple_name(tc, value_id)
     if str_len(moved) > 0 { return take_binding(tc, moved) }
+    if is_try_over_move(tc, value_id) { return borrow_try_move() }
     if e.kind != xk_ident() {
         if !tuple_value_owns(tc, value_id) { return borrow_place() }
         take_moved_tuple(tc, value_id)
@@ -282,7 +285,11 @@ export func note_tuple_origin(tc: *TypeChecker, binder: string, value_id: int64,
     e: ExprNode = vec_get((*a).exprs, value_id)
     mut source: int64 = -1
     if e.kind == xk_ident() { source = e.a }
-    if str_len(moved_tuple_name(tc, value_id)) > 0 { source = vec_get((*a).exprs, vec_get((*a).kids, e.b)).a }
+    if str_len(moved_tuple_name(tc, value_id)) > 0 {
+        moving: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
+        source = vec_get((*a).exprs, vec_get((*a).kids, moving.b)).a
+    }
+    if why == borrow_try_move() { source = try_move_source(tc, value_id) }
     // Offset past the ownership tags, so no count of borrow records reads it as one
     declare_own(tc, origin_key(binder), (source + 2) * 8 + why)
 }
@@ -303,12 +310,69 @@ export func tuple_borrow_msg(tc: *TypeChecker, name: string, verb: string, noun:
     head: string = "cannot " + verb + " a borrowed " + noun + "; "
     mut tail: string = "frees it"
     if !str_eq(verb, "free") { tail = "can move it" }
+    if why == borrow_try_move() { return head + try_move_reason(tc, code / 8 - 2) }
     if why == borrow_place() || code / 8 < 2 { return head + "the destructured tuple is still held by a place, so only that place's owner " + tail }
     source: string = "'" + ast_name((*tc).ast, code / 8 - 2) + "'"
     if why == borrow_taken() { return head + "an earlier destructure of " + source + " took its members, so only that destructure's binder " + tail }
     if why == borrow_moved() { return head + source + " was moved, which took its members, so only a destructure of the value it moved to " + tail }
     if why == borrow_captured() { return head + "this lambda captures " + source + ", which only borrows its members, so only their owner outside the lambda " + tail }
     return head + source + " only borrows its members, so only their owner " + tail
+}
+
+/** Whether a value is a try the peel keeps over a move, which lends every member it
+ *  yields whatever the move's argument is
+ *  @params tc - The surface checker
+ *  @params id - The value
+ *  @returns {bool} - True for `try move(x)`, through any number of tries */
+export func is_try_over_move(tc: *TypeChecker, id: int64) -> bool {
+    if id < 0 || vec_get((*(*tc).ast).exprs, id).kind != xk_try() { return false }
+    return is_move_call((*tc).ast, whole_peel_try((*tc).ast, id))
+}
+
+// The name a try's move hands over when it is a plain binding, or -1
+func try_move_source(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    moving: ExprNode = vec_get((*a).exprs, whole_peel_try(a, id))
+    if moving.kind != xk_call() { return -1 }
+    arg: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, moving.b))
+    if arg.kind != xk_ident() { return -1 }
+    return arg.a
+}
+
+// Why a member a try reads out of a move is a borrow, and how to own it instead
+func try_move_reason(tc: *TypeChecker, source: int64) -> string {
+    if source < 0 { return "a try over a move only borrows the members it yields; a destructure of the move itself, as in v, e := move(t), takes them when the tuple owns them" }
+    name: string = ast_name((*tc).ast, source)
+    return "a try over move(" + name + ") only borrows the members it yields; a destructure of the move itself, as in v, e := move(" + name + "), takes them when " + name + " owns them"
+}
+
+/** Records why a single binding of a try over a move borrows, so freeing or moving it
+ *  names the move, and clears that record from an earlier binding of the name
+ *  @params tc - The surface checker
+ *  @params name - The binding's name
+ *  @params value_id - Its initializer */
+export func note_single_origin(tc: *TypeChecker, name: string, value_id: int64) -> void {
+    if (*tc).types_only { return }
+    if is_try_over_move(tc, value_id) {
+        note_tuple_origin(tc, name, value_id, borrow_try_move())
+        return
+    }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    if vec_len(owns) == 0 { return }
+    code: int64 = unwrap_or(map_get(vec_get(owns, vec_len(owns) - 1), origin_key(name)), 0)
+    if code >= 8 && code % 8 == borrow_try_move() { declare_own(tc, origin_key(name), 0) }
+}
+
+/** The refusal for freeing or moving a try over a move outright, or the empty string for
+ *  any other value
+ *  @params tc - The surface checker
+ *  @params id - The freed or moved value
+ *  @params verb - What the refused call does, "free" or "move"
+ *  @params noun - What the value holds, "pointer" or "string"
+ *  @returns {string} - The sentence, or the empty string */
+export func try_move_borrow_msg(tc: *TypeChecker, id: int64, verb: string, noun: string) -> string {
+    if !is_try_over_move(tc, id) { return "" }
+    return "cannot " + verb + " a borrowed " + noun + "; " + try_move_reason(tc, try_move_source(tc, id))
 }
 
 // Whether an ownership record is a tuple binding's record of its members

@@ -17,7 +17,7 @@
 @import tcscope
 @import tcexpr
 @import tcown
-@import tclends
+@import tctuple
 @import tcdiscard
 @import tcescquiet
 @import tcesctype
@@ -61,15 +61,16 @@ export func fallible_shape(tc: *TypeChecker, tyid: int64) -> int64 {
 
 /** Types `try e`: classifies the operand, judges the result the enclosing function or
  *  lambda hands the error out in, records what the try is, and answers the type it
- *  yields. The operand's error is the try's to examine, so it discharges the operand's
- *  error bindings
+ *  yields. The error the try examines is handled: an operand that names an error, or the
+ *  error a tuple literal operand names as its member. A call's error arguments are the
+ *  call's to judge, and nothing else the operand names is examined
  *  @params tc - The checker
  *  @params id - The try expression
  *  @params e - Its node
  *  @returns {int64} - The yield's type, open when the operand was refused */
 export func infer_try(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     operand_ty: int64 = infer_expr(tc, e.a)
-    mark_errs_in(tc, e.a)
+    mark_examined_errs(tc, e.a)
     shape: int64 = classify_operand(tc, e, operand_ty)
     if shape == 0 { return ty_unknown((*tc).ty) }
     mut err_index: int64 = -1
@@ -78,6 +79,25 @@ export func infer_try(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     judge_enclosing(tc, e, shape, operand_ty)
     map_put((*tc).try_infos, id, TryInfo { shape: shape, err_index: err_index, yield_ty: yield_ty })
     return yield_ty
+}
+
+// Handles the error a try examines: the operand itself when it is a name, or each
+// member of a tuple literal operand that names an error
+func mark_examined_errs(tc: *TypeChecker, operand_id: int64) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    operand: ExprNode = vec_get((*a).exprs, operand_id)
+    if operand.kind == xk_ident() {
+        mark_err_handled(tc, ast_name(a, operand.a))
+        return
+    }
+    if operand.kind != xk_tuple() { return }
+    for i in 0..operand.b {
+        member: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, operand.a + i))
+        if member.kind != xk_ident() { continue }
+        name: string = ast_name(a, member.a)
+        if ty_get((*tc).ty, lookup(tc, name)).kind == tyk_error() { mark_err_handled(tc, name) }
+    }
 }
 
 // The operand's shape, refusing a value that is not fallible by name, or 0 when it is
@@ -362,34 +382,6 @@ export func try_yield_ast(tc: *TypeChecker, id: int64, operand_written: int64) -
     for i in 0..node.b - 1 { vec_push(members, vec_get((*a).kids, node.a + try_operand_index(err_index, i))) }
     offset, count := ast_kids(a, members)
     return ast_type(a, tk_tuple(), offset, count, 0)
-}
-
-/** Refuses a try written as a statement whose yield owns memory, which nothing could free
- *  once the statement drops it. Only a try over a call's tuple yields an owner, judged as
- *  a binding of the call's member would be: a managed pointer, alone or among the members,
- *  from a call whose result lends nothing. A borrowed or a plain yield may be dropped
- *  @params tc - The surface checker
- *  @params id - The try expression the statement holds */
-export func refuse_dropped_yield(tc: *TypeChecker, id: int64) -> void {
-    if (*tc).types_only { return }
-    call: ExprNode = vec_get((*(*tc).ast).exprs, tc_peel_try(tc, id))
-    if call.kind != xk_call() { return }
-    if !is_owning_call(tc, call) && method_result_borrows(tc, call) { return }
-    if !yield_holds_managed(tc, try_info_of(tc, id).yield_ty) { return }
-    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
-    tc_emit(tc, "the value try yields owns memory; bind it and free it", e.lo, e.hi)
-}
-
-// Whether a yield is a managed pointer or a tuple holding one
-func yield_holds_managed(tc: *TypeChecker, yield_ty: int64) -> bool {
-    if yield_ty < 0 { return false }
-    if is_managed_ty(tc, yield_ty) { return true }
-    n: TyNode = ty_get((*tc).ty, yield_ty)
-    if n.kind != tyk_tuple() { return false }
-    for i in 0..n.len {
-        if is_managed_ty(tc, vec_get((*(*tc).ty).kids, n.off + i)) { return true }
-    }
-    return false
 }
 
 /** Whether the written type a try yields is a bare type parameter of the function under
