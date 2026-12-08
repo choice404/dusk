@@ -1,0 +1,725 @@
+/** ownrec: the summary record of a function (S3, v3 3.6). The summary pass is its one
+ *  writer: it starts each function at the bottom record, fills it, and joins records
+ *  across a strongly connected component until the text no longer changes. The owner
+ *  pass and the thread checks read it through the readers below and never write it.
+ *  Every fact is a may fact that only grows, so a join is a union. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+
+/** The facts of one parameter (S3). take: the body moves it on some path (S1). dest,
+ *  for a taken parameter: released inside, stored into the result, escaped somewhere
+ *  unknown, or stored into the reach of the parameters in dest_params. mutates: the
+ *  body stores through it, releases something it reaches, or passes it to a mutating
+ *  parameter. releases: the release classes the body may release, overwrite, or move
+ *  out through it (1.7); releases_top is the class set ⊤ a bodyless callee has, and
+ *  releases_reach holds the types whose every holder is released (a foreign *raw T
+ *  parameter, S4). calls: a function typed parameter is invoked or passed on to a
+ *  calls parameter. refs: a Ref of it or of anything it reaches is stored, returned,
+ *  or passed on to a refs parameter. raw: the body converts it to *raw or *void. */
+export struct OwnParamRec {
+    name: string,
+    ty: int64,
+    take: bool,
+    dest_released: bool,
+    dest_result: bool,
+    dest_unknown: bool,
+    dest_params: *Vector<int64>,
+    mutates: bool,
+    releases_top: bool,
+    releases: *Vector<OwnRelClass>,
+    releases_reach: *Vector<int64>,
+    calls: bool,
+    refs: bool,
+    raw: bool,
+}
+
+/** The near path of a view result (S5a): the path from parameter param to the result
+ *  through owning edges only, or unknown when the summary could not name one, which
+ *  overlaps every path. */
+export struct OwnNearPath { param: int64, steps: *Vector<OwnStep>, unknown: bool }
+
+/** One leaf of the result's mode tree (S2): path names the leaf ("" for a result that
+ *  is not a tuple, "0", "1.0" for tuple members, nested tuples flattened). mode is
+ *  om_owned, om_static, om_borrowed (a view{i} naming the parameters in views), or
+ *  om_none for a copy or raw leaf. near holds when every return path reaches the view
+ *  from its parameter through owning edges only, and near_paths records those paths.
+ *  shared_result: some return path's value is not a fresh local root of the callee.
+ *  allocs_from: the using parameters an owned result may be allocated from. */
+export struct OwnResultRec {
+    path: string,
+    ty: int64,
+    mode: int64,
+    views: *Vector<int64>,
+    near: bool,
+    near_paths: *Vector<OwnNearPath>,
+    shared_result: bool,
+    allocs_from: *Vector<int64>,
+}
+
+/** A function's record (S3): its parameters in summary order (the receiver first,
+ *  then a using allocator, then the ordinary parameters, S7), the leaves of its
+ *  result, and pumps (the body calls async_run, a pumping function, or an opaque
+ *  callee). bodyless marks a record S4 assigns rather than one computed from a body. */
+export struct OwnRec {
+    name: string,
+    params: *Vector<OwnParamRec>,
+    results: *Vector<OwnResultRec>,
+    pumps: bool,
+    bodyless: bool,
+}
+
+func ints_new() -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    return out
+}
+
+/** The bottom record of a parameter: borrowed, nothing done to it.
+ *  @params name - The parameter's name
+ *  @params ty - Its type
+ *  @returns {OwnParamRec} - The bottom */
+export func own_param_rec(name: string, ty: int64) -> OwnParamRec {
+    classes: *Vector<OwnRelClass> = alloc(vec_new())
+    return OwnParamRec {
+        name: name, ty: ty, take: false,
+        dest_released: false, dest_result: false, dest_unknown: false, dest_params: ints_new(),
+        mutates: false, releases_top: false, releases: classes, releases_reach: ints_new(),
+        calls: false, refs: false, raw: false,
+    }
+}
+
+/** The bottom record of a result leaf, of mode none until a return joins into it.
+ *  @params path - The leaf's path
+ *  @params ty - The leaf's type
+ *  @returns {OwnResultRec} - The bottom */
+export func own_result_rec(path: string, ty: int64) -> OwnResultRec {
+    paths: *Vector<OwnNearPath> = alloc(vec_new())
+    return OwnResultRec {
+        path: path, ty: ty, mode: om_none(), views: ints_new(), near: true,
+        near_paths: paths, shared_result: false, allocs_from: ints_new(),
+    }
+}
+
+/** The leaves of a result type's mode tree (1.2): one per member of a tuple, nested
+ *  tuples flattened, and one leaf for any other type.
+ *  @params t - The type arena
+ *  @params ret - The result type
+ *  @returns {*Vector<OwnResultRec>} - The bottom leaves */
+export func own_result_leaves(t: *TyArena, ret: int64) -> *Vector<OwnResultRec> {
+    out: *Vector<OwnResultRec> = alloc(vec_new())
+    push_leaves(t, ret, "", out)
+    return out
+}
+
+func push_leaves(t: *TyArena, id: int64, path: string, out: *Vector<OwnResultRec>) -> void {
+    n: TyNode = ty_get(t, id)
+    if n.kind != tyk_tuple() {
+        vec_push(out, own_result_rec(path, id))
+        return
+    }
+    for i in 0..n.len {
+        vec_push_leaf_child(t, vec_get((*t).kids, n.off + i), path, i, out)
+    }
+}
+
+func vec_push_leaf_child(t: *TyArena, id: int64, path: string, i: int64, out: *Vector<OwnResultRec>) -> void {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, path)
+    if str_len(path) > 0 { sb_push_char(b, 46) }
+    sb_push_int(b, i)
+    child: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    push_leaves(t, id, child, out)
+}
+
+/** The bottom record of a function, to be filled by the summary pass.
+ *  @params t - The type arena
+ *  @params name - The function
+ *  @params names - Its parameters' names, in summary order
+ *  @params tys - Their types
+ *  @params ret - The result type
+ *  @returns {*OwnRec} - The bottom record */
+export func own_rec_new(t: *TyArena, name: string, names: *Vector<string>, tys: *Vector<int64>, ret: int64) -> *OwnRec {
+    params: *Vector<OwnParamRec> = alloc(vec_new())
+    for i in 0..vec_len(tys) {
+        vec_push(params, own_param_rec(vec_get(names, i), vec_get(tys, i)))
+    }
+    return alloc(OwnRec { name: name, params: params, results: own_result_leaves(t, ret), pumps: false, bodyless: false })
+}
+
+/** The record S4 gives a bodyless callee, an interface method or a function value:
+ *  every parameter borrowed and never taken; every parameter that is or holds a
+ *  pointer, a function, a Ref, or a raw pointer mutates with releases ⊤; every result
+ *  leaf with a mode owned and shared; pumps.
+ *  @params ot - The class tables
+ *  @params name - The callee's spelling
+ *  @params tys - Its parameter types
+ *  @params ret - Its result type
+ *  @returns {*OwnRec} - The record */
+export func own_rec_bodyless(ot: *OwnTypes, name: string, tys: *Vector<int64>, ret: int64) -> *OwnRec {
+    r: *OwnRec = own_rec_new((*ot).ty, name, blank_names(vec_len(tys)), tys, ret)
+    (*r).bodyless = true
+    (*r).pumps = true
+    for i in 0..vec_len(tys) {
+        if own_holds_handle(ot, vec_get(tys, i)) {
+            own_rec_set_mutates(r, i)
+            own_rec_set_releases_top(r, i)
+        }
+    }
+    for k in 0..vec_len((*r).results) {
+        leaf: OwnResultRec = vec_get((*r).results, k)
+        if own_has_mode(ot, leaf.ty) {
+            own_rec_join_result_mode(r, k, om_owned())
+            own_rec_set_shared_result(r, k)
+        }
+    }
+    return r
+}
+
+/** The record S4 gives a foreign function: parameters borrowed; a *raw T parameter
+ *  mutates and releases every holder in reach(T), a *void parameter everything; the
+ *  result plain. pumps is the callback rule's (FFI4), which the caller sets.
+ *  @params ot - The class tables
+ *  @params name - The foreign function
+ *  @params tys - Its parameter types
+ *  @params ret - Its result type
+ *  @returns {*OwnRec} - The record */
+export func own_rec_foreign(ot: *OwnTypes, name: string, tys: *Vector<int64>, ret: int64) -> *OwnRec {
+    r: *OwnRec = own_rec_new((*ot).ty, name, blank_names(vec_len(tys)), tys, ret)
+    (*r).bodyless = true
+    for i in 0..vec_len(tys) {
+        n: TyNode = ty_get((*ot).ty, vec_get(tys, i))
+        if n.kind == tyk_rawptr() {
+            own_rec_set_mutates(r, i)
+            own_rec_add_releases_reach(r, i, n.a)
+        }
+        if n.kind == tyk_ptr() && own_class(ot, vec_get(tys, i)) == oc_raw() {
+            own_rec_set_mutates(r, i)
+            own_rec_set_releases_top(r, i)
+        }
+    }
+    return r
+}
+
+func blank_names(n: int64) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    for i in 0..n {
+        vec_push(out, "")
+    }
+    return out
+}
+
+/** Whether a type is or holds a pointer, a function, a Ref, or a raw pointer, a by
+ *  value aggregate holding one included (S4).
+ *  @params ot - The class tables
+ *  @params id - The type
+ *  @returns {bool} - true when a callee could reach storage through it */
+export func own_holds_handle(ot: *OwnTypes, id: int64) -> bool {
+    n: TyNode = ty_get((*ot).ty, id)
+    k: int64 = n.kind
+    if k == tyk_ptr() || k == tyk_rawptr() || k == tyk_func() || k == tyk_slice() { return true }
+    if k == tyk_collector() || k == tyk_future() || k == tyk_thread() { return true }
+    if own_is_ref_type(ot, id) { return true }
+    if k == tyk_array() { return own_holds_handle(ot, n.a) }
+    if k == tyk_tuple() {
+        for i in 0..n.len {
+            if own_holds_handle(ot, vec_get((*(*ot).ty).kids, n.off + i)) { return true }
+        }
+        return false
+    }
+    if k != tyk_named() { return false }
+    return named_holds_handle(ot, id)
+}
+
+// An interface value is a box and a vtable; a declared type holds what its members hold
+func named_holds_handle(ot: *OwnTypes, id: int64) -> bool {
+    if own_class(ot, id) == oc_view() { return true }
+    tys: *Vector<int64> = own_member_types(ot, ty_name((*ot).ty, id))
+    for i in 0..vec_len(tys) {
+        if own_holds_handle(ot, vec_get(tys, i)) { return true }
+    }
+    return false
+}
+
+// The parameter at i, or the bottom record when i is out of range
+func param_at(r: *OwnRec, i: int64) -> OwnParamRec {
+    ps: *Vector<OwnParamRec> = (*r).params
+    if i < 0 || i >= vec_len(ps) { return own_param_rec("", -1) }
+    return vec_get(ps, i)
+}
+
+func put_param(r: *OwnRec, i: int64, p: OwnParamRec) -> void {
+    ps: *Vector<OwnParamRec> = (*r).params
+    if i < 0 || i >= vec_len(ps) { return }
+    vec_set(ps, i, p)
+}
+
+/** Sets take on parameter i (S1). The summary pass's writer.
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_take(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.take = true
+    put_param(r, i, p)
+}
+
+// The destinations of a taken parameter (v3 3.6)
+export func dest_released() -> int64 { return 1 }
+export func dest_result() -> int64 { return 2 }
+export func dest_unknown() -> int64 { return 3 }
+
+/** Adds a destination of a taken parameter: dest_released, dest_result, dest_unknown,
+ *  or, when param_j is not negative, the reach of parameter param_j.
+ *  @params r - The record
+ *  @params i - The taken parameter
+ *  @params kind - A dest_ kind, ignored when param_j is not negative
+ *  @params param_j - The parameter whose reach it is stored into, or -1 */
+export func own_rec_add_dest(r: *OwnRec, i: int64, kind: int64, param_j: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    if param_j >= 0 {
+        if !vec_contains(p.dest_params, param_j) { vec_push(p.dest_params, param_j) }
+    } else if kind == dest_released() {
+        p.dest_released = true
+    } else if kind == dest_result() {
+        p.dest_result = true
+    } else {
+        p.dest_unknown = true
+    }
+    put_param(r, i, p)
+}
+
+/** Sets mutates on parameter i.
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_mutates(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.mutates = true
+    put_param(r, i, p)
+}
+
+/** Sets releases ⊤ on parameter i (S4).
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_releases_top(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.releases_top = true
+    put_param(r, i, p)
+}
+
+/** Adds a release class to parameter i (1.7), once.
+ *  @params r - The record
+ *  @params i - The parameter index
+ *  @params c - The class */
+export func own_rec_add_release(r: *OwnRec, i: int64, c: OwnRelClass) -> void {
+    p: OwnParamRec = param_at(r, i)
+    for k in 0..vec_len(p.releases) {
+        if relclass_eq(vec_get(p.releases, k), c) { return }
+    }
+    vec_push(p.releases, c)
+}
+
+func relclass_eq(a: OwnRelClass, b: OwnRelClass) -> bool {
+    if a.kind != b.kind || a.holder != b.holder || a.sigma != b.sigma { return false }
+    return own_anchor_eq(a.anchor, b.anchor)
+}
+
+/** Adds a type every holder in whose reach parameter i may release (a foreign *raw T).
+ *  @params r - The record
+ *  @params i - The parameter index
+ *  @params ty - The type T */
+export func own_rec_add_releases_reach(r: *OwnRec, i: int64, ty: int64) -> void {
+    p: OwnParamRec = param_at(r, i)
+    if !vec_contains(p.releases_reach, ty) { vec_push(p.releases_reach, ty) }
+}
+
+/** Sets calls on parameter i.
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_calls(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.calls = true
+    put_param(r, i, p)
+}
+
+/** Sets refs on parameter i.
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_refs(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.refs = true
+    put_param(r, i, p)
+}
+
+/** Sets raw on parameter i.
+ *  @params r - The record
+ *  @params i - The parameter index */
+export func own_rec_set_raw(r: *OwnRec, i: int64) -> void {
+    mut p: OwnParamRec = param_at(r, i)
+    p.raw = true
+    put_param(r, i, p)
+}
+
+/** Sets pumps.
+ *  @params r - The record */
+export func own_rec_set_pumps(r: *OwnRec) -> void {
+    (*r).pumps = true
+}
+
+func result_at(r: *OwnRec, k: int64) -> OwnResultRec {
+    rs: *Vector<OwnResultRec> = (*r).results
+    if k < 0 || k >= vec_len(rs) { return own_result_rec("", -1) }
+    return vec_get(rs, k)
+}
+
+func put_result(r: *OwnRec, k: int64, x: OwnResultRec) -> void {
+    rs: *Vector<OwnResultRec> = (*r).results
+    if k < 0 || k >= vec_len(rs) { return }
+    vec_set(rs, k, x)
+}
+
+/** Joins a returned mode into result leaf k (S2, MD7). An owned with a borrowed
+ *  return makes the leaf om_refused, which the owner pass reports.
+ *  @params r - The record
+ *  @params k - The leaf index
+ *  @params mode - The mode one return path gives */
+export func own_rec_join_result_mode(r: *OwnRec, k: int64, mode: int64) -> void {
+    mut x: OwnResultRec = result_at(r, k)
+    x.mode = own_mode_kind_join(x.mode, mode)
+    put_result(r, k, x)
+}
+
+/** Adds a view{i} to result leaf k with the path that return reached it by (S5a); a
+ *  far return clears near for good.
+ *  @params r - The record
+ *  @params k - The leaf index
+ *  @params np - The parameter and path; unknown with near false for a far view
+ *  @params near - Whether this return reaches it through owning edges only */
+export func own_rec_add_result_view(r: *OwnRec, k: int64, np: OwnNearPath, near: bool) -> void {
+    mut x: OwnResultRec = result_at(r, k)
+    x.mode = own_mode_kind_join(x.mode, om_borrowed())
+    if !vec_contains(x.views, np.param) { vec_push(x.views, np.param) }
+    if !near { x.near = false }
+    if near { vec_push(x.near_paths, np) }
+    put_result(r, k, x)
+}
+
+/** Sets shared_result on result leaf k.
+ *  @params r - The record
+ *  @params k - The leaf index */
+export func own_rec_set_shared_result(r: *OwnRec, k: int64) -> void {
+    mut x: OwnResultRec = result_at(r, k)
+    x.shared_result = true
+    put_result(r, k, x)
+}
+
+/** Adds a using parameter result leaf k may be allocated from.
+ *  @params r - The record
+ *  @params k - The leaf index
+ *  @params i - The using parameter */
+export func own_rec_add_allocs_from(r: *OwnRec, k: int64, i: int64) -> void {
+    x: OwnResultRec = result_at(r, k)
+    if !vec_contains(x.allocs_from, i) { vec_push(x.allocs_from, i) }
+}
+
+/** The number of parameters.
+ *  @params r - The record
+ *  @returns {int64} - The count */
+export func own_rec_param_count(r: *OwnRec) -> int64 {
+    return vec_len((*r).params)
+}
+
+/** Parameter i's facts, a copy; the bottom record for an index out of range.
+ *  @params r - The record
+ *  @params i - The parameter index
+ *  @returns {OwnParamRec} - The facts */
+export func own_rec_param(r: *OwnRec, i: int64) -> OwnParamRec {
+    return param_at(r, i)
+}
+
+/** The number of result leaves.
+ *  @params r - The record
+ *  @returns {int64} - The count */
+export func own_rec_result_count(r: *OwnRec) -> int64 {
+    return vec_len((*r).results)
+}
+
+/** Result leaf k's facts.
+ *  @params r - The record
+ *  @params k - The leaf index
+ *  @returns {OwnResultRec} - The facts */
+export func own_rec_result(r: *OwnRec, k: int64) -> OwnResultRec {
+    return result_at(r, k)
+}
+
+/** Whether parameter i may release a view's backing (I3, OV1): releases ⊤, a class the
+ *  hit test hits once param(_) is read through the call's argument anchors, or a
+ *  releases_reach type whose reach holds the view's holder.
+ *  @params ot - The class tables
+ *  @params r - The callee's record
+ *  @params i - The parameter
+ *  @params w - The view
+ *  @params args - The anchor of each argument
+ *  @returns {bool} - true when the call may end the view */
+export func own_rec_param_hits(ot: *OwnTypes, r: *OwnRec, i: int64, w: OwnViewKey, args: *Vector<OwnAnchor>) -> bool {
+    p: OwnParamRec = param_at(r, i)
+    if p.releases_top { return true }
+    for k in 0..vec_len(p.releases) {
+        c: OwnRelClass = own_relclass_at_call(vec_get(p.releases, k), args)
+        if own_hit(ot, w, c) != hit_none() { return true }
+    }
+    for j in 0..vec_len(p.releases_reach) {
+        reach: OwnReach = own_reach(ot, vec_get(p.releases_reach, j))
+        if w.holder < 0 || own_reach_has(reach, w.holder) { return true }
+    }
+    return false
+}
+
+/** The join of two records of one function, a new record: every fact of either (S3's
+ *  component fixpoint). The shapes must agree; a missing parameter or leaf of b is the
+ *  bottom.
+ *  @params a - One record
+ *  @params b - The other
+ *  @returns {*OwnRec} - The join */
+export func own_rec_join(a: *OwnRec, b: *OwnRec) -> *OwnRec {
+    params: *Vector<OwnParamRec> = alloc(vec_new())
+    for i in 0..vec_len((*a).params) {
+        vec_push(params, param_join(param_at(a, i), param_at(b, i)))
+    }
+    results: *Vector<OwnResultRec> = alloc(vec_new())
+    for k in 0..vec_len((*a).results) {
+        vec_push(results, result_join(result_at(a, k), result_at(b, k)))
+    }
+    return alloc(OwnRec { name: (*a).name, params: params, results: results, pumps: (*a).pumps || (*b).pumps, bodyless: (*a).bodyless })
+}
+
+func ints_union(a: *Vector<int64>, b: *Vector<int64>) -> *Vector<int64> {
+    out: *Vector<int64> = ints_new()
+    for i in 0..vec_len(a) {
+        if !vec_contains(out, vec_get(a, i)) { vec_push(out, vec_get(a, i)) }
+    }
+    for j in 0..vec_len(b) {
+        if !vec_contains(out, vec_get(b, j)) { vec_push(out, vec_get(b, j)) }
+    }
+    return out
+}
+
+func classes_union(a: *Vector<OwnRelClass>, b: *Vector<OwnRelClass>) -> *Vector<OwnRelClass> {
+    out: *Vector<OwnRelClass> = alloc(vec_new())
+    push_new_classes(out, a)
+    push_new_classes(out, b)
+    return out
+}
+
+func push_new_classes(out: *Vector<OwnRelClass>, src: *Vector<OwnRelClass>) -> void {
+    for i in 0..vec_len(src) {
+        c: OwnRelClass = vec_get(src, i)
+        mut present: bool = false
+        for j in 0..vec_len(out) {
+            if relclass_eq(vec_get(out, j), c) { present = true }
+        }
+        if !present { vec_push(out, c) }
+    }
+}
+
+func param_join(a: OwnParamRec, b: OwnParamRec) -> OwnParamRec {
+    return OwnParamRec {
+        name: a.name, ty: a.ty, take: a.take || b.take,
+        dest_released: a.dest_released || b.dest_released,
+        dest_result: a.dest_result || b.dest_result,
+        dest_unknown: a.dest_unknown || b.dest_unknown,
+        dest_params: ints_union(a.dest_params, b.dest_params),
+        mutates: a.mutates || b.mutates,
+        releases_top: a.releases_top || b.releases_top,
+        releases: classes_union(a.releases, b.releases),
+        releases_reach: ints_union(a.releases_reach, b.releases_reach),
+        calls: a.calls || b.calls, refs: a.refs || b.refs, raw: a.raw || b.raw,
+    }
+}
+
+func result_join(a: OwnResultRec, b: OwnResultRec) -> OwnResultRec {
+    paths: *Vector<OwnNearPath> = alloc(vec_new())
+    for i in 0..vec_len(a.near_paths) {
+        vec_push(paths, vec_get(a.near_paths, i))
+    }
+    for j in 0..vec_len(b.near_paths) {
+        vec_push(paths, vec_get(b.near_paths, j))
+    }
+    return OwnResultRec {
+        path: a.path, ty: a.ty, mode: own_mode_kind_join(a.mode, b.mode),
+        views: ints_union(a.views, b.views), near: a.near && b.near, near_paths: paths,
+        shared_result: a.shared_result || b.shared_result,
+        allocs_from: ints_union(a.allocs_from, b.allocs_from),
+    }
+}
+
+/** Whether two records state the same facts, by their texts: the fixpoint's stop test.
+ *  @params t - The type arena
+ *  @params a - One record
+ *  @params b - The other
+ *  @returns {bool} - true when equal */
+export func own_rec_same(t: *TyArena, a: *OwnRec, b: *OwnRec) -> bool {
+    return str_eq(own_rec_text(t, a), own_rec_text(t, b))
+}
+
+/** The record as stable text, one line for the function, one per parameter, one per
+ *  result leaf, each set printed in sorted order, for the dump and the tests:
+ *    rec pick pumps
+ *      param 0 s string: take dest{released} mutates releases{(content, Rec, ?, string)}
+ *      result . string: borrowed view{0} near{(*s).name} shared_result
+ *  @params t - The type arena
+ *  @params r - The record
+ *  @returns {string} - The text, newline terminated lines */
+export func own_rec_text(t: *TyArena, r: *OwnRec) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "rec ")
+    sb_push(b, (*r).name)
+    if (*r).bodyless { sb_push(b, " bodyless") }
+    if (*r).pumps { sb_push(b, " pumps") }
+    sb_push_char(b, 10)
+    for i in 0..vec_len((*r).params) {
+        sb_push(b, param_text(t, i, param_at(r, i)))
+    }
+    for k in 0..vec_len((*r).results) {
+        sb_push(b, result_text(t, r, result_at(r, k)))
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func int_text(n: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push_int(b, n)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func ints_text(xs: *Vector<int64>) -> string {
+    sorted: *Vector<int64> = ints_new()
+    for i in 0..vec_len(xs) {
+        x: int64 = vec_get(xs, i)
+        vec_push(sorted, x)
+        mut j: int64 = vec_len(sorted) - 1
+        while j > 0 && vec_get(sorted, j - 1) > x {
+            vec_set(sorted, j, vec_get(sorted, j - 1))
+            j--
+        }
+        vec_set(sorted, j, x)
+    }
+    texts: *Vector<string> = alloc(vec_new())
+    for k in 0..vec_len(sorted) {
+        vec_push(texts, int_text(vec_get(sorted, k)))
+    }
+    return own_braced(texts)
+}
+
+func param_text(t: *TyArena, i: int64, p: OwnParamRec) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "  param ")
+    sb_push_int(b, i)
+    sb_push_char(b, 32)
+    sb_push(b, p.name)
+    sb_push_char(b, 32)
+    if p.ty >= 0 { sb_push(b, ty_src(t, p.ty)) }
+    sb_push_char(b, 58)
+    if p.take { sb_push(b, " take") }
+    if p.dest_released || p.dest_result || p.dest_unknown || vec_len(p.dest_params) > 0 {
+        sb_push(b, " dest")
+        sb_push(b, dest_text(p))
+    }
+    if p.mutates { sb_push(b, " mutates") }
+    if p.releases_top { sb_push(b, " releases top") }
+    if vec_len(p.releases) > 0 {
+        sb_push(b, " releases")
+        sb_push(b, classes_text(t, p.releases))
+    }
+    if vec_len(p.releases_reach) > 0 {
+        sb_push(b, " releases_reach")
+        sb_push(b, types_text(t, p.releases_reach))
+    }
+    if p.calls { sb_push(b, " calls") }
+    if p.refs { sb_push(b, " refs") }
+    if p.raw { sb_push(b, " raw") }
+    sb_push_char(b, 10)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func dest_text(p: OwnParamRec) -> string {
+    xs: *Vector<string> = alloc(vec_new())
+    if p.dest_released { vec_push(xs, "released") }
+    if p.dest_result { vec_push(xs, "result") }
+    if p.dest_unknown { vec_push(xs, "unknown") }
+    if vec_len(p.dest_params) > 0 { vec_push(xs, "params " + ints_text(p.dest_params)) }
+    return own_braced(xs)
+}
+
+func classes_text(t: *TyArena, cs: *Vector<OwnRelClass>) -> string {
+    xs: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(cs) {
+        vec_push(xs, own_relclass_text(t, vec_get(cs, i)))
+    }
+    return own_braced(own_sorted_strings(xs))
+}
+
+func types_text(t: *TyArena, tys: *Vector<int64>) -> string {
+    xs: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(tys) {
+        vec_push(xs, ty_src(t, vec_get(tys, i)))
+    }
+    return own_braced(own_sorted_strings(xs))
+}
+
+func result_text(t: *TyArena, r: *OwnRec, x: OwnResultRec) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "  result ")
+    if str_len(x.path) == 0 { sb_push_char(b, 46) } else { sb_push(b, x.path) }
+    sb_push_char(b, 32)
+    if x.ty >= 0 { sb_push(b, ty_src(t, x.ty)) }
+    sb_push(b, ": ")
+    if x.mode == om_refused() { sb_push(b, "refused") } else { sb_push(b, om_name(x.mode)) }
+    if vec_len(x.views) > 0 {
+        sb_push(b, " view")
+        sb_push(b, ints_text(x.views))
+        if x.near { sb_push(b, " near") } else { sb_push(b, " far") }
+        if x.near { sb_push(b, near_text(r, x.near_paths)) }
+    }
+    if x.shared_result { sb_push(b, " shared_result") }
+    if vec_len(x.allocs_from) > 0 {
+        sb_push(b, " allocs_from")
+        sb_push(b, ints_text(x.allocs_from))
+    }
+    sb_push_char(b, 10)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The near paths as places rooted at the parameters' names, or #i for a nameless one
+func near_text(r: *OwnRec, paths: *Vector<OwnNearPath>) -> string {
+    xs: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(paths) {
+        np: OwnNearPath = vec_get(paths, i)
+        mut root: string = param_at(r, np.param).name
+        if str_len(root) == 0 { root = "#" + int_text(np.param) }
+        mut text: string = own_place_text(OwnPlace { root: root, steps: np.steps })
+        if np.unknown { text = root + ".?" }
+        if !vec_contains(xs, text) { vec_push(xs, text) }
+    }
+    return own_braced(own_sorted_strings(xs))
+}
