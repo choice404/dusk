@@ -148,7 +148,7 @@ func class_of_node(ot: *OwnTypes, id: int64) -> int64 {
     if k == tyk_rune() || k == tyk_unit() { return oc_copy() }
     // K2: string, error, thread, Future<T>, whatever they hold
     if k == tyk_str() || k == tyk_error() || k == tyk_thread() || k == tyk_future() { return oc_owned() }
-    if k == tyk_ptr() { return class_of_ptr(ot, n) }
+    if k == tyk_ptr() { return own_ptr_class(ot, n) }
     // K3: *raw T
     if k == tyk_rawptr() { return oc_raw() }
     // K1: a slice
@@ -168,7 +168,7 @@ func class_of_node(ot: *OwnTypes, id: int64) -> int64 {
 }
 
 // K2 for a managed *T, K3 for *void, which ty spells as a managed pointer to unit
-func class_of_ptr(ot: *OwnTypes, n: TyNode) -> int64 {
+export func own_ptr_class(ot: *OwnTypes, n: TyNode) -> int64 {
     inner: TyNode = ty_get((*ot).ty, n.a)
     if inner.kind == tyk_unit() { return oc_raw() }
     return oc_owned()
@@ -205,24 +205,32 @@ func class_of_members(ot: *OwnTypes, off: int64, len: int64) -> int64 {
     return own_class_join(classes)
 }
 
-// The reserved builtin types the type book adds (Ref, Atom, Locked, Guard) and the
-// two owned byte types of 1.1 (Bytes, Secret), by name: none is a type of ty.dusk yet.
-// TODO: when the type pass gives them kinds of their own, these arms move to
-// class_of_node and the name test goes
-func reserved_class(name: string) -> int64 {
+/** Whether a name is one of the reserved builtin types the type book adds (Ref, Atom,
+ *  Locked, Guard) or one of the owned byte types of 1.1 (Bytes, Secret). None is a type
+ *  of ty.dusk yet, so the base has no rule for any of them.
+ *  @params name - The type's name, generic arguments mangled in or not
+ *  @returns {bool} - true for a reserved name */
+export func own_is_reserved_name(name: string) -> bool {
     base: string = base_type_name(name)
-    mut c: int64 = 0
-    // K4: Ref<T> owns nothing, and Atom is immortal text
-    if str_eq(base, "Ref") || str_eq(base, "Atom") { c = oc_copy() }
-    // K2: Locked<T> holds its content, Guard<T> unlocks at release
-    if str_eq(base, "Locked") || str_eq(base, "Guard") { c = oc_owned() }
-    if str_eq(base, "Bytes") || str_eq(base, "Secret") { c = oc_owned() }
+    is_ref: bool = str_eq(base, "Ref") || str_eq(base, "Atom")
+    is_lock: bool = str_eq(base, "Locked") || str_eq(base, "Guard")
+    is_bytes: bool = str_eq(base, "Bytes") || str_eq(base, "Secret")
     free(base)
-    return c
+    return is_ref || is_lock || is_bytes
+}
+
+/** Stops the compiler at a query about a reserved type no module declares. 1.1 fixes
+ *  the class (Ref and Atom copy; Locked, Guard, Bytes, and Secret owned), but the reach,
+ *  the holder, and the walk through each need the type's own kind, so until the type
+ *  pass gives one no arm answers.
+ *  TODO: the arms land with the kinds, Ref's pointee and Locked's content first
+ *  @params name - The type's name */
+export func own_reserved_fault(name: string) -> void {
+    fault_raise(FaultClass.Internal, "internal: the owner base has no rule yet for the reserved type '" + name + "'")
 }
 
 // Whether the module declares a struct, enum, or interface of this name
-func declares_type(ot: *OwnTypes, name: string) -> bool {
+export func own_declares_type(ot: *OwnTypes, name: string) -> bool {
     s: *TypeSigs = (*ot).sigs
     if map_has((*s).structs, name) { return true }
     if map_has((*s).enums, name) { return true }
@@ -231,14 +239,13 @@ func declares_type(ot: *OwnTypes, name: string) -> bool {
 
 // A named type: an interface is a view (K1); a declared struct or enum is judged by
 // its members, and a type with an impl Drop is owned whatever its members (K2) unless
-// a member makes it a view; a reserved name nobody declares answers by name
+// a member makes it a view; a reserved name nobody declares stops the compiler
 func class_of_named(ot: *OwnTypes, id: int64) -> int64 {
     name: string = ty_name((*ot).ty, id)
     s: *TypeSigs = (*ot).sigs
     if map_has((*s).ifaces, name) { return oc_view() }
-    if !declares_type(ot, name) {
-        rc: int64 = reserved_class(name)
-        if rc > 0 { return rc }
+    if !own_declares_type(ot, name) {
+        if own_is_reserved_name(name) { own_reserved_fault(name) }
         fault_raise(FaultClass.Internal, "internal: own_class met the type '" + name + "' that nothing declares")
         return oc_unground()
     }
@@ -336,6 +343,15 @@ export func own_has_mode(ot: *OwnTypes, id: int64) -> bool {
     return c == oc_owned() || c == oc_view() || c == oc_func()
 }
 
+/** Whether a type is collector<T>: its value is static from every source, a literal,
+ *  a call, an await, or a move (MD1), since the collector releases it.
+ *  @params ot - The class tables
+ *  @params id - The type id, -1 for none
+ *  @returns {bool} - true for a collected type */
+export func own_is_collected(ot: *OwnTypes, id: int64) -> bool {
+    return id >= 0 && ty_get((*ot).ty, id).kind == tyk_collector()
+}
+
 /** Whether a type is frame bound like a view though owned (1.1): Guard<T>, so V2 to
  *  V4 and MD4's copy refusal apply to it.
  *  @params ot - The class tables
@@ -345,11 +361,9 @@ export func own_frame_bound(ot: *OwnTypes, id: int64) -> bool {
     n: TyNode = ty_get((*ot).ty, id)
     if n.kind != tyk_named() { return false }
     name: string = ty_name((*ot).ty, id)
-    if declares_type(ot, name) { return false }
-    base: string = base_type_name(name)
-    is_guard: bool = str_eq(base, "Guard")
-    free(base)
-    return is_guard
+    if own_declares_type(ot, name) || !own_is_reserved_name(name) { return false }
+    own_reserved_fault(name)
+    return false
 }
 
 /** Whether an impl Drop for the named type is refused (1.1): the type is of class
@@ -358,231 +372,8 @@ export func own_frame_bound(ot: *OwnTypes, id: int64) -> bool {
  *  @params name - The receiver's name
  *  @returns {bool} - true when the impl is refused */
 export func own_drop_on_view(ot: *OwnTypes, name: string) -> bool {
-    if !declares_type(ot, name) { return false }
+    if !own_declares_type(ot, name) { return false }
     return class_of_declared(ot, name) == oc_view()
-}
-
-/** A set of type ids, or every type (a function type, an interface, and *void reach
- *  everything, v3 3.9). ids maps each member to 1. */
-export struct OwnReach { all: bool, ids: *Map<int64, int64> }
-
-func reach_new() -> OwnReach {
-    ids: *Map<int64, int64> = alloc(map_new())
-    return OwnReach { all: false, ids: ids }
-}
-
-/** Whether a reach set holds a type.
- *  @params r - The set
- *  @params id - The type id
- *  @returns {bool} - true when the set is every type or holds id */
-export func own_reach_has(r: OwnReach, id: int64) -> bool {
-    if r.all { return true }
-    return map_has(r.ids, id)
-}
-
-/** Whether two reach sets meet.
- *  @params a - One set
- *  @params b - The other
- *  @returns {bool} - true when some type is in both */
-export func own_reach_meets(a: OwnReach, b: OwnReach) -> bool {
-    if a.all && b.all { return true }
-    if a.all { return map_len(b.ids) > 0 }
-    if b.all { return map_len(a.ids) > 0 }
-    for i in 0..map_len(a.ids) {
-        if map_has(b.ids, map_key_at(a.ids, i)) { return true }
-    }
-    return false
-}
-
-/** The members of a reach set in ascending id order, empty when it is every type.
- *  @params r - The set
- *  @returns {*Vector<int64>} - The sorted ids */
-export func own_reach_sorted(r: OwnReach) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    for i in 0..map_len(r.ids) {
-        insert_sorted(out, map_key_at(r.ids, i))
-    }
-    return out
-}
-
-func insert_sorted(v: *Vector<int64>, x: int64) -> void {
-    vec_push(v, x)
-    mut i: int64 = vec_len(v) - 1
-    while i > 0 && vec_get(v, i - 1) > x {
-        vec_set(v, i, vec_get(v, i - 1))
-        i--
-    }
-    vec_set(v, i, x)
-}
-
-/** oreach(τ), the owned reach (1.1): τ and every type reachable from it through
- *  owning edges only, a field, a payload, an element, a tuple member, the pointee of a
- *  managed *T, a future's value slot, and the elements of an owned raw buffer (a *raw
- *  member of a type with a user drop, whose glue releases what the buffer holds); not
- *  through Ref<T>, a *raw T elsewhere, *void, a slice, or a function.
- *  @params ot - The class tables
- *  @params id - The type id
- *  @returns {OwnReach} - The owned reach, never every type */
-export func own_oreach(ot: *OwnTypes, id: int64) -> OwnReach {
-    r: OwnReach = reach_new()
-    oreach_walk(ot, id, r.ids)
-    return r
-}
-
-func oreach_walk(ot: *OwnTypes, id: int64, seen: *Map<int64, int64>) -> void {
-    if map_has(seen, id) { return }
-    map_put(seen, id, 1)
-    edges: *Vector<int64> = owning_edges(ot, id)
-    for i in 0..vec_len(edges) {
-        oreach_walk(ot, vec_get(edges, i), seen)
-    }
-}
-
-// The types one owning edge away from id
-func owning_edges(ot: *OwnTypes, id: int64) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    n: TyNode = ty_get((*ot).ty, id)
-    k: int64 = n.kind
-    if k == tyk_ptr() && class_of_ptr(ot, n) == oc_owned() { vec_push(out, n.a) }
-    if k == tyk_future() || k == tyk_array() { vec_push(out, n.a) }
-    if k == tyk_tuple() {
-        for i in 0..n.len {
-            vec_push(out, vec_get((*(*ot).ty).kids, n.off + i))
-        }
-    }
-    if k == tyk_named() { push_named_edges(ot, id, out) }
-    return out
-}
-
-// A declared type's members, with a raw member's elements when a drop owns the buffer
-func push_named_edges(ot: *OwnTypes, id: int64, out: *Vector<int64>) -> void {
-    name: string = ty_name((*ot).ty, id)
-    tys: *Vector<int64> = own_member_types(ot, name)
-    has_drop: bool = own_name_has_drop(ot, name)
-    for i in 0..vec_len(tys) {
-        m: int64 = vec_get(tys, i)
-        mn: TyNode = ty_get((*ot).ty, m)
-        if mn.kind == tyk_rawptr() {
-            if has_drop { vec_push(out, mn.a) }
-        } else {
-            vec_push(out, m)
-        }
-    }
-}
-
-/** reach(τ) (v3 3.9): τ and every type reachable through fields, payloads, elements,
- *  tuple members, *T, Ref<T>, and *raw T targets; a function type, an interface type,
- *  and *void reach everything.
- *  @params ot - The class tables
- *  @params id - The type id
- *  @returns {OwnReach} - The reach */
-export func own_reach(ot: *OwnTypes, id: int64) -> OwnReach {
-    mut r: OwnReach = reach_new()
-    if reach_walk(ot, id, r.ids) { r.all = true }
-    return r
-}
-
-// Walks the reach into seen, answering true once something reaches everything
-func reach_walk(ot: *OwnTypes, id: int64, seen: *Map<int64, int64>) -> bool {
-    if map_has(seen, id) { return false }
-    map_put(seen, id, 1)
-    n: TyNode = ty_get((*ot).ty, id)
-    if reaches_all(ot, id, n) { return true }
-    edges: *Vector<int64> = reach_edges(ot, id, n)
-    for i in 0..vec_len(edges) {
-        if reach_walk(ot, vec_get(edges, i), seen) { return true }
-    }
-    return false
-}
-
-func reaches_all(ot: *OwnTypes, id: int64, n: TyNode) -> bool {
-    if n.kind == tyk_func() { return true }
-    if n.kind == tyk_ptr() && class_of_ptr(ot, n) == oc_raw() { return true }
-    if n.kind != tyk_named() { return false }
-    s: *TypeSigs = (*ot).sigs
-    return map_has((*s).ifaces, ty_name((*ot).ty, id))
-}
-
-func reach_edges(ot: *OwnTypes, id: int64, n: TyNode) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    k: int64 = n.kind
-    if k == tyk_ptr() || k == tyk_rawptr() || k == tyk_slice() || k == tyk_array() { vec_push(out, n.a) }
-    if k == tyk_future() || k == tyk_collector() { vec_push(out, n.a) }
-    if k == tyk_tuple() {
-        for i in 0..n.len {
-            vec_push(out, vec_get((*(*ot).ty).kids, n.off + i))
-        }
-    }
-    if k == tyk_named() {
-        name: string = ty_name((*ot).ty, id)
-        tys: *Vector<int64> = own_member_types(ot, name)
-        for j in 0..vec_len(tys) {
-            vec_push(out, vec_get(tys, j))
-        }
-    }
-    return out
-}
-
-/** Records a leak (GV1): the ground module passes a *U to leak, so U and every type in
- *  oreach(U) is leaked. A pointer hop through a handle of a leaked type is rooted H with
- *  anchor ?, and a holder of a leaked type has anchor ?.
- *  @params ot - The class tables
- *  @params arg_ty - The type of leak's argument, a *U; any other type adds nothing */
-export func own_leak_arg(ot: *OwnTypes, arg_ty: int64) -> void {
-    if arg_ty < 0 { return }
-    n: TyNode = ty_get((*ot).ty, arg_ty)
-    if n.kind != tyk_ptr() || class_of_ptr(ot, n) != oc_owned() { return }
-    r: OwnReach = own_oreach(ot, n.a)
-    for i in 0..map_len(r.ids) {
-        map_put((*ot).leaked, map_key_at(r.ids, i), 1)
-    }
-}
-
-/** Whether a type is leaked (GV1).
- *  @params ot - The class tables
- *  @params id - The type id
- *  @returns {bool} - true when some leak's owned reach holds it */
-export func own_is_leaked(ot: *OwnTypes, id: int64) -> bool {
-    return map_has((*ot).leaked, id)
-}
-
-/** Whether a type's owned reach meets the leaked types, the pointee included: a local
- *  of such a type is never fresh (GV1). The meet is taken over holder types only, the
- *  types with an owning slot a leaked handle can sit in; a copy or raw type, a string,
- *  an error, and a thread hold no handle, so a shared int64 or string member alone
- *  does not make a local meet a leak.
- *  @params ot - The class tables
- *  @params id - The local's type
- *  @returns {bool} - true when it meets them */
-export func own_meets_leaked(ot: *OwnTypes, id: int64) -> bool {
-    r: OwnReach = own_oreach(ot, id)
-    for i in 0..map_len(r.ids) {
-        x: int64 = map_key_at(r.ids, i)
-        if map_has((*ot).leaked, x) && own_is_holder(ot, x) { return true }
-    }
-    return false
-}
-
-/** Whether a type has an owning slot (1.7): it is no copy or raw type and no leaf
- *  resource (string, error, thread) or function value.
- *  @params ot - The class tables
- *  @params id - The type
- *  @returns {bool} - true for a holder */
-export func own_is_holder(ot: *OwnTypes, id: int64) -> bool {
-    if own_is_plainish(ot, id) { return false }
-    k: int64 = ty_get((*ot).ty, id).kind
-    return k != tyk_str() && k != tyk_error() && k != tyk_thread() && k != tyk_func()
-}
-
-/** The leaked types in ascending id order.
- *  @params ot - The class tables
- *  @returns {*Vector<int64>} - The sorted ids */
-export func own_leaked_sorted(ot: *OwnTypes) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    for i in 0..map_len((*ot).leaked) {
-        insert_sorted(out, map_key_at((*ot).leaked, i))
-    }
-    return out
 }
 
 // The shape of an expression kind. Every expression kind of the AST is named once, in
@@ -651,7 +442,9 @@ func own_expr_shape_rest(kind: int64) -> int64 {
 
 /** MD6a: whether a store, move, or free at a place is refused because it writes a
  *  resource through a slice: the place has an element step over a slice and the type
- *  written is a resource, an element itself or a path under one.
+ *  written is a resource, an element itself or a by value path under one. A path that
+ *  dereferences a pointer below the element stores through a borrowed handle (RA3) and
+ *  is not refused here.
  *  @params ot - The class tables
  *  @params a - The module
  *  @params expr_ty - The type of each expression id
@@ -664,6 +457,8 @@ export func own_slice_store_refused(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64,
     while cur >= 0 {
         e: ExprNode = vec_get((*a).exprs, cur)
         s: int64 = own_expr_shape(e.kind)
+        // A dereference under the element is a store through a handle the element holds
+        if s == xs_unary() && e.a == uop_deref() { return false }
         if s == xs_index() {
             bt: int64 = unwrap_or(map_get(expr_ty, e.a), -1)
             if bt >= 0 && ty_get((*ot).ty, bt).kind == tyk_slice() { return true }
