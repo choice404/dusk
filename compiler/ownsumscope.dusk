@@ -1,0 +1,86 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+
+/** One lexical overwrite, including whether the name existed before it */
+export struct OwnSumUndo<T> { name: string, previous: Maybe<T> }
+
+/** A flat visible map with an undo log instead of a copy at every scope */
+export struct OwnSumScope<T> {
+    entries: *Map<string, T>,
+    undo: *Vector<OwnSumUndo<T>>,
+    marks: *Vector<int64>,
+}
+
+/** Wraps a caller-owned visible table with reusable lexical storage
+ *  @params entries - The map read by existing judgments
+ *  @returns {*OwnSumScope<T>} - An empty scope stack over that map */
+export func own_sum_scope_new<T>(entries: *Map<string, T>) -> *OwnSumScope<T> {
+    undo: *Vector<OwnSumUndo<T>> = alloc(vec_new())
+    marks: *Vector<int64> = alloc(vec_new())
+    return alloc(OwnSumScope { entries: entries, undo: undo, marks: marks })
+}
+
+/** Opens a scope without copying any visible bindings
+ *  @params scope - The lexical state
+ *  @returns {void} - Records the current undo position */
+export func own_sum_scope_push<T>(scope: *OwnSumScope<T>) -> void {
+    vec_push((*scope).marks, vec_len((*scope).undo))
+}
+
+/** Saves a declaration's old binding before its first write in this scope
+ *  S3: ordinary assignment joins write the visible map directly and persist at exit
+ *  Only a declaration or an explicit lexical replacement registers an undo entry
+ *  @params scope - The lexical state
+ *  @params name - A source name or K's declaration key, as used by the visible map
+ *  @returns {void} - Saves this scope's shadowing boundary once */
+export func own_sum_scope_note<T>(scope: *OwnSumScope<T>, name: string) -> void {
+    if vec_len((*scope).marks) == 0 { return }
+    start: int64 = vec_get((*scope).marks, vec_len((*scope).marks) - 1)
+    for i in start..vec_len((*scope).undo) {
+        if str_eq(vec_get((*scope).undo, i).name, name) { return }
+    }
+    vec_push((*scope).undo, OwnSumUndo { name: name, previous: map_get((*scope).entries, name) })
+}
+
+/** Writes a lexical binding whose previous value must return at scope exit
+ *  @params scope - The lexical state
+ *  @params name - The map key being declared
+ *  @params value - Its new value
+ *  @returns {void} - Updates the visible table and its undo log */
+export func own_sum_scope_put<T>(scope: *OwnSumScope<T>, name: string, value: T) -> void {
+    own_sum_scope_note(scope, name)
+    map_put((*scope).entries, name, value)
+}
+
+/** Closes one scope, restoring shadowed entries and removing its new names
+ *  @params scope - The lexical state
+ *  @returns {void} - Restores only bindings declared inside this scope */
+export func own_sum_scope_pop<T>(scope: *OwnSumScope<T>) -> void {
+    if vec_len((*scope).marks) == 0 { fault_raise(FaultClass.Internal, "internal: the summary undo scope stack underflowed") }
+    start: int64 = vec_get((*scope).marks, vec_len((*scope).marks) - 1)
+    vec_pop((*scope).marks)
+    while vec_len((*scope).undo) > start {
+        entry: OwnSumUndo<T> = vec_get((*scope).undo, vec_len((*scope).undo) - 1)
+        vec_pop((*scope).undo)
+        match entry.previous {
+            Some(value) => { map_put((*scope).entries, entry.name, value) }
+            None => {
+                if map_has((*scope).entries, entry.name) && !map_remove((*scope).entries, entry.name) { fault_raise(FaultClass.Internal, "internal: a summary scope lost its declared binding") }
+            }
+        }
+    }
+}
+
+/** Frees the undo containers after every scope has closed, leaving entries alive
+ *  @params scope - The lexical state
+ *  @returns {void} - Releases the log buffers; the caller frees the wrapper */
+export func own_sum_scope_free<T>(scope: *OwnSumScope<T>) -> void {
+    if vec_len((*scope).marks) != 0 { fault_raise(FaultClass.Internal, "internal: a summary scope was freed while still open") }
+    vec_free((*scope).undo); free((*scope).undo)
+    vec_free((*scope).marks); free((*scope).marks)
+}

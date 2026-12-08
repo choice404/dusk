@@ -17,15 +17,16 @@
 @import ownsumkeys
 @import ownsumunknown
 @import ownsumsolve
+@import ownsumscope
 
 struct GraphWalk {
     direct_callees: *Map<int64, bool>,
     env: *OwnModeEnv,
     graph: *OwnSumGraph,
     keys: *Map<string, string>,
-    key_scopes: *Vector<*Map<string, string>>,
+    key_scopes: *OwnSumScope<string>,
     owners: *Map<string, int64>,
-    scopes: *Vector<*Map<string, int64>>,
+    scopes: *OwnSumScope<int64>,
     depth: int64,
     functions: *Vector<int64>,
     function_depth: int64,
@@ -57,12 +58,12 @@ export func own_sum_bindings(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
 
 func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
     keys: *Map<string, string> = alloc(map_new())
-    key_scopes: *Vector<*Map<string, string>> = alloc(vec_new())
+    key_scopes: *OwnSumScope<string> = own_sum_scope_new(keys)
     owners: *Map<string, int64> = alloc(map_new())
-    scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
+    scopes: *OwnSumScope<int64> = own_sum_scope_new(owners)
     functions: *Vector<int64> = alloc(vec_new())
     direct_callees: *Map<int64, bool> = alloc(map_new())
-    events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, index).events
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, vec_get((*graph).nodes, index))
     for i in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, i)
         if event.kind != ev_enter_expr() { continue }
@@ -74,34 +75,29 @@ func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
     bind_parameters(walk)
     for i in 0..vec_len(events) { graph_event(walk, vec_get(events, i)) }
     if (*walk).depth != 0 || (*walk).function_depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary graph scopes") }
+    free_graph_walk(walk)
+    free(walk)
 }
 
 func bind_parameters(walk: *GraphWalk) -> void {
     node: OwnSumNode = vec_get((*(*walk).graph).nodes, (*walk).current)
     for i in 0..node.written_count {
-        map_put((*walk).owners, vec_get(node.names, i), (*walk).current)
-        map_put((*walk).keys, vec_get(node.names, i), vec_get(node.keys, i))
+        own_sum_scope_put((*walk).scopes, vec_get(node.names, i), (*walk).current)
+        own_sum_scope_put((*walk).key_scopes, vec_get(node.names, i), vec_get(node.keys, i))
     }
 }
 
 func push_scope(walk: *GraphWalk) -> void {
-    if (*walk).depth == vec_len((*walk).scopes) { vec_push((*walk).scopes, (*walk).owners) }
-    else { vec_set((*walk).scopes, (*walk).depth, (*walk).owners) }
-    if (*walk).depth == vec_len((*walk).key_scopes) { vec_push((*walk).key_scopes, (*walk).keys) }
-    else { vec_set((*walk).key_scopes, (*walk).depth, (*walk).keys) }
-    (*walk).keys = own_sum_copy_keys((*walk).keys)
+    own_sum_scope_push((*walk).scopes)
+    own_sum_scope_push((*walk).key_scopes)
     (*walk).depth++
-    (*walk).owners = own_sum_copy_names((*walk).owners)
 }
 
 func pop_scope(walk: *GraphWalk) -> void {
     if (*walk).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the graph scope stack underflowed") }
-    // Scope snapshots own only their map storage; values remain shared
-    map_free((*walk).owners); free((*walk).owners)
-    map_free((*walk).keys); free((*walk).keys)
+    own_sum_scope_pop((*walk).scopes)
+    own_sum_scope_pop((*walk).key_scopes)
     (*walk).depth--
-    (*walk).owners = vec_get((*walk).scopes, (*walk).depth)
-    (*walk).keys = vec_get((*walk).key_scopes, (*walk).depth)
 }
 
 func graph_event(walk: *GraphWalk, event: OwnSumEvent) -> void {
@@ -384,6 +380,8 @@ export func own_sum_fixpoint(env: *OwnModeEnv, graph: *OwnSumGraph, compute: (*O
     for j in 0..vec_len((*graph).components) {
         iterations: int64 = own_sum_solve_component(env, graph, vec_get((*graph).components, j), compute)
         if iterations > (*graph).max_iterations { (*graph).max_iterations = iterations }
+        members: *Vector<int64> = vec_get((*graph).components, j)
+        for k in 0..vec_len(members) { own_sum_drop_events(vec_get((*graph).nodes, vec_get(members, k))) }
     }
 }
 
@@ -404,7 +402,7 @@ func prepare_captures(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
             name: string = vec_get(captures, j)
             vec_push(node.names, name)
             vec_push(node.keys, name)
-            vec_push(node.types, capture_type(env, node.events, name))
+            vec_push(node.types, capture_type(env, own_sum_node_events((*env).ast, node), name))
         }
     }
 }
@@ -422,8 +420,8 @@ func capture_type(env: *OwnModeEnv, events: *Vector<OwnSumEvent>, name: string) 
 }
 
 func graph_declare(walk: *GraphWalk, name: string, kind: int64, id: int64) -> void {
-    map_put((*walk).owners, name, (*walk).current)
-    map_put((*walk).keys, name, own_sum_bind_key((*(*walk).env).ast, name, kind, id))
+    own_sum_scope_put((*walk).scopes, name, (*walk).current)
+    own_sum_scope_put((*walk).key_scopes, name, own_sum_bind_key((*(*walk).env).ast, name, kind, id))
 }
 
 func is_callable_field(env: *OwnModeEnv, receiver: int64, name: string) -> bool {
@@ -434,4 +432,13 @@ func is_callable_field(env: *OwnModeEnv, receiver: int64, name: string) -> bool 
     if ty_get(arena, actual).kind != tyk_named() { return false }
     field: int64 = own_field_type((*env).ot, ty_name(arena, actual), name)
     return field >= 0 && ty_get(arena, field).kind == tyk_func()
+}
+
+func free_graph_walk(walk: *GraphWalk) -> void {
+    own_sum_scope_free((*walk).scopes); free((*walk).scopes)
+    own_sum_scope_free((*walk).key_scopes); free((*walk).key_scopes)
+    map_free((*walk).keys); free((*walk).keys)
+    map_free((*walk).owners); free((*walk).owners)
+    map_free((*walk).direct_callees); free((*walk).direct_callees)
+    vec_free((*walk).functions); free((*walk).functions)
 }

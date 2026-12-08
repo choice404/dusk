@@ -1,0 +1,154 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ownroot
+@import ownhit
+@import ownbind
+@import ownmode
+@import ownsumdata
+@import ownsumstate
+@import ownsumsets
+@import ownsumscope
+@import ownsumcompare
+@import ownsumloop
+
+func main(argc: int32, argv: string[]) -> int32 {
+    check_sets()
+    check_scopes()
+    check_comparisons()
+    check_loop_snapshots()
+    check_events()
+    println("summary storage: immutable sets, undo scopes, structural loops, and event lifetimes passed")
+    return 0
+}
+
+func require(is_true: bool, message: string) -> void {
+    if !is_true { fault_raise(FaultClass.Internal, "internal: " + message) }
+}
+
+func check_sets() -> void {
+    empty: OwnSumValue = own_sum_value_new()
+    mut first: OwnSumValue = empty
+    first.params = own_sum_set_one(1)
+    mut second: OwnSumValue = empty
+    second.params = own_sum_set_one(2)
+    joined: OwnSumValue = own_sum_value_join(first, second)
+    require(vec_len(empty.params) == 0 && vec_len(empty.taken) == 0, "a provenance update wrote the empty sentinel")
+    require(vec_len(first.params) == 1 && vec_len(second.params) == 1, "a provenance join changed an input")
+    require(vec_len(joined.params) == 2 && vec_len(joined.refs) == 0, "provenance fields aliased across a join")
+    require(own_sum_value_same(joined, own_sum_value_join(second, first)), "provenance equality depends on insertion order")
+    second.refs = own_sum_set_one(2)
+    require(!own_sum_value_same(joined, own_sum_value_join(first, second)), "provenance equality ignored refs")
+    second.is_unknown_callable = true
+    require(!own_sum_value_same(first, second), "provenance equality ignored an unknown callable")
+}
+
+func check_scopes() -> void {
+    entries: *Map<string, int64> = alloc(map_new())
+    scope: *OwnSumScope<int64> = own_sum_scope_new(entries)
+    map_put(entries, "outer", 1)
+    own_sum_scope_push(scope)
+    own_sum_scope_put(scope, "local", 2)
+    own_sum_scope_push(scope)
+    own_sum_scope_put(scope, "outer", 3)
+    map_put(entries, "outer", 4)
+    map_put(entries, "local", 5)
+    own_sum_scope_note(scope, "absent tuple leaf")
+    own_sum_scope_pop(scope)
+    require(unwrap_or(map_get(entries, "outer"), -1) == 1, "a shadowed name escaped its scope")
+    require(unwrap_or(map_get(entries, "local"), -1) == 5, "an outer assignment disappeared on scope exit")
+    own_sum_scope_pop(scope)
+    require(!map_has(entries, "local") && map_len(entries) == 1, "a declared name survived scope exit")
+    own_sum_scope_free(scope); free(scope)
+    map_free(entries); free(entries)
+}
+
+func check_comparisons() -> void {
+    first: OwnViewKey = own_key(bk_content(), 1, own_anchor_param(0), 2)
+    second: OwnViewKey = own_key(bk_buffer(), 3, own_anchor_field(4, "data"), 5)
+    require(own_sum_key_same(own_key_join(first, second), own_key_join(second, first)), "key equality depends on part order")
+    require(!own_sum_key_same(first, second), "key equality lost a buffer or anchor change")
+    mut binding: OwnBind = own_bind(bf_view(), 2)
+    binding.key = first
+    mut changed: OwnBind = binding
+    changed.hops = 2
+    require(!own_sum_binding_same(binding, changed), "binding equality lost a deep handle")
+    changed = binding
+    changed.anchor = own_anchor_local("owner")
+    require(!own_sum_binding_same(binding, changed), "binding equality lost an anchor")
+}
+
+func fixture_flow() -> *SumFlow {
+    empty_env: OwnModeEnv = zero()
+    env: *OwnModeEnv = alloc(empty_env)
+    (*env).binds = alloc(map_new())
+    empty_effects: OwnSumEffects = zero()
+    effects: *OwnSumEffects = alloc(empty_effects)
+    (*effects).locals = alloc(map_new())
+    (*effects).captures = alloc(map_new())
+    (*effects).empty_value = own_sum_value_new()
+    empty_flow: SumFlow = zero()
+    flow: *SumFlow = alloc(empty_flow)
+    (*flow).env = env
+    (*flow).effects = effects
+    (*flow).paths = own_sum_paths_new()
+    return flow
+}
+
+func check_loop_snapshots() -> void {
+    flow: *SumFlow = fixture_flow()
+    binding: OwnBind = own_bind(bf_view(), 2)
+    map_put((*(*flow).env).binds, "value", binding)
+    saved: *OwnSumLoop = own_sum_loop_save(flow)
+    require(own_sum_loop_same(flow, saved), "a loop snapshot changed on creation")
+    mut capture: OwnSumValue = (*(*flow).effects).empty_value
+    capture.params = own_sum_set_one(0)
+    map_put((*(*flow).effects).captures, "closure", capture)
+    require(!own_sum_loop_same(flow, saved), "loop equality ignored capture-only changes")
+    own_sum_loop_free(saved); free(saved)
+    route_saved: *OwnSumLoop = own_sum_loop_save(flow)
+    routes: *Vector<OwnSumRoute> = own_sum_routes_new()
+    steps: *Vector<OwnStep> = alloc(vec_new())
+    vec_push(routes, OwnSumRoute { leaf: "", path: own_near_path(0, steps, true), is_near: false, has_buffer: false })
+    map_put((*(*flow).paths).locals, "closed binding", routes)
+    require(!own_sum_loop_same(flow, route_saved), "loop equality ignored route-only changes")
+    own_sum_loop_free(route_saved); free(route_saved)
+    check_route_flags(routes)
+}
+
+func check_route_flags(routes: *Vector<OwnSumRoute>) -> void {
+    first: OwnSumRoute = vec_get(routes, 0)
+    mut changed: OwnSumRoute = first
+    changed.has_buffer = true
+    second: *Vector<OwnSumRoute> = alloc(vec_new())
+    vec_push(second, changed)
+    require(!own_sum_routes_same(routes, second), "route equality ignored a buffer change")
+    changed = first
+    changed.path.unknown = false
+    vec_set(second, 0, changed)
+    require(!own_sum_routes_same(routes, second), "route equality ignored an unknown path")
+    changed = first
+    changed.is_near = true
+    vec_set(second, 0, changed)
+    require(!own_sum_routes_same(routes, second), "route equality ignored far versus near")
+}
+
+func check_events() -> void {
+    module: *Ast = ast_new()
+    statements: *Vector<int64> = alloc(vec_new())
+    mut node: OwnSumNode = zero()
+    node.body = ast_block(module, statements)
+    node.events = alloc(vec_new())
+    first: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    require(vec_len(first) == 2, "an empty body lost its scope events")
+    own_sum_drop_events(node)
+    require(vec_len(node.events) == 0, "a completed body retained its event buffer")
+    second: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    require(vec_len(second) == 2 && vec_get(second, 0).kind == ev_enter_scope(), "a diagnostic could not rebuild events")
+    own_sum_drop_events(node)
+}

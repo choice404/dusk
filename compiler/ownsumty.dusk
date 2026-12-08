@@ -15,12 +15,13 @@
 @import ownsumwalk
 @import ownsumkeys
 @import ownsumscc
+@import ownsumscope
 
 struct SumTy {
     env: *OwnModeEnv,
     graph: *OwnSumGraph,
     locals: *Map<string, int64>,
-    scopes: *Vector<*Map<string, int64>>,
+    scopes: *OwnSumScope<int64>,
     depth: int64,
 }
 
@@ -44,11 +45,16 @@ export func own_sum_type_module(types: *OwnTypes, module: *Ast) -> *Map<int64, i
 
 func type_body(env: *OwnModeEnv, graph: *OwnSumGraph, node: OwnSumNode) -> void {
     locals: *Map<string, int64> = alloc(map_new())
-    scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
+    scopes: *OwnSumScope<int64> = own_sum_scope_new(locals)
     state: *SumTy = alloc(SumTy { env: env, graph: graph, locals: locals, scopes: scopes, depth: 0 })
     for i in 0..vec_len(node.keys) { map_put(locals, vec_get(node.keys, i), vec_get(node.types, i)) }
-    for j in 0..vec_len(node.events) { type_event(state, vec_get(node.events, j)) }
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    for j in 0..vec_len(events) { type_event(state, vec_get(events, j)) }
+    own_sum_drop_events(node)
     if (*state).depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary typer scopes") }
+    own_sum_scope_free(scopes); free(scopes)
+    map_free(locals); free(locals)
+    free(state)
 }
 
 func type_event(state: *SumTy, event: OwnSumEvent) -> void {
@@ -64,17 +70,14 @@ func type_event(state: *SumTy, event: OwnSumEvent) -> void {
 }
 
 func type_push(state: *SumTy) -> void {
-    if (*state).depth == vec_len((*state).scopes) { vec_push((*state).scopes, (*state).locals) }
-    else { vec_set((*state).scopes, (*state).depth, (*state).locals) }
+    own_sum_scope_push((*state).scopes)
     (*state).depth++
-    (*state).locals = own_sum_copy_names((*state).locals)
 }
 
 func type_pop(state: *SumTy) -> void {
     if (*state).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the summary typer scope stack underflowed") }
-    map_free((*state).locals); free((*state).locals)
+    own_sum_scope_pop((*state).scopes)
     (*state).depth--
-    (*state).locals = vec_get((*state).scopes, (*state).depth)
 }
 
 func type_lambda_params(state: *SumTy, id: int64) -> void {
@@ -84,7 +87,7 @@ func type_lambda_params(state: *SumTy, id: int64) -> void {
     for i in 0..expression.b {
         parameter: ParamNode = vec_get((*module).params, vec_get((*module).kids, expression.a + i))
         key: string = own_sum_bind_key(module, ast_name(module, parameter.name), 3, vec_get((*module).kids, expression.a + i))
-        map_put((*state).locals, key, own_sum_type((*state).env, parameter.ty))
+        own_sum_scope_put((*state).scopes, key, own_sum_type((*state).env, parameter.ty))
     }
 }
 
@@ -339,7 +342,7 @@ func type_let(state: *SumTy, id: int64) -> void {
             if statement.b == 1 && (is_unknown || is_contextual_literal(state, statement.c, inferred)) { map_put((*(*state).env).expr_ty, statement.c, inferred) }
         }
         key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, vec_get((*module).kids, statement.a + i))
-        if !is_discard(module, binding.name) { map_put((*state).locals, key, inferred) }
+        if !is_discard(module, binding.name) { own_sum_scope_put((*state).scopes, key, inferred) }
     }
 }
 
@@ -377,7 +380,7 @@ func type_pattern(state: *SumTy, id: int64, subject: int64) -> void {
             member = -1
             if i < payload.len { member = sig_ty_at((*(*env).ot).sigs, TyList { off: payload.off, len: payload.len }, i) }
         }
-        map_put((*state).locals, own_sum_bind_key(module, vec_get(names, i), 1, id), member)
+        own_sum_scope_put((*state).scopes, own_sum_bind_key(module, vec_get(names, i), 1, id), member)
     }
 }
 
@@ -387,8 +390,8 @@ func type_for(state: *SumTy, id: int64) -> void {
     iterand: ExprNode = vec_get((*module).exprs, statement.b)
     mut element: int64 = element_type(state, known(state, statement.b))
     if iterand.kind == xk_range() { element = ty_int((*(*(*state).env).ot).ty, 64) }
-    map_put((*state).locals, own_sum_bind_key(module, ast_name(module, statement.a), 2, id), element)
-    if statement.d != 0 { map_put((*state).locals, own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id), -1) }
+    own_sum_scope_put((*state).scopes, own_sum_bind_key(module, ast_name(module, statement.a), 2, id), element)
+    if statement.d != 0 { own_sum_scope_put((*state).scopes, own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id), -1) }
 }
 
 func safe_type(state: *SumTy, id: int64) -> int64 {

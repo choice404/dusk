@@ -26,15 +26,16 @@ export func own_sum_effects_new(env: *OwnModeEnv, node: OwnSumNode, record: *Own
     values: *Map<int64, OwnSumValue> = alloc(map_new())
     locals: *Map<string, OwnSumValue> = alloc(map_new())
     captures: *Map<string, OwnSumValue> = alloc(map_new())
-    scopes: *Vector<*Map<string, OwnSumValue>> = alloc(vec_new())
+    scopes: *OwnSumScope<OwnSumValue> = own_sum_scope_new(locals)
     findings: *Vector<OwnSumFinding> = alloc(vec_new())
+    empty_value: OwnSumValue = own_sum_value_new()
     for i in 0..vec_len(node.names) {
-        value: OwnSumValue = own_sum_value_new()
-        vec_push(value.params, i)
+        mut value: OwnSumValue = empty_value
+        value.params = own_sum_set_one(i)
         map_put(locals, vec_get(node.keys, i), value)
     }
     raw_record: *OwnRec = own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result)
-    return alloc(OwnSumEffects { empty_value: own_sum_value_new(), raw_record: raw_record, env: env, node: node, record: record, values: values,
+    return alloc(OwnSumEffects { empty_value: empty_value, raw_record: raw_record, env: env, node: node, record: record, values: values,
         captures: captures, locals: locals, scopes: scopes, findings: findings, depth: 0 })
 }
 
@@ -43,21 +44,10 @@ export func own_sum_effects_new(env: *OwnModeEnv, node: OwnSumNode, record: *Own
  *  @params is_enter - True on entry, false on exit
  *  @returns {void} - Updates the lexical map */
 export func own_sum_effect_scope(state: *OwnSumEffects, is_enter: bool) -> void {
-    if !is_enter {
-        if (*state).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the effect scope stack underflowed") }
-        map_free((*state).locals); free((*state).locals)
-        (*state).depth--
-        (*state).locals = vec_get((*state).scopes, (*state).depth)
-        return
-    }
-    if (*state).depth == vec_len((*state).scopes) { vec_push((*state).scopes, (*state).locals) }
-    else { vec_set((*state).scopes, (*state).depth, (*state).locals) }
-    (*state).depth++
-    copy: *Map<string, OwnSumValue> = alloc(map_new())
-    for i in 0..map_len((*state).locals) {
-        map_put(copy, map_key_at((*state).locals, i), map_val_at((*state).locals, i))
-    }
-    (*state).locals = copy
+    if is_enter { own_sum_scope_push((*state).scopes); (*state).depth++; return }
+    if (*state).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the effect scope stack underflowed") }
+    own_sum_scope_pop((*state).scopes)
+    (*state).depth--
 }
 
 /** Computes one completed node's provenance using the exhaustive shared shape table
@@ -95,7 +85,7 @@ func expression_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
         fault_raise(FaultClass.Internal, "internal: a do or try reached ground summary provenance")
     }
     fault_raise(FaultClass.Internal, "internal: summary provenance met an unknown expression kind")
-    return own_sum_value_new()
+    return (*state).empty_value
 }
 
 func name_value(state: *OwnSumEffects, name: string) -> OwnSumValue {
@@ -104,13 +94,13 @@ func name_value(state: *OwnSumEffects, name: string) -> OwnSumValue {
         None => {}
     }
     if !sig_has_fn((*(*(*state).env).ot).sigs, name) { return (*state).empty_value }
-    result: OwnSumValue = own_sum_value_new()
-    vec_push(result.functions, name)
+    mut result: OwnSumValue = (*state).empty_value
+    result.functions = own_sum_set_one(name)
     return result
 }
 
 func lambda_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     captures: *Vector<string> = unwrap_or(map_get((*(*state).env).captures, id), own_dset_empty())
     for i in 0..vec_len(captures) {
         name: string = vec_get(captures, i)
@@ -119,15 +109,13 @@ func lambda_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
         previous: OwnSumValue = own_sum_local_at((*state).captures, name)
         map_put((*state).captures, name, own_sum_value_join(previous, value))
     }
-    functions: *Vector<string> = alloc(vec_new())
-    vec_push(functions, own_sum_lambda_key(id))
-    result.functions = functions
+    result.functions = own_sum_set_one(own_sum_lambda_key(id))
     result.is_unknown_callable = false
     return result
 }
 
 func list_value(state: *OwnSumEffects, offset: int64, count: int64, stride: int64) -> OwnSumValue {
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     for i in 0..count {
         id: int64 = vec_get((*(*(*state).env).ast).kids, offset + i * stride)
         result = own_sum_value_join(result, own_sum_value_at(state, id))
@@ -140,7 +128,7 @@ func branch_value(state: *OwnSumEffects, expression: ExprNode) -> OwnSumValue {
     if own_expr_shape(expression.kind) == xs_ifexpr() {
         return own_sum_value_join(own_sum_value_at(state, own_block_tail(module, expression.b)), own_sum_value_at(state, own_block_tail(module, expression.c)))
     }
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     for i in 0..expression.c {
         arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, expression.b + i))
         result = own_sum_value_join(result, own_sum_value_at(state, own_block_tail(module, arm.body)))
@@ -153,15 +141,15 @@ func call_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
     name: string = own_callee_name(env, id)
     base: string = own_sum_builtin_name((*state).node.builtin_names, name)
     if str_len(variant_owner((*(*env).ot).sigs, name)) > 0 { return constructor_value(state, id) }
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     if !map_has((*env).recs, name) { fault_raise(FaultClass.Internal, "internal: a summary call has no seeded record for " + name); return result }
     record: *OwnRec = unwrap_or(map_get((*env).recs, name), (*state).record)
     for i in 0..own_rec_result_count(record) { result = own_sum_value_join(result, result_value(state, id, record, i)) }
     if str_eq(base, "move") || str_eq(base, "alloc") || str_eq(base, "into_raw") || str_eq(base, "leak") {
         result = own_sum_value_join(result, own_sum_value_at(state, own_arg_for_param(env, id, 0)))
     }
-    if str_eq(base, "move") { own_sum_union(result.taken, own_sum_taken_at(state, own_arg_for_param(env, id, 0))) }
-    if str_eq(base, "alloc") || str_eq(base, "alloc_bytes") { own_sum_union(result.allocators, (*state).node.using_params) }
+    if str_eq(base, "move") { result.taken = own_sum_set_join(result.taken, own_sum_taken_at(state, own_arg_for_param(env, id, 0))) }
+    if str_eq(base, "alloc") || str_eq(base, "alloc_bytes") { result.allocators = own_sum_set_join(result.allocators, (*state).node.using_params) }
     if str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "acquire") || str_eq(base, "ptr_add") { result = own_sum_value_at(state, own_arg_for_param(env, id, 0)) }
     actual: int64 = own_sum_expr_type(env, id)
     if actual >= 0 && ty_get((*(*env).ot).ty, actual).kind == tyk_func() {
@@ -172,7 +160,7 @@ func call_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
 }
 
 func constructor_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     mut index: int64 = 0
     mut argument: int64 = own_arg_for_param((*state).env, id, index)
     while argument >= 0 {
@@ -184,7 +172,7 @@ func constructor_value(state: *OwnSumEffects, id: int64) -> OwnSumValue {
 
 func result_value(state: *OwnSumEffects, id: int64, record: *OwnRec, index: int64) -> OwnSumValue {
     leaf: OwnResultRec = own_rec_result(record, index)
-    mut result: OwnSumValue = own_sum_value_new()
+    mut result: OwnSumValue = (*state).empty_value
     // S2/F9: an empty unknown borrow has no argument for K to attach roots to
     // Preserve that uncertainty through a typed caller instead of returning none
     result.has_unknown = own_sum_type_unknown((*(*state).env).ot, leaf.ty) || (leaf.mode == om_borrowed() && vec_len(leaf.views) == 0)
@@ -197,13 +185,13 @@ func result_value(state: *OwnSumEffects, id: int64, record: *OwnRec, index: int6
         if parameter.dest_result {
             argument: int64 = own_arg_for_param((*state).env, id, j)
             result = own_sum_value_join(result, own_sum_value_at(state, argument))
-            if parameter.take { own_sum_union(result.taken, own_sum_taken_at(state, argument)) }
-            if parameter.take && parameter.raw { own_sum_union(result.taken, own_sum_value_at(state, argument).params) }
+            if parameter.take { result.taken = own_sum_set_join(result.taken, own_sum_taken_at(state, argument)) }
+            if parameter.take && parameter.raw { result.taken = own_sum_set_join(result.taken, own_sum_value_at(state, argument).params) }
         }
     }
     for k in 0..vec_len(leaf.allocs_from) {
         argument: int64 = own_arg_for_param((*state).env, id, vec_get(leaf.allocs_from, k))
-        own_sum_union(result.allocators, own_sum_value_at(state, argument).params)
+        result.allocators = own_sum_set_join(result.allocators, own_sum_value_at(state, argument).params)
     }
     return result
 }
@@ -232,27 +220,18 @@ export func own_sum_taken_at(state: *OwnSumEffects, id: int64) -> *Vector<int64>
  *  @params id - Its initializer
  *  @returns {void} - Binds its provenance */
 export func own_sum_bind_value(state: *OwnSumEffects, name: string, id: int64) -> void {
-    map_put((*state).locals, name, own_sum_value_at(state, id))
+    own_sum_scope_put((*state).scopes, name, own_sum_value_at(state, id))
 }
 
-/** Joins an assignment into every visible snapshot up to the declaring scope
- *  @params flow - Mode scopes provide the shadowing boundary
+/** Joins an assignment into the visible binding, preserving it until its scope ends
+ *  @params flow - The current lexical state
  *  @params name - The binding being assigned
  *  @params value - The possible new provenance
- *  @returns {void} - Updates effect snapshots */
+ *  @returns {void} - Updates the visible provenance */
 export func own_sum_assign_origin(flow: *SumFlow, name: string, value: OwnSumValue) -> void {
     state: *OwnSumEffects = (*flow).effects
     previous: OwnSumValue = own_sum_local_at((*state).locals, name)
-    merged: OwnSumValue = own_sum_value_join(previous, value)
-    map_put((*state).locals, name, merged)
-    mut depth: int64 = (*flow).depth
-    while depth > 0 {
-        depth--
-        if map_has(vec_get((*flow).declarations, depth), name) { return }
-        scope: *Map<string, OwnSumValue> = vec_get((*state).scopes, depth)
-        if !map_has(scope, name) { return }
-        map_put(scope, name, merged)
-    }
+    map_put((*state).locals, name, own_sum_value_join(previous, value))
 }
 
 func member_value(state: *OwnSumEffects, id: int64, base: int64) -> OwnSumValue {
