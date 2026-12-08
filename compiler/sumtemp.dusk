@@ -19,6 +19,7 @@
 @import tempdecl
 @import temparm
 @import tryyield
+@import tcesctype
 
 // The base is a string literal or an f-string: no array, and no written type to name
 func literal_text() -> int64 { return -2 }
@@ -39,16 +40,60 @@ export func sum_temp_kind(c: *SumCtx, id: int64) -> int64 {
 
 /** The written type a try yields in a summary walk, read off its operand's written type
  *  by try_written_yield, or the inference placeholder, which is_view reads as a view,
- *  when it cannot be read
+ *  when it cannot be read. A generic callee's result is read with its type parameters
+ *  bound from the arguments, as the type pass reads it, so a name the try binds holds
+ *  the same yield on both sides
  *  @params c - The current summary walk
+ *  @params operand_id - The try's operand
  *  @params operand_written - The operand's written type as the caller's walk reads it
  *  @returns {int64} - The yield's written type, or the placeholder */
-export func sum_try_yield(c: *SumCtx, operand_written: int64) -> int64 {
+export func sum_try_yield(c: *SumCtx, operand_id: int64, operand_written: int64) -> int64 {
     t: *SumTables = (*c).t
-    if operand_written < 0 { return (*t).infer_ty }
-    yield_ty: int64 = try_written_yield((*t).ast, operand_written, (*t).result_names)
+    read: int64 = bound_generic_result(c, operand_id, operand_written)
+    if read < 0 { return (*t).infer_ty }
+    yield_ty: int64 = try_written_yield((*t).ast, read, (*t).result_names)
     if yield_ty < 0 { return (*t).infer_ty }
     return yield_ty
+}
+
+// A generic module function's result with each of its type parameters bound from the
+// arguments' written types, as the type pass binds them, and one no argument binds read
+// as the placeholder. Any other operand keeps the type the walk read
+func bound_generic_result(c: *SumCtx, operand_id: int64, read: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    call: ExprNode = vec_get((*a).exprs, operand_id)
+    if call.kind != xk_call() || vec_get((*a).exprs, call.a).kind != xk_ident() { return read }
+    name: string = ast_name(a, vec_get((*a).exprs, call.a).a)
+    function_id: int64 = unwrap_or(map_get((*t).module_fns, name), -1)
+    if sum_name_bound(c, name) || function_id < 0 { return read }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    if function.generics_len == 0 { return read }
+    bound: *Map<string, int64> = alloc(map_new())
+    for g in 0..function.generics_len {
+        generic: int64 = vec_get((*a).kids, function.generics_off + g)
+        map_put(bound, ast_name(a, generic), argument_binding(c, function, call, generic))
+    }
+    result: int64 = substitute_ast(a, function.ret, bound)
+    // A function type keeps the callee's names, so it reads as the walk's erased form
+    if names_callee_parameter(a, result, function) { return read }
+    return result
+}
+
+// The written type the first argument whose parameter names a type parameter binds it
+// to, or the placeholder when none does
+func argument_binding(c: *SumCtx, function: FuncNode, call: ExprNode, generic: int64) -> int64 {
+    t: *SumTables = (*c).t
+    a: *Ast = (*t).ast
+    for i in 0..function.params_len {
+        if i >= call.c { break }
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        actual: int64 = sum_chain_ty(c, vec_get((*a).kids, call.b + i))
+        if actual < 0 { continue }
+        found: int64 = sum_type_arg(a, param.ty, actual, generic)
+        if found >= 0 { return found }
+    }
+    return (*t).infer_ty
 }
 
 /** The written type a range slice's base holds: a call's declared result by its callee,
@@ -63,7 +108,10 @@ export func sum_temp_base_ty(c: *SumCtx, id: int64) -> int64 {
     a: *Ast = (*t).ast
     if id < 0 { return (*t).infer_ty }
     // A try yields its operand's members without the error, as the operand is written
-    if vec_get((*a).exprs, id).kind == xk_try() { return sum_try_yield(c, sum_temp_base_ty(c, vec_get((*a).exprs, id).a)) }
+    if vec_get((*a).exprs, id).kind == xk_try() {
+        operand: int64 = vec_get((*a).exprs, id).a
+        return sum_try_yield(c, operand, sum_temp_base_ty(c, operand))
+    }
     e: ExprNode = vec_get((*a).exprs, id)
     try_unrouted(e.kind, "sum_temp_base_ty")
     if e.kind == xk_str() || e.kind == xk_fstr() { return literal_text() }
