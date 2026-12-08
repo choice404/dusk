@@ -87,7 +87,9 @@ func call_result_borrows(tc: *TypeChecker, call: ExprNode, ty: int64) -> bool {
 func str_tail_ty(tc: *TypeChecker, tail_id: int64, tail_ty: int64) -> int64 {
     if ty_get((*tc).ty, tail_ty).kind != tyk_unknown() { return tail_ty }
     a: *Ast = (*tc).ast
-    tail: ExprNode = vec_get((*a).exprs, peel_try(a, tail_id))
+    // A try's yield is typed by the try, never by the call it may wrap
+    if vec_get((*a).exprs, tail_id).kind == xk_try() { return try_yield_type(tc, tail_id) }
+    tail: ExprNode = vec_get((*a).exprs, tail_id)
     if tail.kind == xk_call() { return borrow_call_ty(tc, tail, tail_ty) }
     if tail.kind == xk_ident() { return borrow_operand_ty(tc, ast_name(a, tail.a), tail_ty) }
     return tail_ty
@@ -125,13 +127,13 @@ func join_sentence_ty(tc: *TypeChecker, id: int64) -> int64 {
 export func str_branch_verdict(tc: *TypeChecker, tail_id: int64, tail_ty: int64) -> int64 {
     if (*tc).types_only { return 0 }
     a: *Ast = (*tc).ast
-    tail: ExprNode = vec_get((*a).exprs, peel_try(a, tail_id))
+    tail: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, tail_id))
     if tail.kind == xk_match() || tail.kind == xk_ifexpr() { return str_value_verdict(tc, tail_id) }
     ty: int64 = str_tail_ty(tc, tail_id, tail_ty)
     if is_str_ty(tc, ty) { return str_value_verdict(tc, tail_id) }
     if ty_get((*tc).ty, ty).kind != tyk_unknown() { return 0 }
     if tail.kind == xk_call() && free_call_arg_aliases(tc, tail) { return own_borrow() }
-    if tail.kind == xk_call() || tail.kind == xk_ident() { return str_value_verdict(tc, tail_id) }
+    if tail.kind == xk_call() || tail.kind == xk_ident() || tail.kind == xk_try() { return str_value_verdict(tc, tail_id) }
     return 0
 }
 
@@ -357,13 +359,15 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
             if str_eq(name, "move") {
                 if arg_len > 0 {
                     arg0_id: int64 = vec_get((*a).kids, arg_off)
-                    arg0: ExprNode = vec_get((*a).exprs, peel_try(a, arg0_id))
+                    mut arg0: ExprNode = vec_get((*a).exprs, arg0_id)
                     // A move argument is a managed context, so a branching argument earns
                     // the verdict even when its branches are unresolved generic payload
                     // binders that resolve managed only at ground. The branch walk captures
                     // and clears it.
                     if !(*tc).types_only && (arg0.kind == xk_match() || arg0.kind == xk_ifexpr()) { (*tc).match_ctx = 1 }
                     mt: int64 = infer_expr(tc, arg0_id)
+                    // A try is peeled once it is typed, to the call whose tuple it reads
+                    arg0 = vec_get((*a).exprs, tc_peel_try(tc, arg0_id))
                     mn: TyNode = ty_get((*tc).ty, mt)
                     if mn.kind == tyk_collector() {
                         tc_emit(tc, "a collected value is not owned; copy it directly", arg0.lo, arg0.hi)
@@ -396,6 +400,10 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                         } else if !(*tc).types_only && match_own_of(tc, arg0_id) == own_borrow() {
                             tc_emit(tc, "cannot move a borrowed pointer; only its owner can be moved", arg0.lo, arg0.hi)
                         }
+                    } else if arg0.kind == xk_try() && !(*tc).types_only && (is_str_ty(tc, mt) || is_managed_ty(tc, mt) || mn.kind == tyk_unknown()) {
+                        // A try the peel kept yields what a value that keeps it holds, or
+                        // a Result's payload, a borrow either way
+                        tc_emit(tc, borrowed_move_msg(tc, mt), arg0.lo, arg0.hi)
                     }
                     return mt
                 }
@@ -404,12 +412,14 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
             if str_eq(name, "free") {
                 if arg_len > 0 {
                     farg_id: int64 = vec_get((*a).kids, arg_off)
-                    farg: ExprNode = vec_get((*a).exprs, peel_try(a, farg_id))
+                    mut farg: ExprNode = vec_get((*a).exprs, farg_id)
                     // A free argument is a managed context, so a branching argument earns
                     // the verdict even when its branches are unresolved generic payload
                     // binders.
                     if !(*tc).types_only && (farg.kind == xk_match() || farg.kind == xk_ifexpr()) { (*tc).match_ctx = 1 }
                     ft: int64 = infer_expr(tc, farg_id)
+                    // A try is peeled once it is typed, to the call whose tuple it reads
+                    farg = vec_get((*a).exprs, tc_peel_try(tc, farg_id))
                     fnode: TyNode = ty_get((*tc).ty, ft)
                     // The heap-type validation compares an effective type: a field access
                     // infers unknown, so its concrete field type is resolved through
@@ -463,6 +473,10 @@ export func infer_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_l
                         } else if !(*tc).types_only && match_own_of(tc, farg_id) == own_borrow() {
                             tc_emit(tc, "cannot free a borrowed pointer; only its owner frees it", farg.lo, farg.hi)
                         }
+                    } else if farg.kind == xk_try() && !(*tc).types_only {
+                        // A try the peel kept yields what a value that keeps it holds, or
+                        // a Result's payload, a borrow either way
+                        tc_emit(tc, borrowed_free_msg(tc, ft), farg.lo, farg.hi)
                     }
                 }
                 return ty_unit((*tc).ty)

@@ -36,6 +36,17 @@ export struct ErrBind { lo: int64, hi: int64, pending: bool }
 /** A named error still awaiting discharge, paired with the span that raised it, for
  *  the end-of-scope must-handle report. */
 export struct PendingErr { name: string, lo: int64, hi: int64 }
+/** What the type pass made of one try: the shape of its operand, a tuple, a bare
+ *  error, or std's Result, the operand's error member when it is a tuple, and the type
+ *  the try yields. */
+export struct TryInfo { shape: int64, err_index: int64, yield_ty: int64 }
+
+/** The shape of a try over a tuple that holds one error member. */
+export func try_shape_tuple() -> int64 { return 1 }
+/** The shape of a try over a bare error. */
+export func try_shape_error() -> int64 { return 2 }
+/** The shape of a try over std's Result. */
+export func try_shape_result() -> int64 { return 3 }
 
 /** The ownership tag for a value this scope owns and must release. */
 export func own_owner() -> int64 { return 1 }
@@ -213,9 +224,15 @@ export struct TypeChecker {
     // construct the pass judges twice warns once
     warnings: *Vector<SpanDiagnostic>,
     warned_spans: *Map<string, int64>,
-    // Whether the enum named Result is std's, declared in the standard library, rather
-    // than one a program spells the same way. Surface only
-    is_std_result: bool,
+    // The names std's Result takes in this module, the enum the standard library declares
+    // rather than one a program spells the same way: Result itself on the surface, and
+    // each instance mono made of it on the ground
+    std_results: *Map<string, int64>,
+    // What each try the pass typed turned out to be, keyed by the try's expression id
+    try_infos: *Map<int64, TryInfo>,
+    // Whether the code under check is the body of the program's main, outside any lambda
+    // written in it
+    in_main: bool,
 }
 
 /** The third argument is mono's raw future table (mangled Future$T name -> the
@@ -371,8 +388,39 @@ export func tc_new(a: *Ast, types_only: bool, future_table: *Map<string, int64>)
         errors: errors,
         warnings: warnings,
         warned_spans: warned_spans,
-        is_std_result: false,
+        std_results: alloc(map_new()),
+        try_infos: alloc(map_new()),
+        in_main: false,
     })
+}
+
+/** What the pass recorded of a try, or a TryInfo of shape 0 for an expression that is
+ *  no try, or a try not typed yet or refused
+ *  @params tc - The checker
+ *  @params id - The expression
+ *  @returns {TryInfo} - The record */
+export func try_info_of(tc: *TypeChecker, id: int64) -> TryInfo {
+    none: TryInfo = TryInfo { shape: 0, err_index: -1, yield_ty: -1 }
+    if id < 0 { return none }
+    return unwrap_or(map_get((*tc).try_infos, id), none)
+}
+
+/** The expression a value source of the type pass reads its call from. A try the pass
+ *  found to be over a tuple, through any number of such tries, answers as the call it
+ *  wraps: a call's members all take the one verdict its summary gives, so the member a
+ *  try yields takes it too. Any other try answers itself, a value whose members are
+ *  borrowed: a Result's success value, like a payload a match reads, and every member of
+ *  a value that is no call, which a place still holds
+ *  @params tc - The checker
+ *  @params id - The expression
+ *  @returns {int64} - The call a try yields a member of, or id itself */
+export func tc_peel_try(tc: *TypeChecker, id: int64) -> int64 {
+    if id < 0 { return id }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    if e.kind != xk_try() || try_info_of(tc, id).shape != try_shape_tuple() { return id }
+    inner: int64 = tc_peel_try(tc, e.a)
+    if vec_get((*(*tc).ast).exprs, inner).kind == xk_call() { return inner }
+    return id
 }
 
 /** Records a diagnostic at span [lo, hi), unless diagnostics are suppressed, the one

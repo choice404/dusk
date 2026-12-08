@@ -1,0 +1,416 @@
+// tctry: the type pass's reading of `try e`. The operand is a tuple holding one error, a
+// bare error, or std's Result; the enclosing function or lambda must return a value the
+// failing path can carry the error out in; and the try yields what is left once the error
+// is taken out. Each try the pass types is recorded by its expression id, so the owner
+// and borrow sites can read its shape back.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcexpr
+@import tcown
+@import tclends
+@import tcdiscard
+@import tcescquiet
+@import tcesctype
+@import docty
+
+/** The index of a tuple type's one error member, or -1 when it has none or several
+ *  @params tc - The checker holding the type arena
+ *  @params tyid - The type
+ *  @returns {int64} - The error member's index, 0 based, or -1 */
+export func try_err_index_ty(tc: *TypeChecker, tyid: int64) -> int64 {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind != tyk_tuple() || tuple_error_count(tc, tyid) != 1 { return -1 }
+    for i in 0..n.len {
+        if ty_get((*tc).ty, vec_get((*(*tc).ty).kids, n.off + i)).kind == tyk_error() { return i }
+    }
+    return -1
+}
+
+// How many members of a tuple type are errors
+func tuple_error_count(tc: *TypeChecker, tyid: int64) -> int64 {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    mut count: int64 = 0
+    for i in 0..n.len {
+        if ty_get((*tc).ty, vec_get((*(*tc).ty).kids, n.off + i)).kind == tyk_error() { count++ }
+    }
+    return count
+}
+
+/** The shape a fallible value's type has, a tuple with one error member, a bare error,
+ *  or std's Result, or 0 for any other type
+ *  @params tc - The checker
+ *  @params tyid - The type
+ *  @returns {int64} - try_shape_tuple, try_shape_error, try_shape_result, or 0 */
+export func fallible_shape(tc: *TypeChecker, tyid: int64) -> int64 {
+    kind: int64 = ty_get((*tc).ty, tyid).kind
+    if kind == tyk_error() { return try_shape_error() }
+    if try_err_index_ty(tc, tyid) >= 0 { return try_shape_tuple() }
+    if is_result_ty(tc, tyid) { return try_shape_result() }
+    return 0
+}
+
+/** Types `try e`: classifies the operand, judges the result the enclosing function or
+ *  lambda hands the error out in, records what the try is, and answers the type it
+ *  yields. The operand's error is the try's to examine, so it discharges the operand's
+ *  error bindings
+ *  @params tc - The checker
+ *  @params id - The try expression
+ *  @params e - Its node
+ *  @returns {int64} - The yield's type, open when the operand was refused */
+export func infer_try(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
+    operand_ty: int64 = infer_expr(tc, e.a)
+    mark_errs_in(tc, e.a)
+    shape: int64 = classify_operand(tc, e, operand_ty)
+    if shape == 0 { return ty_unknown((*tc).ty) }
+    mut err_index: int64 = -1
+    if shape == try_shape_tuple() { err_index = try_err_index_ty(tc, operand_ty) }
+    yield_ty: int64 = try_yield_of(tc, e, shape, operand_ty, err_index)
+    judge_enclosing(tc, e, shape, operand_ty)
+    map_put((*tc).try_infos, id, TryInfo { shape: shape, err_index: err_index, yield_ty: yield_ty })
+    return yield_ty
+}
+
+// The operand's shape, refusing a value that is not fallible by name, or 0 when it is
+// refused or its type is open
+func classify_operand(tc: *TypeChecker, e: ExprNode, operand_ty: int64) -> int64 {
+    shape: int64 = fallible_shape(tc, operand_ty)
+    if shape != 0 { return shape }
+    n: TyNode = ty_get((*tc).ty, operand_ty)
+    operand: ExprNode = vec_get((*(*tc).ast).exprs, e.a)
+    if n.kind == tyk_unknown() {
+        refuse_type_parameter(tc, e, operand)
+        return 0
+    }
+    if n.kind == tyk_tuple() && tuple_error_count(tc, operand_ty) > 1 {
+        tc_emit(tc, "try needs exactly one error member; this tuple has " + int_to_string(tuple_error_count(tc, operand_ty)), operand.lo, operand.hi)
+        return 0
+    }
+    tc_emit(tc, not_fallible_msg(tc, operand_ty), operand.lo, operand.hi)
+    return 0
+}
+
+// The sentence for an operand that is not fallible, naming its type, and naming the
+// program's own enum when it is spelled Result
+func not_fallible_msg(tc: *TypeChecker, operand_ty: int64) -> string {
+    if ty_get((*tc).ty, operand_ty).kind == tyk_named() && str_eq(source_spelling(ty_name((*tc).ty, operand_ty)), "Result") {
+        return "try needs a fallible value: a tuple with one error member, an error, or std's Result; this Result is the program's own enum, so match on it"
+    }
+    return "try needs a fallible value: a tuple with one error member, an error, or a Result; this is " + ty_src((*tc).ty, operand_ty)
+}
+
+// An operand whose written type is a bare type parameter of the function under check
+// cannot be judged on the surface, so it is refused there by name. Any other open
+// operand already earned its refusal, or is judged on the ground
+func refuse_type_parameter(tc: *TypeChecker, e: ExprNode, operand: ExprNode) -> void {
+    if (*tc).types_only { return }
+    written: int64 = escape_receiver_ast(tc, e.a)
+    if !is_typaram_ast(tc, written) { return }
+    name: string = ast_name((*tc).ast, vec_get((*(*tc).ast).types, written).a)
+    tc_emit(tc, "try cannot judge a value of type " + name + "; give the operand a fallible type such as (" + name + ", error)", operand.lo, operand.hi)
+}
+
+// The type a try yields: a tuple without its error member, one member alone and several
+// as a tuple; nothing for a bare error; the success type for a Result
+func try_yield_of(tc: *TypeChecker, e: ExprNode, shape: int64, operand_ty: int64, err_index: int64) -> int64 {
+    if shape == try_shape_error() { return ty_unit((*tc).ty) }
+    if shape == try_shape_result() {
+        mut written: int64 = -1
+        if !(*tc).types_only { written = escape_receiver_ast(tc, e.a) }
+        return result_member_ty(tc, operand_ty, written, 0)
+    }
+    n: TyNode = ty_get((*tc).ty, operand_ty)
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..n.len - 1 {
+        vec_push(members, vec_get((*(*tc).ty).kids, n.off + try_operand_index(err_index, i)))
+    }
+    if vec_len(members) == 0 { return ty_unit((*tc).ty) }
+    if vec_len(members) == 1 { return vec_get(members, 0) }
+    return ty_tuple((*tc).ty, members)
+}
+
+/** One type a Result carries, the success type at 0 and the failure type at 1. The
+ *  ground pass reads it off the instance's variant; the surface pass, where a generic
+ *  instance is erased, lowers the written argument when the value's written type is
+ *  known, and answers the open type when it is not
+ *  @params tc - The checker
+ *  @params tyid - The Result's type
+ *  @params written - The value's written type, or -1
+ *  @params which - 0 for the success type, 1 for the failure type
+ *  @returns {int64} - The type, open when it cannot be read */
+export func result_member_ty(tc: *TypeChecker, tyid: int64, written: int64, which: int64) -> int64 {
+    if (*tc).types_only {
+        mut variant: string = "Ok"
+        if which == 1 { variant = "Err" }
+        v: VariantSig = sig_variant_for_enum((*tc).sigtab, ty_name((*tc).ty, tyid), variant)
+        if v.len != 1 { return ty_unknown((*tc).ty) }
+        return sig_ty_at((*tc).sigtab, TyList { off: v.off, len: v.len }, 0)
+    }
+    arg: int64 = result_written_arg(tc, written, which)
+    if arg < 0 { return ty_unknown((*tc).ty) }
+    return tc_type(tc, arg)
+}
+
+/** The written type argument of a Result type as the program spelled it, the success
+ *  type at 0 and the failure type at 1, or -1 when the written type is no Result with
+ *  both arguments
+ *  @params tc - The checker
+ *  @params written - The written type, or -1
+ *  @params which - 0 or 1
+ *  @returns {int64} - The argument's AST type, or -1 */
+export func result_written_arg(tc: *TypeChecker, written: int64, which: int64) -> int64 {
+    if written < 0 { return -1 }
+    a: *Ast = (*tc).ast
+    node: TypeNode = vec_get((*a).types, written)
+    if node.kind != tk_named() || node.c != 2 { return -1 }
+    if !map_has((*tc).std_results, ast_name(a, node.a)) { return -1 }
+    return vec_get((*a).kids, node.b + which)
+}
+
+// Judges the result the failing path returns through: main has none; a tuple or an
+// error operand needs a result holding one error member or a bare error; a Result
+// operand needs a Result failing with the same type, a type that holds no view
+func judge_enclosing(tc: *TypeChecker, e: ExprNode, shape: int64, operand_ty: int64) -> void {
+    if (*tc).in_main {
+        tc_emit(tc, main_msg(shape), e.lo, e.hi)
+        return
+    }
+    ret_shape: int64 = fallible_shape(tc, (*tc).cur_ret)
+    if shape == try_shape_result() {
+        judge_result_enclosing(tc, e, ret_shape, operand_ty)
+        return
+    }
+    if ret_shape == try_shape_tuple() || ret_shape == try_shape_error() { return }
+    if ret_shape == try_shape_result() {
+        tc_emit(tc, into_result_msg(shape), e.lo, e.hi)
+        return
+    }
+    spelled: string = enclosing_spelling(tc)
+    if str_len(spelled) == 0 { return }
+    tc_emit(tc, returns_msg(tc, spelled), e.lo, e.hi)
+}
+
+func main_msg(shape: int64) -> string {
+    if shape == try_shape_result() {
+        return "try cannot appear in main; main has no error to return, so match on the Result"
+    }
+    return "try cannot appear in main; main has no error to return, so handle it with exists or check"
+}
+
+func into_result_msg(shape: int64) -> string {
+    if shape == try_shape_error() {
+        return "try on an error needs a function returning a tuple or an error; to fail a Result, check exists() and return Result.Err yourself"
+    }
+    return "try on a tuple needs a function returning a tuple or an error; build the Result with result_from(v, e) or a match"
+}
+
+// The enclosing result as the program wrote it, for a sentence, or empty when its type
+// is open for a reason other than a type parameter, a fault reported where it was written
+func enclosing_spelling(tc: *TypeChecker) -> string {
+    if ty_get((*tc).ty, (*tc).cur_ret).kind != tyk_unknown() { return ty_src((*tc).ty, (*tc).cur_ret) }
+    if !is_typaram_ast(tc, (*tc).cur_ret_ast) { return "" }
+    return ast_name((*tc).ast, vec_get((*(*tc).ast).types, (*tc).cur_ret_ast).a)
+}
+
+func returns_msg(tc: *TypeChecker, spelled: string) -> string {
+    head: string = "try returns the error from this function, but it returns " + spelled
+    ret: TyNode = ty_get((*tc).ty, (*tc).cur_ret)
+    if ret.kind == tyk_unit() { return head + "; return an error, as in -> error" }
+    if ret.kind == tyk_tuple() && tuple_error_count(tc, (*tc).cur_ret) > 1 {
+        return head + ", which holds more than one error; return exactly one error member"
+    }
+    if ret.kind == tyk_tuple() {
+        inner: string = substring(spelled, 1, str_len(spelled) - 1)
+        return head + "; give it an error member, as in -> (" + inner + ", error)"
+    }
+    return head + "; give it an error member, as in -> (" + spelled + ", error)"
+}
+
+// A Result operand returns its failure through a Result whose failure type is the
+// operand's, and only a failure type that holds no view, since the failing path is a
+// return no escape check sees
+func judge_result_enclosing(tc: *TypeChecker, e: ExprNode, ret_shape: int64, operand_ty: int64) -> void {
+    if ret_shape != try_shape_result() {
+        if ret_shape != 0 || str_len(enclosing_spelling(tc)) > 0 {
+            tc_emit(tc, "try on a Result needs a function returning a Result; match on it instead", e.lo, e.hi)
+        }
+        return
+    }
+    mut operand_written: int64 = -1
+    if !(*tc).types_only { operand_written = escape_receiver_ast(tc, e.a) }
+    if refuse_viewing_failure(tc, e, operand_ty, operand_written) { return }
+    failure: int64 = result_member_ty(tc, operand_ty, operand_written, 1)
+    ret_failure: int64 = result_member_ty(tc, (*tc).cur_ret, (*tc).cur_ret_ast, 1)
+    if ty_get((*tc).ty, failure).kind == tyk_unknown() || ty_get((*tc).ty, ret_failure).kind == tyk_unknown() { return }
+    if ty_strict_eq((*tc).ty, failure, ret_failure) { return }
+    operand_spelled: string = result_spelling(tc, operand_ty, operand_written)
+    ret_spelled: string = result_spelling(tc, (*tc).cur_ret, (*tc).cur_ret_ast)
+    tc_emit(tc, "try on a " + operand_spelled + " returns its failure, but this function returns " + ret_spelled + "; the failure types must match", e.lo, e.hi)
+}
+
+// A Result type as the program wrote it on the surface, and as the instance names its
+// two types on the ground
+func result_spelling(tc: *TypeChecker, tyid: int64, written: int64) -> string {
+    if !(*tc).types_only && written >= 0 { return docty_type((*tc).ast, written) }
+    success: string = ty_src((*tc).ty, result_member_ty(tc, tyid, -1, 0))
+    failure: string = ty_src((*tc).ty, result_member_ty(tc, tyid, -1, 1))
+    return "Result<" + success + ", " + failure + ">"
+}
+
+// Refuses a Result whose failure type may hold a view into this function, or that is
+// a type parameter, which may. The surface judges the written failure type when it can
+// read it; the ground pass judges the instance's, so a failure type the surface could
+// not read is still judged
+func refuse_viewing_failure(tc: *TypeChecker, e: ExprNode, operand_ty: int64, written: int64) -> bool {
+    mut spelled: string = ""
+    if (*tc).types_only {
+        failure: int64 = result_member_ty(tc, operand_ty, -1, 1)
+        if ty_get((*tc).ty, failure).kind == tyk_unknown() || ty_carries_nothing(tc, failure) { return false }
+        spelled = ty_src((*tc).ty, failure)
+    } else {
+        arg: int64 = result_written_arg(tc, written, 1)
+        if arg < 0 { return false }
+        if is_typaram_ast(tc, arg) {
+            name: string = ast_name((*tc).ast, vec_get((*(*tc).ast).types, arg).a)
+            tc_emit(tc, "try cannot return this Result's failure, since its type " + name + " is a type parameter and may hold a view into this function; match on it and return the failure explicitly", e.lo, e.hi)
+            return true
+        }
+        if written_carries_nothing(tc, arg) { return false }
+        spelled = docty_type((*tc).ast, arg)
+    }
+    tc_emit(tc, "try cannot return this Result's failure, since its type " + spelled + " can hold a view into this function; match on it and return the failure explicitly", e.lo, e.hi)
+    return true
+}
+
+/** Whether a type holds no view of any frame, read off the type arena: a number, a
+ *  bool, a character, a string, an error, or unit, and a tuple, struct, or enum made of
+ *  them only. A pointer, a slice, an array, a function, a container, an interface, a
+ *  future, and a thread may hold one. The ground pass's reading of the written type
+ *  rule the surface applies
+ *  @params tc - The checker
+ *  @params tyid - The type
+ *  @returns {bool} - True when no value of the type holds a view */
+export func ty_carries_nothing(tc: *TypeChecker, tyid: int64) -> bool {
+    seen: *Map<string, int64> = alloc(map_new())
+    return carries_nothing_walk(tc, tyid, seen)
+}
+
+func carries_nothing_walk(tc: *TypeChecker, tyid: int64, seen: *Map<string, int64>) -> bool {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    k: int64 = n.kind
+    if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() || k == tyk_rune() { return true }
+    if k == tyk_str() || k == tyk_error() || k == tyk_unit() { return true }
+    if k == tyk_tuple() {
+        for i in 0..n.len {
+            if !carries_nothing_walk(tc, vec_get((*(*tc).ty).kids, n.off + i), seen) { return false }
+        }
+        return true
+    }
+    if k != tyk_named() { return false }
+    name: string = ty_name((*tc).ty, tyid)
+    if map_has((*tc).ifaces, name) { return false }
+    if map_has(seen, name) { return true }
+    map_put(seen, name, 1)
+    if map_has((*tc).structs, name) {
+        record: StructSig = sig_struct((*tc).sigtab, name)
+        for i in 0..record.len {
+            if !carries_nothing_walk(tc, vec_get((*(*tc).sigtab).fields, record.off + i).ty, seen) { return false }
+        }
+        return true
+    }
+    if !map_has((*tc).enums, name) { return false }
+    variants: EnumSig = unwrap_or(map_get((*tc).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..variants.len {
+        variant: VariantSig = sig_variant_at((*tc).sigtab, variants.off + i)
+        for j in 0..variant.len {
+            if !carries_nothing_walk(tc, sig_ty_at((*tc).sigtab, TyList { off: variant.off, len: variant.len }, j), seen) { return false }
+        }
+    }
+    return true
+}
+
+/** The written type a try yields, projected from its operand's written type by what the
+ *  pass recorded of the try: a tuple's members without its error member, one alone and
+ *  several as a tuple, or a Result's success type. A bare error yields nothing written,
+ *  and a try not typed yet, refused, or over an operand whose written type is unknown
+ *  answers -1, the uncertain answer every written type walk already takes
+ *  @params tc - The checker
+ *  @params id - The try expression
+ *  @params operand_written - Its operand's written type, or -1
+ *  @returns {int64} - The yield's AST type, or -1 */
+export func try_yield_ast(tc: *TypeChecker, id: int64, operand_written: int64) -> int64 {
+    if operand_written < 0 { return -1 }
+    info: TryInfo = try_info_of(tc, id)
+    if info.shape == try_shape_result() { return result_written_arg(tc, operand_written, 0) }
+    if info.shape != try_shape_tuple() { return -1 }
+    a: *Ast = (*tc).ast
+    err_index: int64 = try_err_index_ast(a, operand_written)
+    if err_index < 0 { return -1 }
+    node: TypeNode = vec_get((*a).types, operand_written)
+    if node.b == 2 { return vec_get((*a).kids, node.a + try_operand_index(err_index, 0)) }
+    if node.b < 2 { return -1 }
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..node.b - 1 { vec_push(members, vec_get((*a).kids, node.a + try_operand_index(err_index, i))) }
+    offset, count := ast_kids(a, members)
+    return ast_type(a, tk_tuple(), offset, count, 0)
+}
+
+/** Refuses a try written as a statement whose yield owns memory, which nothing could free
+ *  once the statement drops it. Only a try over a call's tuple yields an owner, judged as
+ *  a binding of the call's member would be: a managed pointer, alone or among the members,
+ *  from a call whose result lends nothing. A borrowed or a plain yield may be dropped
+ *  @params tc - The surface checker
+ *  @params id - The try expression the statement holds */
+export func refuse_dropped_yield(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only { return }
+    call: ExprNode = vec_get((*(*tc).ast).exprs, tc_peel_try(tc, id))
+    if call.kind != xk_call() { return }
+    if !is_owning_call(tc, call) && method_result_borrows(tc, call) { return }
+    if !yield_holds_managed(tc, try_info_of(tc, id).yield_ty) { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    tc_emit(tc, "the value try yields owns memory; bind it and free it", e.lo, e.hi)
+}
+
+// Whether a yield is a managed pointer or a tuple holding one
+func yield_holds_managed(tc: *TypeChecker, yield_ty: int64) -> bool {
+    if yield_ty < 0 { return false }
+    if is_managed_ty(tc, yield_ty) { return true }
+    n: TyNode = ty_get((*tc).ty, yield_ty)
+    if n.kind != tyk_tuple() { return false }
+    for i in 0..n.len {
+        if is_managed_ty(tc, vec_get((*(*tc).ty).kids, n.off + i)) { return true }
+    }
+    return false
+}
+
+/** Whether the written type a try yields is a bare type parameter of the function under
+ *  check, a value that may be a managed pointer in some instance
+ *  @params tc - The surface checker
+ *  @params id - The try expression
+ *  @returns {bool} - True for a type parameter */
+export func try_yield_typaram(tc: *TypeChecker, id: int64) -> bool {
+    return is_typaram_ast(tc, escape_receiver_ast(tc, id))
+}
+
+/** The type a try yields as the pass recorded it, or as its written yield lowers when
+ *  the record holds the open type, or the open type
+ *  @params tc - The checker
+ *  @params id - The try expression
+ *  @returns {int64} - The yield's type */
+export func try_yield_type(tc: *TypeChecker, id: int64) -> int64 {
+    info: TryInfo = try_info_of(tc, id)
+    if info.shape == 0 { return ty_unknown((*tc).ty) }
+    if ty_get((*tc).ty, info.yield_ty).kind != tyk_unknown() { return info.yield_ty }
+    written: int64 = escape_receiver_ast(tc, id)
+    if written < 0 { return info.yield_ty }
+    return tc_type(tc, written)
+}
