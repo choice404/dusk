@@ -1,0 +1,115 @@
+// gendassign: destructuring assignment lowering, `a, b = v`. The whole value is computed
+// before the first target is written, and the targets are then written left to right, so
+// a member that reads a target, as a swap does, reads its old value. A tuple literal
+// value lowers each member into a temporary slot of its target's type, through the store
+// a plain assignment of that member takes; any other value is lowered once and each
+// member is read out of it. A `_` target's member is still evaluated and never stored.
+// Every temporary comes from the entry block funnel, so a loop reuses one slot per member
+// and an async func keeps it in its frame.
+
+@paradigm procedural
+
+@import std.vector
+@import ast
+@import cty
+@import emit
+@import genctx
+@import genstate
+@import genexpr
+@import genplace
+@import genlet
+
+// One target, read before any target is written: its place, and a literal member's
+// temporary slot of the place's type
+struct DassignSlot {
+    is_discard: bool,
+    place: Place,
+    temp: string,
+}
+
+func dassign_target_id(a: *Ast, st: StmtNode, i: int64) -> int64 {
+    return vec_get((*a).kids, st.b + i)
+}
+
+func dassign_is_discard(a: *Ast, st: StmtNode, i: int64) -> bool {
+    target: ExprNode = vec_get((*a).exprs, dassign_target_id(a, st, i))
+    return is_discard(a, target.a)
+}
+
+// The place of one named target, with a named internal error when it has none
+func dassign_place(s: *GenFuncState, st: StmtNode, i: int64) -> Place {
+    a: *Ast = (*(*s).ctx).ast
+    p: Place = gen_place(s, dassign_target_id(a, st, i))
+    if !p.ok || p.temp { emit_error((*s).module, "unsupported destructuring assignment target") }
+    return p
+}
+
+/** Lowers a destructuring assignment statement
+ *  @params s - The function state to emit into
+ *  @params sid - The statement id */
+export func gen_dassign(s: *GenFuncState, sid: int64) -> void {
+    a: *Ast = (*(*s).ctx).ast
+    st: StmtNode = vec_get((*a).stmts, sid)
+    value: ExprNode = vec_get((*a).exprs, st.a)
+    if value.kind == xk_tuple() && value.b == st.c {
+        gen_dassign_literal(s, st, value)
+        return
+    }
+    gen_dassign_whole(s, st)
+}
+
+// One member of a tuple literal value: lowered into a fresh temporary of its target's
+// type, or lowered and dropped for a discard
+func dassign_member(s: *GenFuncState, st: StmtNode, value: ExprNode, i: int64) -> DassignSlot {
+    a: *Ast = (*(*s).ctx).ast
+    member_id: int64 = vec_get((*a).kids, value.a + i)
+    if dassign_is_discard(a, st, i) {
+        gen_expr(s, member_id)
+        c: *CTyArena = genctx_ctys((*s).ctx)
+        none: Place = Place { ok: false, ty: cty_void(c), ptr: gs_copy(""), temp: false }
+        return DassignSlot { is_discard: true, place: none, temp: gs_copy("") }
+    }
+    p: Place = dassign_place(s, st, i)
+    temp: string = gen_alloca(s, p.ty)
+    gen_value_into_slot(s, member_id, p.ty, temp)
+    return DassignSlot { is_discard: false, place: p, temp: temp }
+}
+
+// A tuple literal value: every member lands in its temporary first, and only then is
+// each temporary copied into its target, left to right
+func gen_dassign_literal(s: *GenFuncState, st: StmtNode, value: ExprNode) -> void {
+    slots: *Vector<DassignSlot> = alloc(vec_new())
+    for i in 0..st.c { vec_push(slots, dassign_member(s, st, value, i)) }
+    // A member that diverges leaves nothing to store
+    if !(*s).terminated {
+        for j in 0..st.c {
+            done: DassignSlot = vec_get(slots, j)
+            if done.is_discard { continue }
+            ty: int64 = done.place.ty
+            gen_store_slot(s, ty, gen_load_slot(s, ty, done.temp), done.place.ptr)
+        }
+    }
+    vec_free(slots)
+    free(slots)
+}
+
+// Any other value: lowered once, then each named target takes its member, adapted to the
+// target's type through the store a plain assignment takes
+func gen_dassign_whole(s: *GenFuncState, st: StmtNode) -> void {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    v: Val = gen_expr(s, st.a)
+    // A value whose every branch diverges leaves nothing to store
+    if (*s).terminated { return }
+    vn: CTyNode = vec_get(cty_nodes(c), v.ty)
+    if vn.kind != ctyk_tuple() || vn.b != st.c {
+        emit_error((*s).module, "internal: a destructuring assignment's value is not a tuple of its target count")
+        return
+    }
+    for i in 0..st.c {
+        if dassign_is_discard(a, st, i) { continue }
+        member: Val = gen_tuple_member(s, v, i)
+        p: Place = dassign_place(s, st, i)
+        gen_store_val(s, member, p.ty, p.ptr)
+    }
+}
