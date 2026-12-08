@@ -16,6 +16,8 @@
 @import ownsumstate
 @import ownsumpath
 @import ownsumunknown
+@import ownsumfixed
+@import ownsumresult
 
 /** Refreshes fold/reduce result contracts from the current callback summaries
  *  @params flow - The caller after evaluating its arguments
@@ -25,22 +27,53 @@ export func own_sum_functional_call(flow: *SumFlow, id: int64) -> void {
     env: *OwnModeEnv = (*flow).env
     (*(*flow).mode_env).binds = (*env).binds
     name: string = own_sum_builtin_name((*flow).node.builtin_names, own_callee_name(env, id))
+    if own_sum_copies_resource(env, name, own_sum_expr_type(env, id)) {
+        own_sum_finding((*flow).effects, "G1", id)
+        return
+    }
     if !str_eq(name, "fold") && !str_eq(name, "reduce") && !str_eq(name, "vec_fold") { return }
     mut callback: int64 = 2
     if str_eq(name, "reduce") { callback = 1 }
-    functions: *Vector<string> = own_sum_value_at((*flow).effects, own_arg_for_param(env, id, callback)).functions
-    if vec_len(functions) == 0 { return }
+    value: OwnSumValue = own_sum_value_at((*flow).effects, own_arg_for_param(env, id, callback))
+    functions: *Vector<string> = value.functions
     record: *OwnRec = call_record(flow, id, name, callback + 1)
     for i in 0..vec_len(functions) { add_callback(flow, record, vec_get(functions, i), callback) }
+    if vec_len(functions) == 0 || vec_len(value.params) > 0 || value.is_unknown_callable { add_opaque_callback(flow, record, callback) }
     // Spec Functional Concepts: an empty fold returns its seed; reduce starts at element 0
     add_seed(flow, id, record, callback)
     own_sum_widen_unknown((*env).ot, record)
     own_rec_set_calls(record, callback)
+    install_record(flow, id, name, record)
+}
+
+func install_record(flow: *SumFlow, id: int64, name: string, source: *OwnRec) -> void {
+    env: *OwnModeEnv = (*flow).env
+    for i in 0..own_rec_result_count(source) {
+        if own_rec_result(source, i).mode == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
+    }
+    // S2: preserve the borrow side of a refused seed/callback join before K reads it
+    record: *OwnRec = own_sum_safe_record(env, source)
     map_put((*flow).node.builtin_names, (*record).name, name)
     map_put((*env).recs, (*record).name, record)
     map_put((*env).callees, id, (*record).name)
     map_put((*(*flow).mode_env).recs, (*record).name, record)
     map_put((*(*flow).mode_env).callees, id, (*record).name)
+}
+
+func add_opaque_callback(flow: *SumFlow, record: *OwnRec, callback: int64) -> void {
+    for i in 0..own_rec_result_count(record) {
+        leaf: OwnResultRec = own_rec_result(record, i)
+        if leaf.ty >= 0 && own_class((*(*flow).env).ot, leaf.ty) == oc_raw() {
+            // RL8/S4: opaque raw results may alias any callback input or capture
+            own_sum_unknown_result(record, i)
+            continue
+        }
+        if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { continue }
+        if callback == 1 && str_eq(leaf.path, "1") { own_rec_join_result_mode(record, i, om_static()); continue }
+        // S4: unknown callbacks return shared owners, joined with the seed by S2
+        own_rec_join_result_mode(record, i, om_owned())
+        own_rec_set_shared_result(record, i)
+    }
 }
 
 func call_record(flow: *SumFlow, id: int64, name: string, count: int64) -> *OwnRec {
@@ -60,7 +93,7 @@ func add_callback(flow: *SumFlow, target: *OwnRec, name: string, callback: int64
         Some(source) => {
             for i in 0..own_rec_result_count(target) {
                 leaf: OwnResultRec = own_rec_result(target, i)
-                if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { continue }
+                if leaf.ty >= 0 && own_class((*(*flow).env).ot, leaf.ty) == oc_copy() { continue }
                 if callback == 1 && str_eq(leaf.path, "1") { own_rec_join_result_mode(target, i, om_static()); continue }
                 mut path: string = leaf.path
                 if callback == 1 && str_eq(path, "0") { path = "" }
@@ -99,10 +132,15 @@ func add_seed(flow: *SumFlow, id: int64, record: *OwnRec, callback: int64) -> vo
     tree: OwnModeTree = seed_tree(flow, seed)
     for i in 0..own_rec_result_count(record) {
         leaf: OwnResultRec = own_rec_result(record, i)
+        if leaf.ty >= 0 && own_class((*env).ot, leaf.ty) == oc_raw() {
+            // RL8/F3: raw seeds have no mode but still carry the seed's provenance
+            own_rec_add_result_view(record, i, own_sum_unknown_path(argument, bk_buffer()), false)
+            continue
+        }
         if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { continue }
         if callback == 1 && str_eq(leaf.path, "1") { continue }
         mode: OwnMode = seed_mode(tree, leaf.path, callback)
-        if mode.kind == om_borrowed() || (mode.kind == om_owned() && str_len(mode.named) > 0) {
+        if own_sum_type_unknown((*env).ot, own_sum_expr_type(env, seed)) || mode.kind == om_borrowed() || (mode.kind == om_owned() && str_len(mode.named) > 0) {
             own_rec_add_result_view(record, i, own_sum_unknown_path(argument, bk_content()), false)
         } else { own_rec_join_result_mode(record, i, mode.kind) }
         if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result(record, i) }

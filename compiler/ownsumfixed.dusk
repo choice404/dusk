@@ -13,6 +13,7 @@
 @import owncall
 @import std.fault
 @import ownsumpathbuiltin
+@import ownsumpath
 @import ownsumunknown
 
 /** Constructs a builtin record, specialized to one call's ground types
@@ -61,7 +62,17 @@ func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) 
         own_sum_unknown_result(record, index)
         return
     }
-    if own_is_plainish((*env).ot, leaf.ty) { return }
+    if own_sum_copies_resource(env, name, leaf.ty) {
+        // G1: copied resources still belong to argument 0; fresh storage may leak
+        own_rec_add_result_view(record, index, own_sum_unknown_path(0, bk_content()), false)
+        own_rec_set_shared_result(record, index)
+        return
+    }
+    if own_is_plainish((*env).ot, leaf.ty) {
+        // RL8/S2: raw fold contracts retain seed provenance despite having no mode
+        if own_class((*env).ot, leaf.ty) == oc_raw() && listed(name, "|fold|vec_fold|reduce|") { functional_result(env, record, index, name) }
+        return
+    }
     rule: int64 = own_builtin_rule(env, name)
     if rule == bt_none() { return }
     if ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() && listed(name, "|read_file|read_line|read_all|spawn|join|submit|") {
@@ -84,21 +95,32 @@ func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) 
     if rule == bt_move() || rule == own_sum_bt_arrived() { own_rec_set_shared_result(record, index) }
 }
 
-// Spec Functional Concepts/Core Builtins: map/filter allocate fresh storage
-// Elements are copied scalars or aliases of resources/views, not deep clones
-// S2 has no collection-element leaves; shared_result records those aliases
+// S2: map owns callback results; G1 handles filter's copied resources before this
 func functional_result(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
     if str_eq(name, "foreach") { return }
     leaf: OwnResultRec = own_rec_result(record, index)
     if str_eq(name, "reduce") && leaf.ty >= 0 && ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() {
         own_rec_join_result_mode(record, index, om_static()); return
     }
-    own_rec_join_result_mode(record, index, om_owned())
     if str_eq(name, "fold") || str_eq(name, "reduce") || str_eq(name, "vec_fold") {
-        // S4 is the fixed callback shape; concrete calls refine it from their records
+        // S2: even the generic contract retains the borrowed seed or first element
+        mut seed: int64 = 1
+        if str_eq(name, "reduce") { seed = 0 }
+        own_rec_add_result_view(record, index, own_sum_unknown_path(seed, bk_content()), false)
         own_rec_set_shared_result(record, index); return
     }
+    own_rec_join_result_mode(record, index, om_owned())
     if has_alias_elements(env, leaf.ty) { own_rec_set_shared_result(record, index) }
+}
+
+/** Whether a collection-copy contract would duplicate resource or view elements
+ *  @params env - Ground types and signatures
+ *  @params name - Verified builtin spelling
+ *  @params result - Ground result collection type, possibly unknown
+ *  @returns {bool} - True when G1 must refuse and retain a far argument-0 view */
+export func own_sum_copies_resource(env: *OwnModeEnv, name: string, result: int64) -> bool {
+    if !listed(name, "|vec_filter|filter|map_keys|") { return false }
+    return has_alias_elements(env, result)
 }
 
 func has_alias_elements(env: *OwnModeEnv, actual: int64) -> bool {
@@ -187,6 +209,7 @@ func container_release(env: *OwnModeEnv, record: *OwnRec, index: int64, kind: in
     mut sigma: int64 = own_field_type((*env).ot, ty_name(arena, holder), "data")
     if sigma >= 0 && ty_get(arena, sigma).kind == tyk_rawptr() { sigma = ty_get(arena, sigma).a }
     // 1.7/S4: an unknown element may own any subtree, so its closure is top
+    // S3/M4: map_put and map_remove retain top, a known precision limit of map slots
     if own_sum_type_unknown((*env).ot, sigma) { own_rec_set_releases_top(record, index); return }
     own_sum_add_release((*env).ot, record, index, OwnRelClass { kind: kind, holder: holder,
         anchor: own_anchor_for_holder((*env).ot, holder, own_anchor_param(index)), sigma: sigma })
