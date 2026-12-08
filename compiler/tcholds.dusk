@@ -1,0 +1,213 @@
+// tcholds: Whether a value can hold a pointer to a given type. The answer is no only for
+// a closed set the checker can prove: scalars, strings, errors, and the slices, arrays,
+// tuples, structs, and enums built from nothing else. A function value, an interface, a
+// raw or void pointer, a type parameter, an erased generic argument, and a search past
+// its depth may hold anything.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+
+/** Whether a value of this checked type can hold a pointer to the pointee
+ *  @params tc - The surface checker
+ *  @params t - The type to search
+ *  @params pointee - The pointee type
+ *  @returns {bool} - False only when no such pointer can be reached */
+export func type_holds_pointee(tc: *TypeChecker, t: int64, pointee: int64) -> bool {
+    return checked_holds(tc, t, pointee, fresh_visits(), 0)
+}
+
+// An empty table, of visited declarations or of type parameter bindings
+func fresh_visits() -> *Map<string, int64> {
+    return alloc(map_new())
+}
+
+// Whether a checked type is one of the closed scalar forms that hold no pointer
+func closed_scalar_kind(k: int64) -> bool {
+    if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() { return true }
+    return k == tyk_rune() || k == tyk_str() || k == tyk_error() || k == tyk_unit()
+}
+
+// The checked type walk; the declared types it meets are read as written
+func checked_holds(tc: *TypeChecker, t: int64, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    if depth > 8 { return true }
+    arena: *TyArena = (*tc).ty
+    n: TyNode = ty_get(arena, t)
+    if closed_scalar_kind(n.kind) { return false }
+    if n.kind == tyk_ptr() {
+        if n.a == pointee || ty_get(arena, n.a).kind == tyk_unit() { return true }
+        return checked_holds(tc, n.a, pointee, visits, depth + 1)
+    }
+    if n.kind == tyk_array() || n.kind == tyk_slice() { return checked_holds(tc, n.a, pointee, visits, depth + 1) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if checked_holds(tc, vec_get((*arena).kids, n.off + i), pointee, visits, depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tyk_named() { return true }
+    return decl_holds(tc, ty_name(arena, t), fresh_visits(), "", pointee, visits, depth + 1)
+}
+
+// Whether a declared struct or enum can hold the pointer, its type parameters bound
+// to the written arguments in args and open where absent; a name that declares
+// neither may hold anything. A declaration met again on the same search holds nothing
+// more than the search already found
+func decl_holds(tc: *TypeChecker, name: string, args: *Map<string, int64>, key: string, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    if depth > 8 { return true }
+    visit: string = name + key
+    if map_has(visits, visit) { return false }
+    map_put(visits, visit, 1)
+    sidx: int64 = decl_index_struct(tc, name)
+    if sidx >= 0 { return struct_holds(tc, sidx, args, pointee, visits, depth) }
+    eidx: int64 = decl_index_enum(tc, name)
+    if eidx >= 0 { return enum_holds(tc, eidx, args, pointee, visits, depth) }
+    return true
+}
+
+// The index of the struct declaration a name spells, or -1
+func decl_index_struct(tc: *TypeChecker, name: string) -> int64 {
+    a: *Ast = (*tc).ast
+    for i in 0..vec_len((*a).structs) {
+        st: StructNode = vec_get((*a).structs, i)
+        if str_eq(ast_name(a, st.name), name) { return i }
+    }
+    return -1
+}
+
+// The index of the enum declaration a name spells, or -1
+func decl_index_enum(tc: *TypeChecker, name: string) -> int64 {
+    a: *Ast = (*tc).ast
+    for i in 0..vec_len((*a).enums) {
+        en: EnumNode = vec_get((*a).enums, i)
+        if str_eq(ast_name(a, en.name), name) { return i }
+    }
+    return -1
+}
+
+// The bindings of a declaration's type parameters: the written argument, or -1 for one
+// left open
+func bind_generics(tc: *TypeChecker, off: int64, len: int64, args: *Map<string, int64>) -> *Map<string, int64> {
+    a: *Ast = (*tc).ast
+    subst: *Map<string, int64> = fresh_visits()
+    for g in 0..len {
+        gname: string = ast_name(a, vec_get((*a).kids, off + g))
+        map_put(subst, gname, unwrap_or(map_get(args, gname), -1))
+    }
+    return subst
+}
+
+// Whether a struct's written fields can hold the pointer
+func struct_holds(tc: *TypeChecker, idx: int64, args: *Map<string, int64>, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    st: StructNode = vec_get((*a).structs, idx)
+    subst: *Map<string, int64> = bind_generics(tc, st.generics_off, st.generics_len, args)
+    for i in 0..st.fields_len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, st.fields_off + i))
+        if written_holds(tc, fld.ty, subst, pointee, visits, depth + 1) { return true }
+    }
+    return false
+}
+
+// Whether any variant payload an enum writes can hold the pointer; an enum with no
+// payload holds nothing
+func enum_holds(tc: *TypeChecker, idx: int64, args: *Map<string, int64>, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    en: EnumNode = vec_get((*a).enums, idx)
+    subst: *Map<string, int64> = bind_generics(tc, en.generics_off, en.generics_len, args)
+    for i in 0..en.variants_len {
+        v: VariantNode = vec_get((*a).variants, vec_get((*a).kids, en.variants_off + i))
+        for j in 0..v.fields_len {
+            fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, v.fields_off + j))
+            if written_holds(tc, fld.ty, subst, pointee, visits, depth + 1) { return true }
+        }
+    }
+    return false
+}
+
+// A written type with a type parameter of the enclosing declaration replaced by its
+// bound argument; -1 for a parameter left open
+func bound_type(tc: *TypeChecker, tid: int64, subst: *Map<string, int64>) -> int64 {
+    if tid < 0 { return -1 }
+    n: TypeNode = vec_get((*(*tc).ast).types, tid)
+    if n.kind != tk_named() { return tid }
+    name: string = ast_name((*tc).ast, n.a)
+    if !map_has(subst, name) { return tid }
+    return unwrap_or(map_get(subst, name), -1)
+}
+
+// The written type walk, its declaration's type parameters read through subst
+func written_holds(tc: *TypeChecker, tid: int64, subst: *Map<string, int64>, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    if depth > 8 { return true }
+    t: int64 = bound_type(tc, tid, subst)
+    if t < 0 { return true }
+    a: *Ast = (*tc).ast
+    n: TypeNode = vec_get((*a).types, t)
+    if n.kind == tk_ptr() { return written_ptr_holds(tc, n.a, subst, pointee, visits, depth) }
+    if n.kind == tk_slice() || n.kind == tk_array() { return written_holds(tc, n.a, subst, pointee, visits, depth + 1) }
+    if n.kind == tk_unit() { return false }
+    if n.kind == tk_tuple() {
+        for i in 0..n.b {
+            if written_holds(tc, vec_get((*a).kids, n.a + i), subst, pointee, visits, depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tk_named() { return true }
+    return written_named_holds(tc, n, subst, pointee, visits, depth)
+}
+
+// Whether a written managed pointer is, or reaches, a pointer to the pointee; one to
+// void or to an open parameter may be
+func written_ptr_holds(tc: *TypeChecker, inner_id: int64, subst: *Map<string, int64>, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    inner: int64 = bound_type(tc, inner_id, subst)
+    if inner < 0 { return true }
+    checked: int64 = lower((*tc).ty, (*tc).ast, inner, fresh_visits())
+    if checked == pointee || ty_get((*tc).ty, checked).kind == tyk_unit() { return true }
+    return written_holds(tc, inner, subst, pointee, visits, depth + 1)
+}
+
+// Whether a written named type can hold the pointer: a scalar cannot, a declaration by
+// its written fields or payloads under the written type arguments, anything else may
+func written_named_holds(tc: *TypeChecker, n: TypeNode, subst: *Map<string, int64>, pointee: int64, visits: *Map<string, int64>, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    name: string = ast_name(a, n.a)
+    if closed_scalar_kind(ty_get((*tc).ty, named_ty((*tc).ty, name)).kind) { return false }
+    gens: *Vector<int64> = decl_generic_names(tc, name)
+    args: *Map<string, int64> = fresh_visits()
+    key: *StringBuilder = alloc(sb_new())
+    for g in 0..vec_len(gens) {
+        mut arg: int64 = -1
+        if g < n.c { arg = bound_type(tc, vec_get((*a).kids, n.b + g), subst) }
+        map_put(args, ast_name(a, vec_get(gens, g)), arg)
+        sb_push(key, "|")
+        sb_push_int(key, arg)
+    }
+    return decl_holds(tc, name, args, substring(sb_cstr(key), 0, sb_size(key)), pointee, visits, depth + 1)
+}
+
+// The type parameter name ids a struct or an enum declares, none for any other name
+func decl_generic_names(tc: *TypeChecker, name: string) -> *Vector<int64> {
+    a: *Ast = (*tc).ast
+    out: *Vector<int64> = alloc(vec_new())
+    mut off: int64 = 0
+    mut len: int64 = 0
+    sidx: int64 = decl_index_struct(tc, name)
+    eidx: int64 = decl_index_enum(tc, name)
+    if sidx >= 0 {
+        st: StructNode = vec_get((*a).structs, sidx)
+        off = st.generics_off
+        len = st.generics_len
+    } else if eidx >= 0 {
+        en: EnumNode = vec_get((*a).enums, eidx)
+        off = en.generics_off
+        len = en.generics_len
+    }
+    for g in 0..len { vec_push(out, vec_get((*a).kids, off + g)) }
+    return out
+}
