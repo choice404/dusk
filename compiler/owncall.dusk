@@ -402,8 +402,14 @@ func view_of_arg(env: *OwnModeEnv, arg: int64, want: int64, i: int64, x: OwnResu
     if x.near && total == 0 { return own_mode_borrowed(am.d, am.roots, key) }
     if x.near && total == 1 && (b.kind != bf_owner() || own_bind_fresh(env, b)) { return own_mode_borrowed(am.d, am.roots, key) }
     if param_rooted(am.roots) { return own_mode_borrowed(am.d, am.roots, key) }
-    heap: OwnRoot = own_root_heap(holder_or_ty((*(*env).ot).ty, key, own_expr_ty(env, arg)))
-    return own_mode_borrowed(am.d, own_roots_with(own_roots_past_first_hop(am.roots), heap), key)
+    return own_mode_borrowed(am.d, deep_roots((*(*env).ot).ty, am.roots, holder_or_ty((*(*env).ot).ty, key, own_expr_ty(env, arg))), key)
+}
+
+// The roots of a view read past its first hop: the binding L roots dropped and H at the
+// holder added, none for a string, whose storage no holder names
+func deep_roots(t: *TyArena, roots: *Vector<OwnRoot>, holder: int64) -> *Vector<OwnRoot> {
+    if holder < 0 || ty_get(t, holder).kind == tyk_str() { return own_roots_past_first_hop(roots) }
+    return own_roots_with(own_roots_past_first_hop(roots), own_root_heap(holder))
 }
 
 // The argument read as its parameter's type; a plain or raw binding's place, which has
@@ -418,8 +424,9 @@ func arg_read(env: *OwnModeEnv, arg: int64, want: int64, p: OwnPlace, b: OwnBind
 // A view of a static value: the static value itself when the view reads the argument
 // with no pointer hop, else H at the holder, at ?, which no binding's event ends
 func static_view(t: *TyArena, am: OwnMode, total: int64, key: OwnViewKey, arg_ty: int64) -> OwnMode {
-    if total == 0 { return am }
-    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_heap(holder_or_ty(t, key, arg_ty))), key)
+    holder: int64 = holder_or_ty(t, key, arg_ty)
+    if total == 0 || holder < 0 || ty_get(t, holder).kind == tyk_str() { return am }
+    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_heap(holder)), key)
 }
 
 // A view read off an argument that is no bound place (S5, S5a, PT1): an owned temporary
@@ -431,9 +438,16 @@ func view_of_value(env: *OwnModeEnv, arg: int64, want: int64, i: int64, x: OwnRe
     if !x.near { hops = 2 }
     if am.kind == om_static() { return static_view((*(*env).ot).ty, am, hops, key, own_expr_ty(env, arg)) }
     v: OwnMode = own_mode_as_borrow(am, arg)
-    if hops == 0 { return own_mode_borrowed(v.d, v.roots, key) }
-    heap: OwnRoot = own_root_heap(holder_or_ty((*(*env).ot).ty, key, own_expr_ty(env, arg)))
-    return own_mode_borrowed(v.d, own_roots_with(own_roots_past_first_hop(v.roots), heap), key)
+    roots: *Vector<OwnRoot> = value_roots(v, arg)
+    if hops == 0 { return own_mode_borrowed(v.d, roots, key) }
+    t: *TyArena = (*(*env).ot).ty
+    return own_mode_borrowed(v.d, deep_roots(t, roots, holder_or_ty(t, key, own_expr_ty(env, arg))), key)
+}
+
+// What a value's view roots at: its own roots, or the temporary's slot when it has none
+func value_roots(v: OwnMode, arg: int64) -> *Vector<OwnRoot> {
+    if vec_len(v.roots) == 0 { return own_roots_one(own_root_frame(fo_temp(), arg, "")) }
+    return own_roots_union(v.roots, own_roots_none())
 }
 
 // A view whose roots hold a P root and no binding L root: P stands for everything below
@@ -476,27 +490,75 @@ func near_hops(x: OwnResultRec, i: int64) -> int64 {
     return most
 }
 
-// The key of a near view (1.7, S5a): each recorded path of parameter i appended to the
-// argument's place and walked, a buffer path giving the storage key; paths that disagree
-// join their keys; a far view, or an argument that is no place, leaves the holder unknown
+// The key of a view a call result takes of argument i (1.7, S5a). A near view appends
+// each recorded path of parameter i to the argument's place, a buffer path giving the
+// storage key, and joins what disagrees; a place through a view or handle binding keeps
+// the binding's key (own_bind_place_key). A near view with no steps of an argument that
+// is no bound place is the argument's own key. A far view, or a path the summary could
+// not name, keeps the argument's key and adds each of its types and holders as a stand in
+// of unknown holder, so it is ended by whatever ends the argument or anything below it
 func near_key(env: *OwnModeEnv, arg: int64, i: int64, x: OwnResultRec) -> OwnViewKey {
-    ot: *OwnTypes = (*env).ot
-    unknown: OwnViewKey = own_key_unknown(own_expr_ty(env, arg))
+    base: OwnViewKey = arg_key(env, arg)
+    if !x.near || has_unknown_path(x, i) { return far_of(env, base, arg) }
     ok, p := own_env_place(env, arg)
-    if !x.near || !ok || !map_has((*env).binds, p.root) { return unknown }
+    if !ok || !map_has((*env).binds, p.root) {
+        if near_hops(x, i) == 0 && !has_steps(x, i) { return base }
+        return far_of(env, base, arg)
+    }
     b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
-    anchor: OwnAnchor = own_bind_anchor(env, p.root, b)
-    mut key: OwnViewKey = unknown
-    mut first: bool = true
+    key: OwnViewKey = paths_key(env, p, b, i, x, 0)
+    if key.kind == bk_none() { return base }
+    return key
+}
+
+// The join of the keys of parameter i's recorded paths from the k-th on
+func paths_key(env: *OwnModeEnv, p: OwnPlace, b: OwnBind, i: int64, x: OwnResultRec, k: int64) -> OwnViewKey {
+    if k >= vec_len(x.near_paths) { return own_key_none() }
+    rest: OwnViewKey = paths_key(env, p, b, i, x, k + 1)
+    np: OwnNearPath = vec_get(x.near_paths, k)
+    if np.param != i || np.unknown { return rest }
+    got: OwnViewKey = own_bind_place_key(env, own_place_then_all(p, np.steps), b, np.kind == bk_buffer())
+    return own_key_join(got, rest)
+}
+
+func has_unknown_path(x: OwnResultRec, i: int64) -> bool {
     for k in 0..vec_len(x.near_paths) {
         np: OwnNearPath = vec_get(x.near_paths, k)
-        if np.param == i && !np.unknown {
-            q: OwnPlace = own_place_then_all(p, np.steps)
-            mut got: OwnViewKey = own_place_key(ot, q, b.ty, anchor)
-            if np.kind == bk_buffer() { got = own_place_storage_key(ot, q, b.ty, anchor) }
-            if first { key = got } else { key = own_key_join(key, got) }
-            first = false
-        }
+        if np.param == i && np.unknown { return true }
     }
-    return key
+    return false
+}
+
+func has_steps(x: OwnResultRec, i: int64) -> bool {
+    for k in 0..vec_len(x.near_paths) {
+        np: OwnNearPath = vec_get(x.near_paths, k)
+        if np.param == i && vec_len(np.steps) > 0 { return true }
+    }
+    return false
+}
+
+// The key of what an argument reads: a bound place's key, a borrowed value's key, else a
+// key of unknown holder standing in the argument's type
+func arg_key(env: *OwnModeEnv, arg: int64) -> OwnViewKey {
+    ok, p := own_env_place(env, arg)
+    if ok && map_has((*env).binds, p.root) {
+        return own_bind_place_key(env, p, unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1)), false)
+    }
+    m: OwnMode = own_tree_whole(own_judge(env, arg))
+    if m.kind == om_borrowed() && m.key.kind != bk_none() { return m.key }
+    return own_key_unknown(own_expr_ty(env, arg))
+}
+
+// A far view of an argument: the argument's key joined with a key of unknown holder for
+// each type standing in for it and each holder it names
+func far_of(env: *OwnModeEnv, base: OwnViewKey, arg: int64) -> OwnViewKey {
+    tys: *Vector<int64> = own_key_types(base)
+    if base.holder >= 0 && !vec_contains(tys, base.holder) { vec_push(tys, base.holder) }
+    if vec_len(tys) == 0 { return own_key_unknown(own_expr_ty(env, arg)) }
+    return far_join(base, tys, 0)
+}
+
+func far_join(base: OwnViewKey, tys: *Vector<int64>, k: int64) -> OwnViewKey {
+    if k >= vec_len(tys) { return base }
+    return own_key_join(own_key_unknown(vec_get(tys, k)), far_join(base, tys, k + 1))
 }

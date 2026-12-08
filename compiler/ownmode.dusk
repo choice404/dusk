@@ -65,16 +65,29 @@ export func own_env_new(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>) -> 
     return alloc(OwnModeEnv { ot: ot, ast: a, expr_ty: expr_ty, binds: binds, idents: idents, recs: recs, captures: captures, callees: callees, builtins: own_builtins_new(), tails: tails })
 }
 
-/** The binding key an identifier expression names: its entry in idents, else its
- *  spelling. The owner pass must map every identifier that names a binding once any
- *  binding of that name is shadowed in the function, since an identifier with no entry
- *  reads the first binding of its spelling; a free name (a function, a variant) has none.
+/** The binding key an identifier expression names: its entry in idents, which the
+ *  owner pass keeps total, a binding's key for an identifier naming a binding and the
+ *  empty string for a free name (a function, a variant); an identifier with no entry
+ *  stops the compiler.
  *  @params env - The environment
  *  @params id - An identifier expression
  *  @returns {string} - The key */
 export func own_ident_key(env: *OwnModeEnv, id: int64) -> string {
+    if !map_has((*env).idents, id) {
+        e: ExprNode = vec_get((*(*env).ast).exprs, id)
+        fault_raise(FaultClass.Internal, "internal: the mode judgment met the identifier '" + ast_name((*env).ast, e.a) + "' that the owner pass did not map")
+    }
+    return unwrap_or(map_get((*env).idents, id), "")
+}
+
+// The identifier a place expression is rooted at, checked against idents
+func check_root_ident(env: *OwnModeEnv, id: int64) -> void {
+    if id < 0 { return }
     e: ExprNode = vec_get((*(*env).ast).exprs, id)
-    return unwrap_or(map_get((*env).idents, id), ast_name((*env).ast, e.a))
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { own_ident_key(env, id) }
+    if s == xs_field() || s == xs_index() { check_root_ident(env, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { check_root_ident(env, e.b) }
 }
 
 /** The place an expression names under the environment's identifier keys.
@@ -82,6 +95,7 @@ export func own_ident_key(env: *OwnModeEnv, id: int64) -> string {
  *  @params id - The expression
  *  @returns {(bool, OwnPlace)} - Whether it is a place, and the place */
 export func own_env_place(env: *OwnModeEnv, id: int64) -> (bool, OwnPlace) {
+    check_root_ident(env, id)
     return own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, (*env).idents, id)
 }
 
@@ -358,7 +372,7 @@ func is_range_index(env: *OwnModeEnv, e: ExprNode) -> bool {
 export func own_place_mode(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
     ot: *OwnTypes = (*env).ot
     hops: int64 = own_place_hops(p)
-    key: OwnViewKey = own_place_key(ot, p, b.ty, own_bind_anchor(env, p.root, b))
+    key: OwnViewKey = own_bind_place_key(env, p, b, false)
     named: *Vector<string> = own_dset_with(own_dset_empty(), p.root)
     if b.kind == bf_static() && hops == 0 { return own_mode_of(om_static(), b.share) }
     if b.kind == bf_param() { return own_mode_borrowed(named, own_roots_one(own_root_param(b.param, p.root)), key) }
@@ -435,11 +449,52 @@ func deref_of_value(env: *OwnModeEnv, base: OwnMode, base_id: int64, ty: int64) 
     return own_mode_borrowed(base.d, own_roots_with(own_roots_past_first_hop(base.roots), heap), key)
 }
 
-// MD3: a slice expression is borrowed; over a fixed array it converts the array
+// MD3: a slice expression is borrowed; over a fixed array it converts the array; over a
+// raw buffer it is the buffer view of the buffer's holder (1.7)
 func judge_slice(env: *OwnModeEnv, id: int64, e: ExprNode) -> OwnMode {
     base_ty: int64 = own_expr_ty(env, e.a)
     if base_ty >= 0 && ty_get((*(*env).ot).ty, base_ty).kind == tyk_array() { return own_array_to_slice(env, e.a, id) }
-    return own_mode_as_borrow(own_tree_whole(own_judge(env, e.a)), e.a)
+    m: OwnMode = own_mode_as_borrow(own_tree_whole(own_judge(env, e.a)), e.a)
+    if base_ty < 0 || ty_get((*(*env).ot).ty, base_ty).kind != tyk_rawptr() { return m }
+    ok, p := own_env_place(env, e.a)
+    if !ok || !map_has((*env).binds, p.root) { return m }
+    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    raw: OwnStep = OwnStep { kind: pe_raw(), name: "", idx: -1 }
+    return own_mode_borrowed(m.d, m.roots, own_bind_place_key(env, own_place_then(p, raw), b, true))
+}
+
+/** The view key of a place rooted at a binding (1.7): a place read through a view or
+ *  handle binding with no dereference on its path takes the binding's own key, since it
+ *  reads what the binding reads (a raw step turning it to the buffer kind for storage);
+ *  any other place walks its path from the binding's type.
+ *  @params env - The environment
+ *  @params p - The place
+ *  @params b - The root binding's facts
+ *  @params is_storage - Whether the view reads the place's own storage (a slice of an
+ *    array, a ref alias) rather than what its slot points to
+ *  @returns {OwnViewKey} - The key */
+export func own_bind_place_key(env: *OwnModeEnv, p: OwnPlace, b: OwnBind, is_storage: bool) -> OwnViewKey {
+    if inherits_key(p, b) {
+        mut k: OwnViewKey = b.key
+        if is_storage && has_step(p, pe_raw()) { k.kind = bk_buffer() }
+        return k
+    }
+    anchor: OwnAnchor = own_bind_anchor(env, p.root, b)
+    if is_storage { return own_place_storage_key((*env).ot, p, b.ty, anchor) }
+    return own_place_key((*env).ot, p, b.ty, anchor)
+}
+
+func inherits_key(p: OwnPlace, b: OwnBind) -> bool {
+    if b.kind != bf_view() && b.kind != bf_handle() { return false }
+    if b.key.kind == bk_none() || has_step(p, pe_deref()) { return false }
+    return vec_len(own_key_types(b.key)) > 0 || b.key.holder >= 0
+}
+
+func has_step(p: OwnPlace, kind: int64) -> bool {
+    for i in 0..vec_len(p.steps) {
+        if vec_get(p.steps, i).kind == kind { return true }
+    }
+    return false
 }
 
 /** A leaf read as a borrow of it (MD4: passing borrows): a named owner becomes a view
@@ -471,7 +526,7 @@ export func own_array_to_slice(env: *OwnModeEnv, array_id: int64, site: int64) -
     ok, p := own_env_place(env, array_id)
     if !ok || !map_has((*env).binds, p.root) { return temp_array_slice(env, array_id, site) }
     b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
-    key: OwnViewKey = own_place_storage_key((*env).ot, p, b.ty, own_bind_anchor(env, p.root, b))
+    key: OwnViewKey = own_bind_place_key(env, p, b, true)
     if own_place_hops(p) > 0 {
         m: OwnMode = own_place_mode(env, p, b)
         return with_hops(own_mode_borrowed(m.d, m.roots, key), m.hops)
