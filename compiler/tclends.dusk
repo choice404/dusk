@@ -1,0 +1,206 @@
+// tclends: Whether a call's result lends memory the caller does not own. A result type
+// says nothing about who owns a pointer, so the verdict reads what the callee may hand
+// back: a method by its summary, a function value by its signature, a fold always.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tciface
+@import tcesc
+@import tcesc2
+@import tcesc4
+@import tccallcheck
+@import tcown
+@import tcstrown
+@import summary
+
+/** Whether a call's result is a borrow of memory a receiver or an argument reaches. A
+ *  method's pointer result borrows when its summary reads it back through an operand
+ *  whose type can hold a pointer to the same pointee, so a method that hands back its
+ *  receiver's pointer lends it and one that allocates a fresh object, whatever views
+ *  of its arguments the object holds, is an owner. A function value has no summary, so
+ *  its pointer result borrows when any parameter can hold such a pointer. A fold or
+ *  reduce hands back its seed or an element of the collection. A method's result of
+ *  any other type keeps the verdict an untyped result has always taken
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True for a call whose result borrows */
+export func method_result_borrows(tc: *TypeChecker, call: ExprNode) -> bool {
+    try_unrouted(call.kind, "method_result_borrows")
+    if (*tc).types_only || call.kind != xk_call() { return false }
+    if hof_callback_at(tc, call) >= 0 { return true }
+    fn_ty: int64 = fn_value_callee_ty(tc, call.a)
+    if fn_ty >= 0 { return fn_value_lends(tc, fn_ty) }
+    if !is_method_or_fold_call(tc, call) { return false }
+    pointee: int64 = result_pointee(tc, call)
+    if pointee < 0 { return untyped_verdict_borrows(tc, call) }
+    return method_lends(tc, call, pointee)
+}
+
+// The verdict a call with an untyped result has always taken
+func untyped_verdict_borrows(tc: *TypeChecker, call: ExprNode) -> bool {
+    if free_call_arg_aliases(tc, call) { return true }
+    return str_call_verdict(tc, call) == own_borrow()
+}
+
+// The pointee of a method call's managed pointer result, or -1 for any other result
+func result_pointee(tc: *TypeChecker, call: ExprNode) -> int64 {
+    result: int64 = call_result_ty(tc, call)
+    if !is_managed_ty(tc, result) { return -1 }
+    return ty_get((*tc).ty, result).a
+}
+
+// Whether a method's pointer result may be one an operand reaches: the operands its
+// summary reads the result through, or every operand of a method with no summary
+func method_lends(tc: *TypeChecker, call: ExprNode, pointee: int64) -> bool {
+    ce: CalleeEsc = tc_callee_alias(tc, call.a)
+    if ce.opaque && !declared_receiver(tc, call) { return untyped_verdict_borrows(tc, call) }
+    mut mask: int64 = ce.sum.reads_through | ce.sum.returns_alias
+    if ce.opaque { mask = -1 }
+    operands: int64 = call.c + 1
+    for j in 0..operands {
+        if j < 64 && ps_has(mask, j) && expr_reaches_pointee(tc, operand_id(tc, call, j), pointee) { return true }
+    }
+    return false
+}
+
+// A method call's operand: the receiver at 0, the arguments after it
+func operand_id(tc: *TypeChecker, call: ExprNode, j: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    if j == 0 { return vec_get((*a).exprs, call.a).a }
+    return vec_get((*a).kids, call.b + j - 1)
+}
+
+// Whether an operand can hold a pointer to the pointee: a literal of a scalar, a string,
+// or a function cannot, an aggregate literal can through its members, and any other
+// operand by its type
+func expr_reaches_pointee(tc: *TypeChecker, expr_id: int64, pointee: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr_id)
+    if e.kind <= xk_bool() || e.kind == xk_binary() || e.kind == xk_lambda() || e.kind == xk_fstr() || e.kind == xk_sizeof_type() { return false }
+    if e.kind == xk_array() || e.kind == xk_tuple() {
+        for i in 0..e.b {
+            if expr_reaches_pointee(tc, vec_get((*a).kids, e.a + i), pointee) { return true }
+        }
+        return false
+    }
+    if e.kind == xk_struct_lit() {
+        for j in 1..e.c by 2 {
+            if expr_reaches_pointee(tc, vec_get((*a).kids, e.b + j), pointee) { return true }
+        }
+        return false
+    }
+    return type_reaches_pointee(tc, receiver_value_ty(tc, expr_id), pointee, 0)
+}
+
+// Whether a function value's pointer result may be one of its parameters reaches
+func fn_value_lends(tc: *TypeChecker, fn_ty: int64) -> bool {
+    arena: *TyArena = (*tc).ty
+    fn: TyNode = ty_get(arena, fn_ty)
+    if !is_managed_ty(tc, fn.a) { return false }
+    pointee: int64 = ty_get(arena, fn.a).a
+    for i in 0..fn.len {
+        if type_reaches_pointee(tc, vec_get((*arena).kids, fn.off + i), pointee, 0) { return true }
+    }
+    return false
+}
+
+/** Whether a value of this type can hold a pointer to the pointee, at the value, behind
+ *  a pointer, in a member, an element, or a struct field, a few levels deep; an open
+ *  type may hold anything
+ *  @params tc - The surface checker
+ *  @params t - The type to search
+ *  @params pointee - The pointee type
+ *  @params depth - How deep the search already is
+ *  @returns {bool} - True when such a pointer may be reached */
+export func type_reaches_pointee(tc: *TypeChecker, t: int64, pointee: int64, depth: int64) -> bool {
+    if depth > 4 { return false }
+    arena: *TyArena = (*tc).ty
+    n: TyNode = ty_get(arena, t)
+    if n.kind == tyk_unknown() { return true }
+    if n.kind == tyk_ptr() { return n.a == pointee || type_reaches_pointee(tc, n.a, pointee, depth + 1) }
+    if n.kind == tyk_array() || n.kind == tyk_slice() { return type_reaches_pointee(tc, n.a, pointee, depth + 1) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if type_reaches_pointee(tc, vec_get((*arena).kids, n.off + i), pointee, depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tyk_named() { return false }
+    return struct_reaches_pointee(tc, ty_name(arena, t), pointee, depth)
+}
+
+// Whether a struct's fields can hold a pointer to the pointee; an interface may hold any
+func struct_reaches_pointee(tc: *TypeChecker, name: string, pointee: int64, depth: int64) -> bool {
+    if map_has((*tc).ifaces, name) { return true }
+    if !tc_has_struct(tc, name) { return false }
+    sigs: *TypeSigs = (*tc).sigtab
+    shape: StructSig = sig_struct(sigs, name)
+    for j in 0..shape.len {
+        field: FieldSig = vec_get((*sigs).fields, shape.off + j)
+        if type_reaches_pointee(tc, field.ty, pointee, depth + 1) { return true }
+    }
+    return false
+}
+
+/** The function type a call goes through when its callee is a function value: a local,
+ *  a field of function type, or an element; -1 for a named function, a method, or a
+ *  constructor
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @returns {int64} - The function type, or -1 */
+export func fn_value_callee_ty(tc: *TypeChecker, callee_id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    mut t: int64 = -1
+    if callee.kind == xk_ident() && is_local(tc, ast_name(a, callee.a)) { t = lookup(tc, ast_name(a, callee.a)) }
+    if callee.kind == xk_index() { t = chain_ty(tc, callee_id) }
+    if callee.kind == xk_field() { t = fn_field_ty(tc, callee) }
+    if t < 0 || ty_get((*tc).ty, t).kind != tyk_func() { return -1 }
+    return t
+}
+
+// The type of a field of function type a call selects, or -1 for a method
+func fn_field_ty(tc: *TypeChecker, callee: ExprNode) -> int64 {
+    receiver: string = recv_type_name_deep(tc, callee.a)
+    if str_len(receiver) == 0 { return -1 }
+    sigs: *TypeSigs = (*tc).sigtab
+    idx: int64 = sig_field_index(sigs, receiver, ast_name((*tc).ast, callee.b))
+    if idx < 0 { return -1 }
+    field: FieldSig = vec_get((*sigs).fields, sig_struct(sigs, receiver).off + idx)
+    return field.ty
+}
+
+// Whether a method call's receiver is a struct or an interface the program declares,
+// or another call's result the escape walk cannot name, so a method with no summary is
+// the program's own, not a builtin's like toString on a binding
+func declared_receiver(tc: *TypeChecker, call: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    receiver: string = recv_type_name_deep(tc, callee.a)
+    if str_len(receiver) == 0 { return vec_get((*a).exprs, callee.a).kind == xk_call() }
+    return map_has((*tc).structs, receiver) || map_has((*tc).ifaces, receiver)
+}
+
+/** Whether a call is a method call or a fold or reduce, the calls whose result the
+ *  surface types from a declaration that says nothing about who owns it. A function
+ *  held in a struct field is a function value, and an enum variant built through its
+ *  enum is a constructor, not a method
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True for such a call on the surface pass */
+export func is_method_or_fold_call(tc: *TypeChecker, call: ExprNode) -> bool {
+    try_unrouted(call.kind, "is_method_or_fold_call")
+    if (*tc).types_only || call.kind != xk_call() { return false }
+    if hof_callback_at(tc, call) >= 0 { return true }
+    callee: ExprNode = vec_get((*(*tc).ast).exprs, call.a)
+    if callee.kind != xk_field() || str_len(variant_name(tc, call.a)) > 0 { return false }
+    return fn_field_ty(tc, callee) < 0
+}
