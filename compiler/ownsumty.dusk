@@ -13,6 +13,8 @@
 @import ownmode
 @import ownsumdata
 @import ownsumwalk
+@import ownsumkeys
+@import ownsumscc
 
 struct SumTy {
     env: *OwnModeEnv,
@@ -32,6 +34,7 @@ export func own_sum_type_module(types: *OwnTypes, module: *Ast) -> *Map<int64, i
     table: *Map<int64, int64> = alloc(map_new())
     env: *OwnModeEnv = own_env_new(types, module, table)
     graph: *OwnSumGraph = own_sum_inventory(env)
+    own_sum_bindings(env, graph)
     for i in 0..vec_len((*graph).nodes) {
         node: OwnSumNode = vec_get((*graph).nodes, i)
         if node.lambda_id < 0 { type_body(env, graph, node) }
@@ -43,7 +46,7 @@ func type_body(env: *OwnModeEnv, graph: *OwnSumGraph, node: OwnSumNode) -> void 
     locals: *Map<string, int64> = alloc(map_new())
     scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
     state: *SumTy = alloc(SumTy { env: env, graph: graph, locals: locals, scopes: scopes, depth: 0 })
-    for i in 0..vec_len(node.names) { map_put(locals, vec_get(node.names, i), vec_get(node.types, i)) }
+    for i in 0..vec_len(node.keys) { map_put(locals, vec_get(node.keys, i), vec_get(node.types, i)) }
     for j in 0..vec_len(node.events) { type_event(state, vec_get(node.events, j)) }
     if (*state).depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary typer scopes") }
 }
@@ -79,7 +82,8 @@ func type_lambda_params(state: *SumTy, id: int64) -> void {
     expression: ExprNode = vec_get((*module).exprs, id)
     for i in 0..expression.b {
         parameter: ParamNode = vec_get((*module).params, vec_get((*module).kids, expression.a + i))
-        map_put((*state).locals, ast_name(module, parameter.name), own_sum_type((*state).env, parameter.ty))
+        key: string = own_sum_bind_key(module, ast_name(module, parameter.name), 3, vec_get((*module).kids, expression.a + i))
+        map_put((*state).locals, key, own_sum_type((*state).env, parameter.ty))
     }
 }
 
@@ -98,7 +102,7 @@ func infer_expression(state: *SumTy, id: int64) -> int64 {
     if expression.kind == xk_rune() { return ty_rune(arena) }
     if expression.kind == xk_bool() { return ty_bool(arena) }
     if shape == xs_str() || shape == xs_fstr() { return ty_str(arena) }
-    if shape == xs_ident() { return type_name(state, ast_name((*env).ast, expression.a)) }
+    if shape == xs_ident() { return type_name(state, id) }
     if shape == xs_unary() { return type_unary(state, expression) }
     if shape == xs_binary() { return type_binary(state, expression) }
     if shape == xs_field() { return type_field(state, expression) }
@@ -130,9 +134,11 @@ func type_other(state: *SumTy, expression: ExprNode) -> int64 {
     return -1
 }
 
-func type_name(state: *SumTy, name: string) -> int64 {
-    if map_has((*state).locals, name) { return unwrap_or(map_get((*state).locals, name), -1) }
+func type_name(state: *SumTy, id: int64) -> int64 {
     env: *OwnModeEnv = (*state).env
+    key: string = own_ident_key(env, id)
+    if map_has((*state).locals, key) { return unwrap_or(map_get((*state).locals, key), -1) }
+    name: string = ast_name((*env).ast, vec_get((*(*env).ast).exprs, id).a)
     signatures: *TypeSigs = (*(*env).ot).sigs
     if sig_has_fn(signatures, name) {
         signature: FnSig = sig_fn(signatures, name)
@@ -242,6 +248,7 @@ func type_call(state: *SumTy, expression: ExprNode) -> int64 {
     if str_len(owner) > 0 { return ty_named((*(*env).ot).ty, owner) }
     mut first: int64 = -1
     if expression.c > 0 { first = known(state, vec_get((*(*env).ast).kids, expression.b)) }
+    if str_contains("|map|filter|fold|reduce|foreach|", "|" + name + "|") { return type_functional(state, expression, name) }
     return builtin_type(state, name, first)
 }
 
@@ -256,6 +263,7 @@ func type_method(state: *SumTy, callee: ExprNode) -> int64 {
     }
     receiver: int64 = known(state, callee.a)
     if receiver >= 0 && ty_get((*(*env).ot).ty, receiver).kind == tyk_error() {
+        if str_eq(name, "toString") { return ty_str((*(*env).ot).ty) }
         if str_eq(name, "exists") { return ty_bool((*(*env).ot).ty) }
         if str_eq(name, "ignore") || str_eq(name, "check") { return ty_unit((*(*env).ot).ty) }
     }
@@ -323,11 +331,23 @@ func type_let(state: *SumTy, id: int64) -> void {
         mut inferred: int64 = known(state, statement.c)
         if statement.b > 1 { inferred = tuple_member(state, inferred, i) }
         if binding.ty >= 0 {
+            is_unknown: bool = inferred < 0 || ty_get((*(*(*state).env).ot).ty, inferred).kind == tyk_unknown()
             inferred = own_sum_type((*state).env, binding.ty)
-            if statement.b == 1 { map_put((*(*state).env).expr_ty, statement.c, inferred) }
+            if statement.b == 1 && (is_unknown || is_contextual_literal(state, statement.c, inferred)) { map_put((*(*state).env).expr_ty, statement.c, inferred) }
         }
-        if !is_discard(module, binding.name) { map_put((*state).locals, ast_name(module, binding.name), inferred) }
+        key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, vec_get((*module).kids, statement.a + i))
+        if !is_discard(module, binding.name) { map_put((*state).locals, key, inferred) }
     }
+}
+
+// MD3: type a literal's slots contextually while retaining each input's actual type
+// An array identifier converted to a slice must keep its array type in the table
+func is_contextual_literal(state: *SumTy, id: int64, want: int64) -> bool {
+    if id < 0 || want < 0 { return false }
+    env: *OwnModeEnv = (*state).env
+    shape: int64 = own_expr_shape(vec_get((*(*env).ast).exprs, id).kind)
+    kind: int64 = ty_get((*(*env).ot).ty, want).kind
+    return (shape == xs_array() && kind == tyk_array()) || (shape == xs_tuple() && kind == tyk_tuple())
 }
 
 func tuple_member(state: *SumTy, id: int64, index: int64) -> int64 {
@@ -354,7 +374,7 @@ func type_pattern(state: *SumTy, id: int64, subject: int64) -> void {
             member = -1
             if i < payload.len { member = sig_ty_at((*(*env).ot).sigs, TyList { off: payload.off, len: payload.len }, i) }
         }
-        map_put((*state).locals, vec_get(names, i), member)
+        map_put((*state).locals, own_sum_bind_key(module, vec_get(names, i), 1, id), member)
     }
 }
 
@@ -364,8 +384,8 @@ func type_for(state: *SumTy, id: int64) -> void {
     iterand: ExprNode = vec_get((*module).exprs, statement.b)
     mut element: int64 = element_type(state, known(state, statement.b))
     if iterand.kind == xk_range() { element = ty_int((*(*(*state).env).ot).ty, 64) }
-    map_put((*state).locals, ast_name(module, statement.a), element)
-    if statement.d != 0 { map_put((*state).locals, ast_name(module, statement.d - 1), -1) }
+    map_put((*state).locals, own_sum_bind_key(module, ast_name(module, statement.a), 2, id), element)
+    if statement.d != 0 { map_put((*state).locals, own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id), -1) }
 }
 
 func safe_type(state: *SumTy, id: int64) -> int64 {
@@ -389,4 +409,17 @@ export func own_sum_test_signatures(module: *Ast, future_table: *Map<string, int
         map_put(elements, name, lower(arena, module, ast_type, generics))
     }
     return tysigs_new(module, arena, elements)
+}
+
+func type_functional(state: *SumTy, expression: ExprNode, name: string) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    arena: *TyArena = (*(*env).ot).ty
+    if str_eq(name, "foreach") { return ty_unit(arena) }
+    if str_eq(name, "fold") { return known(state, vec_get((*(*env).ast).kids, expression.b + 1)) }
+    element: int64 = element_type(state, known(state, vec_get((*(*env).ast).kids, expression.b)))
+    if str_eq(name, "reduce") { return value_error(arena, safe_type(state, element)) }
+    if str_eq(name, "filter") { return ty_slice(arena, safe_type(state, element)) }
+    callback: int64 = known(state, vec_get((*(*env).ast).kids, expression.b + 1))
+    if callback < 0 || ty_get(arena, callback).kind != tyk_func() { return -1 }
+    return ty_slice(arena, ty_get(arena, callback).a)
 }

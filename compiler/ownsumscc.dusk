@@ -14,11 +14,14 @@
 @import ownsumwalk
 @import ownsumdata
 @import ownsumresult
+@import ownsumkeys
 
 struct GraphWalk {
     direct_callees: *Map<int64, bool>,
     env: *OwnModeEnv,
     graph: *OwnSumGraph,
+    keys: *Map<string, string>,
+    key_scopes: *Vector<*Map<string, string>>,
     owners: *Map<string, int64>,
     scopes: *Vector<*Map<string, int64>>,
     depth: int64,
@@ -32,16 +35,27 @@ struct GraphWalk {
  *  @returns {*OwnSumGraph} - Ground bodies in callee first components */
 export func own_sum_graph(env: *OwnModeEnv) -> *OwnSumGraph {
     graph: *OwnSumGraph = own_sum_inventory(env)
-    for i in 0..vec_len((*graph).nodes) {
-        node: OwnSumNode = vec_get((*graph).nodes, i)
-        if node.lambda_id < 0 { graph_body(env, graph, i) }
-    }
+    own_sum_bindings(env, graph)
     prepare_captures(env, graph)
     own_sum_components(graph)
     return graph
 }
 
+/** Resolves lexical identities and call dependencies without judging any expression
+ *  The test typer uses the same identifier keys before it knows method receiver types
+ *  @params env - The environment receiving idents, captures, and callees
+ *  @params graph - A new inventory whose dependency edges are filled
+ *  @returns {void} - Names every local through K's binding identity API */
+export func own_sum_bindings(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 { graph_body(env, graph, i) }
+    }
+}
+
 func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
+    keys: *Map<string, string> = alloc(map_new())
+    key_scopes: *Vector<*Map<string, string>> = alloc(vec_new())
     owners: *Map<string, int64> = alloc(map_new())
     scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
     functions: *Vector<int64> = alloc(vec_new())
@@ -53,7 +67,7 @@ func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
         expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
         if own_expr_shape(expression.kind) == xs_call() { map_put(direct_callees, expression.a, true) }
     }
-    walk: *GraphWalk = alloc(GraphWalk { direct_callees: direct_callees, env: env, graph: graph, owners: owners, scopes: scopes, depth: 0,
+    walk: *GraphWalk = alloc(GraphWalk { direct_callees: direct_callees, env: env, graph: graph, keys: keys, key_scopes: key_scopes, owners: owners, scopes: scopes, depth: 0,
         functions: functions, function_depth: 0, current: index })
     bind_parameters(walk)
     for i in 0..vec_len(events) { graph_event(walk, vec_get(events, i)) }
@@ -62,12 +76,18 @@ func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
 
 func bind_parameters(walk: *GraphWalk) -> void {
     node: OwnSumNode = vec_get((*(*walk).graph).nodes, (*walk).current)
-    for i in 0..vec_len(node.names) { map_put((*walk).owners, vec_get(node.names, i), (*walk).current) }
+    for i in 0..node.written_count {
+        map_put((*walk).owners, vec_get(node.names, i), (*walk).current)
+        map_put((*walk).keys, vec_get(node.names, i), vec_get(node.keys, i))
+    }
 }
 
 func push_scope(walk: *GraphWalk) -> void {
     if (*walk).depth == vec_len((*walk).scopes) { vec_push((*walk).scopes, (*walk).owners) }
     else { vec_set((*walk).scopes, (*walk).depth, (*walk).owners) }
+    if (*walk).depth == vec_len((*walk).key_scopes) { vec_push((*walk).key_scopes, (*walk).keys) }
+    else { vec_set((*walk).key_scopes, (*walk).depth, (*walk).keys) }
+    (*walk).keys = own_sum_copy_keys((*walk).keys)
     (*walk).depth++
     (*walk).owners = own_sum_copy_names((*walk).owners)
 }
@@ -76,6 +96,7 @@ func pop_scope(walk: *GraphWalk) -> void {
     if (*walk).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the graph scope stack underflowed") }
     (*walk).depth--
     (*walk).owners = vec_get((*walk).scopes, (*walk).depth)
+    (*walk).keys = vec_get((*walk).key_scopes, (*walk).depth)
 }
 
 func graph_event(walk: *GraphWalk, event: OwnSumEvent) -> void {
@@ -120,7 +141,7 @@ func graph_binding(walk: *GraphWalk, id: int64) -> void {
     if statement.kind != sk_let() { return }
     for i in 0..statement.b {
         binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a + i))
-        if !is_discard(module, binding.name) { map_put((*walk).owners, ast_name(module, binding.name), (*walk).current) }
+        if !is_discard(module, binding.name) { graph_declare(walk, ast_name(module, binding.name), 0, vec_get((*module).kids, statement.a + i)) }
     }
 }
 
@@ -133,14 +154,14 @@ func graph_pattern(walk: *GraphWalk, id: int64, subject: int64) -> void {
         if sig_has_variant_in((*(*env).ot).sigs, owner, ast_name((*env).ast, pattern.a)) { return }
     }
     names: *Vector<string> = own_sum_pattern_names((*(*walk).env).ast, id)
-    for i in 0..vec_len(names) { map_put((*walk).owners, vec_get(names, i), (*walk).current) }
+    for i in 0..vec_len(names) { graph_declare(walk, vec_get(names, i), 1, id) }
 }
 
 func graph_for(walk: *GraphWalk, id: int64) -> void {
     module: *Ast = (*(*walk).env).ast
     statement: StmtNode = vec_get((*module).stmts, id)
-    map_put((*walk).owners, ast_name(module, statement.a), (*walk).current)
-    if statement.d != 0 { map_put((*walk).owners, ast_name(module, statement.d - 1), (*walk).current) }
+    graph_declare(walk, ast_name(module, statement.a), 2, id)
+    if statement.d != 0 { graph_declare(walk, ast_name(module, statement.d - 1), 2, id) }
 }
 
 // The exhaustive walk owns traversal; this hook only reads identifier and call events
@@ -149,6 +170,7 @@ func graph_expression(walk: *GraphWalk, id: int64) -> void {
     expression: ExprNode = vec_get((*module).exprs, id)
     if expression.kind == xk_ident() {
         name: string = ast_name(module, expression.a)
+        if map_has((*walk).keys, name) { map_put((*(*walk).env).idents, id, unwrap_or(map_get((*walk).keys, name), name)) }
         graph_name(walk, name)
         if !map_has((*walk).owners, name) && !map_has((*walk).direct_callees, id) && map_has((*(*walk).graph).indices, name) {
             values: *Vector<string> = (*(*walk).graph).value_functions
@@ -160,7 +182,7 @@ func graph_expression(walk: *GraphWalk, id: int64) -> void {
 
 func graph_name(walk: *GraphWalk, name: string) -> void {
     owner: int64 = unwrap_or(map_get((*walk).owners, name), -1)
-    if owner >= 0 { capture_name(walk, name, owner); return }
+    if owner >= 0 { capture_name(walk, unwrap_or(map_get((*walk).keys, name), name), owner); return }
     target: int64 = unwrap_or(map_get((*(*walk).graph).indices, name), -1)
     // S3: include function values passed as arguments, stored locally, or returned
     if target >= 0 { add_edge((*walk).graph, (*walk).current, target) }
@@ -183,6 +205,9 @@ func empty_names() -> *Vector<string> {
     return result
 }
 
+// S4 keys: fnvalue#<call id> for a function value; Iface.method#dispatch
+// for a known interface signature; method#dispatch#<call id> for an unknown receiver
+// Direct unresolved names retain their spelling so the seed pass faults by name
 func graph_call(walk: *GraphWalk, id: int64, expression: ExprNode) -> void {
     env: *OwnModeEnv = (*walk).env
     callee: ExprNode = vec_get((*(*env).ast).exprs, expression.a)
@@ -192,11 +217,11 @@ func graph_call(walk: *GraphWalk, id: int64, expression: ExprNode) -> void {
         if !map_has((*walk).owners, candidate) { name = candidate }
     }
     if callee.kind == xk_field() { name = method_callee(walk, id, callee) }
-    if str_len(name) == 0 { name = "opaque#" + int_to_string(id) }
+    if str_len(name) == 0 { name = "fnvalue#" + int_to_string(id) }
     if !is_enum_constructor(env, callee) { map_put((*env).callees, id, name) }
     target: int64 = unwrap_or(map_get((*(*walk).graph).indices, name), -1)
     if target >= 0 { add_edge((*walk).graph, (*walk).current, target); return }
-    if starts_with(name, "opaque#") || (callee.kind == xk_field() && !is_enum_constructor(env, callee)) || is_interface_method(walk, callee) {
+    if starts_with(name, "fnvalue#") || (callee.kind == xk_field() && !is_enum_constructor(env, callee)) || is_interface_method(walk, callee) {
         vec_push(vec_get((*(*walk).graph).nodes, (*walk).current).opaque_calls, id)
     }
 }
@@ -209,16 +234,19 @@ func method_callee(walk: *GraphWalk, id: int64, callee: ExprNode) -> string {
     // Enum.Variant is a constructor, so S7 must not insert a receiver for it
     if base.kind == xk_ident() && map_has((*(*(*env).ot).sigs).enums, ast_name(module, base.a)) { return method }
     receiver_ty: int64 = unwrap_or(map_get((*env).expr_ty, callee.a), -1)
-    if receiver_ty >= 0 && ty_get((*(*env).ot).ty, receiver_ty).kind == tyk_error() { return "error." + method }
+    if receiver_ty >= 0 && ty_get((*(*env).ot).ty, receiver_ty).kind == tyk_error() { return method }
     key: string = own_sum_receiver_key(env, receiver_ty, method)
-    if str_len(key) > 0 { return key }
+    if str_len(key) > 0 {
+        if is_interface_method(walk, callee) { return key + "#dispatch" }
+        return key
+    }
     // S3: unknown receivers may call any concrete method with this spelling
     nodes: *Vector<OwnSumNode> = (*(*walk).graph).nodes
     for i in 0..vec_len(nodes) {
         node: OwnSumNode = vec_get(nodes, i)
         if str_len(node.receiver) > 0 && str_eq(node.name, own_sum_method_key(node.receiver, method)) { add_edge((*walk).graph, (*walk).current, i) }
     }
-    return "opaque#" + int_to_string(id)
+    return method + "#dispatch#" + int_to_string(id)
 }
 
 func is_interface_method(walk: *GraphWalk, callee: ExprNode) -> bool {
@@ -388,6 +416,7 @@ func prepare_captures(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
         for j in 0..vec_len(captures) {
             name: string = vec_get(captures, j)
             vec_push(node.names, name)
+            vec_push(node.keys, name)
             vec_push(node.types, capture_type(env, node.events, name))
         }
     }
@@ -398,9 +427,14 @@ func capture_type(env: *OwnModeEnv, events: *Vector<OwnSumEvent>, name: string) 
         event: OwnSumEvent = vec_get(events, i)
         if event.kind != ev_enter_expr() { continue }
         expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
-        if expression.kind == xk_ident() && str_eq(ast_name((*env).ast, expression.a), name) {
+        if expression.kind == xk_ident() && str_eq(own_ident_key(env, event.id), name) {
             return unwrap_or(map_get((*env).expr_ty, event.id), -1)
         }
     }
     return -1
+}
+
+func graph_declare(walk: *GraphWalk, name: string, kind: int64, id: int64) -> void {
+    map_put((*walk).owners, name, (*walk).current)
+    map_put((*walk).keys, name, own_sum_bind_key((*(*walk).env).ast, name, kind, id))
 }

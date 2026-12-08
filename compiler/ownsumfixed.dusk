@@ -9,7 +9,8 @@
 @import ownroot
 @import ownrec
 @import ownmode
-@import ownsumcatalog
+@import owncall
+@import std.fault
 
 /** Constructs an audited builtin record, specialized to one call's ground types
  *  @params env - The ground environment
@@ -19,11 +20,12 @@
  *  @params result - The call's result type, or -1
  *  @returns {*OwnRec} - Its complete fixed contract */
 export func own_sum_builtin_record(env: *OwnModeEnv, key: string, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
-    row: OwnSumBuiltin = own_sum_builtin_row(name)
+    rule: int64 = own_builtin_rule(env, name)
+    if rule == 0 || rule == bt_unruled() { fault_raise(FaultClass.Internal, "internal: the builtin '" + name + "' has no summary rule in the book") }
     names: *Vector<string> = alloc(vec_new())
     for i in 0..vec_len(parameters) { vec_push(names, "arg" + int_to_string(i)) }
     mut declared: int64 = result
-    if declared < 0 { declared = own_sum_builtin_result_type((*(*env).ot).ty, row) }
+    if declared < 0 { declared = ty_unknown((*(*env).ot).ty) }
     record: *OwnRec = own_rec_new((*(*env).ot).ty, key, names, parameters, declared)
     for j in 0..own_rec_result_count(record) { result_bits(env, record, j, name) }
     transfer_bits(env, record, name)
@@ -39,19 +41,36 @@ func listed(name: string, names: string) -> bool {
 func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
     leaf: OwnResultRec = own_rec_result(record, index)
     if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { return }
-    if listed(name, "|zero|leak|str_leak|atom|atom_str|") {
-        own_rec_join_result_mode(record, index, om_static()); return
-    }
-    if listed(name, "|str_view|str_from_raw|cstr|sb_cstr|vec_get|vec_at|map_get|map_key_at|map_val_at|") {
-        steps: *Vector<OwnStep> = alloc(vec_new())
-        // TODO S5a step 3: keep builtin views far until all owning paths are retained
-        own_rec_add_result_view(record, index, OwnNearPath { param: 0, steps: steps, unknown: true }, false)
+    rule: int64 = own_builtin_rule(env, name)
+    if rule == bt_none() { return }
+    if rule == bt_zero() && leaf.ty >= 0 && own_has_drop((*env).ot, leaf.ty) { own_rec_join_result_mode(record, index, om_owned()); return }
+    if rule == bt_zero() || rule == bt_leak() || rule == own_sum_bt_static() {
+        own_rec_join_result_mode(record, index, om_static())
+        if rule == bt_leak() { own_rec_set_shared_result(record, index) }
         return
     }
-    own_rec_join_result_mode(record, index, om_owned())
-    if listed(name, "|move|vec_take|map_take|from_raw|str_adopt|chan_recv|chan_try_recv|chan_recv_timeout|await|await_timeout|try_poll|async_run|acquire|") {
-        own_rec_set_shared_result(record, index)
+    if rule == bt_borrow_arg() || rule == bt_view_receiver() {
+        steps: *Vector<OwnStep> = alloc(vec_new())
+        // TODO S5a step 3: builtin views remain far until owning paths are retained
+        own_rec_add_result_view(record, index, own_near_path(0, steps, true), false)
+        return
     }
+    if rule == own_sum_bt_calls_one() || rule == own_sum_bt_calls_two() { functional_result(env, record, index, name); return }
+    own_rec_join_result_mode(record, index, om_owned())
+    if rule == bt_move() || rule == own_sum_bt_arrived() { own_rec_set_shared_result(record, index) }
+}
+
+// I3 specifies callback effects, but no storage lifetime for the allocating slice
+// results of map/filter, or ownership of fold's seed and reduce's first element
+// K1 forbids guessing owned for a slice; leave those mode-carrying cases faulting
+func functional_result(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
+    leaf: OwnResultRec = own_rec_result(record, index)
+    if leaf.ty < 0 || own_class((*env).ot, leaf.ty) == oc_unground() { return }
+    if str_eq(name, "reduce") && ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() {
+        // E1/MD1: reduce's error is constructed from static text
+        own_rec_join_result_mode(record, index, om_static()); return
+    }
+    fault_raise(FaultClass.Internal, "internal: the builtin '" + name + "' has an I3 calls rule but no result ownership rule in the book")
 }
 
 func take_to(env: *OwnModeEnv, record: *OwnRec, index: int64, destination: int64, parameter: int64) -> void {
@@ -130,3 +149,23 @@ func callback_bits(record: *OwnRec, name: string) -> void {
     if listed(name, "|fold|vec_fold|") { own_rec_set_calls(record, 2) }
     // S3: callback invocation sets calls; only the actual callback decides pumps
 }
+
+/** MD2/S3: an explicitly specified fresh builtin result
+ *  @returns {int64} - The closed table's record-backed rule */
+export func own_sum_bt_owned() -> int64 { return 100 }
+
+/** MD2: an explicitly specified arrived builtin result
+ *  @returns {int64} - The closed table's record-backed rule */
+export func own_sum_bt_arrived() -> int64 { return 101 }
+
+/** MD1: a static builtin result
+ *  @returns {int64} - The closed table's record-backed rule */
+export func own_sum_bt_static() -> int64 { return 102 }
+
+/** I3: invokes callback parameter 1, applying its concrete summary at the call
+ *  @returns {int64} - The closed table's record-backed rule */
+export func own_sum_bt_calls_one() -> int64 { return 103 }
+
+/** I3: invokes callback parameter 2, applying its concrete summary at the call
+ *  @returns {int64} - The closed table's record-backed rule */
+export func own_sum_bt_calls_two() -> int64 { return 104 }
