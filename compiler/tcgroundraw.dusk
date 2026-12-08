@@ -1,0 +1,244 @@
+// tcgroundraw: the type of an expression as written, before the ground arena erases an
+// interface. The ground pass infers every type with an interface erased to the wildcard,
+// which is what its judgments want, but codegen has to lay the value out, and an
+// interface held anywhere in it, a member of a tuple, an element, a pointee, or a
+// function value's parameter, decides that layout. So beside the erased memo the pass
+// keeps, for every expression whose erased type holds the wildcard, the type its parts
+// were written with: a binding's annotation, a field's or a payload's declaration, a
+// function's declared return, a lambda's written signature, and what an inferred
+// binding took from its value.
+
+@paradigm procedural
+
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcgroundcall
+@import tcscope
+@import tciface
+@import tcown
+
+/** Keeps the written type of an expression whose value holds an interface somewhere,
+ *  a member, an element, a pointee, or a parameter included, where the erased type the
+ *  pass inferred cannot say so
+ *  @params tc - The ground checker
+ *  @params id - The expression id */
+export func remember_ground_raw(tc: *TypeChecker, id: int64) -> void {
+    if !(*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    // A try is no branching value: its operand's member always reaches the statement
+    isBranch: bool = e.kind != xk_try() && (e.kind == xk_ifexpr() || e.kind == xk_match())
+    if !isBranch && !ty_holds_unknown((*tc).ty, raw_of(tc, id)) { return }
+    raw: int64 = written_expr_ty(tc, id)
+    if raw < 0 || !ty_holds_iface(tc, raw) { return }
+    map_put((*tc).ground_raw, id, raw)
+}
+
+/** Records what a binding holds as written: its annotation, else what its value holds,
+ *  the whole value or one member of a destructured tuple, so a later read of the name
+ *  has it. A binding with neither records none, which hides an earlier one of its name
+ *  @params tc - The ground checker
+ *  @params name - The binding
+ *  @params annot - The binding's written ast type, or -1 when it has none
+ *  @params value - The value expression
+ *  @params member - The tuple member a destructure binds, or -1 for the whole value */
+export func note_ground_raw_bind(tc: *TypeChecker, name: string, annot: int64, value: int64, member: int64) -> void {
+    if !(*tc).types_only { return }
+    if annot >= 0 {
+        note_ground_raw_name(tc, name, tc_raw_type(tc, annot))
+        return
+    }
+    mut raw: int64 = unwrap_or(map_get((*tc).ground_raw, value), -1)
+    if raw >= 0 && member >= 0 { raw = member_of((*tc).ty, raw, member) }
+    note_ground_raw_name(tc, name, raw)
+}
+
+/** Records the written type a binding holds, a payload binder's declared payload type
+ *  among them; -1, or a type that holds no interface, records none
+ *  @params tc - The ground checker
+ *  @params name - The binding, declared in the current scope
+ *  @params raw - Its written type, or -1 */
+export func note_ground_raw_name(tc: *TypeChecker, name: string, raw: int64) -> void {
+    if !(*tc).types_only { return }
+    mut kept: int64 = -1
+    if raw >= 0 && ty_holds_iface(tc, raw) { kept = raw }
+    declare_binding_ast(tc, sig_pair_key("ground-raw", name), kept)
+}
+
+func member_of(t: *TyArena, tuple: int64, member: int64) -> int64 {
+    n: TyNode = ty_get(t, tuple)
+    if n.kind != tyk_tuple() || member >= n.len { return -1 }
+    return vec_get((*t).kids, n.off + member)
+}
+
+// The written type of an expression the memo holds, else its erased type
+func raw_of(tc: *TypeChecker, id: int64) -> int64 {
+    if map_has((*tc).ground_raw, id) { return unwrap_or(map_get((*tc).ground_raw, id), -1) }
+    if map_has((*tc).ground_tys, id) { return unwrap_or(map_get((*tc).ground_tys, id), -1) }
+    return ty_unknown((*tc).ty)
+}
+
+// The written type of one expression from its parts, or -1 when its form keeps none
+func written_expr_ty(tc: *TypeChecker, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    // A try keeps no written type until its member's lowering lands
+    if e.kind == xk_try() { return -1 }
+    if e.kind == xk_ident() { return written_name_ty(tc, ast_name(a, e.a), id) }
+    if e.kind == xk_index() { return written_index_ty(tc, e, id) }
+    if e.kind == xk_field() { return written_place_ty(tc, id) }
+    if e.kind == xk_unary() && e.a == uop_deref() { return pointee_of((*tc).ty, raw_of(tc, e.b)) }
+    if e.kind == xk_tuple() { return written_tuple_ty(tc, e) }
+    if e.kind == xk_call() { return written_call_ty(tc, e) }
+    if e.kind == xk_lambda() { return written_lambda_ty(tc, e) }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() { return written_branch_ty(tc, e) }
+    return -1
+}
+
+// A name's written type: what an inferred binding took from its value, else its
+// annotation
+func written_name_ty(tc: *TypeChecker, name: string, id: int64) -> int64 {
+    i: int64 = binding_scope(tc, name)
+    if i < 0 { return -1 }
+    key: string = sig_pair_key("ground-raw", name)
+    m: *Map<string, int64> = vec_get((*tc).binding_ast_ty, i)
+    if map_has(m, key) {
+        kept: int64 = unwrap_or(map_get(m, key), -1)
+        if kept >= 0 { return kept }
+    }
+    written: int64 = written_place_ty(tc, id)
+    if ty_get((*tc).ty, written).kind == tyk_unknown() { return -1 }
+    return written
+}
+
+// An element by its place's written type, and a range of an array or a slice as a slice
+// of the element
+func written_index_ty(tc: *TypeChecker, e: ExprNode, id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    if vec_get((*a).exprs, e.b).kind != xk_range() { return written_place_ty(tc, id) }
+    base: TyNode = ty_get((*tc).ty, raw_of(tc, e.a))
+    if base.kind != tyk_array() && base.kind != tyk_slice() { return -1 }
+    return ty_slice((*tc).ty, base.a)
+}
+
+func pointee_of(t: *TyArena, ptr: int64) -> int64 {
+    n: TyNode = ty_get(t, ptr)
+    if n.kind == tyk_ptr() || n.kind == tyk_rawptr() { return n.a }
+    return -1
+}
+
+// A tuple literal, each member at its own written type
+func written_tuple_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.b { vec_push(members, raw_of(tc, vec_get((*a).kids, e.a + i))) }
+    return ty_tuple((*tc).ty, members)
+}
+
+// A call of a declared function returns what that function declares; a call through a
+// local function value returns what the value's written type does
+func written_call_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() { return -1 }
+    name: string = ast_name(a, callee.a)
+    if binding_scope(tc, name) >= 0 {
+        fn: TyNode = ty_get((*tc).ty, raw_of(tc, e.a))
+        if fn.kind == tyk_func() { return fn.a }
+        return -1
+    }
+    if !sig_has_fn((*tc).sigtab, name) { return -1 }
+    return sig_fn((*tc).sigtab, name).raw_ret
+}
+
+// A lambda's written signature
+func written_lambda_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    params: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.b {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + i))
+        vec_push(params, tc_raw_type(tc, p.ty))
+    }
+    mut ret: int64 = ty_unit((*tc).ty)
+    if e.c >= 0 { ret = tc_raw_type(tc, e.c) }
+    return ty_func((*tc).ty, params, ret)
+}
+
+// A branching value takes its branch tails' written types merged, an interface where any
+// tail holds one at that position, the branches having agreed on one type
+func written_branch_ty(tc: *TypeChecker, e: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    mut merged: int64 = -1
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 { merged = merge_written(tc, merged, raw_of(tc, tail)) }
+    }
+    return merged
+}
+
+// Two branch types merged: an interface over a struct or the wildcard, member by member
+// within tuples of one arity, otherwise the first that holds no wildcard
+func merge_written(tc: *TypeChecker, first: int64, second: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    if first < 0 { return second }
+    if second < 0 { return first }
+    if is_iface_ty(tc, first) { return first }
+    if is_iface_ty(tc, second) { return second }
+    f: TyNode = ty_get(t, first)
+    g: TyNode = ty_get(t, second)
+    if f.kind == tyk_tuple() && g.kind == tyk_tuple() && f.len == g.len {
+        members: *Vector<int64> = alloc(vec_new())
+        for i in 0..f.len { vec_push(members, merge_written(tc, vec_get((*t).kids, f.off + i), vec_get((*t).kids, g.off + i))) }
+        return ty_tuple(t, members)
+    }
+    if ty_holds_unknown(t, first) { return second }
+    return first
+}
+
+func is_iface_ty(tc: *TypeChecker, id: int64) -> bool {
+    n: TyNode = ty_get((*tc).ty, id)
+    if n.kind != tyk_named() { return false }
+    return tc_has_iface(tc, ty_name((*tc).ty, id))
+}
+
+/** Whether a type holds a declared interface anywhere: itself, a member, an element, a
+ *  pointee, a function's parameter or return
+ *  @params tc - The checker holding the declared interfaces
+ *  @params id - The type
+ *  @returns {bool} - True when an interface is anywhere in it */
+export func ty_holds_iface(tc: *TypeChecker, id: int64) -> bool {
+    t: *TyArena = (*tc).ty
+    if id < 0 { return false }
+    if is_iface_ty(tc, id) { return true }
+    n: TyNode = ty_get(t, id)
+    hasChild: bool = n.kind == tyk_ptr() || n.kind == tyk_rawptr() || n.kind == tyk_slice() || n.kind == tyk_array() || n.kind == tyk_collector() || n.kind == tyk_future() || n.kind == tyk_func()
+    if hasChild && ty_holds_iface(tc, n.a) { return true }
+    if n.kind != tyk_tuple() && n.kind != tyk_func() { return false }
+    for i in 0..n.len {
+        if ty_holds_iface(tc, vec_get((*t).kids, n.off + i)) { return true }
+    }
+    return false
+}
+
+/** Whether a type holds the wildcard anywhere: itself, a member, an element, a pointee,
+ *  a function's parameter or return
+ *  @params t - The arena
+ *  @params id - The type
+ *  @returns {bool} - True when the wildcard is anywhere in it */
+export func ty_holds_unknown(t: *TyArena, id: int64) -> bool {
+    if id < 0 { return true }
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_unknown() { return true }
+    hasChild: bool = n.kind == tyk_ptr() || n.kind == tyk_rawptr() || n.kind == tyk_slice() || n.kind == tyk_array() || n.kind == tyk_collector() || n.kind == tyk_future() || n.kind == tyk_func()
+    if hasChild && ty_holds_unknown(t, n.a) { return true }
+    if n.kind != tyk_tuple() && n.kind != tyk_func() { return false }
+    for i in 0..n.len {
+        if ty_holds_unknown(t, vec_get((*t).kids, n.off + i)) { return true }
+    }
+    return false
+}
