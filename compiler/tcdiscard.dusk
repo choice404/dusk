@@ -1,7 +1,7 @@
 // tcdiscard: what `_` may discard. A discard binds nothing and declares nothing, so a
-// value it takes is gone at once: an error or a Result would lose its obligation, and
-// an owned pointer its only owner. Each is refused by name; a plain value or a borrow is
-// discarded freely.
+// value it takes is gone at once: an error or a Result would lose its obligation, a
+// future its await, a thread handle its join, and an owned pointer its only owner. Each
+// is refused by name; a plain value or a borrow is discarded freely.
 
 @paradigm procedural
 
@@ -25,16 +25,27 @@
  *  @returns {bool} - True when a value of the type carries an error */
 export func ty_holds_error(tc: *TypeChecker, tyid: int64) -> bool {
     seen: *Map<string, int64> = alloc(map_new())
-    return holds_error_walk(tc, tyid, seen)
+    return holds_kind_walk(tc, tyid, tyk_error(), seen)
 }
 
-func holds_error_walk(tc: *TypeChecker, tyid: int64, seen: *Map<string, int64>) -> bool {
+/** Whether a type holds a value of one kind by value, the kind itself or one inside a
+ *  member, element, field, or payload, by the walk ty_holds_error takes
+ *  @params tc - The surface checker
+ *  @params tyid - The type
+ *  @params kind - The type kind looked for
+ *  @returns {bool} - True when a value of the type carries one */
+export func ty_holds_kind(tc: *TypeChecker, tyid: int64, kind: int64) -> bool {
+    seen: *Map<string, int64> = alloc(map_new())
+    return holds_kind_walk(tc, tyid, kind, seen)
+}
+
+func holds_kind_walk(tc: *TypeChecker, tyid: int64, kind: int64, seen: *Map<string, int64>) -> bool {
     n: TyNode = ty_get((*tc).ty, tyid)
-    if n.kind == tyk_error() { return true }
-    if n.kind == tyk_array() { return holds_error_walk(tc, n.a, seen) }
+    if n.kind == kind { return true }
+    if n.kind == tyk_array() { return holds_kind_walk(tc, n.a, kind, seen) }
     if n.kind == tyk_tuple() {
         for i in 0..n.len {
-            if holds_error_walk(tc, vec_get((*(*tc).ty).kids, n.off + i), seen) { return true }
+            if holds_kind_walk(tc, vec_get((*(*tc).ty).kids, n.off + i), kind, seen) { return true }
         }
         return false
     }
@@ -45,24 +56,25 @@ func holds_error_walk(tc: *TypeChecker, tyid: int64, seen: *Map<string, int64>) 
     record: StructSig = sig_struct((*tc).sigtab, name)
     for i in 0..record.len {
         field: FieldSig = vec_get((*(*tc).sigtab).fields, record.off + i)
-        if holds_error_walk(tc, field.ty, seen) { return true }
+        if holds_kind_walk(tc, field.ty, kind, seen) { return true }
     }
     variants: EnumSig = unwrap_or(map_get((*tc).enums, name), EnumSig { off: 0, len: 0 })
     for i in 0..variants.len {
         variant: VariantSig = sig_variant_at((*tc).sigtab, variants.off + i)
         for j in 0..variant.len {
-            if holds_error_walk(tc, sig_ty_at((*tc).sigtab, TyList { off: variant.off, len: variant.len }, j), seen) { return true }
+            if holds_kind_walk(tc, sig_ty_at((*tc).sigtab, TyList { off: variant.off, len: variant.len }, j), kind, seen) { return true }
         }
     }
     return false
 }
 
-/** Whether a type is a Result, the enum std declares for a stored outcome
+/** Whether a type is std's Result, the enum the standard library declares for a stored
+ *  outcome, at any instance. A program's own enum spelled Result is not one
  *  @params tc - The surface checker
  *  @params tyid - The type
- *  @returns {bool} - True for a Result at any instance */
+ *  @returns {bool} - True for std's Result */
 export func is_result_ty(tc: *TypeChecker, tyid: int64) -> bool {
-    // TODO: tell std's Result from a user enum of the same name by its declaring module
+    if !(*tc).is_std_result { return false }
     n: TyNode = ty_get((*tc).ty, tyid)
     if n.kind != tyk_named() { return false }
     name: string = ty_name((*tc).ty, tyid)
@@ -71,7 +83,8 @@ export func is_result_ty(tc: *TypeChecker, tyid: int64) -> bool {
 
 /** Judges one value a `_` discards, a member of a destructure, a destructuring
  *  assignment target, a payload binder, or a for binder: an error, a value holding
- *  one, a Result, and an owned value are refused, and anything else is let go. Surface
+ *  one, a Result, a future, a thread handle, a value holding either, and an owned value
+ *  are refused, and anything else is let go. Surface
  *  only, since the obligations it guards are the surface pass's
  *  @params tc - The surface checker
  *  @params tyid - The discarded value's type
@@ -97,6 +110,20 @@ func discard_refusal(tc: *TypeChecker, tyid: int64, is_owned: bool) -> string {
     }
     if ty_holds_error(tc, tyid) {
         return "cannot discard a value that holds an error with _; bind it and handle the error with exists, check, or ignore"
+    }
+    // A future is a task that must be awaited, and a thread handle a thread that must be joined
+    kind: int64 = ty_get((*tc).ty, tyid).kind
+    if kind == tyk_future() {
+        return "cannot discard a future with _; bind it and await it"
+    }
+    if kind == tyk_thread() {
+        return "cannot discard a thread handle with _; bind it and join it"
+    }
+    if ty_holds_kind(tc, tyid, tyk_future()) {
+        return "cannot discard a value that holds a future with _; bind it and await the future"
+    }
+    if ty_holds_kind(tc, tyid, tyk_thread()) {
+        return "cannot discard a value that holds a thread handle with _; bind it and join the thread"
     }
     if is_owned {
         return "cannot discard an owned value with _; bind it and free it"
