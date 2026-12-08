@@ -1,0 +1,219 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownoread
+
+/** Judges one call: free, move, and alloc by their own rules, and every other callee
+ *  by its summary, whose taking parameters receive an owned or static argument and a
+ *  named owner only by move
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func owno_call(ctx: *OwnoCtx, id: int64) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "free") || str_eq(base, "debug_free") { owno_free(ctx, own_arg_for_param(env, id, 0)); return }
+    if str_eq(base, "move") { owno_move(ctx, own_arg_for_param(env, id, 0)); return }
+    if str_eq(base, "alloc") { owno_alloc(ctx, own_arg_for_param(env, id, 0)); return }
+    if str_len(name) == 0 { return }
+    match map_get((*env).recs, name) {
+        Some(record) => { takes(ctx, id, record) }
+        None => {}
+    }
+}
+
+func takes(ctx: *OwnoCtx, id: int64, record: *OwnRec) -> void {
+    for i in 0..own_rec_param_count(record) {
+        if !own_rec_param(record, i).take { continue }
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument >= 0 { take_argument(ctx, record, i, argument) }
+    }
+}
+
+// A taking parameter receives an owned or static value; a view would be stored or
+// released by a callee that does not own it, and a named owner moves only by move
+func take_argument(ctx: *OwnoCtx, record: *OwnRec, index: int64, argument: int64) -> void {
+    if !owno_typed(ctx, argument) || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { return }
+    callee: string = owno_bare_name((*record).name)
+    position: string = argument_text(record, index)
+    is_view, leaf := owno_borrowed_leaf(ctx, argument)
+    if is_view && owno_is_param(ctx, argument) {
+        name: string = owno_src(ctx, argument)
+        owno_at(ctx, argument, f"{callee} takes {position}, and '{name}' is borrowed from the caller; pass {owno_copy_fix(ctx, argument)}, or take '{name}' with move({name})")
+        return
+    }
+    if is_view {
+        owno_at(ctx, argument, f"{callee} takes {position}, and {owno_subject(ctx, argument)} is borrowed (it views {owno_views_text(leaf)}); pass {owno_copy_fix(ctx, argument)}, or move the owner")
+        return
+    }
+    named: string = owno_named_owner(ctx, argument)
+    if str_len(named) == 0 { return }
+    owno_at(ctx, argument, f"{callee} takes {position}; pass move({named}), or {owno_keep_fix(ctx, argument, named)}")
+}
+
+// The parameter numbering as a call writes it: a receiver is index 0, so a method's written
+// arguments count from 1 and any other call's from index 0
+func argument_text(record: *OwnRec, index: int64) -> string {
+    is_method: bool = own_rec_param_count(record) > 0 && str_eq(own_rec_param(record, 0).name, "self")
+    if is_method && index == 0 { return "its receiver" }
+    if is_method { return "argument " + int_to_string(index) }
+    return "argument " + int_to_string(index + 1)
+}
+
+/** Judges free(e): a static operand is never released, a view is freed by its owner,
+ *  and a resource member of a view aggregate or a slice element is read only
+ *  @params ctx - The body under judgment
+ *  @params argument - The operand
+ *  @returns {void} - Reports what it refuses */
+export func owno_free(ctx: *OwnoCtx, argument: int64) -> void {
+    if argument < 0 || !owno_typed(ctx, argument) { return }
+    env: *OwnModeEnv = (*ctx).env
+    if own_slice_store_refused((*env).ot, (*env).ast, (*env).expr_ty, argument) {
+        owno_slice_refusal(ctx, argument, "freeing", "release")
+        return
+    }
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    e: ExprNode = vec_get((*(*env).ast).exprs, argument)
+    if m.kind == om_static() && own_expr_shape(e.kind) == xs_str() { owno_at(ctx, argument, "free of a literal does nothing; a literal is never released"); return }
+    if m.kind == om_static() { owno_at(ctx, argument, f"cannot free {owno_src(ctx, argument)}: it holds a static value, a literal or a leaked value, which is never released; remove the free"); return }
+    ok, place := own_env_place(env, argument)
+    if ok && vec_len(place.steps) > 0 { member_release(ctx, argument, place, "freeing", "release"); return }
+    if m.kind != om_borrowed() { return }
+    free_view(ctx, argument, m, ok)
+}
+
+func free_view(ctx: *OwnoCtx, argument: int64, m: OwnMode, is_place: bool) -> void {
+    text: string = owno_src(ctx, argument)
+    if is_place && owno_is_param(ctx, argument) {
+        owno_at(ctx, argument, f"cannot free '{text}': it is borrowed from the caller, which releases it; take it first, as in q := move({text}), then free q")
+        return
+    }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
+    if is_place && map_has((*ctx).origins, key) {
+        free_origin(ctx, argument, m, unwrap_or(map_get((*ctx).origins, key), -1))
+        return
+    }
+    if is_place {
+        owno_at(ctx, argument, f"cannot free '{text}': it views {owno_views_text(m)}, which owns it; free the owner's place instead, or take the value with move(...)")
+        return
+    }
+    owno_at(ctx, argument, f"cannot free {text}: it is a view of {owno_views_text(m)}; {owner_fix(ctx, argument)}")
+}
+
+// A free of a binding that views what its initializer read: a place is released where
+// it lives, and a call's result, a message read out of an error among them, belongs
+// to what the call read
+func free_origin(ctx: *OwnoCtx, argument: int64, m: OwnMode, origin_id: int64) -> void {
+    text: string = owno_src(ctx, argument)
+    origin: string = owno_src(ctx, origin_id)
+    owner: string = owno_views_text(m)
+    mut copy: string = ""
+    if owno_is_string(ctx, argument) { copy = f", or free a copy of your own, as in str_dup({text})" }
+    is_origin_place, origin_place := own_env_place((*ctx).env, origin_id)
+    // Through a pointer the place is the caller's object, which the callee may release
+    is_through_pointer: bool = is_origin_place && own_place_hops(origin_place) > 0
+    if views_param(m) && !is_through_pointer {
+        owno_at(ctx, argument, f"cannot free '{text}': it views {origin}, and {owner} is borrowed from the caller, which releases it; remove the free{copy}")
+        return
+    }
+    if is_origin_place && vec_len(origin_place.steps) > 0 {
+        owno_at(ctx, argument, f"cannot free '{text}': it views {origin}, which {owner} owns; release it with free({origin}), or take it with move({origin})")
+        return
+    }
+    owno_at(ctx, argument, f"cannot free '{text}': it views {origin}, which {owner} owns and releases; release {owner} instead{copy}")
+}
+
+// Whether a view reads storage a parameter reaches, which only the caller releases
+func views_param(m: OwnMode) -> bool {
+    for i in 0..vec_len(m.roots) {
+        if vec_get(m.roots, i).kind == rk_param() { return true }
+    }
+    return false
+}
+
+// A release at a member of a binding with no pointer hop: refused when the binding is
+// a view or a borrowed parameter and the member a resource (a view aggregate's
+// resource fields are read only); through a pointer it is a release of the place
+func member_release(ctx: *OwnoCtx, argument: int64, place: OwnPlace, verb: string, effect: string) -> void {
+    if own_place_hops(place) > 0 { return }
+    for i in 0..vec_len(place.steps) { if vec_get(place.steps, i).kind == pe_raw() { return } }
+    if !own_is_res((*(*ctx).env).ot, owno_ty(ctx, argument)) { return }
+    root: int64 = owno_root_ident(ctx, argument)
+    if root < 0 || own_tree_whole(owno_mode(ctx, root)).kind != om_borrowed() { return }
+    owno_at(ctx, argument, f"{owno_view_subject(ctx, root)}; {verb} {owno_src(ctx, argument)} would {effect} {owno_what(ctx, argument)} it does not own; build an owned {owno_ty_text(ctx, root)} first")
+}
+
+/** Judges move(e): a place moves out and zeroes, a parameter is taken, and a view, a
+ *  call's result, a view aggregate's resource member, or a slice element is refused
+ *  @params ctx - The body under judgment
+ *  @params argument - The operand
+ *  @returns {void} - Reports what it refuses */
+export func owno_move(ctx: *OwnoCtx, argument: int64) -> void {
+    if argument < 0 || !owno_typed(ctx, argument) { return }
+    env: *OwnModeEnv = (*ctx).env
+    if !own_has_mode((*env).ot, owno_ty(ctx, argument)) { return }
+    if own_slice_store_refused((*env).ot, (*env).ast, (*env).expr_ty, argument) {
+        owno_slice_refusal(ctx, argument, "moving", "take")
+        return
+    }
+    ok, place := own_env_place(env, argument)
+    if ok && vec_len(place.steps) > 0 { member_release(ctx, argument, place, "moving", "take"); return }
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    e: ExprNode = vec_get((*(*env).ast).exprs, argument)
+    if own_expr_shape(e.kind) == xs_call() { move_call(ctx, argument, m); return }
+    if m.kind != om_borrowed() || owno_is_param(ctx, argument) { return }
+    text: string = owno_src(ctx, argument)
+    if ok { owno_at(ctx, argument, f"cannot move '{text}': it views {owno_views_text(m)}; move the place it reads, or copy it"); return }
+    owno_at(ctx, argument, f"cannot move {text}: it is a view of {owno_views_text(m)}; move the place it reads, or copy it")
+}
+
+func move_call(ctx: *OwnoCtx, argument: int64, m: OwnMode) -> void {
+    callee: string = owno_bare_name(own_callee_name((*ctx).env, argument))
+    if m.kind != om_borrowed() {
+        owno_at(ctx, argument, f"{owno_src(ctx, argument)} is already a new value, and a call's result is no place to move from; use it without move")
+        return
+    }
+    owno_at(ctx, argument, f"{callee} returns a view of {owno_views_text(m)}; {owner_fix(ctx, argument)}")
+}
+
+func owner_fix(ctx: *OwnoCtx, argument: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) == xs_call() {
+        callee: string = owno_bare_name(own_callee_name((*ctx).env, argument))
+        if str_eq(callee, "vec_get") { return "vec_take(v, i) removes the element as its owner" }
+        if str_eq(callee, "map_get") { return "map_take(m, k) removes the value as its owner" }
+    }
+    return "free or move the place that owns it"
+}
+
+/** Judges alloc(e): a value holding a view cannot live on the heap, and a named owner
+ *  goes there only by move
+ *  @params ctx - The body under judgment
+ *  @params argument - The operand
+ *  @returns {void} - Reports what it refuses */
+export func owno_alloc(ctx: *OwnoCtx, argument: int64) -> void {
+    if argument < 0 || !owno_typed(ctx, argument) { return }
+    is_view, leaf := owno_borrowed_leaf(ctx, argument)
+    shape: string = owno_ty_text(ctx, argument)
+    if is_view {
+        owno_at(ctx, argument, f"{shape} holds a view (of {owno_views_text(leaf)}), so it cannot live on the heap; hold an owned value, or keep the {shape} in this frame")
+        return
+    }
+    named: string = owno_named_owner(ctx, argument)
+    if str_len(named) == 0 { return }
+    owno_at(ctx, argument, f"alloc({named}) would copy the owner '{named}' onto the heap; pass move({named})")
+}

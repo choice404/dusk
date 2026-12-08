@@ -1,0 +1,280 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumdata
+
+/** One body under judgment: the module's records, the body, its expression modes,
+ *  and the module wide list the refusals collect into */
+export struct OwnoCtx {
+    files: *Vector<FileSrc>,
+    env: *OwnModeEnv,
+    node: OwnSumNode,
+    modes: *Map<int64, OwnModeTree>,
+    diags: *Vector<SpanDiagnostic>,
+    fns: *Vector<string>,
+    seen: *Map<string, int64>,
+    returns: *Vector<int64>,
+    origins: *Map<string, int64>,
+}
+
+/** Adds one refusal, once per span and sentence
+ *  @params ctx - The body under judgment
+ *  @params lo - The first byte of the refused form
+ *  @params hi - The byte after it
+ *  @params msg - The sentence
+ *  @returns {void} - Appends to the module's list */
+export func owno_report(ctx: *OwnoCtx, lo: int64, hi: int64, msg: string) -> void {
+    key: string = int_to_string(lo) + ":" + int_to_string(hi) + ":" + msg
+    if map_has((*ctx).seen, key) { return }
+    map_put((*ctx).seen, key, 1)
+    vec_push((*ctx).diags, span_diag(lo, hi, msg))
+    vec_push((*ctx).fns, (*ctx).node.name)
+}
+
+/** Adds one refusal at an expression
+ *  @params ctx - The body under judgment
+ *  @params id - The refused expression
+ *  @params msg - The sentence
+ *  @returns {void} - Appends to the module's list */
+export func owno_at(ctx: *OwnoCtx, id: int64, msg: string) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    owno_report(ctx, e.lo, e.hi, msg)
+}
+
+/** The source text an expression was written as, for quoting it in a sentence
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {string} - Its text, or a neutral phrase when no file holds it */
+export func owno_src(ctx: *OwnoCtx, id: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    return owno_span_text((*ctx).files, e.lo, e.hi)
+}
+
+/** An expression as a sentence names it, a name in quotes and any other form as written
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {string} - 'x', or the source text */
+export func owno_subject(ctx: *OwnoCtx, id: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) == xs_ident() { return "'" + owno_src(ctx, id) + "'" }
+    return owno_src(ctx, id)
+}
+
+/** The source text between two merged offsets
+ *  @params files - The loader's file table
+ *  @params lo - The first byte
+ *  @params hi - The byte after the last
+ *  @returns {string} - The text, or "this value" when the span leaves its file */
+export func owno_span_text(files: *Vector<FileSrc>, lo: int64, hi: int64) -> string {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return "this value" }
+    f: FileSrc = vec_get(files, at)
+    if hi <= lo || hi - f.base > f.len { return "this value" }
+    return substring(f.src, lo - f.base, hi - f.base)
+}
+
+/** Where an offset sits, as "line N", or "file.dusk:N" in another file than the anchor
+ *  @params files - The loader's file table
+ *  @params anchor - The offset of the refusal the phrase appears in
+ *  @params lo - The offset to locate
+ *  @returns {string} - The phrase */
+export func owno_line(files: *Vector<FileSrc>, anchor: int64, lo: int64) -> string {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return "an unknown line" }
+    f: FileSrc = vec_get(files, at)
+    line, col := line_col(f.src, f.len, lo - f.base)
+    if col < 0 { return "an unknown line" }
+    if file_for_span(files, anchor) == at { return "line " + int_to_string(line) }
+    return owno_base_name(f.path) + ":" + int_to_string(line)
+}
+
+/** The last path segment of a file path
+ *  @params path - A display path
+ *  @returns {string} - The file name */
+export func owno_base_name(path: string) -> string {
+    cut: int64 = str_rfind(path, "/")
+    if cut < 0 { return path }
+    return substring(path, cut + 1, str_len(path))
+}
+
+/** A binding key as its written name, without the declaration suffix
+ *  @params key - A binding key, as name@decl or name
+ *  @returns {string} - The name */
+export func owno_name(key: string) -> string {
+    cut: int64 = str_find(key, "@")
+    if cut <= 0 { return key }
+    return substring(key, 0, cut)
+}
+
+/** A ground function name as written, its instance arguments in angle brackets
+ *  @params name - A mono name such as vec_filter$string
+ *  @returns {string} - vec_filter<string> */
+export func owno_fn_name(name: string) -> string {
+    parts: *Vector<string> = str_split(name, "$")
+    mut out: string = written_name(vec_get(parts, 0))
+    // A nested type argument spells its own markers, so the sentence names the base
+    if has_empty(parts) { vec_free(parts); free(parts); return out }
+    for i in 1..vec_len(parts) {
+        if i == 1 { out = out + "<" } else { out = out + ", " }
+        out = out + written_name(vec_get(parts, i))
+    }
+    if vec_len(parts) > 1 { out = out + ">" }
+    vec_free(parts)
+    free(parts)
+    return out
+}
+
+func has_empty(parts: *Vector<string>) -> bool {
+    for i in 0..vec_len(parts) {
+        if str_len(vec_get(parts, i)) == 0 { return true }
+    }
+    return false
+}
+
+// A name the loader renamed for the file that keeps it private, name__stem_3, as that
+// file wrote it
+func written_name(name: string) -> string {
+    cut: int64 = str_rfind(name, "__")
+    if cut <= 0 || !is_file_suffix(substring(name, cut + 2, str_len(name))) { return name }
+    return substring(name, 0, cut)
+}
+
+func is_file_suffix(tail: string) -> bool {
+    last: int64 = str_rfind(tail, "_")
+    if last <= 0 || last == str_len(tail) - 1 { return false }
+    for i in last + 1..str_len(tail) {
+        if tail[i] < 48 || tail[i] > 57 { return false }
+    }
+    return true
+}
+
+/** A callee's name without its instance arguments, the spelling a call writes
+ *  @params name - A mono name
+ *  @returns {string} - Its base */
+export func owno_bare_name(name: string) -> string {
+    cut: int64 = str_find(name, "$")
+    if cut < 0 { return written_name(name) }
+    return written_name(substring(name, 0, cut))
+}
+
+/** The binding names a view derives from, quoted and joined for a sentence
+ *  @params m - A borrowed leaf
+ *  @returns {string} - 'a' or 'a' and 'b', or a temporary when D is empty */
+export func owno_views_text(m: OwnMode) -> string {
+    names: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(m.d) {
+        name: string = owno_name(vec_get(m.d, i))
+        // A name the compiler made for a loop it rewrote is no name the program wrote
+        if !starts_with(name, "__") { vec_push(names, name) }
+    }
+    if vec_len(names) == 0 && vec_len(m.d) > 0 { vec_free(names); free(names); return "the collection a loop reads" }
+    if vec_len(names) == 0 { vec_free(names); free(names); return "a temporary" }
+    mut out: string = ""
+    for i in 0..vec_len(names) {
+        if i > 0 && i == vec_len(names) - 1 { out = out + " and " }
+        else if i > 0 { out = out + ", " }
+        out = out + "'" + vec_get(names, i) + "'"
+    }
+    vec_free(names)
+    free(names)
+    return out
+}
+
+/** The mode tree the summary walk gave an expression, or an empty tree
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {OwnModeTree} - Its mode tree */
+export func owno_mode(ctx: *OwnoCtx, id: int64) -> OwnModeTree {
+    if id < 0 { return own_tree_empty() }
+    tree: OwnModeTree = unwrap_or(map_get((*ctx).modes, id), own_tree_empty())
+    if vec_len(tree.leaves) != 1 { return tree }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    if str_len(key) == 0 || !is_self_view(vec_get(tree.leaves, 0), key) { return tree }
+    return own_tree_one(self_owner(vec_get(tree.leaves, 0), key))
+}
+
+// A reassigned owner joins the value it held into its binding, and the walk keeps
+// that as a view whose only source is the binding itself; every value it can hold is
+// its own, so a read of it is a read of a named owner
+func is_self_view(m: OwnMode, key: string) -> bool {
+    if m.kind != om_borrowed() || vec_len(m.d) != 1 || !str_eq(vec_get(m.d, 0), key) { return false }
+    if vec_len(m.roots) == 0 { return false }
+    for i in 0..vec_len(m.roots) {
+        root: OwnRoot = vec_get(m.roots, i)
+        if root.kind != rk_local() || !str_eq(root.name, key) { return false }
+    }
+    return true
+}
+
+func self_owner(m: OwnMode, key: string) -> OwnMode {
+    return OwnMode { kind: om_owned(), share: m.share, d: m.d, roots: m.roots, key: m.key, named: key, why: m.why, hops: m.hops, slot: m.slot }
+}
+
+/** The first borrowed leaf of an expression's tree, whether one exists
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {(bool, OwnMode)} - Whether a leaf is borrowed, and that leaf */
+export func owno_borrowed_leaf(ctx: *OwnoCtx, id: int64) -> (bool, OwnMode) {
+    tree: OwnModeTree = owno_mode(ctx, id)
+    for i in 0..vec_len(tree.leaves) {
+        m: OwnMode = vec_get(tree.leaves, i)
+        if m.kind == om_borrowed() { return (true, m) }
+    }
+    return (false, own_mode_none())
+}
+
+/** The ground type of an expression, -1 when the ground pass left it untyped
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {int64} - The type id */
+export func owno_ty(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    return unwrap_or(map_get((*(*ctx).env).expr_ty, id), -1)
+}
+
+/** Whether an expression has a ground type the classes can judge
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {bool} - true for a known, ground type */
+export func owno_typed(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && own_class((*(*ctx).env).ot, t) != oc_unground()
+}
+
+/** Whether an expression's type is string, which picks str_dup as the copy to name
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {bool} - true for a string */
+export func owno_is_string(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_str()
+}
+
+/** The copy a fix sentence names for a value
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {string} - str_dup(text) for a string, else "an owned copy" */
+export func owno_copy_fix(ctx: *OwnoCtx, id: int64) -> string {
+    if owno_is_string(ctx, id) { return "str_dup(" + owno_src(ctx, id) + ")" }
+    return "an owned copy"
+}
+
+/** The written type of an expression, for a sentence
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {string} - Its type as source spells it */
+export func owno_ty_text(ctx: *OwnoCtx, id: int64) -> string {
+    t: int64 = owno_ty(ctx, id)
+    if t < 0 { return "value" }
+    return owno_fn_name(ty_src((*(*(*ctx).env).ot).ty, t))
+}

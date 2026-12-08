@@ -1,0 +1,181 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumkeys
+@import ownsumidentity
+@import ownodiag
+@import ownostate
+@import ownoevent
+@import ownoflowexpr
+
+/** Walks a body's control flow in program order for its owners' leaf states: a use
+ *  after a move or a free, on every path or on some, a move carried into the next
+ *  turn of a loop, and a read of a view whose derivation an owner event ended
+ *  @params ctx - The body under judgment
+ *  @returns {void} - Reports what it refuses */
+export func owno_flow(ctx: *OwnoCtx) -> void {
+    if (*ctx).node.body < 0 { return }
+    f: *OwnoFlow = alloc(OwnoFlow { ctx: ctx, state: owno_state_new(), views: alloc(map_new()), causes: alloc(map_new()),
+        origins: alloc(map_new()), loops: alloc(vec_new()) })
+    owno_flow_block(f, (*ctx).node.body)
+    free(f)
+}
+
+/** Walks a block's statements until one leaves the point unreached
+ *  @params f - The walk
+ *  @params body - The block
+ *  @returns {void} - Advances the state */
+export func owno_flow_block(f: *OwnoFlow, body: int64) -> void {
+    if body < 0 { return }
+    module: *Ast = (*(*(*f).ctx).env).ast
+    block: BlockNode = vec_get((*module).blocks, body)
+    for i in 0..block.len {
+        if (*f).state.is_dead { return }
+        flow_statement(f, vec_get((*module).kids, block.off + i))
+    }
+}
+
+func flow_statement(f: *OwnoFlow, id: int64) -> void {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    s: StmtNode = vec_get((*module).stmts, id)
+    if s.kind == sk_let() { flow_let(f, s); return }
+    if s.kind == sk_assign() { owno_flow_expr(f, s.b); flow_target(f, s.a, s.b); return }
+    if s.kind == sk_assign_op() { owno_flow_expr(f, s.b); owno_flow_expr(f, s.c); return }
+    if s.kind == sk_dassign() { owno_flow_expr(f, s.a); flow_targets(f, s); return }
+    if s.kind == sk_return() { owno_flow_expr(f, s.a); (*f).state = owno_state_dead(); return }
+    if s.kind == sk_expr() { owno_flow_expr(f, s.a); return }
+    if s.kind == sk_if() { owno_flow_branches(f, s.a, s.b, s.c); return }
+    if s.kind == sk_while() { flow_loop(f, s.a, s.b, false); return }
+    if s.kind == sk_for() { flow_for(f, id, s); return }
+    if s.kind == sk_match() { owno_flow_match(f, s.a, s.b, s.c); return }
+    if s.kind == sk_break() { flow_jump(f, true); return }
+    if s.kind == sk_continue() { flow_jump(f, false); return }
+    // A defer runs when the block ends; its reads are judged by the defer rules
+}
+
+func flow_let(f: *OwnoFlow, s: StmtNode) -> void {
+    owno_flow_expr(f, s.c)
+    module: *Ast = (*(*(*f).ctx).env).ast
+    for i in 0..s.b {
+        bind_id: int64 = vec_get((*module).kids, s.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if is_discard(module, binding.name) { continue }
+        key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+        mut value: int64 = -1
+        if s.b == 1 { value = s.c }
+        owno_bind(f, key, value)
+    }
+}
+
+// A whole name reassigned is reseated, and every view derived from it ends; a place
+// target reads its base
+func flow_target(f: *OwnoFlow, target: int64, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
+    if own_expr_shape(e.kind) != xs_ident() { owno_flow_expr(f, target); return }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+    if str_len(key) == 0 { return }
+    owno_event(f, key, e.lo, ow_assign(), f"the assignment to '{owno_name(key)}'")
+    owno_bind(f, key, value)
+}
+
+func flow_targets(f: *OwnoFlow, s: StmtNode) -> void {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    for i in 0..s.c {
+        target: int64 = vec_get((*module).kids, s.b + i)
+        if is_discard(module, vec_get((*module).exprs, target).a) { continue }
+        flow_target(f, target, -1)
+    }
+}
+
+/** Walks a two way branch: both arms start from the condition's state and meet after
+ *  @params f - The walk
+ *  @params condition - The condition expression
+ *  @params then_body - The then block
+ *  @params else_body - The else block, -1 for none
+ *  @returns {void} - Advances the state to the join */
+export func owno_flow_branches(f: *OwnoFlow, condition: int64, then_body: int64, else_body: int64) -> void {
+    owno_flow_expr(f, condition)
+    start: OwnoState = owno_state_copy((*f).state)
+    owno_flow_block(f, then_body)
+    after_then: OwnoState = (*f).state
+    (*f).state = owno_state_copy(start)
+    owno_flow_block(f, else_body)
+    (*f).state = owno_state_join(after_then, (*f).state)
+}
+
+/** Walks a match: each arm starts from the scrutinee's state, and all of them meet
+ *  @params f - The walk
+ *  @params scrutinee - The subject
+ *  @params offset - The arms' kid offset
+ *  @params count - The arm count
+ *  @returns {void} - Advances the state to the join */
+export func owno_flow_match(f: *OwnoFlow, scrutinee: int64, offset: int64, count: int64) -> void {
+    owno_flow_expr(f, scrutinee)
+    module: *Ast = (*(*(*f).ctx).env).ast
+    start: OwnoState = owno_state_copy((*f).state)
+    mut joined: OwnoState = owno_state_dead()
+    for i in 0..count {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, offset + i))
+        (*f).state = owno_state_copy(start)
+        owno_flow_block(f, arm.body)
+        joined = owno_state_join(joined, (*f).state)
+    }
+    (*f).state = joined
+}
+
+func flow_for(f: *OwnoFlow, id: int64, s: StmtNode) -> void {
+    owno_flow_expr(f, s.b)
+    module: *Ast = (*(*(*f).ctx).env).ast
+    owno_bind(f, own_sum_bind_key(module, ast_name(module, s.a), 2, id), -1)
+    flow_loop(f, -1, s.c, true)
+}
+
+// Walks a loop's turns until the state at its head is stable: each turn starts from
+// the entry joined with the previous turn's end and its continues, so a move in one
+// turn meets a read in the next. The exit is every head, unless the condition is the
+// literal true, and every break
+func flow_loop(f: *OwnoFlow, condition: int64, body: int64, is_for: bool) -> void {
+    entry: OwnoState = owno_state_copy((*f).state)
+    acc: *OwnoLoop = alloc(OwnoLoop { exits: owno_state_dead(), heads: owno_state_dead() })
+    vec_push((*f).loops, acc)
+    mut head: OwnoState = entry
+    mut turn: int64 = 0
+    while turn < 4 {
+        (*f).state = owno_state_copy(head)
+        if !is_for { owno_flow_expr(f, condition) }
+        if is_for || !is_true(f, condition) { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
+        owno_flow_block(f, body)
+        next: OwnoState = owno_state_join(entry, owno_state_join((*f).state, (*acc).heads))
+        if owno_state_same(next, head) { turn = 4 }
+        head = next
+        turn++
+    }
+    vec_pop((*f).loops)
+    (*f).state = (*acc).exits
+    free(acc)
+}
+
+func is_true(f: *OwnoFlow, condition: int64) -> bool {
+    if condition < 0 { return false }
+    e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, condition)
+    return e.kind == xk_bool() && e.a != 0
+}
+
+func flow_jump(f: *OwnoFlow, is_break: bool) -> void {
+    count: int64 = vec_len((*f).loops)
+    if count > 0 {
+        acc: *OwnoLoop = vec_get((*f).loops, count - 1)
+        if is_break { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
+        else { (*acc).heads = owno_state_join((*acc).heads, (*f).state) }
+    }
+    (*f).state = owno_state_dead()
+}

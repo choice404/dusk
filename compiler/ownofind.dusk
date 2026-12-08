@@ -1,0 +1,234 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownsum
+@import ownodiag
+
+/** Where a module's refusals collect, with what the library rule needs to move one
+ *  out of the standard library: every call's caller, and each body's return shapes */
+export struct OwnoSink {
+    files: *Vector<FileSrc>,
+    module: *Ast,
+    diags: *Vector<SpanDiagnostic>,
+    fns: *Vector<string>,
+    seen: *Map<string, int64>,
+    callers: *Map<string, *Vector<int64>>,
+    owners: *Map<int64, string>,
+    spans: *Map<string, string>,
+    details: *Map<string, string>,
+    keep_std: bool,
+}
+
+/** An empty sink
+ *  @params files - The loader's file table
+ *  @params module - The ground module
+ *  @params keep_std - Whether refusals inside the library stay where they are
+ *  @returns {*OwnoSink} - Nothing collected yet */
+export func owno_sink_new(files: *Vector<FileSrc>, module: *Ast, keep_std: bool) -> *OwnoSink {
+    return alloc(OwnoSink { files: files, module: module, diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()),
+        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std })
+}
+
+/** Records one call: which body makes it, and which callee it reaches
+ *  @params sink - The module's sink
+ *  @params id - The call
+ *  @params caller - The body's name
+ *  @params callee - The callee's name, "" for a function value
+ *  @returns {void} - Indexes the call */
+export func owno_note_call(sink: *OwnoSink, id: int64, caller: string, callee: string) -> void {
+    if str_len(callee) == 0 { return }
+    map_put((*sink).owners, id, caller)
+    e: ExprNode = vec_get((*(*sink).module).exprs, id)
+    // A loop the compiler rewrote reads its collection with calls that share the
+    // span of the call the program wrote, which comes first
+    if !map_has((*sink).spans, span_key(e.lo, e.hi)) { map_put((*sink).spans, span_key(e.lo, e.hi), callee) }
+    match map_get((*sink).callers, callee) {
+        Some(calls) => { vec_push(calls, id) }
+        None => {
+            calls: *Vector<int64> = alloc(vec_new())
+            vec_push(calls, id)
+            map_put((*sink).callers, callee, calls)
+        }
+    }
+}
+
+func span_key(lo: int64, hi: int64) -> string {
+    return int_to_string(lo) + ":" + int_to_string(hi)
+}
+
+/** Records how a body's returns disagree, an owned value on one and a view on another,
+ *  for the sentence of a result whose mode cannot be decided
+ *  @params sink - The module's sink
+ *  @params ctx - The judged body
+ *  @returns {void} - Notes the detail when both shapes occur */
+export func owno_note_returns(sink: *OwnoSink, ctx: *OwnoCtx) -> void {
+    mut owned_at: int64 = -1
+    mut view_at: int64 = -1
+    mut view: OwnMode = own_mode_none()
+    for i in 0..vec_len((*ctx).returns) {
+        r: int64 = vec_get((*ctx).returns, i)
+        note_view(sink, ctx, r)
+        m: OwnMode = own_tree_whole(owno_mode(ctx, r))
+        if m.kind == om_owned() && owned_at < 0 { owned_at = r }
+        if m.kind == om_borrowed() && view_at < 0 { view_at = r; view = m }
+    }
+    if owned_at < 0 || view_at < 0 { return }
+    exprs: *Vector<ExprNode> = (*(*sink).module).exprs
+    first: ExprNode = vec_get(exprs, view_at)
+    second: ExprNode = vec_get(exprs, owned_at)
+    detail: string = f"a view of {owno_views_text(view)} at {owno_line((*sink).files, first.lo, first.lo)} and an owned value at {owno_line((*sink).files, first.lo, second.lo)}"
+    map_put((*sink).details, (*ctx).node.name, detail)
+}
+
+// What a returned value views, for the sentence of a return the summary refuses
+func note_view(sink: *OwnoSink, ctx: *OwnoCtx, r: int64) -> void {
+    is_view, leaf := owno_borrowed_leaf(ctx, r)
+    if !is_view { return }
+    e: ExprNode = vec_get((*(*sink).module).exprs, r)
+    map_put((*sink).details, "return:" + span_key(e.lo, e.hi), owno_views_text(leaf))
+}
+
+/** Adds the summaries' definition failures as diagnostics
+ *  @params sink - The module's sink
+ *  @params result - The summarized module
+ *  @returns {void} - Appends one diagnostic per finding */
+export func owno_findings(sink: *OwnoSink, result: *OwnSumModule) -> void {
+    for i in 0..vec_len((*result).findings) {
+        finding: OwnSumFinding = vec_get((*result).findings, i)
+        // A row's own copy failure is reported where a program calls it, by the call's finding
+        if str_eq(finding.rule, "G1") && in_std(sink, finding.lo) && !map_has((*sink).spans, span_key(finding.lo, finding.hi)) { continue }
+        if str_eq(finding.rule, "S2") && has_span(sink, finding.lo, finding.hi) { continue }
+        // One sentence per function names the lines of both kinds of return
+        if str_eq(finding.rule, "S2") && map_has((*sink).seen, "S2:" + finding.function) { continue }
+        if str_eq(finding.rule, "S2") { map_put((*sink).seen, "S2:" + finding.function, 1) }
+        msg: string = finding_text(sink, finding)
+        key: string = span_key(finding.lo, finding.hi) + ":" + msg
+        if map_has((*sink).seen, key) { continue }
+        map_put((*sink).seen, key, 1)
+        vec_push((*sink).diags, span_diag(finding.lo, finding.hi, msg))
+        vec_push((*sink).fns, finding.function)
+    }
+}
+
+func frame_text(sink: *OwnoSink, finding: OwnSumFinding, name: string, text: string) -> string {
+    fix: string = "return an owned copy, or move the value out of its owner with move(...)"
+    views: string = unwrap_or(map_get((*sink).details, "return:" + span_key(finding.lo, finding.hi)), "")
+    if str_len(views) == 0 { return f"this returns {text}, which views storage that '{name}' releases when it returns, a local or a temporary; {fix}" }
+    return f"this returns a view of {views}, which '{name}' releases when it returns; {fix}"
+}
+
+// Whether a refusal already sits on this span, the one a result's join failure repeats
+func has_span(sink: *OwnoSink, lo: int64, hi: int64) -> bool {
+    for i in 0..vec_len((*sink).diags) {
+        d: SpanDiagnostic = vec_get((*sink).diags, i)
+        if d.lo == lo && d.hi == hi { return true }
+    }
+    return false
+}
+
+func finding_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
+    name: string = owno_fn_name(finding.function)
+    text: string = owno_span_text((*sink).files, finding.lo, finding.hi)
+    rule: string = finding.rule
+    if str_eq(rule, "S2") { return result_text(sink, finding, name) }
+    if str_eq(rule, "V4") { return frame_text(sink, finding, name, text) }
+    if str_eq(rule, "A2") { return f"an async func cannot return a view: '{name}' returns {text}, a view of its argument, which the caller may release before the task completes; return an owned copy" }
+    if str_eq(rule, "V7") { return conform_text(finding, name) }
+    if str_eq(rule, "V7a") { return f"'{name}' writes an inline resource member of self, and a call through its interface runs it on the interface's copy of the value, releasing memory the source still owns; keep the member behind a pointer field, or move the method to an impl of the type itself" }
+    if str_eq(rule, "S6") { return "a method borrows self; write a function that takes the value" }
+    if str_eq(rule, "G1") { return copies_text(sink, finding) }
+    return f"'{name}' breaks an ownership rule its summary cannot state; rewrite {text} so that every value it hands on has one owner"
+}
+
+func result_text(sink: *OwnoSink, finding: OwnSumFinding, name: string) -> string {
+    match map_get((*sink).details, finding.function) {
+        Some(detail) => { return f"'{name}' returns {detail}, so its caller cannot tell whether to release the result; return an owned copy, as in str_dup(...), on the view's path, or a view on every path" }
+        None => {}
+    }
+    return f"'{name}' returns a value whose owner cannot be decided here, a view joined with an owned value or storage its summary cannot name; return an owned value on every path, or a view of a parameter on every path"
+}
+
+func conform_text(finding: OwnSumFinding, name: string) -> string {
+    if starts_with(finding.function, "lambda#") {
+        return "this lambda becomes a function value, so it must borrow every parameter, store no Ref of one, and return only owned or static values; return an owned copy, as in str_dup(...)"
+    }
+    return f"'{name}' is used as a function value or an interface method, so it must borrow every parameter, store no Ref of one, and return only owned or static values; return an owned copy, as in str_dup(...)"
+}
+
+func copies_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
+    callee: string = unwrap_or(map_get((*sink).spans, span_key(finding.lo, finding.hi)), finding.function)
+    name: string = owno_fn_name(callee)
+    if starts_with(callee, "map_keys") { return f"{name} copies a key it does not own into the vector it returns; build the vector with str_dup of each key" }
+    return f"{name} copies an element it does not own into the vector it returns; build the result from owned copies, as in str_dup of each element, or filter in place with vec_retain(v, p)"
+}
+
+/** Whether an offset lies in a file of the standard library
+ *  @params sink - The module's sink
+ *  @params lo - The offset
+ *  @returns {bool} - true inside lib/std as the loader marked it */
+export func owno_in_std(sink: *OwnoSink, lo: int64) -> bool {
+    return in_std(sink, lo)
+}
+
+func in_std(sink: *OwnoSink, lo: int64) -> bool {
+    at: int64 = file_for_span((*sink).files, lo)
+    return at >= 0 && vec_get((*sink).files, at).is_std
+}
+
+/** The refusals as the checker reports them. One inside the standard library moves to
+ *  each outermost call outside it that reaches its body, naming the library line, and
+ *  is dropped when the program reaches it through no call; a library root keeps its own.
+ *  @params sink - The module's sink
+ *  @returns {*Vector<SpanDiagnostic>} - The reported refusals */
+export func owno_finish(sink: *OwnoSink) -> *Vector<SpanDiagnostic> {
+    out: *Vector<SpanDiagnostic> = alloc(vec_new())
+    seen: *Map<string, int64> = alloc(map_new())
+    is_std_root: bool = (*sink).keep_std || (vec_len((*sink).files) > 0 && vec_get((*sink).files, 0).is_std)
+    for i in 0..vec_len((*sink).diags) {
+        d: SpanDiagnostic = vec_get((*sink).diags, i)
+        if is_std_root || !in_std(sink, d.lo) { keep(out, seen, d); continue }
+        sites: *Vector<int64> = outer_calls(sink, vec_get((*sink).fns, i))
+        for j in 0..vec_len(sites) {
+            call: ExprNode = vec_get((*(*sink).module).exprs, vec_get(sites, j))
+            where: string = owno_line((*sink).files, call.lo, d.lo)
+            keep(out, seen, span_diag(call.lo, call.hi, f"{d.msg} (in {owno_fn_name(vec_get((*sink).fns, i))} at {where})"))
+        }
+    }
+    return out
+}
+
+func keep(out: *Vector<SpanDiagnostic>, seen: *Map<string, int64>, d: SpanDiagnostic) -> void {
+    key: string = span_key(d.lo, d.hi) + ":" + d.msg
+    if map_has(seen, key) { return }
+    map_put(seen, key, 1)
+    vec_push(out, d)
+}
+
+// The calls outside the library that reach a body, up through library callers
+func outer_calls(sink: *OwnoSink, start: string) -> *Vector<int64> {
+    found: *Vector<int64> = alloc(vec_new())
+    visited: *Map<string, int64> = alloc(map_new())
+    queue: *Vector<string> = alloc(vec_new())
+    vec_push(queue, start)
+    map_put(visited, start, 1)
+    mut at: int64 = 0
+    while at < vec_len(queue) {
+        calls: *Vector<int64> = unwrap_or(map_get((*sink).callers, vec_get(queue, at)), alloc(vec_new()))
+        for i in 0..vec_len(calls) {
+            call: int64 = vec_get(calls, i)
+            if !in_std(sink, vec_get((*(*sink).module).exprs, call).lo) { vec_push(found, call); continue }
+            owner: string = unwrap_or(map_get((*sink).owners, call), "")
+            if str_len(owner) > 0 && !map_has(visited, owner) { map_put(visited, owner, 1); vec_push(queue, owner) }
+        }
+        at++
+    }
+    return found
+}

@@ -1,0 +1,117 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownoread
+
+/** Judges a binding, `t := e` or `ref t := e`: an owner is never copied by name, and
+ *  ref binds a view of a named place, never of a temporary the statement releases
+ *  @params ctx - The body under judgment
+ *  @params statement - The sk_let statement
+ *  @returns {void} - Reports what it refuses */
+export func owno_let(ctx: *OwnoCtx, statement: StmtNode) -> void {
+    if statement.b != 1 || statement.c < 0 || !owno_typed(ctx, statement.c) { return }
+    module: *Ast = (*(*ctx).env).ast
+    binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a))
+    if is_discard(module, binding.name) { return }
+    target: string = ast_name(module, binding.name)
+    // A loop the compiler rewrote binds its collection under a name of its own, as a view
+    if starts_with(target, "__") { return }
+    if (statement.d & 2) != 0 { ref_temporary(ctx, statement.c, target); return }
+    named: string = owno_named_owner(ctx, statement.c)
+    if str_len(named) == 0 { return }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    t: int64 = owno_ty(ctx, statement.c)
+    if own_has_drop(ot, t) {
+        owno_at(ctx, statement.c, f"cannot copy '{named}': {owno_ty_text(ctx, statement.c)} has a drop, so each value is released once; move it with {target} := move({named})")
+        return
+    }
+    mut copy: string = ""
+    if owno_is_string(ctx, statement.c) { copy = f", or {target} := str_dup({named}) for a copy" }
+    owno_at(ctx, statement.c, f"cannot copy the owning {owno_ty_text(ctx, statement.c)} '{named}' into '{target}'; bind ref {target} := {named} to view it, {target} := move({named}) to take it{copy}")
+}
+
+func ref_temporary(ctx: *OwnoCtx, value: int64, target: string) -> void {
+    ok, place := own_env_place((*ctx).env, value)
+    if ok && str_len(place.root) > 0 { return }
+    m: OwnMode = own_tree_whole(owno_mode(ctx, value))
+    if m.kind != om_owned() { return }
+    text: string = owno_src(ctx, value)
+    owno_at(ctx, value, f"ref binds a view of a named place, and {text} is a temporary released at the end of this statement; bind it with {target} := {text}")
+}
+
+/** Reports a refused mode where it starts: an aggregate literal that mixes an owned and
+ *  a borrowed member, and a conditional value whose branches join an owned value with a
+ *  view. A refusal that only passes a refused operand on is not reported again.
+ *  @params ctx - The body under judgment
+ *  @params id - A completed expression
+ *  @returns {void} - Reports what it refuses */
+export func owno_refused_origin(ctx: *OwnoCtx, id: int64) -> void {
+    tree: OwnModeTree = owno_mode(ctx, id)
+    mut why: int64 = -1
+    for i in 0..vec_len(tree.leaves) {
+        m: OwnMode = vec_get(tree.leaves, i)
+        if m.kind == om_refused() && why < 0 { why = m.why }
+    }
+    if why < 0 { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if why == why_mixed() && (s == xs_struct() || s == xs_array() || s == xs_call()) && !has_refused_operand(ctx, e, s) {
+        owno_at(ctx, id, f"this {owno_ty_text(ctx, id)} literal mixes an owned value with a view ({mixed_text(ctx, e, s)}); store an owned copy of the view, as in str_dup(...), so the value owns every member")
+        return
+    }
+    if why == why_join() && (s == xs_ifexpr() || s == xs_match()) {
+        owno_at(ctx, id, f"this {branch_word(s)} yields an owned value on one branch and a view on another, and nothing could tell its holder whether to release it; make every branch owned, as in str_dup(...), or every branch a view")
+    }
+}
+
+func branch_word(shape: int64) -> string {
+    if shape == xs_match() { return "match" }
+    return "if"
+}
+
+// The members of an aggregate literal and the call's arguments, as kid offsets
+func member_count(e: ExprNode, s: int64) -> int64 {
+    if s == xs_struct() { return e.c / 2 }
+    if s == xs_array() { return e.b }
+    return e.c
+}
+
+func member_at(ctx: *OwnoCtx, e: ExprNode, s: int64, i: int64) -> int64 {
+    kids: *Vector<int64> = (*(*(*ctx).env).ast).kids
+    if s == xs_struct() { return vec_get(kids, e.b + 1 + i * 2) }
+    if s == xs_array() { return vec_get(kids, e.a + i) }
+    return vec_get(kids, e.b + i)
+}
+
+func has_refused_operand(ctx: *OwnoCtx, e: ExprNode, s: int64) -> bool {
+    for i in 0..member_count(e, s) {
+        tree: OwnModeTree = owno_mode(ctx, member_at(ctx, e, s, i))
+        for j in 0..vec_len(tree.leaves) { if vec_get(tree.leaves, j).kind == om_refused() { return true } }
+    }
+    return false
+}
+
+// Names the first owned member and the first borrowed one
+func mixed_text(ctx: *OwnoCtx, e: ExprNode, s: int64) -> string {
+    mut owned: string = ""
+    mut view: string = ""
+    for i in 0..member_count(e, s) {
+        member: int64 = member_at(ctx, e, s, i)
+        k: int64 = own_tree_whole(owno_mode(ctx, member)).kind
+        if k == om_owned() && str_len(owned) == 0 { owned = owno_src(ctx, member) }
+        if k == om_borrowed() && str_len(view) == 0 { view = owno_src(ctx, member) }
+    }
+    if str_len(owned) == 0 || str_len(view) == 0 { return "its members" }
+    return f"{owned} is owned and {view} is borrowed"
+}

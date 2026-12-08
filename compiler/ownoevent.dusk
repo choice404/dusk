@@ -1,0 +1,124 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownostate
+
+/** A body's walk in program order: the state at the current point, each view binding's
+ *  derivation set, what ended each view, each binding's initializer, and the loops
+ *  the walk is inside of, innermost last */
+export struct OwnoFlow {
+    ctx: *OwnoCtx,
+    state: OwnoState,
+    views: *Map<string, *Vector<string>>,
+    causes: *Map<string, string>,
+    origins: *Map<string, int64>,
+    loops: *Vector<*OwnoLoop>,
+}
+
+/** What a loop's breaks and continues carry to its exit and its head */
+export struct OwnoLoop {
+    exits: OwnoState,
+    heads: OwnoState,
+}
+
+/** Judges a read of a name: an owner moved or released on some path has no value, and
+ *  a view whose derivation was moved, released, or reassigned has ended
+ *  @params f - The walk
+ *  @params id - The identifier expression
+ *  @returns {void} - Reports what it refuses */
+export func owno_use(f: *OwnoFlow, id: int64) -> void {
+    key: string = unwrap_or(map_get((*(*(*f).ctx).env).idents, id), "")
+    if str_len(key) == 0 { return }
+    match map_get((*f).state.moved, key) {
+        Some(word) => {
+            owno_at((*f).ctx, id, moved_text(f, id, key, word))
+            map_remove((*f).state.moved, key)
+        }
+        None => {}
+    }
+    match map_get((*f).state.ended, key) {
+        Some(word) => {
+            owno_at((*f).ctx, id, ended_text(f, id, key, word))
+            map_remove((*f).state.ended, key)
+        }
+        None => {}
+    }
+}
+
+/** Records an owner event on a binding: a move or a free leaves it without a value,
+ *  and any of the three ends every view derived from it
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params at - The event's offset
+ *  @params how - ow_move, ow_free, or ow_assign
+ *  @params cause - The event as a sentence names it
+ *  @returns {void} - Updates the state */
+export func owno_event(f: *OwnoFlow, key: string, at: int64, how: int64, cause: string) -> void {
+    if how != ow_assign() { map_put((*f).state.moved, key, owno_word(at, how, os_sure())) }
+    else { map_remove((*f).state.moved, key) }
+    for i in 0..map_len((*f).views) {
+        view: string = map_key_at((*f).views, i)
+        if str_eq(view, key) || !vec_contains(map_val_at((*f).views, i), key) { continue }
+        map_put((*f).state.ended, view, owno_word(at, how, os_sure()))
+        map_put((*f).causes, view, cause)
+    }
+}
+
+/** Starts a binding fresh: it holds a value, and a borrowed one records what it views
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - Its initializer, or -1
+ *  @returns {void} - Updates the state */
+export func owno_bind(f: *OwnoFlow, key: string, value: int64) -> void {
+    map_remove((*f).state.moved, key)
+    map_remove((*f).state.ended, key)
+    if value < 0 { map_remove((*f).views, key); return }
+    map_put((*f).origins, key, value)
+    m: OwnMode = own_tree_whole(owno_mode((*f).ctx, value))
+    if m.kind == om_borrowed() && vec_len(m.d) > 0 { map_put((*f).views, key, m.d) }
+    else { map_remove((*f).views, key) }
+}
+
+func moved_text(f: *OwnoFlow, id: int64, key: string, word: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    at: int64 = owno_word_at(word)
+    line: string = owno_line((*ctx).files, e.lo, at)
+    mut done: string = f"moved at {line}"
+    if owno_word_how(word) == ow_free() { done = f"released by free at {line}" }
+    if at > e.lo && vec_len((*f).loops) > 0 {
+        return f"'{name}' is {done} in the previous turn of this loop; reseat it before the turn ends, or move it once after the loop"
+    }
+    if owno_word_sure(word) == os_maybe() && owno_word_how(word) == ow_free() {
+        return f"'{name}' may have been released: on one path it was {done}; free it on the other paths only, or reseat it after the free"
+    }
+    if owno_word_sure(word) == os_maybe() {
+        return f"'{name}' may have been moved: on one path it was {done}; move or free it on the other paths only, or reseat it after the move"
+    }
+    return f"'{name}' was {done}; it has no value here"
+}
+
+func ended_text(f: *OwnoFlow, id: int64, key: string, word: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    line: string = owno_line((*ctx).files, e.lo, owno_word_at(word))
+    cause: string = unwrap_or(map_get((*f).causes, key), "an event")
+    mut what: string = "its source"
+    match map_get((*f).origins, key) {
+        Some(origin) => { what = owno_src(ctx, origin) }
+        None => {}
+    }
+    mut verb: string = "released it"
+    if owno_word_sure(word) == os_maybe() { verb = "may have released it on one path" }
+    return f"'{name}' views {what}, and {cause} at {line} {verb}; read {name} before that, or copy it, as in str_dup({name}) for a string"
+}

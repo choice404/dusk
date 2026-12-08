@@ -1,0 +1,159 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumkeys
+@import ownsumwalk
+@import ownsumidentity
+@import ownsumflow
+@import ownsumstate
+@import ownsumclean
+@import ownsumground
+@import ownsum
+@import ownodiag
+@import ownostore
+@import ownoarg
+@import ownolet
+@import ownoflow
+@import ownofind
+
+/** The owner pass over the ground module: summarizes every body, then judges each
+ *  body's stores, calls, bindings, and moves against those summaries, and turns the
+ *  summaries' own definition failures into diagnostics. Refusals inside the standard
+ *  library are reported at the outermost call outside it, or dropped when no call of
+ *  the program reaches them, unless the checked root is itself a library file.
+ *  @params module - The mono-expanded module the ground pass typed
+ *  @params typed - The ground pass's types, its diagnostics empty
+ *  @params files - The loader's file table
+ *  @returns {*Vector<SpanDiagnostic>} - The refusals, in body order */
+export func own_pass(module: *Ast, typed: OwnSumGround, files: *Vector<FileSrc>) -> *Vector<SpanDiagnostic> {
+    return own_pass_scoped(module, typed, files, false)
+}
+
+/** The owner pass, keeping or not the refusals inside the standard library's own
+ *  bodies. Kept, each stays where it is, which measures the library itself; not kept,
+ *  the library's bodies that no instance of the program's types made are not judged.
+ *  @params module - The mono-expanded module the ground pass typed
+ *  @params typed - The ground pass's types, its diagnostics empty
+ *  @params files - The loader's file table
+ *  @params keep_std - Whether the library's own refusals stay
+ *  @returns {*Vector<SpanDiagnostic>} - The refusals, in body order */
+export func own_pass_scoped(module: *Ast, typed: OwnSumGround, files: *Vector<FileSrc>, keep_std: bool) -> *Vector<SpanDiagnostic> {
+    result: *OwnSumModule = own_sum_module(typed.types, module, typed.table, files, false, lambda (phase: string) -> void { })
+    sink: *OwnoSink = owno_sink_new(files, module, keep_std)
+    graph: *OwnSumGraph = (*result).graph
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if is_walked((*result).env, node) && is_judged(sink, node) { judge_body((*result).env, node, sink) }
+    }
+    owno_findings(sink, result)
+    return owno_finish(sink)
+}
+
+// A library body is judged when its refusals are kept, or when it is an instance a
+// type argument made, whose refusals move to the program's call
+func is_judged(sink: *OwnoSink, node: OwnSumNode) -> bool {
+    if (*sink).keep_std || str_find(node.name, "$") >= 0 { return true }
+    if node.function_id >= 0 { return !owno_in_std(sink, vec_get((*(*sink).module).funcs, node.function_id).lo) }
+    if node.lambda_id >= 0 { return !owno_in_std(sink, vec_get((*(*sink).module).exprs, node.lambda_id).lo) }
+    return true
+}
+
+// A body the summary read from its source; a library row has a fixed record instead
+func is_walked(env: *OwnModeEnv, node: OwnSumNode) -> bool {
+    if node.body < 0 { return false }
+    rule: int64 = own_builtin_rule(env, own_sum_builtin_name(node.builtin_names, node.name))
+    return rule <= 0 || rule == bt_unruled() || own_sum_is_async(env, node)
+}
+
+// Judges a body by the modes of its last fixed point transfer, or by a fresh walk of
+// it when the fixed point kept none
+func judge_body(env: *OwnModeEnv, node: OwnSumNode, sink: *OwnoSink) -> void {
+    is_kept, kept := own_sum_kept_modes(node)
+    if is_kept { judge_modes(env, node, sink, kept); return }
+    flow: *SumFlow = own_sum_body_flow(env, node)
+    judge_modes(env, node, sink, (*flow).modes)
+    own_sum_free_flow(flow)
+    free(flow)
+}
+
+func judge_modes(env: *OwnModeEnv, node: OwnSumNode, sink: *OwnoSink, modes: *Map<int64, OwnModeTree>) -> void {
+    ctx: *OwnoCtx = alloc(OwnoCtx { files: (*sink).files, env: env, node: node, modes: modes, diags: (*sink).diags, fns: (*sink).fns, seen: (*sink).seen, returns: alloc(vec_new()), origins: alloc(map_new()) })
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth > 0 || event.kind == ev_leave_lambda() { continue }
+        if event.kind == ev_leave_stmt() { judge_statement(ctx, event.id) }
+        if event.kind == ev_leave_expr() { judge_expression(ctx, sink, event.id) }
+    }
+    owno_flow(ctx)
+    owno_note_returns(sink, ctx)
+    own_sum_drop_events(node)
+    free(ctx)
+}
+
+func judge_statement(ctx: *OwnoCtx, id: int64) -> void {
+    statement: StmtNode = vec_get((*(*(*ctx).env).ast).stmts, id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { note_origin(ctx, statement); owno_let(ctx, statement); return }
+    if kind == sk_assign() { owno_store(ctx, statement.a, statement.b); return }
+    if kind == sk_assign_op() { owno_store_op(ctx, statement.b, statement.c); return }
+    if kind == sk_dassign() { owno_dassign(ctx, statement); return }
+    if kind == sk_return() && statement.a >= 0 { vec_push((*ctx).returns, statement.a) }
+}
+
+func judge_expression(ctx: *OwnoCtx, sink: *OwnoSink, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) == xs_call() {
+        owno_note_call(sink, id, (*ctx).node.name, own_callee_name((*ctx).env, id))
+        owno_call(ctx, id)
+    }
+    owno_refused_origin(ctx, id)
+}
+
+// A single binding's initializer, which a sentence quotes as what the binding views
+func note_origin(ctx: *OwnoCtx, statement: StmtNode) -> void {
+    if statement.b != 1 || statement.c < 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    bind_id: int64 = vec_get((*module).kids, statement.a)
+    binding: BindNode = vec_get((*module).binds, bind_id)
+    if is_discard(module, binding.name) { return }
+    map_put((*ctx).origins, own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id), statement.c)
+}
+
+// A destructuring assignment writes each named target whole, as a reassignment of
+// that binding does: an owned binding takes no view
+func owno_dassign(ctx: *OwnoCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    tree: OwnModeTree = owno_mode(ctx, statement.a)
+    for i in 0..statement.c {
+        target: int64 = vec_get((*module).kids, statement.b + i)
+        e: ExprNode = vec_get((*module).exprs, target)
+        if is_discard(module, e.a) { continue }
+        m: OwnMode = own_tree_whole(owno_mode(ctx, target))
+        if m.kind == om_owned() && member_borrowed(tree, int_to_string(i)) {
+            owno_at(ctx, target, f"'{owno_src(ctx, target)}' owns its {owno_ty_text(ctx, target)}, and member {i} of {owno_src(ctx, statement.a)} is borrowed; assign an owned copy, or declare '{owno_src(ctx, target)}' as a view with ref")
+        }
+    }
+}
+
+func member_borrowed(tree: OwnModeTree, prefix: string) -> bool {
+    for i in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, i)
+        if !str_eq(path, prefix) && !starts_with(path, prefix + ".") { continue }
+        if vec_get(tree.leaves, i).kind == om_borrowed() { return true }
+    }
+    return false
+}

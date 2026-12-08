@@ -1,0 +1,150 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownodiag
+
+/** The identifier a place expression is rooted at, through fields, elements, and
+ *  dereferences
+ *  @params ctx - The body under judgment
+ *  @params id - A place expression
+ *  @returns {int64} - The root identifier expression, -1 when it is no named place */
+export func owno_root_ident(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return id }
+    if s == xs_field() || s == xs_index() { return owno_root_ident(ctx, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return owno_root_ident(ctx, e.b) }
+    return -1
+}
+
+/** The name of a named owner an expression reads by name, an owned binding not moved
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {string} - The binding's written name, or "" when it reads no named owner */
+export func owno_named_owner(ctx: *OwnoCtx, id: int64) -> string {
+    if id < 0 { return "" }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return "" }
+    m: OwnMode = own_tree_whole(owno_mode(ctx, id))
+    if m.kind != om_owned() || str_len(m.named) == 0 { return "" }
+    return owno_name(m.named)
+}
+
+/** The second fix a named owner sentence offers, keeping the owner by copying it
+ *  @params ctx - The body under judgment
+ *  @params id - The named owner's expression
+ *  @params name - Its written name
+ *  @returns {string} - "str_dup(s) to keep 's'" for a string, else "keep 's' and store a copy" */
+export func owno_keep_fix(ctx: *OwnoCtx, id: int64, name: string) -> string {
+    if owno_is_string(ctx, id) { return f"str_dup({name}) to keep '{name}'" }
+    return f"keep '{name}' and store a copy"
+}
+
+/** Whether storing a value converts it to a view: a fixed array stored as a slice, or
+ *  a value stored as an interface value, whose box this frame holds
+ *  @params ctx - The body under judgment
+ *  @params target - The place written
+ *  @params value - The value stored
+ *  @returns {bool} - true when the stored value is a view whatever the value's mode */
+export func owno_converts_to_view(ctx: *OwnoCtx, target: int64, value: int64) -> bool {
+    want: int64 = owno_ty(ctx, target)
+    got: int64 = owno_ty(ctx, value)
+    if want < 0 || got < 0 || want == got { return false }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    arena: *TyArena = (*ot).ty
+    if ty_get(arena, want).kind == tyk_slice() && ty_get(arena, got).kind == tyk_array() { return true }
+    return ty_get(arena, want).kind == tyk_named() && map_has((*(*ot).sigs).ifaces, ty_name(arena, want))
+}
+
+/** How a sentence opens about a borrowed binding: a parameter is borrowed, a view
+ *  binding views what it derives from
+ *  @params ctx - The body under judgment
+ *  @params root - The binding's identifier expression
+ *  @returns {string} - "'g' is borrowed" or "'c' views 'p'" */
+export func owno_view_subject(ctx: *OwnoCtx, root: int64) -> string {
+    name: string = owno_src(ctx, root)
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, root), "")
+    if vec_contains((*ctx).node.keys, key) { return f"'{name}' is borrowed from the caller" }
+    return f"'{name}' views {owno_origin_text(ctx, key, root)}"
+}
+
+/** What a view binding views, its initializer when one place made it, else the
+ *  bindings it derives from
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @params id - An expression reading it
+ *  @returns {string} - (*p).inner, or 'p' */
+export func owno_origin_text(ctx: *OwnoCtx, key: string, id: int64) -> string {
+    match map_get((*ctx).origins, key) {
+        Some(origin) => { return owno_src(ctx, origin) }
+        None => {}
+    }
+    return owno_views_text(own_tree_whole(owno_mode(ctx, id)))
+}
+
+/** What a release at a place would free, for a sentence
+ *  @params ctx - The body under judgment
+ *  @params id - The place
+ *  @returns {string} - "text" for a string, else "a value" */
+export func owno_what(ctx: *OwnoCtx, id: int64) -> string {
+    if owno_is_string(ctx, id) { return "text" }
+    return "a " + owno_ty_text(ctx, id)
+}
+
+/** Reports a store, move, or free of a resource element through a slice
+ *  @params ctx - The body under judgment
+ *  @params place - The element place
+ *  @params verb - "assigning", "moving", or "freeing"
+ *  @params effect - "release" or "take"
+ *  @returns {void} - Reports the refusal */
+export func owno_slice_refusal(ctx: *OwnoCtx, place: int64, verb: string, effect: string) -> void {
+    slice: string = slice_base_text(ctx, place)
+    owno_at(ctx, place, f"'{slice}' is a slice, which views its elements; {verb} {owno_src(ctx, place)} would {effect} {owno_what(ctx, place)} it does not own; {imperative(verb)} through the array or its owner instead")
+}
+
+func imperative(verb: string) -> string {
+    if str_eq(verb, "moving") { return "move" }
+    if str_eq(verb, "freeing") { return "free" }
+    return "assign"
+}
+
+// The innermost slice the place indexes, for naming it
+func slice_base_text(ctx: *OwnoCtx, id: int64) -> string {
+    mut cur: int64 = id
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    while cur >= 0 {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, cur)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_index() {
+            bt: int64 = owno_ty(ctx, e.a)
+            if bt >= 0 && ty_get(arena, bt).kind == tyk_slice() { return owno_src(ctx, e.a) }
+        }
+        if s == xs_field() || s == xs_index() { cur = e.a }
+        else if s == xs_unary() && e.a == uop_deref() { cur = e.b }
+        else { return owno_src(ctx, id) }
+    }
+    return owno_src(ctx, id)
+}
+
+/** Whether an expression names one of the body's parameters
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {bool} - true for a parameter's name, self included */
+export func owno_is_param(ctx: *OwnoCtx, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    return vec_contains((*ctx).node.keys, key)
+}
