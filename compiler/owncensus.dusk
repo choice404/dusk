@@ -1,0 +1,169 @@
+/** owncensus: the type class census of the owner base, a root of its own that no pass
+ *  calls and no record runs. `dusk run compiler/owncensus.dusk <root>...` loads each
+ *  root as the compiler would, merges every struct, enum, and interface the loads
+ *  declare (a name seen twice is counted once), and prints each type's class beside the
+ *  1.x ownership verdict for the same type, then the count of each class and each
+ *  difference grouped by the rule that explains it. The 1.x verdict is the one the
+ *  ownership discipline of tcown reads: a named aggregate is never an owner there (only
+ *  a pointer is), and its borrow side tracks an aggregate that holds a string. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import loader
+@import dump
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+
+// One census row: a type's name, its class, and the 1.x facts about it
+struct Row { name: string, class: int64, drop: bool, holds_string: bool, generic: bool }
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 2 {
+        println("usage: owncensus <root.dusk>...")
+        return 2
+    }
+    rows: *Vector<Row> = alloc(vec_new())
+    seen: *Map<string, int64> = alloc(map_new())
+    for i in 1..argv.len {
+        census_root(argv[i], argv[0], rows, seen)
+    }
+    print_rows(rows)
+    print_counts(rows)
+    print_differences(rows)
+    return 0
+}
+
+// Loads one root and adds a row for each type it declares that no earlier root did
+func census_root(path: string, prog: string, rows: *Vector<Row>, seen: *Map<string, int64>) -> void {
+    pr: Program = load_project(path, prog, false)
+    if !pr.has_module || vec_len(pr.errors) > 0 {
+        println("census: " + path + " does not load; skipped")
+        return
+    }
+    a: *Ast = pr.module
+    fe: *Map<string, int64> = alloc(map_new())
+    s: *TypeSigs = tysigs_new(a, ty_arena_new(), fe)
+    collect_sigs(s)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    for k in 0..vec_len((*a).items) {
+        it: ItemNode = vec_get((*a).items, k)
+        name: string = declared_name(a, it)
+        if str_len(name) > 0 && !map_has(seen, name) {
+            map_put(seen, name, 1)
+            vec_push(rows, row_of(ot, s, name, is_generic(a, it)))
+        }
+    }
+}
+
+func declared_name(a: *Ast, it: ItemNode) -> string {
+    if it.kind == ik_struct() { return ast_name(a, vec_get((*a).structs, it.id).name) }
+    if it.kind == ik_enum() { return ast_name(a, vec_get((*a).enums, it.id).name) }
+    if it.kind == ik_interface() { return ast_name(a, vec_get((*a).interfaces, it.id).name) }
+    return ""
+}
+
+func is_generic(a: *Ast, it: ItemNode) -> bool {
+    if it.kind == ik_struct() { return vec_get((*a).structs, it.id).generics_len > 0 }
+    if it.kind == ik_enum() { return vec_get((*a).enums, it.id).generics_len > 0 }
+    if it.kind == ik_interface() { return vec_get((*a).interfaces, it.id).generics_len > 0 }
+    return false
+}
+
+func row_of(ot: *OwnTypes, s: *TypeSigs, name: string, generic: bool) -> Row {
+    id: int64 = ty_named((*ot).ty, name)
+    seen: *Map<string, int64> = alloc(map_new())
+    holds: bool = holds_string_v1(s, id, seen)
+    return Row { name: name, class: own_class(ot, id), drop: own_has_drop(ot, id), holds_string: holds, generic: generic }
+}
+
+// The 1.x borrow side's aggregate_holds_string over the fixed field types: a string or
+// an unknown (an interface or a type parameter), through arrays, slices, tuples, fields,
+// and payloads
+func holds_string_v1(s: *TypeSigs, id: int64, seen: *Map<string, int64>) -> bool {
+    t: *TyArena = (*s).ty
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_str() || n.kind == tyk_unknown() { return true }
+    if n.kind == tyk_array() || n.kind == tyk_slice() { return holds_string_v1(s, n.a, seen) }
+    if n.kind == tyk_tuple() { return tuple_holds_string(s, n, seen) }
+    if n.kind != tyk_named() { return false }
+    name: string = ty_name(t, id)
+    if map_has(seen, name) { return false }
+    map_put(seen, name, 1)
+    st: StructSig = sig_struct(s, name)
+    for i in 0..st.len {
+        if holds_string_v1(s, vec_get((*s).fields, st.off + i).ty, seen) { return true }
+    }
+    return enum_holds_string(s, name, seen)
+}
+
+func tuple_holds_string(s: *TypeSigs, n: TyNode, seen: *Map<string, int64>) -> bool {
+    for i in 0..n.len {
+        if holds_string_v1(s, vec_get((*(*s).ty).kids, n.off + i), seen) { return true }
+    }
+    return false
+}
+
+func enum_holds_string(s: *TypeSigs, name: string, seen: *Map<string, int64>) -> bool {
+    en: EnumSig = unwrap_or(map_get((*s).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..en.len {
+        v: VariantSig = sig_variant_at(s, en.off + i)
+        for k in 0..v.len {
+            if holds_string_v1(s, sig_ty_at(s, TyList { off: v.off, len: v.len }, k), seen) { return true }
+        }
+    }
+    return false
+}
+
+func print_rows(rows: *Vector<Row>) -> void {
+    for i in 0..vec_len(rows) {
+        r: Row = vec_get(rows, i)
+        mut line: string = "type " + r.name + ": " + oc_name(r.class)
+        if r.drop { line = line + " drop" }
+        if r.generic { line = line + " generic" }
+        line = line + "; 1.x: not an owner"
+        if r.holds_string { line = line + ", holds a string" }
+        println(line)
+    }
+}
+
+func print_counts(rows: *Vector<Row>) -> void {
+    println("types: " + int_to_string(vec_len(rows)))
+    for c in 1..7 {
+        mut n: int64 = 0
+        for i in 0..vec_len(rows) {
+            if vec_get(rows, i).class == c { n = n + 1 }
+        }
+        println("class " + oc_name(c) + ": " + int_to_string(n))
+    }
+}
+
+/** The differences from 1.x, each under the rule that explains it. 1.x judges no named
+ *  aggregate an owner, so every owned type differs (K2: a type with an owned member, or
+ *  a user drop, owns); a view type that 1.x did not track as holding a string differs
+ *  (K1: a slice or an interface member makes a view, where 1.x tracked strings only);
+ *  copy, func, and raw types agree with 1.x, which tracked none of them. */
+func print_differences(rows: *Vector<Row>) -> void {
+    mut owned: int64 = 0
+    mut view_untracked: int64 = 0
+    mut generic: int64 = 0
+    for i in 0..vec_len(rows) {
+        r: Row = vec_get(rows, i)
+        if r.class == oc_owned() { owned = owned + 1 }
+        if r.class == oc_view() && !r.holds_string { view_untracked = view_untracked + 1 }
+        if r.class == oc_unground() { generic = generic + 1 }
+    }
+    println("differ K2 (owned, 1.x no owner): " + int_to_string(owned))
+    println("differ K1 (view, 1.x tracked no string in it): " + int_to_string(view_untracked))
+    println("judged per instance G1 (generic, 1.x judged the instance too): " + int_to_string(generic))
+    for i in 0..vec_len(rows) {
+        r: Row = vec_get(rows, i)
+        if r.class == oc_view() && !r.holds_string { println("  K1 untracked view: " + r.name) }
+        if r.class == oc_owned() && !r.holds_string { println("  K2 owned without a string: " + r.name) }
+    }
+}
