@@ -2012,8 +2012,10 @@ static void cool_stream_done(int64_t handle) {
 
 /** Reads at most cap - 1 bytes, or up to and including the next newline, from the
  *  stream handle names into buf, NUL terminated as fgets does. The byte count, 0 at
- *  the end of the stream, or -1 for a read error, an unknown or closed handle, or a
- *  cap outside 1 to INT_MAX. A Proc has one owner, so no close races the read. */
+ *  the end of the stream, or -1 for a read error before any byte, an unknown or
+ *  closed handle, or a cap outside 1 to INT_MAX. The count is the bytes read, not a
+ *  strlen of buf, so a line holding a NUL byte arrives whole. A Proc has one owner, so
+ *  no close races the read. */
 int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
     if (cap <= 0 || cap > (int64_t)INT_MAX) {
         errno = EINVAL;
@@ -2025,12 +2027,24 @@ int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
         return -1;
     }
     errno = 0;
-    int64_t n = -1;
-    if (fgets(buf, (int)cap, fp)) {
-        n = (int64_t)strlen(buf);
-    } else if (!ferror(fp)) {
-        buf[0] = '\0';
-        n = 0;
+    int64_t n = 0;
+    // One byte at a time under the stream's own lock, the loop fgets runs, but
+    // counting what it stores
+    flockfile(fp);
+    while (n < cap - 1) {
+        int c = getc_unlocked(fp);
+        if (c == EOF) {
+            break;
+        }
+        buf[n++] = (char)c;
+        if (c == '\n') {
+            break;
+        }
+    }
+    funlockfile(fp);
+    buf[n] = '\0';
+    if (n == 0 && ferror(fp)) {
+        n = -1;
     }
     int saved = errno;
     cool_stream_done(handle);
