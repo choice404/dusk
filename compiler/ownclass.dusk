@@ -529,6 +529,7 @@ func reach_edges(ot: *OwnTypes, id: int64, n: TyNode) -> *Vector<int64> {
  *  @params ot - The class tables
  *  @params arg_ty - The type of leak's argument, a *U; any other type adds nothing */
 export func own_leak_arg(ot: *OwnTypes, arg_ty: int64) -> void {
+    if arg_ty < 0 { return }
     n: TyNode = ty_get((*ot).ty, arg_ty)
     if n.kind != tyk_ptr() || class_of_ptr(ot, n) != oc_owned() { return }
     r: OwnReach = own_oreach(ot, n.a)
@@ -632,3 +633,103 @@ func own_expr_shape_rest(kind: int64) -> int64 {
     return 0
 }
 
+
+/** MD6a: whether a store, move, or free at a place is refused because it writes a
+ *  resource through a slice: the place has an element step over a slice and the type
+ *  written is a resource, an element itself or a path under one.
+ *  @params ot - The class tables
+ *  @params a - The module
+ *  @params expr_ty - The type of each expression id
+ *  @params target - The written place's expression
+ *  @returns {bool} - true when refused */
+export func own_slice_store_refused(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>, target: int64) -> bool {
+    ty: int64 = unwrap_or(map_get(expr_ty, target), -1)
+    if ty < 0 || !own_is_res(ot, ty) { return false }
+    mut cur: int64 = target
+    while cur >= 0 {
+        e: ExprNode = vec_get((*a).exprs, cur)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_index() {
+            bt: int64 = unwrap_or(map_get(expr_ty, e.a), -1)
+            if bt >= 0 && ty_get((*ot).ty, bt).kind == tyk_slice() { return true }
+        }
+        cur = place_base(e, s)
+    }
+    return false
+}
+
+// The expression a place step reads, -1 for a root or a value
+func place_base(e: ExprNode, s: int64) -> int64 {
+    if s == xs_field() || s == xs_index() { return e.a }
+    if s == xs_unary() && e.a == uop_deref() { return e.b }
+    return -1
+}
+
+/** GV1: records every leak of the module. A linear pass over the expression arena
+ *  finds each call of the builtin leak (a module that declares its own function named
+ *  leak calls that one instead) and records the type of its argument; a try over the
+ *  call is its own node, so nothing hides the call from the pass.
+ *  @params ot - The class tables, which record the leaked types
+ *  @params a - The ground module
+ *  @params expr_ty - The type of each expression id */
+export func own_leak_scan(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>) -> void {
+    s: *TypeSigs = (*ot).sigs
+    if sig_has_fn(s, "leak") { return }
+    for id in 0..vec_len((*a).exprs) {
+        e: ExprNode = vec_get((*a).exprs, id)
+        if e.kind == xk_call() && e.c == 1 {
+            callee: ExprNode = vec_get((*a).exprs, e.a)
+            if callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "leak") {
+                own_leak_arg(ot, unwrap_or(map_get(expr_ty, vec_get((*a).kids, e.b)), -1))
+            }
+        }
+    }
+}
+
+/** The tail value of a block: its last statement's expression when that statement is
+ *  an expression statement, else -1 (the block yields no value).
+ *  @params a - The module
+ *  @params block_id - The block
+ *  @returns {int64} - The expression, or -1 */
+export func block_tail(a: *Ast, block_id: int64) -> int64 {
+    if block_id < 0 { return -1 }
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    if b.len == 0 { return -1 }
+    st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1))
+    if st.kind != sk_expr() { return -1 }
+    return st.a
+}
+
+/** The expression ids of a kid range, every step'th kid from off, len kids in all.
+ *  @params a - The module
+ *  @params off - The first kid
+ *  @params len - The kids in the range
+ *  @params step - 1 for a list, 2 for name and value pairs
+ *  @returns {*Vector<int64>} - The ids */
+export func own_kid_ids(a: *Ast, off: int64, len: int64, step: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    mut i: int64 = 0
+    while i < len {
+        vec_push(out, vec_get((*a).kids, off + i))
+        i = i + step
+    }
+    return out
+}
+
+/** The path of a tuple member's leaf (1.2): the member index, then the leaf's path
+ *  inside the member, dot separated, so "1.0" is member 0 of member 1.
+ *  @params i - The member index
+ *  @params rest - The path inside the member, "" for a member that is no tuple
+ *  @returns {string} - The path */
+export func own_member_path(i: int64, rest: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push_int(b, i)
+    if str_len(rest) > 0 {
+        sb_push_char(b, 46)
+        sb_push(b, rest)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}

@@ -1,0 +1,799 @@
+/** ownmode: the mode judgment Γ ⊢ e : τ @ m of 1.2 and 1.5, MD1 to MD8. The judgment is
+ *  a pure function of an expression, the type table the type pass wrote, and the
+ *  environment the owner pass keeps: the facts of each binding in scope, the summary
+ *  record of each callee, and the captures of each lambda. It answers a mode tree, one
+ *  leaf per tuple member and one leaf otherwise, and changes nothing; the refusals of
+ *  MD4 to MD7 are answered as data (a refused leaf, a named owner, a predicate) for the
+ *  owner pass to report. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ty
+@import tysigs
+@import ast
+@import ownclass
+@import ownroot
+@import ownrec
+
+// Why a leaf is what it is, beside its mode: a refusal the owner pass reports, or a
+// note that changes what a use may do
+export func why_none() -> int64 { return 0 }
+// MD5: an aggregate literal mixes an owned and a borrowed resource member
+export func why_mixed() -> int64 { return 1 }
+// MD7: a join met owned and borrowed
+export func why_join() -> int64 { return 2 }
+
+/** One leaf of a mode tree (1.2). kind is an om_ mode or om_refused; share is the
+ *  sharing component of an owned leaf (1.4); d and roots are D and R of a borrowed
+ *  leaf (1.3); key is what a borrowed leaf reads, for the hit test (1.7), holder -1
+ *  when unknown; named is the owned binding a bare read names, which MD4 forbids
+ *  copying and a call borrows; why says why a leaf is refused. */
+export struct OwnMode {
+    kind: int64,
+    share: int64,
+    d: *Vector<string>,
+    roots: *Vector<OwnRoot>,
+    key: OwnViewKey,
+    named: string,
+    why: int64,
+}
+
+/** A mode tree (1.2): its leaves and each leaf's path, "" for a value that is not a
+ *  tuple, "0", "1.0" for tuple members, nested tuples flattened. */
+export struct OwnModeTree { leaves: *Vector<OwnMode>, paths: *Vector<string> }
+
+/** The environment of the judgment. expr_ty is the ground type of each expression id,
+ *  written by the type pass; binds the bindings in scope (a tuple binding's leaves as
+ *  "t.0", "t.1"); recs the summary record of each callee by name; captures the names
+ *  each lambda literal captures, by expression id; callees the resolved callee of a call
+ *  whose callee is not a bare function name (a method call), by call id. The owner pass
+ *  owns it and updates it as it walks; the judgment only reads it. */
+export struct OwnModeEnv {
+    ot: *OwnTypes,
+    ast: *Ast,
+    expr_ty: *Map<int64, int64>,
+    binds: *Map<string, OwnBind>,
+    recs: *Map<string, *OwnRec>,
+    captures: *Map<int64, *Vector<string>>,
+    callees: *Map<int64, string>,
+}
+
+/** An empty environment over a module and its type table.
+ *  @params ot - The class tables
+ *  @params a - The ground module
+ *  @params expr_ty - The type of each expression id
+ *  @returns {*OwnModeEnv} - No binding, record, capture, or resolved callee */
+export func own_env_new(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>) -> *OwnModeEnv {
+    binds: *Map<string, OwnBind> = alloc(map_new())
+    recs: *Map<string, *OwnRec> = alloc(map_new())
+    captures: *Map<int64, *Vector<string>> = alloc(map_new())
+    callees: *Map<int64, string> = alloc(map_new())
+    return alloc(OwnModeEnv { ot: ot, ast: a, expr_ty: expr_ty, binds: binds, recs: recs, captures: captures, callees: callees })
+}
+
+/** A leaf of mode none.
+ *  @returns {OwnMode} - The leaf */
+export func own_mode_none() -> OwnMode {
+    return own_mode_of(om_none(), sh_none())
+}
+
+/** A leaf of a mode and sharing component with no D, R, or name.
+ *  @params kind - The mode
+ *  @params share - The sharing component
+ *  @returns {OwnMode} - The leaf */
+export func own_mode_of(kind: int64, share: int64) -> OwnMode {
+    return OwnMode { kind: kind, share: share, d: own_dset_empty(), roots: own_roots_none(), key: own_key_unknown(-1), named: "", why: why_none() }
+}
+
+/** A borrowed leaf.
+ *  @params d - D
+ *  @params roots - R
+ *  @params key - What it reads
+ *  @returns {OwnMode} - The leaf */
+export func own_mode_borrowed(d: *Vector<string>, roots: *Vector<OwnRoot>, key: OwnViewKey) -> OwnMode {
+    return OwnMode { kind: om_borrowed(), share: sh_none(), d: d, roots: roots, key: key, named: "", why: why_none() }
+}
+
+/** A refused leaf.
+ *  @params why - why_mixed or why_join
+ *  @returns {OwnMode} - The leaf */
+export func own_mode_refused(why: int64) -> OwnMode {
+    mut m: OwnMode = own_mode_of(om_refused(), sh_none())
+    m.why = why
+    return m
+}
+
+/** A tree of one leaf at the path "".
+ *  @params m - The leaf
+ *  @returns {OwnModeTree} - The tree */
+export func own_tree_one(m: OwnMode) -> OwnModeTree {
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    vec_push(leaves, m)
+    vec_push(paths, "")
+    return OwnModeTree { leaves: leaves, paths: paths }
+}
+
+/** The join of two leaves (MD7, 1.4): the modes join, D and R unite, the sharing
+ *  components join, a key survives only when both sides read the same thing, and a
+ *  name survives only when both sides name it.
+ *  @params a - One leaf
+ *  @params b - The other
+ *  @returns {OwnMode} - The join, refused with why_join for owned with borrowed */
+export func own_mode_join(a: OwnMode, b: OwnMode) -> OwnMode {
+    k: int64 = own_mode_kind_join(a.kind, b.kind)
+    if k == om_refused() {
+        mut why: int64 = why_join()
+        if a.why != why_none() { why = a.why }
+        if b.why != why_none() { why = b.why }
+        return own_mode_refused(why)
+    }
+    mut key: OwnViewKey = a.key
+    if !keys_equal(a.key, b.key) { key = own_key_unknown(a.key.root_ty) }
+    mut named: string = ""
+    if str_eq(a.named, b.named) { named = a.named }
+    return OwnMode { kind: k, share: own_share_join(a.share, b.share), d: own_dset_union(a.d, b.d), roots: own_roots_union(a.roots, b.roots), key: key, named: named, why: why_none() }
+}
+
+func keys_equal(a: OwnViewKey, b: OwnViewKey) -> bool {
+    return a.kind == b.kind && a.holder == b.holder && own_anchor_eq(a.anchor, b.anchor)
+}
+
+/** The leafwise join of two trees of one shape (MD7 over a conditional expression or
+ *  the returns of a function). A tree with no leaves is a path that yields nothing and
+ *  gives the other.
+ *  @params a - One tree
+ *  @params b - The other
+ *  @returns {OwnModeTree} - The join */
+export func own_tree_join(a: OwnModeTree, b: OwnModeTree) -> OwnModeTree {
+    if vec_len(a.leaves) == 0 { return b }
+    if vec_len(b.leaves) == 0 { return a }
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    for i in 0..vec_len(a.leaves) {
+        mut other: OwnMode = own_mode_none()
+        if i < vec_len(b.leaves) { other = vec_get(b.leaves, i) }
+        vec_push(leaves, own_mode_join(vec_get(a.leaves, i), other))
+    }
+    return OwnModeTree { leaves: leaves, paths: a.paths }
+}
+
+/** The tree of a value that yields nothing (a diverging branch).
+ *  @returns {OwnModeTree} - No leaves */
+export func own_tree_empty() -> OwnModeTree {
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    return OwnModeTree { leaves: leaves, paths: paths }
+}
+
+/** The one leaf of a tree that is not a tuple; the join of the leaves otherwise.
+ *  @params t - The tree
+ *  @returns {OwnMode} - The leaf */
+export func own_tree_whole(t: OwnModeTree) -> OwnMode {
+    mut m: OwnMode = own_mode_none()
+    for i in 0..vec_len(t.leaves) {
+        m = own_mode_join(m, vec_get(t.leaves, i))
+    }
+    return m
+}
+
+// The type the table gives an expression, -1 when it gives none
+func expr_ty(env: *OwnModeEnv, id: int64) -> int64 {
+    return unwrap_or(map_get((*env).expr_ty, id), -1)
+}
+
+// A leaf for a value of type ty made with a mode: none when the type has no mode
+func moded(env: *OwnModeEnv, ty: int64, kind: int64, share: int64) -> OwnMode {
+    if ty >= 0 && !own_has_mode((*env).ot, ty) { return own_mode_none() }
+    return own_mode_of(kind, share)
+}
+
+func one(m: OwnMode) -> OwnModeTree {
+    return own_tree_one(m)
+}
+
+/** Γ ⊢ e : τ @ m (1.5): the mode tree of an expression, by MD1 to MD8. A try and a do
+ *  never reach the ground module's owner pass, so each stops the compiler; any kind the
+ *  shape table does not name stops it there.
+ *  @params env - The environment
+ *  @params id - The expression
+ *  @returns {OwnModeTree} - Its mode tree */
+export func own_judge(env: *OwnModeEnv, id: int64) -> OwnModeTree {
+    if id < 0 { return own_tree_empty() }
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    ty: int64 = expr_ty(env, id)
+    if s == xs_literal() || s == xs_sizeof() || s == xs_incdec() || s == xs_range() { return one(own_mode_none()) }
+    // MD1: a string literal and a collected value are static
+    if s == xs_str() || s == xs_collect() { return one(moded(env, ty, om_static(), sh_none())) }
+    // MD2: an f-string is a fresh owner, an await result an arrived one
+    if s == xs_fstr() { return one(moded(env, ty, om_owned(), sh_fresh())) }
+    if s == xs_await() { return one(moded(env, ty, om_owned(), sh_arrived())) }
+    if s == xs_ident() { return judge_ident(env, ast_name((*env).ast, e.a), ty) }
+    if s == xs_unary() { return judge_unary(env, id, e, ty) }
+    if s == xs_binary() { return judge_binary(env, e, ty) }
+    if s == xs_call() { return judge_call(env, id, e, ty) }
+    if s == xs_field() || s == xs_index() { return judge_member(env, id, e, ty) }
+    return judge_rest(env, id, e, s, ty)
+}
+
+func judge_rest(env: *OwnModeEnv, id: int64, e: ExprNode, s: int64, ty: int64) -> OwnModeTree {
+    a: *Ast = (*env).ast
+    if s == xs_tuple() { return judge_tuple(env, e.a, e.b) }
+    if s == xs_array() { return one(judge_aggregate(env, ty, own_kid_ids(a, e.a, e.b, 1))) }
+    if s == xs_struct() { return one(judge_aggregate(env, ty, own_kid_ids(a, e.b + 1, e.c, 2))) }
+    if s == xs_lambda() { return one(judge_lambda(env, id)) }
+    if s == xs_match() || s == xs_ifexpr() { return judge_branches(env, e) }
+    if s == xs_zero() { return one(judge_zero(env, ty)) }
+    if s == xs_do() {
+        fault_raise(FaultClass.Internal, "internal: a do block reached the mode judgment; desugar removes it")
+    }
+    if s == xs_try() {
+        // TODO: E2 judges a try once the type pass types it; its yield is the operand's
+        // tree with the error member taken out (try_operand_index)
+        fault_raise(FaultClass.Internal, "internal: a try reached the mode judgment before try is typed")
+    }
+    return one(own_mode_none())
+}
+
+// The mode of reading a tuple binding, from its leaves t.0, t.1 (1.4)
+func judge_ident(env: *OwnModeEnv, name: string, ty: int64) -> OwnModeTree {
+    if ty >= 0 && ty_get((*(*env).ot).ty, ty).kind == tyk_tuple() { return tuple_binding(env, name, ty) }
+    match map_get((*env).binds, name) {
+        Some(b) => { return one(read_binding(env, name, b)) }
+        None => { return one(free_name(env, name, ty)) }
+    }
+}
+
+func tuple_binding(env: *OwnModeEnv, name: string, ty: int64) -> OwnModeTree {
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*(*env).ot).ty, ty)
+    out: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        key: string = name + "." + leaf.path
+        mut m: OwnMode = own_mode_none()
+        match map_get((*env).binds, key) {
+            Some(b) => { m = read_binding(env, key, b) }
+            None => { m = own_mode_none() }
+        }
+        vec_push(out, m)
+        vec_push(paths, leaf.path)
+    }
+    return OwnModeTree { leaves: out, paths: paths }
+}
+
+/** The anchor of the object a binding designates (1.7): local(x) for a fresh unshared
+ *  owner whose type meets no leaked type, param(i) for a parameter, the place's anchor
+ *  for a handle binding, ? for anything else.
+ *  @params env - The environment
+ *  @params name - The binding
+ *  @params b - Its facts
+ *  @returns {OwnAnchor} - The anchor */
+export func own_bind_anchor(env: *OwnModeEnv, name: string, b: OwnBind) -> OwnAnchor {
+    if b.kind == bf_owner() && own_bind_fresh(env, b) { return own_anchor_local(name) }
+    if b.kind == bf_param() { return own_anchor_param(b.param) }
+    if b.kind == bf_handle() { return b.anchor }
+    return own_anchor_unknown()
+}
+
+/** Whether an owned binding is a fresh unshared root (1.3, GV1): its component is fresh
+ *  and its type's owned reach meets no leaked type.
+ *  @params env - The environment
+ *  @params b - The binding's facts
+ *  @returns {bool} - true when fresh */
+export func own_bind_fresh(env: *OwnModeEnv, b: OwnBind) -> bool {
+    if b.kind != bf_owner() || b.share != sh_fresh() { return false }
+    return !own_meets_leaked((*env).ot, b.ty)
+}
+
+// A bare read of a binding: an owner reads as itself, named, so MD4 can refuse a copy and
+// a call can borrow it; the bytes of a binding are always rooted L(x) (1.3)
+func read_binding(env: *OwnModeEnv, name: string, b: OwnBind) -> OwnMode {
+    if b.kind != bf_raw() && !own_has_mode((*env).ot, b.ty) { return own_mode_none() }
+    key: OwnViewKey = own_place_key((*env).ot, own_place_root(name), b.ty, own_bind_anchor(env, name, b))
+    if b.kind == bf_owner() {
+        mut m: OwnMode = own_mode_borrowed(own_dset_with(own_dset_empty(), name), own_roots_one(own_root_local(name)), key)
+        m.kind = om_owned()
+        m.share = b.share
+        m.named = name
+        return m
+    }
+    if b.kind == bf_static() { return own_mode_of(om_static(), sh_none()) }
+    if b.kind == bf_param() { return own_mode_borrowed(own_dset_with(own_dset_empty(), name), own_roots_one(own_root_param(b.param, name)), key) }
+    if b.kind == bf_view() { return own_mode_borrowed(b.d, b.roots, b.key) }
+    if b.kind == bf_handle() { return own_mode_borrowed(own_dset_with(b.d, name), b.roots, b.key) }
+    return own_mode_none()
+}
+
+// A name no binding holds: a named function is static (MD1), a variant with no payload
+// is an aggregate literal with no member (MD1, MD8)
+func free_name(env: *OwnModeEnv, name: string, ty: int64) -> OwnMode {
+    s: *TypeSigs = (*(*env).ot).sigs
+    if sig_has_fn(s, name) { return moded(env, ty, om_static(), sh_none()) }
+    if str_len(variant_owner(s, name)) > 0 { return judge_aggregate(env, ty, no_ids()) }
+    fault_raise(FaultClass.Internal, "internal: the mode judgment met the name '" + name + "' that no binding, function, or variant declares")
+    return own_mode_none()
+}
+
+func no_ids() -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    return out
+}
+
+func judge_unary(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnModeTree {
+    if e.a != uop_deref() { return one(own_mode_none()) }
+    return judge_member(env, id, e, ty)
+}
+
+// MD2: + over strings makes a fresh owner; every other operator a plain value
+func judge_binary(env: *OwnModeEnv, e: ExprNode, ty: int64) -> OwnModeTree {
+    if e.a == bop_add() && ty >= 0 && ty_get((*(*env).ot).ty, ty).kind == tyk_str() {
+        return one(own_mode_of(om_owned(), sh_fresh()))
+    }
+    return one(own_mode_none())
+}
+
+// A field, element, or dereference: a read of a place (MD3), or of a value (S8)
+func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnModeTree {
+    ot: *OwnTypes = (*env).ot
+    if own_expr_shape(e.kind) == xs_index() && is_range_index(env, e) { return one(judge_slice(env, id, e)) }
+    if ty >= 0 && !own_has_mode(ot, ty) { return one(own_mode_none()) }
+    ok, p := own_place_of((*env).ast, (*ot).ty, (*env).expr_ty, id)
+    if ok && map_has((*env).binds, p.root) {
+        b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+        return one(own_place_mode(env, p, b))
+    }
+    if ok && vec_len(p.steps) == 1 && own_expr_shape(e.kind) == xs_field() { return one(free_name(env, ast_name((*env).ast, e.b), ty)) }
+    return one(member_of_value(env, e, ty))
+}
+
+func is_range_index(env: *OwnModeEnv, e: ExprNode) -> bool {
+    ix: ExprNode = vec_get((*(*env).ast).exprs, e.b)
+    return own_expr_shape(ix.kind) == xs_range()
+}
+
+/** The mode of reading a place rooted at a binding (MD3, 1.3, GV1, RF4, RL8): D names
+ *  the binding unless it is a view binding, whose D it inherits; a frame place is
+ *  rooted L(x); a place behind a pointer hop is rooted L(x) for a fresh unshared owner
+ *  and H(holder) for an arrived or shared one, a static aggregate, a Ref, or a handle
+ *  of a leaked type; a parameter's place is P(i).
+ *  @params env - The environment
+ *  @params p - The place
+ *  @params b - The root binding's facts
+ *  @returns {OwnMode} - The leaf */
+export func own_place_mode(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    hops: int64 = own_place_hops(p)
+    key: OwnViewKey = own_place_key(ot, p, b.ty, own_bind_anchor(env, p.root, b))
+    named: *Vector<string> = own_dset_with(own_dset_empty(), p.root)
+    if b.kind == bf_static() && hops == 0 { return own_mode_of(om_static(), sh_none()) }
+    if b.kind == bf_param() { return own_mode_borrowed(named, own_roots_one(own_root_param(b.param, p.root)), key) }
+    if b.kind == bf_view() || b.kind == bf_raw() || b.kind == bf_plain() { return own_mode_borrowed(b.d, b.roots, key) }
+    heap: *Vector<OwnRoot> = own_roots_one(own_root_heap(holder_or(key, b.ty)))
+    if hops > 0 && key.holder >= 0 && own_is_leaked(ot, key.holder) { return own_mode_borrowed(own_dset_union(b.d, named), heap, key) }
+    if b.kind == bf_owner() && (hops == 0 || own_bind_fresh(env, b)) { return own_mode_borrowed(named, own_roots_one(own_root_local(p.root)), key) }
+    if b.kind == bf_handle() && own_roots_all_frame(b.roots) { return own_mode_borrowed(own_dset_union(b.d, named), b.roots, key) }
+    return own_mode_borrowed(own_dset_union(b.d, named), heap, key)
+}
+
+func holder_or(key: OwnViewKey, ty: int64) -> int64 {
+    if key.holder >= 0 { return key.holder }
+    return ty
+}
+
+// A field or element of a value that is no place (S8): a view of a borrowed value keeps
+// its roots; of an owned temporary, a view of its slot, valid to the statement's end
+func member_of_value(env: *OwnModeEnv, e: ExprNode, ty: int64) -> OwnMode {
+    mut base_id: int64 = e.a
+    if own_expr_shape(e.kind) == xs_unary() { base_id = e.b }
+    base: OwnMode = own_tree_whole(own_judge(env, base_id))
+    if base.kind == om_static() { return own_mode_of(om_static(), sh_none()) }
+    if base.kind == om_borrowed() { return own_mode_borrowed(base.d, base.roots, own_key_unknown(expr_ty(env, base_id))) }
+    if base.kind == om_owned() && str_len(base.named) == 0 {
+        return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_frame(fo_temp(), base_id, "")), own_key_unknown(expr_ty(env, base_id)))
+    }
+    return own_mode_borrowed(base.d, base.roots, own_key_unknown(expr_ty(env, base_id)))
+}
+
+// MD3: a slice expression is borrowed; over a fixed array it converts the array, D its
+// base binding and R the array place's root
+func judge_slice(env: *OwnModeEnv, id: int64, e: ExprNode) -> OwnMode {
+    base_ty: int64 = expr_ty(env, e.a)
+    if base_ty >= 0 && ty_get((*(*env).ot).ty, base_ty).kind == tyk_array() { return own_array_to_slice(env, e.a, id) }
+    return own_mode_as_borrow(own_tree_whole(own_judge(env, e.a)), e.a)
+}
+
+/** A leaf read as a borrow of it (MD4: passing borrows): a named owner becomes a view
+ *  of the binding, an owned temporary a view of its slot, a static value a view no
+ *  event ends; a borrowed leaf is itself.
+ *  @params m - The leaf
+ *  @params site - The expression that made it, which names a temporary's slot
+ *  @returns {OwnMode} - The borrowed leaf, or m when it has no mode */
+export func own_mode_as_borrow(m: OwnMode, site: int64) -> OwnMode {
+    if m.kind == om_none() || m.kind == om_refused() || m.kind == om_borrowed() { return m }
+    if m.kind == om_static() { return own_mode_borrowed(own_dset_empty(), own_roots_none(), m.key) }
+    if str_len(m.named) > 0 { return own_mode_borrowed(m.d, m.roots, m.key) }
+    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_frame(fo_temp(), site, "")), m.key)
+}
+
+/** An implicit conversion of a fixed array to a slice (MD3, V4a): D is the array
+ *  place's root binding and R its root, L(x) for a local array, L(slot(p)) for a by
+ *  value parameter, the place's own root otherwise, L(tmp) for a temporary array.
+ *  @params env - The environment
+ *  @params array_id - The array expression
+ *  @params site - The conversion's node, naming a temporary's slot
+ *  @returns {OwnMode} - The borrowed leaf */
+export func own_array_to_slice(env: *OwnModeEnv, array_id: int64, site: int64) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    ok, p := own_place_of((*env).ast, (*ot).ty, (*env).expr_ty, array_id)
+    if !ok || !map_has((*env).binds, p.root) {
+        return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_frame(fo_temp(), site, "")), own_key_unknown(expr_ty(env, array_id)))
+    }
+    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    key: OwnViewKey = own_place_key(ot, p, b.ty, own_bind_anchor(env, p.root, b))
+    named: *Vector<string> = own_dset_with(own_dset_empty(), p.root)
+    if b.kind == bf_param() && own_place_hops(p) == 0 {
+        return own_mode_borrowed(named, own_roots_one(own_root_frame(fo_param_slot(), -1, p.root)), key)
+    }
+    if own_place_hops(p) == 0 { return own_mode_borrowed(named, own_roots_one(own_root_local(p.root)), key) }
+    m: OwnMode = own_place_mode(env, p, b)
+    return own_mode_borrowed(m.d, m.roots, key)
+}
+
+/** A conversion of a value to an interface value (OP6): a view rooted at the box the
+ *  conversion makes, a frame object of the block holding it, plus what the value views.
+ *  @params m - The converted value's leaf
+ *  @params site - The conversion's node
+ *  @returns {OwnMode} - The borrowed leaf */
+export func own_to_interface(m: OwnMode, site: int64) -> OwnMode {
+    box: *Vector<OwnRoot> = own_roots_one(own_root_frame(fo_iface_box(), site, ""))
+    if m.kind != om_borrowed() { return own_mode_borrowed(m.d, box, own_key_unknown(-1)) }
+    return own_mode_borrowed(m.d, own_roots_union(box, m.roots), own_key_unknown(-1))
+}
+
+// A tuple literal: its members' trees side by side, paths prefixed by the member index
+func judge_tuple(env: *OwnModeEnv, off: int64, len: int64) -> OwnModeTree {
+    a: *Ast = (*env).ast
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    for i in 0..len {
+        sub: OwnModeTree = own_judge(env, vec_get((*a).kids, off + i))
+        for k in 0..vec_len(sub.leaves) {
+            vec_push(leaves, vec_get(sub.leaves, k))
+            vec_push(paths, own_member_path(i, vec_get(sub.paths, k)))
+        }
+    }
+    return OwnModeTree { leaves: leaves, paths: paths }
+}
+
+/** The mode of an aggregate literal or variant of type ty from its members (MD1, MD2,
+ *  MD5, MD8): a refused member refuses it; owned and borrowed resource members mixed
+ *  are refused (MD5), and so is a borrowed member of a drop type; any owned member or a
+ *  drop type makes it owned (MD2, MD8); borrowed members alone make it borrowed; static
+ *  members alone, or none, make it static (MD1). A named owner member is reported as
+ *  owned; MD4 refuses that copy where the owner pass reads the member.
+ *  @params env - The environment
+ *  @params ty - The aggregate's type
+ *  @params members - The member expressions
+ *  @returns {OwnMode} - The leaf */
+export func judge_aggregate(env: *OwnModeEnv, ty: int64, members: *Vector<int64>) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    if ty >= 0 && !own_has_mode(ot, ty) { return own_mode_none() }
+    mut acc: OwnMode = own_mode_none()
+    mut mixed: bool = false
+    for i in 0..vec_len(members) {
+        m: OwnMode = own_tree_whole(own_judge(env, vec_get(members, i)))
+        if m.kind == om_refused() { return m }
+        if m.kind != om_none() {
+            j: OwnMode = own_mode_join(acc, m)
+            if j.kind == om_refused() { mixed = true }
+            if j.kind != om_refused() { acc = j }
+        }
+    }
+    has_drop: bool = ty >= 0 && own_has_drop(ot, ty)
+    if mixed || (has_drop && acc.kind == om_borrowed()) { return own_mode_refused(why_mixed()) }
+    if acc.kind == om_owned() || has_drop { return own_mode_of(om_owned(), own_share_join(sh_fresh(), acc.share)) }
+    if acc.kind == om_borrowed() { return own_mode_borrowed(acc.d, acc.roots, own_key_unknown(ty)) }
+    return own_mode_of(om_static(), sh_none())
+}
+
+// MD1, MD8: zero() is static, and owned for a drop type
+func judge_zero(env: *OwnModeEnv, ty: int64) -> OwnMode {
+    if ty >= 0 && own_has_drop((*env).ot, ty) { return own_mode_of(om_owned(), sh_fresh()) }
+    return moded(env, ty, om_static(), sh_none())
+}
+
+// MD1, MD3, OP5: a capture free lambda is static; a capturing one is a view rooted at
+// its environment, a frame object of the block that evaluates it, and at everything
+// its captures root, D the captured bindings
+func judge_lambda(env: *OwnModeEnv, id: int64) -> OwnMode {
+    caps: *Vector<string> = unwrap_or(map_get((*env).captures, id), no_names())
+    if !map_has((*env).captures, id) {
+        fault_raise(FaultClass.Internal, "internal: the mode judgment met a lambda with no capture list")
+    }
+    if vec_len(caps) == 0 { return own_mode_of(om_static(), sh_none()) }
+    mut m: OwnMode = own_mode_borrowed(own_sorted_strings(caps), own_roots_one(own_root_frame(fo_closure_env(), id, "")), own_key_unknown(-1))
+    for i in 0..vec_len(caps) {
+        name: string = vec_get(caps, i)
+        match map_get((*env).binds, name) {
+            Some(b) => { m = own_mode_join(m, own_mode_borrowed(own_dset_empty(), read_binding(env, name, b).roots, m.key)) }
+            None => { m = own_mode_join(m, own_mode_none()) }
+        }
+    }
+    return m
+}
+
+func no_names() -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    return out
+}
+
+// MD7: an if or a match used as a value joins its branches' tails; a branch that yields
+// no value contributes nothing
+func judge_branches(env: *OwnModeEnv, e: ExprNode) -> OwnModeTree {
+    a: *Ast = (*env).ast
+    mut out: OwnModeTree = own_tree_empty()
+    if own_expr_shape(e.kind) == xs_ifexpr() {
+        out = own_tree_join(own_judge(env, block_tail(a, e.b)), own_judge(env, block_tail(a, e.c)))
+        return out
+    }
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        out = own_tree_join(out, own_judge(env, block_tail(a, arm.body)))
+    }
+    return out
+}
+
+/** The callee a call names: the resolved callee the owner pass recorded for it (a
+ *  method), else the bare name it calls, else the variant of an Enum.Variant callee,
+ *  else "" for a call of a function value.
+ *  @params env - The environment
+ *  @params id - The call
+ *  @returns {string} - The callee's name */
+export func own_callee_name(env: *OwnModeEnv, id: int64) -> string {
+    if map_has((*env).callees, id) { return unwrap_or(map_get((*env).callees, id), "") }
+    a: *Ast = (*env).ast
+    callee: ExprNode = vec_get((*a).exprs, vec_get((*a).exprs, id).a)
+    if callee.kind == xk_ident() && !map_has((*env).binds, ast_name(a, callee.a)) { return ast_name(a, callee.a) }
+    if own_expr_shape(callee.kind) == xs_field() { return ast_name(a, callee.b) }
+    return ""
+}
+
+/** S7: the argument expression summary index i of a call reads. A method call's
+ *  receiver is index 0 and its written arguments follow; any other call's arguments
+ *  are its indices in written order, a using allocator where it is written.
+ *  @params env - The environment
+ *  @params id - The call
+ *  @params i - The summary index
+ *  @returns {int64} - The argument expression, -1 when there is none */
+export func own_arg_for_param(env: *OwnModeEnv, id: int64, i: int64) -> int64 {
+    a: *Ast = (*env).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    mut k: int64 = i
+    if is_method_call(env, id, e) {
+        if i == 0 { return vec_get((*a).exprs, e.a).a }
+        k = i - 1
+    }
+    if k < 0 || k >= e.c { return -1 }
+    return vec_get((*a).kids, e.b + k)
+}
+
+func is_method_call(env: *OwnModeEnv, id: int64, e: ExprNode) -> bool {
+    a: *Ast = (*env).ast
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    return map_has((*env).callees, id) && own_expr_shape(callee.kind) == xs_field()
+}
+
+// A call: a builtin the rules name, a variant, a callee with a record, a foreign
+// function (S4: plain result), or a bodyless callee (S4: owned and shared)
+func judge_call(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnModeTree {
+    s: *TypeSigs = (*(*env).ot).sigs
+    name: string = own_callee_name(env, id)
+    base: string = base_type_name(name)
+    if !sig_has_fn(s, name) {
+        ok, t := judge_builtin(env, id, e, base, ty)
+        if ok { return t }
+        if str_len(variant_owner(s, name)) > 0 { return one(judge_aggregate(env, ty, own_kid_ids((*env).ast, e.b, e.c, 1))) }
+    }
+    mut t: OwnModeTree = bodyless_tree(env, ty)
+    if map_has((*env).recs, name) {
+        t = by_record(env, id, unwrap_or(map_get((*env).recs, name), own_rec_new((*(*env).ot).ty, name, no_names(), no_ids(), ty)))
+    } else if sig_is_foreign(s, name) {
+        t = by_record(env, id, own_rec_foreign((*env).ot, name, no_ids(), ty))
+    }
+    // MD2: what vec_take, map_take, from_raw, and a receive return arrives from elsewhere
+    if str_eq(base, "vec_take") || str_eq(base, "map_take") || str_eq(base, "from_raw") || str_eq(base, "chan_recv") { return arrived(t) }
+    return t
+}
+
+func arrived(t: OwnModeTree) -> OwnModeTree {
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    for i in 0..vec_len(t.leaves) {
+        mut m: OwnMode = vec_get(t.leaves, i)
+        if m.kind == om_owned() { m.share = sh_arrived() }
+        vec_push(leaves, m)
+    }
+    return OwnModeTree { leaves: leaves, paths: t.paths }
+}
+
+func bodyless_tree(env: *OwnModeEnv, ty: int64) -> OwnModeTree {
+    if ty < 0 { return one(own_mode_of(om_owned(), sh_shared())) }
+    return by_record(env, -1, own_rec_bodyless((*env).ot, "", no_ids(), ty))
+}
+
+// The builtins MD1 to MD3 and GV1 name, read before any record
+func judge_builtin(env: *OwnModeEnv, id: int64, e: ExprNode, name: string, ty: int64) -> (bool, OwnModeTree) {
+    if str_eq(name, "alloc") { return (true, one(own_mode_of(om_owned(), sh_fresh()))) }
+    if str_eq(name, "free") { return (true, one(own_mode_none())) }
+    if str_eq(name, "zero") { return (true, one(judge_zero(env, ty))) }
+    if str_eq(name, "leak") || str_eq(name, "str_leak") { return (true, one(own_mode_of(om_static(), sh_shared()))) }
+    if str_eq(name, "move") { return (true, one(judge_move(env, own_arg_for_param(env, id, 0), ty))) }
+    if str_eq(name, "str_view") || str_eq(name, "str_from_raw") || str_eq(name, "cstr") || str_eq(name, "sb_cstr") {
+        arg: int64 = own_arg_for_param(env, id, 0)
+        return (true, one(own_mode_as_borrow(own_tree_whole(own_judge(env, arg)), arg)))
+    }
+    return (false, own_tree_empty())
+}
+
+/** MD2's move: move(x) and move(x.f) keep x's sharing component; a move through a
+ *  pointer hop, of a raw slot, or of a place rooted at a parameter or a handle is an
+ *  arrived owner unless its root is a fresh unshared local and its type is not leaked;
+ *  a move of a value that is no place is fresh. A plain type moves nothing.
+ *  @params env - The environment
+ *  @params arg - The moved expression
+ *  @params ty - The move's type
+ *  @returns {OwnMode} - The leaf */
+export func judge_move(env: *OwnModeEnv, arg: int64, ty: int64) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    if ty >= 0 && !own_has_mode(ot, ty) { return own_mode_none() }
+    ok, p := own_place_of((*env).ast, (*ot).ty, (*env).expr_ty, arg)
+    if !ok || !map_has((*env).binds, p.root) { return own_mode_of(om_owned(), sh_fresh()) }
+    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    leaked: bool = ty >= 0 && own_is_leaked(ot, ty)
+    if own_bind_fresh(env, b) && !leaked { return own_mode_of(om_owned(), sh_fresh()) }
+    if own_place_hops(p) == 0 && b.kind == bf_owner() && !leaked && !has_raw_step(p) { return own_mode_of(om_owned(), b.share) }
+    return own_mode_of(om_owned(), own_share_join(sh_arrived(), b.share))
+}
+
+func has_raw_step(p: OwnPlace) -> bool {
+    for i in 0..vec_len(p.steps) {
+        if vec_get(p.steps, i).kind == pe_raw() { return true }
+    }
+    return false
+}
+
+// S2, S5, S5a: each result leaf as its record says, a view{i} read off argument i
+func by_record(env: *OwnModeEnv, id: int64, r: *OwnRec) -> OwnModeTree {
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    for k in 0..own_rec_result_count(r) {
+        x: OwnResultRec = own_rec_result(r, k)
+        vec_push(paths, x.path)
+        vec_push(leaves, leaf_of_record(env, id, x))
+    }
+    return OwnModeTree { leaves: leaves, paths: paths }
+}
+
+func leaf_of_record(env: *OwnModeEnv, id: int64, x: OwnResultRec) -> OwnMode {
+    if x.mode == om_refused() { return own_mode_refused(why_join()) }
+    if x.mode == om_owned() && x.shared_result { return own_mode_of(om_owned(), sh_arrived()) }
+    if x.mode != om_borrowed() { return own_mode_of(x.mode, sh_fresh_if(x.mode)) }
+    mut m: OwnMode = own_mode_none()
+    for i in 0..vec_len(x.views) {
+        m = own_mode_join(m, view_of_arg(env, own_arg_for_param(env, id, vec_get(x.views, i)), vec_get(x.views, i), x))
+    }
+    return m
+}
+
+func sh_fresh_if(mode: int64) -> int64 {
+    if mode == om_owned() { return sh_fresh() }
+    return sh_none()
+}
+
+// S5a: a near view of a fresh unshared owner x whose paths all have at most one hop is
+// View({x}, L(x)); another near view is rooted H at the recorded holder; a far view is
+// rooted H at the argument's type with its holder unknown. A view of a borrowed argument
+// keeps the argument's D and R
+func view_of_arg(env: *OwnModeEnv, arg: int64, i: int64, x: OwnResultRec) -> OwnMode {
+    arg_ty: int64 = expr_ty(env, arg)
+    am: OwnMode = own_tree_whole(own_judge(env, arg))
+    key: OwnViewKey = near_key(env, arg, i, x)
+    if str_len(am.named) == 0 { return own_mode_borrowed(am.d, am.roots, key) }
+    b: OwnBind = unwrap_or(map_get((*env).binds, am.named), own_bind(bf_owner(), arg_ty))
+    if x.near && own_bind_fresh(env, b) && near_hops_at_most_one(x) {
+        return own_mode_borrowed(am.d, own_roots_one(own_root_local(am.named)), key)
+    }
+    return own_mode_borrowed(am.d, own_roots_one(own_root_heap(holder_or(key, arg_ty))), key)
+}
+
+func near_hops_at_most_one(x: OwnResultRec) -> bool {
+    for i in 0..vec_len(x.near_paths) {
+        np: OwnNearPath = vec_get(x.near_paths, i)
+        if np.unknown { return false }
+        if own_place_hops(OwnPlace { root: "", steps: np.steps }) > 1 { return false }
+    }
+    return true
+}
+
+// The key of a near view (1.7, S5a): each recorded path of parameter i appended to the
+// argument's place and walked; paths that disagree, a far view, or an argument that is
+// no place leave the holder unknown
+func near_key(env: *OwnModeEnv, arg: int64, i: int64, x: OwnResultRec) -> OwnViewKey {
+    ot: *OwnTypes = (*env).ot
+    unknown: OwnViewKey = own_key_unknown(expr_ty(env, arg))
+    if !x.near { return unknown }
+    ok, p := own_place_of((*env).ast, (*ot).ty, (*env).expr_ty, arg)
+    if !ok || !map_has((*env).binds, p.root) { return unknown }
+    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    mut key: OwnViewKey = unknown
+    mut first: bool = true
+    for k in 0..vec_len(x.near_paths) {
+        np: OwnNearPath = vec_get(x.near_paths, k)
+        if np.param == i && !np.unknown {
+            mut q: OwnPlace = p
+            for s in 0..vec_len(np.steps) {
+                q = own_place_then(q, vec_get(np.steps, s))
+            }
+            got: OwnViewKey = own_place_key(ot, q, b.ty, own_bind_anchor(env, p.root, b))
+            if first { key = got }
+            if !first && !keys_equal(key, got) { return unknown }
+            first = false
+        }
+    }
+    return key
+}
+
+/** MD6: whether a store, move, or free of a member of a value is refused because the
+ *  value is borrowed (a view aggregate's resource fields are read only). self is judged
+ *  by S6a instead, and a plain member may be assigned.
+ *  @params ot - The class tables
+ *  @params base - The mode of the value whose member is written
+ *  @params member_ty - The member's type
+ *  @params is_self - Whether the value is the receiver self
+ *  @returns {bool} - true when refused */
+export func own_view_member_store_refused(ot: *OwnTypes, base: OwnMode, member_ty: int64, is_self: bool) -> bool {
+    if is_self || base.kind != om_borrowed() { return false }
+    return own_is_res(ot, member_ty)
+}
+
+/** The text of a leaf for the dumps and the tests: owned fresh, static, borrowed
+ *  D{x} R{L(x)} content Rec at local(x), owned fresh named x, refused mixed.
+ *  @params t - The type arena
+ *  @params m - The leaf
+ *  @returns {string} - Its text */
+export func own_mode_text(t: *TyArena, m: OwnMode) -> string {
+    if m.kind == om_refused() {
+        if m.why == why_mixed() { return "refused mixed" }
+        return "refused join"
+    }
+    mut out: string = om_name(m.kind)
+    if m.kind == om_owned() { out = out + " " + sh_name(m.share) }
+    if m.kind == om_static() && m.share == sh_shared() { out = out + " shared" }
+    if str_len(m.named) > 0 { out = out + " named " + m.named }
+    if m.kind != om_borrowed() { return out }
+    return out + " D" + own_braced(m.d) + " R" + own_roots_text(t, m.roots) + " " + own_viewkey_text(t, m.key)
+}
+
+/** The text of a tree, one leaf per line as path: text, "." for the whole value.
+ *  @params t - The type arena
+ *  @params tree - The tree
+ *  @returns {string} - Its text, newline terminated lines */
+export func own_tree_text(t: *TyArena, tree: OwnModeTree) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    for i in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, i)
+        if str_len(path) == 0 { sb_push_char(b, 46) } else { sb_push(b, path) }
+        sb_push(b, ": ")
+        sb_push(b, own_mode_text(t, vec_get(tree.leaves, i)))
+        sb_push_char(b, 10)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
