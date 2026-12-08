@@ -194,7 +194,9 @@ func tuple_binding(env: *OwnModeEnv, key: string, ty: int64) -> OwnModeTree {
 
 /** The anchor of the object a binding designates (1.7): local(x) for a fresh unshared
  *  owner whose type meets no leaked type, param(i) for a parameter, the place's anchor
- *  for a handle binding, ? for anything else.
+ *  for a handle binding and for a view binding of managed pointer type (a borrowed
+ *  pointer read from a place keeps the anchor of the slot it was read from), ? for
+ *  anything else.
  *  @params env - The environment
  *  @params key - The binding's key
  *  @params b - Its facts
@@ -203,6 +205,7 @@ export func own_bind_anchor(env: *OwnModeEnv, key: string, b: OwnBind) -> OwnAnc
     if b.kind == bf_owner() && own_bind_fresh(env, b) { return own_anchor_local(key) }
     if b.kind == bf_param() { return own_anchor_param(b.param) }
     if b.kind == bf_handle() { return b.anchor }
+    if b.kind == bf_view() && b.ty >= 0 && ty_get((*(*env).ot).ty, b.ty).kind == tyk_ptr() { return b.anchor }
     return own_anchor_unknown()
 }
 
@@ -226,6 +229,12 @@ export func own_bind_fresh(env: *OwnModeEnv, b: OwnBind) -> bool {
  *  @params b - Its facts
  *  @returns {OwnMode} - The leaf */
 export func own_read_binding(env: *OwnModeEnv, key: string, b: OwnBind) -> OwnMode {
+    mut m: OwnMode = read_binding_of(env, key, b)
+    m.slot = own_bind_anchor(env, key, b)
+    return m
+}
+
+func read_binding_of(env: *OwnModeEnv, key: string, b: OwnBind) -> OwnMode {
     ot: *OwnTypes = (*env).ot
     if b.ty >= 0 && own_class(ot, b.ty) == oc_raw() { return raw_read(key, b) }
     if b.ty >= 0 && !own_has_mode(ot, b.ty) { return own_mode_none() }
@@ -303,8 +312,25 @@ func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMod
     } else {
         m = member_of_value(env, e, ty)
     }
-    if is_raw { return one(own_mode_raw(m.d, m.roots)) }
-    return one(m)
+    if !is_raw { return one(m) }
+    mut r: OwnMode = own_mode_raw(m.d, m.roots)
+    r.key = raw_member_key(env, ok && map_has((*env).binds, p.root), p, m, e)
+    return one(r)
+}
+
+// RL8 with 1.7: a raw pointer read from a member carries the buffer key of the block it
+// points into, the holder of the place it was read from; read off a value that is no bound
+// place, the value's holder, else holder unknown with the value's type standing in
+func raw_member_key(env: *OwnModeEnv, is_bound: bool, p: OwnPlace, m: OwnMode, e: ExprNode) -> OwnViewKey {
+    raw: OwnStep = OwnStep { kind: pe_raw(), name: "", idx: -1 }
+    if is_bound {
+        b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+        return own_bind_place_key(env, own_place_then(p, raw), b, true)
+    }
+    mut k: OwnViewKey = m.key
+    if k.kind == bk_none() || (k.holder < 0 && vec_len(own_key_types(k)) == 0) { k = own_key_unknown(own_expr_ty(env, e.a)) }
+    k.kind = bk_buffer()
+    return k
 }
 
 // A member of no mode reads nothing, except a dereference of a value that is no bound
@@ -364,12 +390,27 @@ func is_range_index(env: *OwnModeEnv, e: ExprNode) -> bool {
  *  binding's place inherits the binding's D and R while the hops of both stay within the
  *  first; an owner's place is L(x) at hop count 0, and at hop count 1 for a fresh
  *  unshared owner; any deeper place, any hop through an arrived, shared, or static
- *  handle, and any hop to a leaked holder is H(holder), D naming the binding.
+ *  handle, and any hop to a leaked holder is H(holder), D naming the binding. The leaf
+ *  carries the anchor of the slot the place sits in, which a pointer binding keeps.
  *  @params env - The environment
  *  @params p - The place
  *  @params b - The root binding's facts
  *  @returns {OwnMode} - The leaf */
 export func own_place_mode(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
+    mut m: OwnMode = place_mode_of(env, p, b)
+    m.slot = place_slot(env, p, b)
+    return m
+}
+
+// The anchor of the slot a place sits in; an element read through a buffer view sits in
+// a slot of the buffer's holder, elem(holder)
+func place_slot(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnAnchor {
+    is_elem: bool = vec_len(p.steps) == 1 && vec_get(p.steps, 0).kind == pe_elem()
+    if is_elem && inherits_key(p, b) && b.key.kind == bk_buffer() && b.key.holder >= 0 { return own_anchor_elem(b.key.holder) }
+    return own_place_walk((*env).ot, p, b.ty, own_bind_anchor(env, p.root, b)).slot
+}
+
+func place_mode_of(env: *OwnModeEnv, p: OwnPlace, b: OwnBind) -> OwnMode {
     ot: *OwnTypes = (*env).ot
     hops: int64 = own_place_hops(p)
     key: OwnViewKey = own_bind_place_key(env, p, b, false)
@@ -480,7 +521,7 @@ export func own_bind_place_key(env: *OwnModeEnv, p: OwnPlace, b: OwnBind, is_sto
         mut k: OwnViewKey = b.key
         if is_storage && has_step(p, pe_raw()) { k.kind = bk_buffer() }
         // A value copied out of a slot a buffer view reads is what the slot points to
-        if !is_storage && vec_len(p.steps) > 0 && k.kind == bk_buffer() { k.kind = bk_content() }
+        if !is_storage && vec_len(p.steps) > 0 { return own_key_as_content(k) }
         return k
     }
     anchor: OwnAnchor = own_bind_anchor(env, p.root, b)
@@ -488,8 +529,36 @@ export func own_bind_place_key(env: *OwnModeEnv, p: OwnPlace, b: OwnBind, is_sto
     return own_place_key((*env).ot, p, b.ty, anchor)
 }
 
+/** A key read as a value copied out of a slot (1.7): every buffer kind, its own and each
+ *  part's, turned to content, holders and anchors kept.
+ *  @params k - The key
+ *  @returns {OwnViewKey} - The content key */
+export func own_key_as_content(k: OwnViewKey) -> OwnViewKey {
+    if k.kind != bk_buffer() { return k }
+    mut out: OwnViewKey = own_key(bk_content(), k.holder, k.anchor, k.root_ty)
+    for i in 0..vec_len(k.alts) {
+        vec_push(out.alts, vec_get(k.alts, i))
+    }
+    for i in 0..vec_len(k.parts) {
+        mut part: OwnKeyPart = vec_get(k.parts, i)
+        part.kind = bk_content()
+        if !has_key_part(out.parts, part) { vec_push(out.parts, part) }
+    }
+    return out
+}
+
+func has_key_part(ps: *Vector<OwnKeyPart>, q: OwnKeyPart) -> bool {
+    for i in 0..vec_len(ps) {
+        p: OwnKeyPart = vec_get(ps, i)
+        if p.kind == q.kind && p.holder == q.holder && p.root_ty == q.root_ty && own_anchor_eq(p.anchor, q.anchor) { return true }
+    }
+    return false
+}
+
 func inherits_key(p: OwnPlace, b: OwnBind) -> bool {
-    if b.kind != bf_view() && b.kind != bf_handle() { return false }
+    // A raw binding passes on only the buffer key of a block it was read pointing into
+    if b.kind == bf_raw() && b.key.kind != bk_buffer() { return false }
+    if b.kind != bf_view() && b.kind != bf_handle() && b.kind != bf_raw() { return false }
     if b.key.kind == bk_none() || has_step(p, pe_deref()) { return false }
     return vec_len(own_key_types(b.key)) > 0 || b.key.holder >= 0
 }
@@ -541,6 +610,8 @@ export func own_array_to_slice(env: *OwnModeEnv, array_id: int64, site: int64) -
         slot: *Vector<OwnRoot> = own_roots_one(own_root_frame(fo_param_slot(), -1, p.root))
         return own_mode_borrowed(named, own_roots_with(slot, own_root_param(b.param, p.root)), key)
     }
+    // TODO: an array reached through a slice view binding (se[0].cells) lies in the
+    // buffer, not the binding's frame, so L(c) is one root too many; over only
     if b.kind == bf_view() { return own_mode_borrowed(b.d, own_roots_with(b.roots, local), key) }
     if b.kind == bf_handle() { return own_mode_borrowed(own_dset_union(b.d, named), own_roots_with(b.roots, local), key) }
     return own_mode_borrowed(named, own_roots_one(local), key)
