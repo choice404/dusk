@@ -639,7 +639,7 @@ free(v)
 
 Capacity starts at 4 on the first push and doubles from there.
 
-`vec_set` writes over the element already at `i`, bounds checked exactly as `vec_get`, a negative index or one at or past the length printing `fatal: vector index out of bounds` and aborting. The prior element is overwritten rather than freed, so a managed pointer element the caller means to replace is freed before the call or its object leaks; `vec_take` is the shape that hands the old element back instead.
+`vec_set` writes over the element already at `i`, bounds checked exactly as `vec_get`, a negative index or one at or past the length a `Bounds` fault, `fatal: vector index out of bounds`, status 101. The prior element is overwritten rather than freed, so a managed pointer element the caller means to replace is freed before the call or its object leaks; `vec_take` is the shape that hands the old element back instead.
 
 Added in 1.4.2, `vec_sort` takes an ordering closure, negative when its first argument sorts before its second, zero when the two are equal, positive when the first sorts after, and reorders `v`'s backing data in place. It runs a bottom up, iterative merge sort: passes double a merged run width from 1 up past `v`'s length, each pass merging adjacent runs into one scratch buffer sized to `v` and copying the whole buffer back before the next pass starts, so a pass always merges from data untouched by itself. The sort is stable, a tie always favors the earlier run, and deterministic, two calls over the same data and comparator always produce the same output order; a vector of fewer than two elements returns immediately with `cmp` uncalled.
 
@@ -1073,7 +1073,7 @@ The module's exported names, `Command`, `Child`, `Stdio`, `ExitStatus`, the `cmd
 
 ## std.fault
 
-Added in 2.0.0. The fault classes, their exit statuses, and the fault hook. A fault is a misuse caught at run time that the program cannot continue past. A fault raised with `fault_raise` goes through the runtime's fault funnel: it writes its line, `fatal: ` and the message, to stderr, flushes stdout when it can without waiting, and ends the process with the status of its class, 101 to 118. A program may claim the fault hook, a thread of its own that runs once the first fault arrives, under a time limit, before the process ends. The runtime's own faults take the same funnel, an index out of bounds, a stale pointer, a double free, memory running out, and a misuse of the event loop, a thread, or a channel among them, each with its line unchanged and the status of its class, so the hook sees them too. The standard library's own faults, in `std.vector`, `std.map`, `std.flags`, `std.memory.arena`, `std.memory.allocator`, and `std.net.addr`, still end the process with SIGABRT, their line unchanged, and do not reach the hook. The hook runs on native targets only.
+Added in 2.0.0. The fault classes, their exit statuses, and the fault hook. A fault is a misuse caught at run time that the program cannot continue past. A fault raised with `fault_raise` goes through the runtime's fault funnel: it writes its line, `fatal: ` and the message, to stderr, flushes stdout when it can without waiting, and ends the process with the status of its class, 101 to 118. A program may claim the fault hook, a thread of its own that runs once the first fault arrives, under a time limit, before the process ends. The runtime's own faults take the same funnel, an index out of bounds, a stale pointer, a double free, memory running out, and a misuse of the event loop, a thread, or a channel among them, each with its line unchanged and the status of its class, so the hook sees them too. So do the standard library's own faults, in `std.vector`, `std.map`, `std.flags`, `std.memory.arena`, `std.memory.allocator`, and `std.net.addr`, each with its line unchanged and no location of its own: an index out of bounds is `Bounds`, a missing map key, a misused flag, or an address out of range `Contract`, and an arena or a fixed buffer out of room `OutOfMemory`. The hook runs on native targets only.
 
 | Function                                                  | Description                                                         |
 | --------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -1328,7 +1328,7 @@ func main(argv: string[]) -> int32 {
 
 The grammar reads `argv` from `start`, the index that skips the program name; a subcommand tool passes 2. A lone `--` ends flag parsing, so every token after it is positional even when it begins with a dash. A `--name=value` binds inline and a `--name value` binds the following token; a bool flag takes no value, so `--name` alone sets it true and `--name=x` is an error. Any token that does not begin with `--`, a single dash word or a negative number included, is a positional and keeps its order. A repeated flag is last wins, and `flag_seen` stays true across the repeat.
 
-Bad input on the command line is an error value the caller must handle, not a fault, so the library never prints and never exits on a user's typo. `flags_parse` returns an `error` naming the first bad token, one of `unknown flag '--frob'`, `flag '--timeout' needs a value`, `flag '--timeout' needs an integer, got 'abc'`, or `flag '--verbose' takes no value`, and the caller prints the message beside `flags_usage` and exits itself. A misuse of the library itself is a fault that aborts with a `fatal: flags:` prefix and no source location, the same contract `vec_get`'s bounds fault follows: a duplicate registration, `fatal: flags: flag '--verbose' already registered`; a getter on an unregistered name or the wrong kind, `fatal: flags: no int flag named '--verbose'`; and a positional index out of range, `fatal: flags: positional index out of bounds`.
+Bad input on the command line is an error value the caller must handle, not a fault, so the library never prints and never exits on a user's typo. `flags_parse` returns an `error` naming the first bad token, one of `unknown flag '--frob'`, `flag '--timeout' needs a value`, `flag '--timeout' needs an integer, got 'abc'`, or `flag '--verbose' takes no value`, and the caller prints the message beside `flags_usage` and exits itself. A misuse of the library itself is a fault with a `fatal: flags:` prefix and no source location, the same contract `vec_get`'s bounds fault follows: a duplicate registration, `fatal: flags: flag '--verbose' already registered`, and a getter on an unregistered name or the wrong kind, `fatal: flags: no int flag named '--verbose'`, are `Contract` faults, status 113, and a positional index out of range, `fatal: flags: positional index out of bounds`, is a `Bounds` fault, 101.
 
 `flags_usage` returns a fresh heap string the caller owns and frees, the usage line, the about line, then one line per flag in registration order with a `<str>` or `<int>` marker and the flag's default. It is a pure function of the registered flags, so its output is deterministic and a golden pins it byte for byte. `Flags` stores only borrows, the caller's own literals and the `argv` strings, both of process lifetime, so `flags_free` releases the two vectors alone and the caller frees the `Flags` allocation itself.
 
@@ -1527,7 +1527,7 @@ func fill(using a: FixedBuffer) -> int64 {
 }
 ```
 
-With no allocator in scope, `alloc` and `free` use the heap.
+With no allocator in scope, `alloc` and `free` use the heap. A `FixedBuffer` with no room left for a request is an `OutOfMemory` fault, `fatal: fixed buffer exhausted`, status 109, rather than memory handed out past its end.
 
 ## std.memory.arena
 
@@ -1549,6 +1549,8 @@ p: *int64 = arena_alloc(a, 8)
 arena_destroy(a)
 free(a)
 ```
+
+A request that would run past the buffer's end is an `OutOfMemory` fault, `fatal: arena exhausted`, status 109, so size an arena for the whole batch up front.
 
 ## std.memory.collector
 
@@ -2188,7 +2190,7 @@ export enum Addr {
 
 | Function                                                        | Description                                                    |
 | --------------------------------------------------------------- | -------------------------------------------------------------- |
-| `addr_ip4(a: int64, b: int64, c: int64, d: int64, port: int64) -> Addr` | `a.b.c.d:port`. An octet outside `0..255` or a port outside `0..65535` is a misuse fault. |
+| `addr_ip4(a: int64, b: int64, c: int64, d: int64, port: int64) -> Addr` | `a.b.c.d:port`. An octet outside `0..255` or a port outside `0..65535` is a `Contract` fault, 113. |
 | `addr_ip6(hi: uint64, lo: uint64, port: int64) -> Addr`         | An IPv6 address from its two halves; the same port rule.       |
 | `addr_unix(path: string) -> Addr`                               | A unix socket path, borrowed, never copied or freed.           |
 | `addr_loopback(port: int64) -> Addr`                            | `127.0.0.1:port`.                                              |
