@@ -22,6 +22,7 @@
 @import ownbind
 @import ownleaf
 @import ownmode
+@import ownplace
 
 // The rules of the builtin table: no mode; alloc, owned with its operand's sharing; zero,
 // leaf by leaf; leak, static and shared; move (MD2); a view of argument 0 (MD3); a view
@@ -498,8 +499,9 @@ func near_hops(x: OwnResultRec, i: int64) -> int64 {
 // not name, keeps the argument's key and adds each of its types and holders as a stand in
 // of unknown holder, so it is ended by whatever ends the argument or anything below it.
 // A stand in is of the buffer kind, ended by buffer and content classes alike, when the
-// result leaf's type can view storage (a slice); a value (a string, a scalar, a struct
-// copied out, a managed pointer, which never points into a slot) stands in as content
+// result leaf's type can view storage (own_type_views_storage: a slice, an aggregate
+// holding one, a raw pointer, a function value); a value (a string, a scalar, a struct of
+// values, a managed pointer, which never points into a slot) stands in as content
 func near_key(env: *OwnModeEnv, arg: int64, i: int64, x: OwnResultRec) -> OwnViewKey {
     base: OwnViewKey = arg_key(env, arg)
     kind: int64 = stand_in_kind(env, x.ty)
@@ -573,32 +575,46 @@ func stand_in(kind: int64, ty: int64) -> OwnViewKey {
     return k
 }
 
-// The kind a far view's stand in takes: buffer for a type that can view storage
+// The kind a far view's stand in takes: buffer for a type that can view storage (a
+// slice, an aggregate holding one, a raw pointer, a function value)
 func stand_in_kind(env: *OwnModeEnv, ty: int64) -> int64 {
-    if ty >= 0 && ty_get((*(*env).ot).ty, ty).kind == tyk_slice() { return bk_buffer() }
+    if own_type_views_storage((*env).ot, ty) { return bk_buffer() }
     return bk_content()
 }
 
 /** The object argument i of a call designates, as own_relclass_at_call reads it (1.7):
  *  the anchor of that object, and the holder whose block it lies inline in, -1 when it is
- *  a holder of its own. A managed pointer argument designates its pointee; a receiver
- *  passed by place (is_place) designates the place itself. An argument that is no bound
- *  place designates an object at ?, a holder of its own.
+ *  a holder of its own, -2 when it lies inline in a holder no key names. A managed pointer
+ *  argument designates its pointee, always a heap holder of its own; a receiver passed by
+ *  place (is_place) designates the place itself, whose storage key names the holder of
+ *  its block: through a view binding the binding's key's, off a value that is no bound
+ *  place the value's key's (a call result's pointee at ?).
  *  @params env - The environment
  *  @params arg - The argument
  *  @params is_place - Whether the call takes the argument's place rather than its value
  *  @returns {(OwnAnchor, int64)} - The anchor and the enclosing holder */
 export func own_arg_object(env: *OwnModeEnv, arg: int64, is_place: bool) -> (OwnAnchor, int64) {
-    ok, p := own_env_place(env, arg)
-    if !ok || !map_has((*env).binds, p.root) { return (own_anchor_unknown(), -1) }
-    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
-    mut q: OwnPlace = p
     ty: int64 = own_expr_ty(env, arg)
-    if !is_place && ty >= 0 && ty_get((*(*env).ot).ty, ty).kind == tyk_ptr() {
-        q = own_place_then(p, OwnStep { kind: pe_deref(), name: "", idx: -1 })
+    is_ptr: bool = !is_place && ty >= 0 && ty_get((*(*env).ot).ty, ty).kind == tyk_ptr()
+    k: OwnViewKey = object_key(env, arg, is_ptr)
+    if is_ptr { return (k.anchor, -1) }
+    if k.holder < 0 { return (own_anchor_unknown(), -2) }
+    if k.holder == ty { return (k.anchor, -1) }
+    return (k.anchor, k.holder)
+}
+
+// The storage key of the object an argument designates: a bound place's, through its
+// binding, a pointer's pointee for a pointer; a value's own key otherwise
+func object_key(env: *OwnModeEnv, arg: int64, is_ptr: bool) -> OwnViewKey {
+    ok, p := own_env_place(env, arg)
+    if ok && map_has((*env).binds, p.root) {
+        b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+        mut q: OwnPlace = p
+        if is_ptr { q = own_place_then(p, OwnStep { kind: pe_deref(), name: "", idx: -1 }) }
+        return own_bind_place_key(env, q, b, true)
     }
-    w: OwnPathWalk = own_place_walk((*env).ot, q, b.ty, own_bind_anchor(env, p.root, b))
-    a: OwnAnchor = own_anchor_for_holder((*env).ot, w.holder, w.anchor)
-    if w.holder < 0 || w.holder == w.ty { return (a, -1) }
-    return (a, w.holder)
+    if is_ptr { return own_key_unknown(-1) }
+    m: OwnMode = own_tree_whole(own_judge(env, arg))
+    if m.kind == om_borrowed() { return m.key }
+    return own_key_unknown(-1)
 }
