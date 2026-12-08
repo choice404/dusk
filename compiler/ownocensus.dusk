@@ -1,0 +1,75 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.time
+@import ast
+@import loader
+@import diag
+@import desugar
+@import resolve
+@import tcrun
+@import tcstate
+@import foriter
+@import mono
+@import monoemit
+@import ownsum
+@import ownsumground
+@import ownopass
+
+// Runs the owner pass over each root and prints every refusal it makes, the standard
+// library's bodies included when --std is given, so the refusals left to adopt can be
+// counted per root and per sentence
+func main(argc: int32, argv: string[]) -> int32 {
+    mut first_root: int64 = 1
+    is_std: bool = argv.len > 1 && str_eq(argv[1], "--std")
+    if is_std { first_root++ }
+    if argv.len <= first_root { printerr("usage: ownocensus [--std] <root.dusk>..."); return 2 }
+    mut has_failed: bool = false
+    for i in first_root..argv.len {
+        started: int64 = now_ms()
+        println("root=" + argv[i])
+        if !census_root(argv[i], argv[0], is_std) { has_failed = true }
+        println("elapsed_ms=" + int_to_string(now_ms() - started))
+    }
+    if has_failed { return 1 }
+    return 0
+}
+
+func census_root(path: string, program: string, is_std: bool) -> bool {
+    loaded: Program = load_project(path, program, false)
+    for i in 0..vec_len(loaded.errors) { printerr(vec_get(loaded.errors, i).msg) }
+    if !loaded.has_module || vec_len(loaded.errors) > 0 { println("status=load_failed"); return false }
+    desugar(loaded.module)
+    if has_errors(loaded.files, resolve_check(loaded.module, loaded.files), "resolve") { return false }
+    checker: *TypeChecker = typeck_run_with_info(loaded.module, compute_escape_info(loaded.module), loaded.files)
+    if has_errors(loaded.files, (*checker).errors, "surface") { return false }
+    foriter(loaded.module, (*checker).for_iters, (*checker).for_iter_asts)
+    mut root_end: int64 = 9223372036854775807
+    if vec_len(loaded.files) > 1 { root_end = vec_get(loaded.files, 1).base }
+    expanded: *Mono = mono_expand_at(loaded.module, (*checker).ty, root_end)
+    if has_errors(loaded.files, (*expanded).diags, "mono") { return false }
+    module: *Ast = mono_ground(expanded)
+    typed: OwnSumGround = own_sum_ground(module, (*expanded).future_table, loaded.files)
+    if has_errors(loaded.files, typed.errors, "ground") { return false }
+    refusals: *Vector<SpanDiagnostic> = own_pass_scoped(module, typed, loaded.files, is_std)
+    for i in 0..vec_len(refusals) {
+        rendered: string = render_diag(loaded.files, vec_get(refusals, i))
+        println(rendered)
+        free(rendered)
+    }
+    println("refusals=" + int_to_string(vec_len(refusals)))
+    println("status=ok")
+    return true
+}
+
+func has_errors(files: *Vector<FileSrc>, errors: *Vector<SpanDiagnostic>, phase: string) -> bool {
+    for i in 0..vec_len(errors) {
+        rendered: string = render_diag(files, vec_get(errors, i))
+        printerr(phase + ": " + rendered)
+        free(rendered)
+    }
+    if vec_len(errors) == 0 { return false }
+    println("status=" + phase + "_failed")
+    return true
+}
