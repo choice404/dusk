@@ -3,36 +3,151 @@
 // branch's own names in scope, so a match or an if used as a value reads its result
 // type here rather than guessing it again from names: a payload binder, a branch
 // local, a destructured or awaited name, and a suffixed literal all type as the pass
-// typed them. A type that has no plain lowering here, an interface the pass erased, a
-// function, a future, a collector, or a unit, answers -1, and the caller falls back to
-// its own walk.
+// typed them. An interface the pass erased lowers by the name the pass kept for it, a
+// literal the pass left at no width by the width an unconstrained literal takes, and a
+// value whose type is none of these is refused by name rather than guessed.
 
 @paradigm procedural
 
+@import std.string
 @import std.vector
 @import ast
 @import ty
 @import cty
+@import emit
 @import genctx
 @import genstate
+@import monoemit
 
 /** The cty of the type the ground pass gave an expression, or -1 when it gave none or
- *  one this file does not lower
+ *  one with no lowering. Where the pass erased part of the value, an interface member of
+ *  a tuple literal or a branch that leaves, the pieces it typed answer: each member of a
+ *  tuple literal by its own ground type, and a branching value by its first branch tail
+ *  that has one
  *  @params s - The function state holding the module context
  *  @params id - The expression id
  *  @returns {int64} - The cty, or -1 */
 export func ground_cty(s: *GenFuncState, id: int64) -> int64 {
+    ty: int64 = ground_whole_cty(s, id)
+    if ty >= 0 { return ty }
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_tuple() { return ground_tuple_lit_cty(s, id, e) }
+    if e.kind != xk_ifexpr() && e.kind != xk_match() { return -1 }
+    for i in 0..ground_branch_count(e) {
+        tail: int64 = ground_branch_tail(a, e, i)
+        if tail >= 0 {
+            tt: int64 = ground_cty(s, tail)
+            if tt >= 0 { return tt }
+        }
+    }
+    return -1
+}
+
+/** The result slot type of a match or an if used as a value: the ground type, a word
+ *  when every branch leaves and nothing is stored, or a named build error and a word
+ *  when the ground pass leaves it no lowering
+ *  @params s - The function state to emit into
+ *  @params id - The branching expression
+ *  @returns {int64} - The slot cty */
+export func ground_value_cty(s: *GenFuncState, id: int64) -> int64 {
+    ty: int64 = ground_cty(s, id)
+    if ty >= 0 { return ty }
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    if gen_value_diverges(a, id) { return cty_int(c, 64) }
+    e: ExprNode = vec_get((*a).exprs, id)
+    loc: string = genctx_loc_text((*s).ctx, e.lo)
+    msg: string = "the type of this branch value cannot be determined at " + loc + "; bind it to an annotated name"
+    emit_error((*s).module, msg)
+    free(msg)
+    free(loc)
+    return cty_int(c, 64)
+}
+
+// The whole ground type of one expression lowered, an erased interface by the name the
+// pass kept, a unit by the word an unread slot takes; -1 when it does not lower
+func ground_whole_cty(s: *GenFuncState, id: int64) -> int64 {
     ctx: *GenCtx = (*s).ctx
+    c: *CTyArena = genctx_ctys(ctx)
     t: int64 = genctx_ground_ty(ctx, id)
     if t < 0 { return -1 }
-    return ground_lower(genctx_ctys(ctx), genctx_ground_tys(ctx), t)
+    tys: *TyArena = genctx_ground_tys(ctx)
+    n: TyNode = ty_get(tys, t)
+    if n.kind == tyk_unknown() { return cty_named_iface(c, genctx_ground_iface(ctx, id)) }
+    if n.kind == tyk_unit() { return cty_int(c, 64) }
+    return ground_lower(c, tys, t)
+}
+
+// A tuple literal typed member by member, each member by its own ground type; -1 when a
+// member has none
+func ground_tuple_lit_cty(s: *GenFuncState, id: int64, e: ExprNode) -> int64 {
+    a: *Ast = (*(*s).ctx).ast
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.b {
+        m: int64 = ground_cty(s, vec_get((*a).kids, e.a + i))
+        if m < 0 { return -1 }
+        vec_push(members, m)
+    }
+    return cty_tuple_make(genctx_ctys((*s).ctx), members)
+}
+
+func ground_branch_count(e: ExprNode) -> int64 {
+    if e.kind == xk_ifexpr() { return 2 }
+    return e.c
+}
+
+// The block one branch of a match or an if runs
+func ground_branch_block(a: *Ast, e: ExprNode, i: int64) -> int64 {
+    if e.kind == xk_ifexpr() && i == 0 { return e.b }
+    if e.kind == xk_ifexpr() { return e.c }
+    arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+    return arm.body
+}
+
+// The tail expression one branch of a match or an if yields, or -1 when it ends in a
+// statement
+func ground_branch_tail(a: *Ast, e: ExprNode, i: int64) -> int64 {
+    b: BlockNode = vec_get((*a).blocks, ground_branch_block(a, e, i))
+    if b.len == 0 { return -1 }
+    st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1))
+    if st.kind != sk_expr() { return -1 }
+    return st.a
+}
+
+// Whether a block ends by leaving it: a return, a break, a continue, or a branching value
+// every arm of which leaves
+func ground_block_diverges(a: *Ast, block_id: int64) -> bool {
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    if b.len == 0 { return false }
+    st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1))
+    if st.kind == sk_return() || st.kind == sk_break() || st.kind == sk_continue() { return true }
+    if st.kind == sk_expr() { return gen_value_diverges(a, st.a) }
+    return false
+}
+
+/** Whether a branching value leaves on every arm, so it yields nothing to store
+ *  @params a - The module
+ *  @params id - The value expression
+ *  @returns {bool} - True for an if or a match whose every arm returns, breaks, or continues */
+export func gen_value_diverges(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    // A try is no branching value; its operand's value always reaches the statement
+    if e.kind == xk_try() { return false }
+    if e.kind != xk_ifexpr() && e.kind != xk_match() { return false }
+    if e.kind == xk_match() && e.c == 0 { return false }
+    for i in 0..ground_branch_count(e) {
+        if !ground_block_diverges(a, ground_branch_block(a, e, i)) { return false }
+    }
+    return true
 }
 
 // One ground type lowered, or -1
 func ground_lower(c: *CTyArena, tys: *TyArena, t: int64) -> int64 {
     n: TyNode = ty_get(tys, t)
-    // A literal the pass left at no width lowers at the walk's default, not here
-    if (n.kind == tyk_int() || n.kind == tyk_float()) && n.w == 0 { return -1 }
+    // A literal the pass left at no width takes the width an unconstrained literal takes
+    if n.kind == tyk_int() && n.w == 0 { return cty_int(c, 64) }
+    if n.kind == tyk_float() && n.w == 0 { return cty_f64(c) }
     if n.kind == tyk_int() && n.a == 1 { return cty_uint(c, n.w) }
     if n.kind == tyk_int() { return cty_int(c, n.w) }
     if n.kind == tyk_float() && n.w == 32 { return cty_f32(c) }
@@ -42,8 +157,12 @@ func ground_lower(c: *CTyArena, tys: *TyArena, t: int64) -> int64 {
     if n.kind == tyk_rune() { return cty_int(c, 32) }
     if n.kind == tyk_str() { return cty_string(c) }
     if n.kind == tyk_error() { return cty_error(c) }
+    if n.kind == tyk_thread() { return cty_intern(c, ctyk_thread(), 0, 0, "") }
     if n.kind == tyk_named() { return cty_named_value(c, ty_name(tys, t)) }
     if n.kind == tyk_tuple() { return ground_lower_tuple(c, tys, n) }
+    if n.kind == tyk_func() { return ground_lower_func(c, tys, n) }
+    if n.kind == tyk_future() { return ground_lower_future(c, tys, n) }
+    if n.kind == tyk_collector() { return ground_lower_collector(c, tys, n) }
     return ground_lower_wrapped(c, tys, n)
 }
 
@@ -51,9 +170,12 @@ func ground_lower(c: *CTyArena, tys: *TyArena, t: int64) -> int64 {
 func ground_lower_wrapped(c: *CTyArena, tys: *TyArena, n: TyNode) -> int64 {
     isWrapper: bool = n.kind == tyk_ptr() || n.kind == tyk_rawptr() || n.kind == tyk_slice() || n.kind == tyk_array()
     if !isWrapper { return -1 }
-    inner: int64 = ground_lower(c, tys, n.a)
+    inner: int64 = ground_lower_slot(c, tys, n.a)
     if inner < 0 { return -1 }
-    if n.kind == tyk_rawptr() { return cty_rawptr(c, inner) }
+    // A pointer to nothing is a raw pointer, as an annotation of one lowers
+    isVoid: bool = vec_get(cty_nodes(c), inner).kind == ctyk_void()
+    if n.kind == tyk_rawptr() || (n.kind == tyk_ptr() && isVoid) { return cty_rawptr(c, inner) }
+    if isVoid { return -1 }
     if n.kind == tyk_ptr() { return cty_intern(c, ctyk_ptr(), inner, 0, "") }
     if n.kind == tyk_slice() { return cty_intern(c, ctyk_slice(), inner, 0, "") }
     return cty_intern(c, ctyk_array(), inner, n.w, "")
@@ -68,4 +190,45 @@ func ground_lower_tuple(c: *CTyArena, tys: *TyArena, n: TyNode) -> int64 {
         vec_push(members, m)
     }
     return cty_tuple_make(c, members)
+}
+
+// A function value's closure, its signature spelled as the ast types its parameters and
+// return lower from, the form a function type annotation lowers to; -1 when one does not
+// lower. A function returning nothing returns unit
+func ground_lower_func(c: *CTyArena, tys: *TyArena, n: TyNode) -> int64 {
+    a: *Ast = cty_ast(c)
+    params: *Vector<int64> = alloc(vec_new())
+    for i in 0..n.len {
+        p: int64 = ground_lower_slot(c, tys, vec_get((*tys).kids, n.off + i))
+        if p < 0 { return -1 }
+        vec_push(params, cty_ast_of(c, p))
+    }
+    ret: int64 = ground_lower_slot(c, tys, n.a)
+    if ret < 0 { return -1 }
+    off, len := ast_kids(a, params)
+    return cty_intern_full(c, ctyk_closure(), off, len, cty_ast_of(c, ret), "")
+}
+
+// A parameter or a return of a function value, where unit lowers to void
+func ground_lower_slot(c: *CTyArena, tys: *TyArena, t: int64) -> int64 {
+    if ty_get(tys, t).kind == tyk_unit() { return cty_void(c) }
+    return ground_lower(c, tys, t)
+}
+
+// A future, the struct mono named for its result type, or -1
+func ground_lower_future(c: *CTyArena, tys: *TyArena, n: TyNode) -> int64 {
+    inner: int64 = ground_lower_slot(c, tys, n.a)
+    if inner < 0 { return -1 }
+    args: *Vector<int64> = alloc(vec_new())
+    vec_push(args, cty_ast_of(c, inner))
+    return cty_intern(c, ctyk_struct(), 0, 0, mono_mangle(cty_ast(c), "Future", args))
+}
+
+// A collected value: a closure or a slice is its own handle, anything else a pointer to it
+func ground_lower_collector(c: *CTyArena, tys: *TyArena, n: TyNode) -> int64 {
+    inner: int64 = ground_lower(c, tys, n.a)
+    if inner < 0 { return -1 }
+    k: int64 = vec_get(cty_nodes(c), inner).kind
+    if k == ctyk_closure() || k == ctyk_slice() { return inner }
+    return cty_intern(c, ctyk_ptr(), inner, 0, "")
 }
