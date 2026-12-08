@@ -28,7 +28,7 @@
 @import viewgen
 @import tcviewinst
 @import tcown
-@import temparm
+@import tcesc3
 
 /** The array view kinds: no array lands where a slice is expected */
 export func view_none() -> int64 { return 0 }
@@ -91,29 +91,70 @@ func tails_view_kind(tc: *TypeChecker, e: ExprNode, slot_ty: int64) -> int64 {
     return kind
 }
 
-/** Whether a branching value has a tail that landed an array where its branch was judged,
- *  a name the branch itself declared among them. The summary walk sees no name a branch
- *  declares, so a store of such a value through a parameter is the checker's to refuse
+/** Whether a store through a parameter keeps a view of this frame, by the checker's own
+ *  types: an array lands where the target expects a slice, at the value or in a member,
+ *  or the value is a slice of the frame. The summary walk judges the same store from its
+ *  own types, which miss whatever only the checker types, a branch's own names among
+ *  them, so the checker refuses on what it reads and the summary's refusal of the same
+ *  store is reported once.
  *  @params tc - The surface checker
  *  @params value_id - The stored value
- *  @returns {bool} - True for an if or a match with such a tail */
-export func branch_tail_lands_array(tc: *TypeChecker, value_id: int64) -> bool {
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, value_id)
-    // A try is no branch, whatever its operand; the store's other rules judge it
-    if e.kind == xk_try() { return false }
-    if e.kind != xk_ifexpr() && e.kind != xk_match() { return false }
-    for i in 0..branch_count(a, e) {
-        tail: int64 = branch_tail_at(a, e, i)
-        if tail >= 0 && tail_view_kind(tc, tail) == view_array() && tail_reads_branch_name(a, e, i, tail) { return true }
+ *  @params view - How the value lands in the target, from array_view_kind
+ *  @params target_ty - The target's type
+ *  @returns {bool} - True when the stored value is a view of this frame */
+export func param_store_keeps_frame(tc: *TypeChecker, value_id: int64, view: int64, target_ty: int64) -> bool {
+    if view == view_array() { return true }
+    if !holds_slice(tc, target_ty, 0) { return false }
+    return value_escape(tc, value_id).slice
+}
+
+// Whether a value of this type holds a slice, at the value, a member, an element, or a
+// struct field, a few levels deep
+func holds_slice(tc: *TypeChecker, t: int64, depth: int64) -> bool {
+    if depth > 4 { return false }
+    arena: *TyArena = (*tc).ty
+    n: TyNode = ty_get(arena, t)
+    if n.kind == tyk_slice() { return true }
+    if n.kind == tyk_array() { return holds_slice(tc, n.a, depth + 1) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if holds_slice(tc, vec_get((*arena).kids, n.off + i), depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tyk_named() || !tc_has_struct(tc, ty_name(arena, t)) { return false }
+    sigs: *TypeSigs = (*tc).sigtab
+    shape: StructSig = sig_struct(sigs, ty_name(arena, t))
+    for j in 0..shape.len {
+        field: FieldSig = vec_get((*sigs).fields, shape.off + j)
+        if holds_slice(tc, field.ty, depth + 1) { return true }
     }
     return false
 }
 
-/** The refusal for a branch's array stored as a slice through a parameter
+/** The parameter a store's root reaches, the lambda's own under check first, or -1
+ *  @params tc - The surface checker
+ *  @params root - The store's root name
+ *  @returns {int64} - The parameter's position from 0, or -1 for none */
+export func store_param_index(tc: *TypeChecker, root: string) -> int64 {
+    if str_len(root) == 0 { return -1 }
+    lambda_params: *Map<string, int64> = (*tc).lambda_params
+    if map_has(lambda_params, root) { return unwrap_or(map_get(lambda_params, root), -1) }
+    return param_alias_of(tc, root)
+}
+
+/** The refusal for a view of this frame stored where a parameter reaches
+ *  @params j - The parameter's position, from 0
  *  @returns {string} - The diagnostic text */
-export func branch_array_store_msg() -> string {
-    return "a branch yields an array this frame holds, and the slice made of it is stored into a place a parameter reaches, which outlives the frame; copy the elements to the heap"
+export func param_frame_store_msg(j: int64) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "a view of the current frame is stored into a place reachable through parameter ")
+    sb_push_int(b, j + 1)
+    sb_push(b, ", which outlives it; put the backing on the heap")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
 }
 
 /** How a branch tail lands where a slice is expected, judged inside its branch while the

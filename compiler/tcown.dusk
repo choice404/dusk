@@ -17,6 +17,8 @@
 @import tcplace
 @import tcstrown
 @import tctuple
+@import tccallcheck
+@import tcesc4
 
 /** Whether a lowered type is a managed pointer, a non raw pointer to a non unit type,
  *  the base test the ownership discipline uses to decide a value must be tracked and
@@ -344,6 +346,7 @@ func classify_value_own(tc: *TypeChecker, value: ExprNode, vt: int64) -> int64 {
     try_unrouted(value.kind, "classify_value_own")
     if value.kind == xk_call() {
         if is_owning_call(tc, value) { return own_owner() }
+        if method_result_borrows(tc, value) { return own_borrow() }
         if is_managed_ty(tc, vt) { return own_owner() }
         // A zero pointer is the binding's own null, borrowed from nothing, and freeing it is a no op
         if is_zero_call(tc, value) { return own_owner() }
@@ -360,6 +363,40 @@ func classify_value_own(tc: *TypeChecker, value: ExprNode, vt: int64) -> int64 {
         return own_borrow()
     }
     return own_owner()
+}
+
+/** Whether a method call's or a fold's result is a borrow. A method lends what its
+ *  summary reads back through the receiver or an argument or returns as their alias,
+ *  and a method with no summary, an interface method or a function held in a field,
+ *  lends whatever it returns; a fold or reduce hands back its seed or an element of the
+ *  collection. A result type says nothing about who owns it, so a method's pointer is
+ *  an owner only when its summary shows it fresh
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True for a method or fold call whose result borrows */
+export func method_result_borrows(tc: *TypeChecker, call: ExprNode) -> bool {
+    if !is_method_or_fold_call(tc, call) { return false }
+    if hof_callback_at(tc, call) >= 0 { return true }
+    ce: CalleeEsc = tc_callee_alias(tc, call.a)
+    if ce.opaque { return true }
+    if ce.sum.reads_through != 0 || ce.sum.returns_alias != 0 { return true }
+    if free_call_arg_aliases(tc, call) { return true }
+    return str_call_verdict(tc, call) == own_borrow()
+}
+
+/** Whether a call is a method call or a fold or reduce, the calls whose result the
+ *  surface types from a declaration that says nothing about who owns it. A function
+ *  held in a struct field is a function value, judged the way a call of one always is
+ *  @params tc - The surface checker
+ *  @params call - The call expression
+ *  @returns {bool} - True for such a call on the surface pass */
+export func is_method_or_fold_call(tc: *TypeChecker, call: ExprNode) -> bool {
+    if (*tc).types_only || call.kind != xk_call() { return false }
+    if hof_callback_at(tc, call) >= 0 { return true }
+    callee: ExprNode = vec_get((*(*tc).ast).exprs, call.a)
+    if callee.kind != xk_field() { return false }
+    receiver: string = recv_type_name_deep(tc, callee.a)
+    return str_len(receiver) == 0 || sig_field_index((*tc).sigtab, receiver, ast_name((*tc).ast, callee.b)) < 0
 }
 
 /** The tail value expression of a match arm, or -1 for an arm that yields no value.
@@ -459,6 +496,7 @@ export func arm_own_value(tc: *TypeChecker, pat_id: int64, tail_id: int64, subj_
     }
     if tail.kind == xk_call() {
         if is_owning_call(tc, tail) { return own_owner() }
+        if method_result_borrows(tc, tail) { return own_borrow() }
         if is_managed_ty(tc, tail_ty) { return own_owner() }
         return own_borrow()
     }
