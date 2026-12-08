@@ -1,0 +1,357 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownrec
+@import ownmode
+@import ownsumwalk
+@import ownsumdata
+
+struct GraphWalk {
+    env: *OwnModeEnv,
+    graph: *OwnSumGraph,
+    owners: *Map<string, int64>,
+    scopes: *Vector<*Map<string, int64>>,
+    depth: int64,
+    functions: *Vector<int64>,
+    function_depth: int64,
+    current: int64,
+}
+
+/** Builds all dependencies and lexical capture lists, then iterative Tarjan SCCs
+ *  @params env - The environment whose captures and callees are populated
+ *  @returns {*OwnSumGraph} - Ground bodies in callee first components */
+export func own_sum_graph(env: *OwnModeEnv) -> *OwnSumGraph {
+    graph: *OwnSumGraph = own_sum_inventory(env)
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 { graph_body(env, graph, i) }
+    }
+    own_sum_components(graph)
+    return graph
+}
+
+func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
+    owners: *Map<string, int64> = alloc(map_new())
+    scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
+    functions: *Vector<int64> = alloc(vec_new())
+    walk: *GraphWalk = alloc(GraphWalk { env: env, graph: graph, owners: owners, scopes: scopes, depth: 0,
+        functions: functions, function_depth: 0, current: index })
+    bind_parameters(walk)
+    events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, index).events
+    for i in 0..vec_len(events) { graph_event(walk, vec_get(events, i)) }
+    if (*walk).depth != 0 || (*walk).function_depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary graph scopes") }
+}
+
+func bind_parameters(walk: *GraphWalk) -> void {
+    node: OwnSumNode = vec_get((*(*walk).graph).nodes, (*walk).current)
+    for i in 0..vec_len(node.names) { map_put((*walk).owners, vec_get(node.names, i), (*walk).current) }
+}
+
+func push_scope(walk: *GraphWalk) -> void {
+    if (*walk).depth == vec_len((*walk).scopes) { vec_push((*walk).scopes, (*walk).owners) }
+    else { vec_set((*walk).scopes, (*walk).depth, (*walk).owners) }
+    (*walk).depth++
+    (*walk).owners = own_sum_copy_names((*walk).owners)
+}
+
+func pop_scope(walk: *GraphWalk) -> void {
+    if (*walk).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the graph scope stack underflowed") }
+    (*walk).depth--
+    (*walk).owners = vec_get((*walk).scopes, (*walk).depth)
+}
+
+func graph_event(walk: *GraphWalk, event: OwnSumEvent) -> void {
+    if event.kind == 5 { push_scope(walk); return }
+    if event.kind == 6 { pop_scope(walk); return }
+    if event.kind == 7 { enter_lambda(walk, event.id); return }
+    if event.kind == 8 { leave_lambda(walk); return }
+    if event.kind == 1 { graph_expression(walk, event.id); return }
+    if event.kind == 4 { graph_binding(walk, event.id); return }
+    if event.kind == 9 { graph_pattern(walk, event.id, event.aux); return }
+    if event.kind == 10 { graph_for(walk, event.id); return }
+    if event.kind == 2 || event.kind == 3 { return }
+    fault_raise(FaultClass.Internal, "internal: the graph met an unknown walk event")
+}
+
+func enter_lambda(walk: *GraphWalk, id: int64) -> void {
+    graph: *OwnSumGraph = (*walk).graph
+    index: int64 = unwrap_or(map_get((*graph).indices, own_sum_lambda_key(id)), -1)
+    if index < 0 { fault_raise(FaultClass.Internal, "internal: a lambda has no graph node") }
+    // S3 and V7: a literal may become a callable even when not immediately invoked
+    add_edge(graph, (*walk).current, index)
+    if (*walk).function_depth == vec_len((*walk).functions) { vec_push((*walk).functions, (*walk).current) }
+    else { vec_set((*walk).functions, (*walk).function_depth, (*walk).current) }
+    (*walk).function_depth++
+    (*walk).current = index
+    captures: *Vector<string> = alloc(vec_new())
+    map_put((*(*walk).env).captures, id, captures)
+    push_scope(walk)
+    bind_parameters(walk)
+}
+
+func leave_lambda(walk: *GraphWalk) -> void {
+    pop_scope(walk)
+    if (*walk).function_depth <= 0 { fault_raise(FaultClass.Internal, "internal: the lambda stack underflowed") }
+    (*walk).function_depth--
+    (*walk).current = vec_get((*walk).functions, (*walk).function_depth)
+}
+
+func graph_binding(walk: *GraphWalk, id: int64) -> void {
+    module: *Ast = (*(*walk).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    if statement.kind != sk_let() { return }
+    for i in 0..statement.b {
+        binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a + i))
+        if !is_discard(module, binding.name) { map_put((*walk).owners, ast_name(module, binding.name), (*walk).current) }
+    }
+}
+
+func graph_pattern(walk: *GraphWalk, id: int64, subject: int64) -> void {
+    env: *OwnModeEnv = (*walk).env
+    pattern: PatternNode = vec_get((*(*env).ast).patterns, id)
+    subject_type: int64 = unwrap_or(map_get((*env).expr_ty, subject), -1)
+    if pattern.kind == pk_ident() && subject_type >= 0 {
+        owner: string = ty_name((*(*env).ot).ty, subject_type)
+        if sig_has_variant_in((*(*env).ot).sigs, owner, ast_name((*env).ast, pattern.a)) { return }
+    }
+    names: *Vector<string> = own_sum_pattern_names((*(*walk).env).ast, id)
+    for i in 0..vec_len(names) { map_put((*walk).owners, vec_get(names, i), (*walk).current) }
+}
+
+func graph_for(walk: *GraphWalk, id: int64) -> void {
+    module: *Ast = (*(*walk).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    map_put((*walk).owners, ast_name(module, statement.a), (*walk).current)
+    if statement.d != 0 { map_put((*walk).owners, ast_name(module, statement.d - 1), (*walk).current) }
+}
+
+// The exhaustive walk owns traversal; this hook only reads identifier and call events
+func graph_expression(walk: *GraphWalk, id: int64) -> void {
+    module: *Ast = (*(*walk).env).ast
+    expression: ExprNode = vec_get((*module).exprs, id)
+    if expression.kind == xk_ident() { graph_name(walk, ast_name(module, expression.a)) }
+    if expression.kind == xk_call() { graph_call(walk, id, expression) }
+}
+
+func graph_name(walk: *GraphWalk, name: string) -> void {
+    owner: int64 = unwrap_or(map_get((*walk).owners, name), -1)
+    if owner >= 0 { capture_name(walk, name, owner); return }
+    target: int64 = unwrap_or(map_get((*(*walk).graph).indices, name), -1)
+    // S3: include function values passed as arguments, stored locally, or returned
+    if target >= 0 { add_edge((*walk).graph, (*walk).current, target) }
+}
+
+func capture_name(walk: *GraphWalk, name: string, owner: int64) -> void {
+    mut current: int64 = (*walk).current
+    mut depth: int64 = (*walk).function_depth
+    while current != owner && depth > 0 {
+        node: OwnSumNode = vec_get((*(*walk).graph).nodes, current)
+        captures: *Vector<string> = unwrap_or(map_get((*(*walk).env).captures, node.lambda_id), empty_names())
+        if !vec_contains(captures, name) { vec_push(captures, name) }
+        depth--
+        current = vec_get((*walk).functions, depth)
+    }
+}
+
+func empty_names() -> *Vector<string> {
+    result: *Vector<string> = alloc(vec_new())
+    return result
+}
+
+func graph_call(walk: *GraphWalk, id: int64, expression: ExprNode) -> void {
+    env: *OwnModeEnv = (*walk).env
+    callee: ExprNode = vec_get((*(*env).ast).exprs, expression.a)
+    mut name: string = ""
+    if callee.kind == xk_ident() {
+        candidate: string = ast_name((*env).ast, callee.a)
+        if !map_has((*walk).owners, candidate) { name = candidate }
+    }
+    if callee.kind == xk_field() { name = method_callee(walk, id, callee) }
+    if str_len(name) == 0 { name = "opaque#" + int_to_string(id) }
+    if !is_enum_constructor(env, callee) { map_put((*env).callees, id, name) }
+    target: int64 = unwrap_or(map_get((*(*walk).graph).indices, name), -1)
+    if target >= 0 { add_edge((*walk).graph, (*walk).current, target); return }
+    if starts_with(name, "opaque#") || (callee.kind == xk_field() && !is_enum_constructor(env, callee)) || is_interface_method(walk, callee) {
+        vec_push(vec_get((*(*walk).graph).nodes, (*walk).current).opaque_calls, id)
+    }
+}
+
+func method_callee(walk: *GraphWalk, id: int64, callee: ExprNode) -> string {
+    env: *OwnModeEnv = (*walk).env
+    module: *Ast = (*env).ast
+    method: string = ast_name(module, callee.b)
+    base: ExprNode = vec_get((*module).exprs, callee.a)
+    // Enum.Variant is a constructor, so S7 must not insert a receiver for it
+    if base.kind == xk_ident() && map_has((*(*(*env).ot).sigs).enums, ast_name(module, base.a)) { return method }
+    receiver_ty: int64 = unwrap_or(map_get((*env).expr_ty, callee.a), -1)
+    key: string = own_sum_receiver_key(env, receiver_ty, method)
+    if str_len(key) > 0 { return key }
+    // S3: unknown receivers may call any concrete method with this spelling
+    nodes: *Vector<OwnSumNode> = (*(*walk).graph).nodes
+    for i in 0..vec_len(nodes) {
+        node: OwnSumNode = vec_get(nodes, i)
+        if str_len(node.receiver) > 0 && str_eq(node.name, own_sum_method_key(node.receiver, method)) { add_edge((*walk).graph, (*walk).current, i) }
+    }
+    return "opaque#" + int_to_string(id)
+}
+
+func is_interface_method(walk: *GraphWalk, callee: ExprNode) -> bool {
+    if callee.kind != xk_field() { return false }
+    env: *OwnModeEnv = (*walk).env
+    receiver_ty: int64 = unwrap_or(map_get((*env).expr_ty, callee.a), -1)
+    if receiver_ty < 0 { return false }
+    arena: *TyArena = (*(*env).ot).ty
+    if ty_get(arena, receiver_ty).kind != tyk_named() { return false }
+    return map_has((*(*(*env).ot).sigs).ifaces, ty_name(arena, receiver_ty))
+}
+
+func add_edge(graph: *OwnSumGraph, caller: int64, callee: int64) -> void {
+    edges: *Vector<int64> = vec_get((*graph).nodes, caller).edges
+    if !vec_contains(edges, callee) { vec_push(edges, callee) }
+}
+
+struct TarjanFrame { node: int64, next: int64, parent: int64 }
+struct Tarjan {
+    graph: *OwnSumGraph,
+    indices: *Vector<int64>,
+    low: *Vector<int64>,
+    is_active: *Vector<bool>,
+    stack: *Vector<int64>,
+    stack_depth: int64,
+    frames: *Vector<TarjanFrame>,
+    depth: int64,
+    serial: int64,
+}
+
+/** Computes Tarjan components without recursion, emitting callees before callers
+ *  @params graph - A complete caller to callee adjacency graph
+ *  @returns {void} - Replaces components and largest_scc */
+export func own_sum_components(graph: *OwnSumGraph) -> void {
+    indices: *Vector<int64> = alloc(vec_new())
+    low: *Vector<int64> = alloc(vec_new())
+    is_active: *Vector<bool> = alloc(vec_new())
+    stack: *Vector<int64> = alloc(vec_new())
+    frames: *Vector<TarjanFrame> = alloc(vec_new())
+    components: *Vector<*Vector<int64>> = alloc(vec_new())
+    (*graph).components = components
+    (*graph).largest_scc = 0
+    state: *Tarjan = alloc(Tarjan { graph: graph, indices: indices, low: low, is_active: is_active,
+        stack: stack, stack_depth: 0, frames: frames, depth: 0, serial: 0 })
+    for i in 0..vec_len((*graph).nodes) { vec_push(indices, -1); vec_push(low, -1); vec_push(is_active, false) }
+    for j in 0..vec_len((*graph).nodes) {
+        if vec_get(indices, j) < 0 { discover(state, j, -1); drain_frames(state) }
+    }
+}
+
+func discover(state: *Tarjan, node: int64, parent: int64) -> void {
+    vec_set((*state).indices, node, (*state).serial)
+    vec_set((*state).low, node, (*state).serial)
+    (*state).serial++
+    vec_set((*state).is_active, node, true)
+    if (*state).stack_depth == vec_len((*state).stack) { vec_push((*state).stack, node) }
+    else { vec_set((*state).stack, (*state).stack_depth, node) }
+    (*state).stack_depth++
+    frame: TarjanFrame = TarjanFrame { node: node, next: 0, parent: parent }
+    if (*state).depth == vec_len((*state).frames) { vec_push((*state).frames, frame) }
+    else { vec_set((*state).frames, (*state).depth, frame) }
+    (*state).depth++
+}
+
+func drain_frames(state: *Tarjan) -> void {
+    while (*state).depth > 0 {
+        position: int64 = (*state).depth - 1
+        mut frame: TarjanFrame = vec_get((*state).frames, position)
+        edges: *Vector<int64> = vec_get((*(*state).graph).nodes, frame.node).edges
+        if frame.next == vec_len(edges) { finish_frame(state, frame); continue }
+        target: int64 = vec_get(edges, frame.next)
+        frame.next++
+        vec_set((*state).frames, position, frame)
+        if target < 0 || target >= vec_len((*state).indices) { fault_raise(FaultClass.Internal, "internal: a summary graph edge is out of range") }
+        if vec_get((*state).indices, target) < 0 { discover(state, target, frame.node); continue }
+        if vec_get((*state).is_active, target) { lower_link(state, frame.node, vec_get((*state).indices, target)) }
+    }
+}
+
+func lower_link(state: *Tarjan, node: int64, value: int64) -> void {
+    if value < vec_get((*state).low, node) { vec_set((*state).low, node, value) }
+}
+
+func finish_frame(state: *Tarjan, frame: TarjanFrame) -> void {
+    (*state).depth--
+    if frame.parent >= 0 { lower_link(state, frame.parent, vec_get((*state).low, frame.node)) }
+    if vec_get((*state).low, frame.node) != vec_get((*state).indices, frame.node) { return }
+    component: *Vector<int64> = alloc(vec_new())
+    mut is_done: bool = false
+    while !is_done {
+        if (*state).stack_depth <= 0 { fault_raise(FaultClass.Internal, "internal: the Tarjan active stack underflowed") }
+        (*state).stack_depth--
+        member: int64 = vec_get((*state).stack, (*state).stack_depth)
+        vec_set((*state).is_active, member, false)
+        vec_push(component, member)
+        is_done = member == frame.node
+    }
+    graph: *OwnSumGraph = (*state).graph
+    vec_push((*graph).components, component)
+    if vec_len(component) > (*graph).largest_scc { (*graph).largest_scc = vec_len(component) }
+}
+
+/** Runs S3's monotone fixed point, with every body initially at own_rec_new
+ *  Finite ground parameters, result leaves, holders, content types and anchors bound
+ *  the record lattice; booleans only rise and own_rec_join unions may facts, so each
+ *  strict iteration consumes lattice height. Step 3 must widen recursive near paths
+ *  to unknown, rather than grow unbounded path strings. The million-round cap is an
+ *  internal invariant guard, deliberately much larger than practical module heights
+ *  @params env - The environment, already holding builtin and bodyless records
+ *  @params graph - Callee first SCCs
+ *  @params compute - Computes a fresh record without mutating prior records
+ *  @returns {void} - Populates env.recs and graph.max_iterations */
+export func own_sum_fixpoint(env: *OwnModeEnv, graph: *OwnSumGraph, compute: (*OwnModeEnv, OwnSumNode) -> *OwnRec) -> void {
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        map_put((*env).recs, node.name, own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result))
+    }
+    (*graph).max_iterations = 0
+    for j in 0..vec_len((*graph).components) {
+        iterations: int64 = solve_component(env, graph, vec_get((*graph).components, j), compute)
+        if iterations > (*graph).max_iterations { (*graph).max_iterations = iterations }
+    }
+}
+
+func solve_component(env: *OwnModeEnv, graph: *OwnSumGraph, members: *Vector<int64>, compute: (*OwnModeEnv, OwnSumNode) -> *OwnRec) -> int64 {
+    for iteration in 1..1000001 {
+        mut is_stable: bool = true
+        for i in 0..vec_len(members) {
+            node: OwnSumNode = vec_get((*graph).nodes, vec_get(members, i))
+            previous: *OwnRec = record_at(env, node)
+            computed: *OwnRec = compute(env, node)
+            joined: *OwnRec = own_rec_join(previous, computed)
+            if !own_rec_same((*(*env).ot).ty, previous, joined) { is_stable = false }
+            map_put((*env).recs, node.name, joined)
+        }
+        if is_stable { return iteration }
+    }
+    fault_raise(FaultClass.Internal, "internal: the summary fixed point exceeded its finite lattice iteration cap")
+    return 0
+}
+
+func record_at(env: *OwnModeEnv, node: OwnSumNode) -> *OwnRec {
+    match map_get((*env).recs, node.name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: a summary fixed point member has no bottom record") }
+    }
+    return own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result)
+}
+
+func is_enum_constructor(env: *OwnModeEnv, callee: ExprNode) -> bool {
+    if callee.kind != xk_field() { return false }
+    base: ExprNode = vec_get((*(*env).ast).exprs, callee.a)
+    return base.kind == xk_ident() && map_has((*(*(*env).ot).sigs).enums, ast_name((*env).ast, base.a))
+}

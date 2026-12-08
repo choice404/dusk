@@ -1,0 +1,531 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+
+struct SumFlow {
+    env: *OwnModeEnv,
+    node: OwnSumNode,
+    record: *OwnRec,
+    modes: *Map<int64, OwnModeTree>,
+    scoped_values: *Map<int64, bool>,
+    scopes: *Vector<*Map<string, OwnBind>>,
+    declarations: *Vector<*Map<string, bool>>,
+    depth: int64,
+    lambda_depth: int64,
+    loop_starts: *Map<int64, int64>,
+    loop_states: *Map<int64, string>,
+    loop_rounds: *Map<int64, int64>,
+}
+
+/** Computes S1 and S2 of one body against the current callee records
+ *  S3's other bits and conformance belong to step 2; S5a paths belong to step 3
+ *  @params shared - The module environment holding captures, callees, and current records
+ *  @params node - The ground function, method, or lambda
+ *  @returns {*OwnRec} - A fresh record, leaving all previous records untouched */
+export func own_sum_compute(shared: *OwnModeEnv, node: OwnSumNode) -> *OwnRec {
+    env: *OwnModeEnv = own_env_new((*shared).ot, (*shared).ast, (*shared).expr_ty)
+    (*env).recs = (*shared).recs
+    (*env).captures = (*shared).captures
+    (*env).callees = (*shared).callees
+    flow: *SumFlow = flow_new(env, node)
+    bind_captures(flow)
+    bind_parameters(flow)
+    run_events(flow)
+    return (*flow).record
+}
+
+func flow_new(env: *OwnModeEnv, node: OwnSumNode) -> *SumFlow {
+    modes: *Map<int64, OwnModeTree> = alloc(map_new())
+    scoped: *Map<int64, bool> = alloc(map_new())
+    scopes: *Vector<*Map<string, OwnBind>> = alloc(vec_new())
+    declarations: *Vector<*Map<string, bool>> = alloc(vec_new())
+    starts: *Map<int64, int64> = alloc(map_new())
+    states: *Map<int64, string> = alloc(map_new())
+    rounds: *Map<int64, int64> = alloc(map_new())
+    return alloc(SumFlow { env: env, node: node,
+        record: own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result),
+        modes: modes, scoped_values: scoped, scopes: scopes, declarations: declarations, depth: 0, lambda_depth: 0,
+        loop_starts: starts, loop_states: states, loop_rounds: rounds })
+}
+
+func bind_parameters(flow: *SumFlow) -> void {
+    node: OwnSumNode = (*flow).node
+    for i in 0..vec_len(node.names) {
+        name: string = vec_get(node.names, i)
+        declared: int64 = vec_get(node.types, i)
+        bind_parameter(flow, name, declared, i)
+        leaves: *Vector<OwnResultRec> = own_result_leaves((*(*(*flow).env).ot).ty, declared)
+        for j in 0..vec_len(leaves) {
+            leaf: OwnResultRec = vec_get(leaves, j)
+            if str_len(leaf.path) > 0 { bind_parameter(flow, name + "." + leaf.path, leaf.ty, i) }
+        }
+    }
+}
+
+func bind_parameter(flow: *SumFlow, name: string, declared: int64, index: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    mut binding: OwnBind = own_bind(bf_plain(), declared)
+    if declared < 0 || own_has_mode((*env).ot, declared) { binding = own_bind(bf_param(), declared) }
+    if declared >= 0 && own_class((*env).ot, declared) == oc_raw() { binding = own_bind(bf_raw(), declared) }
+    binding.param = index
+    binding.d = own_dset_with(own_dset_empty(), vec_get((*flow).node.names, index))
+    binding.roots = own_roots_one(own_root_param(index, name))
+    map_put((*env).binds, name, binding)
+}
+
+func bind_captures(flow: *SumFlow) -> void {
+    if (*flow).node.lambda_id < 0 { return }
+    env: *OwnModeEnv = (*flow).env
+    names: *Vector<string> = unwrap_or(map_get((*env).captures, (*flow).node.lambda_id), own_dset_empty())
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        // OP5: a capture is an external view, never a lambda parameter
+        mut binding: OwnBind = own_bind(bf_view(), capture_type(flow, name))
+        binding.d = own_dset_with(own_dset_empty(), name)
+        binding.roots = own_roots_one(own_root_heap(binding.ty))
+        map_put((*env).binds, name, binding)
+    }
+}
+
+func capture_type(flow: *SumFlow, name: string) -> int64 {
+    events: *Vector<OwnSumEvent> = (*flow).node.events
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == 1 {
+            expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, event.id)
+            if expression.kind == xk_ident() && str_eq(ast_name((*(*flow).env).ast, expression.a), name) { return expression_type(flow, event.id) }
+        }
+    }
+    return -1
+}
+
+func run_events(flow: *SumFlow) -> void {
+    events: *Vector<OwnSumEvent> = (*flow).node.events
+    mut position: int64 = 0
+    while position < vec_len(events) {
+        event: OwnSumEvent = vec_get(events, position)
+        if event.kind == 7 { (*flow).lambda_depth++ }
+        if event.kind == 8 { (*flow).lambda_depth-- }
+        if (*flow).lambda_depth == 0 && event.kind != 8 {
+            flow_event(flow, event)
+            position = loop_position(flow, event, position)
+        }
+        position++
+    }
+    if (*flow).depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary body scopes") }
+}
+
+func flow_event(flow: *SumFlow, event: OwnSumEvent) -> void {
+    if event.kind == 5 { push_scope(flow); return }
+    if event.kind == 6 {
+        if event.id == (*flow).node.body { add_return(flow, own_block_tail((*(*flow).env).ast, event.id)) }
+        pop_scope(flow)
+        return
+    }
+    if event.kind == 2 { expression_done(flow, event.id); return }
+    if event.kind == 4 { statement_done(flow, event.id); return }
+    if event.kind == 9 { bind_pattern(flow, event.id, event.aux); return }
+    if event.kind == 10 { bind_for(flow, event.id); return }
+    if event.kind == 1 || event.kind == 3 { return }
+    fault_raise(FaultClass.Internal, "internal: the summary body met an unknown walk event")
+}
+
+func copy_bindings(source: *Map<string, OwnBind>) -> *Map<string, OwnBind> {
+    result: *Map<string, OwnBind> = alloc(map_new())
+    names: *Vector<string> = map_keys(source)
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        map_put(result, name, unwrap_or(map_get(source, name), own_bind(bf_plain(), -1)))
+    }
+    return result
+}
+
+func push_scope(flow: *SumFlow) -> void {
+    bindings: *Map<string, OwnBind> = (*(*flow).env).binds
+    if (*flow).depth == vec_len((*flow).scopes) { vec_push((*flow).scopes, bindings) }
+    else { vec_set((*flow).scopes, (*flow).depth, bindings) }
+    declared: *Map<string, bool> = alloc(map_new())
+    if (*flow).depth == vec_len((*flow).declarations) { vec_push((*flow).declarations, declared) }
+    else { vec_set((*flow).declarations, (*flow).depth, declared) }
+    (*flow).depth++
+    (*(*flow).env).binds = copy_bindings(bindings)
+}
+
+func pop_scope(flow: *SumFlow) -> void {
+    if (*flow).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the summary body scope stack underflowed") }
+    (*flow).depth--
+    (*(*flow).env).binds = vec_get((*flow).scopes, (*flow).depth)
+}
+
+func expression_type(flow: *SumFlow, id: int64) -> int64 {
+    return unwrap_or(map_get((*(*flow).env).expr_ty, id), -1)
+}
+
+func expression_done(flow: *SumFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    expression: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if expression.kind == xk_call() { add_take(flow, id, expression) }
+    map_put((*flow).modes, id, expression_mode(flow, id, expression))
+}
+
+func expression_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnModeTree {
+    env: *OwnModeEnv = (*flow).env
+    shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_ifexpr() || shape == xs_match() { return branch_mode(flow, id, expression) }
+    if shape == xs_tuple() { return tuple_mode(flow, expression) }
+    if shape == xs_array() || shape == xs_struct() { return aggregate_mode(flow, id, expression) }
+    if shape == xs_do() || expression.kind == xk_try() { return own_judge(env, id) }
+    if shape == xs_ident() && is_refused_name(env, ast_name((*env).ast, expression.a)) { return own_tree_one(own_mode_refused(why_join())) }
+    if shape == xs_ident() && !has_judged_name(env, ast_name((*env).ast, expression.a)) { return own_tree_one(own_mode_refused(why_join())) }
+    // S2: unknown types may hold resources; never turn an absent type into a copy fact
+    if expression_type(flow, id) < 0 || own_class((*env).ot, expression_type(flow, id)) == oc_unground() { return own_tree_one(own_mode_refused(why_join())) }
+    // TODO S2 step 2: K has no scoped-expression cache; conservatively refuse a composite
+    // Which rereads a branch-local tail after its block scope has ended
+    if has_scoped_operand(flow, expression) { map_put((*flow).scoped_values, id, true); return own_tree_one(own_mode_refused(why_join())) }
+    return own_judge(env, id)
+}
+
+func has_judged_name(env: *OwnModeEnv, name: string) -> bool {
+    return map_has((*env).binds, name) || sig_has_fn((*(*env).ot).sigs, name) || str_len(variant_owner((*(*env).ot).sigs, name)) > 0
+}
+
+func mode_at(flow: *SumFlow, id: int64) -> OwnModeTree {
+    if id < 0 { return own_tree_empty() }
+    match map_get((*flow).modes, id) {
+        Some(tree) => { return tree }
+        None => { fault_raise(FaultClass.Internal, "internal: an expression has no summary mode after its walk") }
+    }
+    return own_tree_empty()
+}
+
+func branch_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnModeTree {
+    module: *Ast = (*(*flow).env).ast
+    map_put((*flow).scoped_values, id, true)
+    if own_expr_shape(expression.kind) == xs_ifexpr() {
+        return own_tree_join(mode_at(flow, own_block_tail(module, expression.b)), mode_at(flow, own_block_tail(module, expression.c)))
+    }
+    mut result: OwnModeTree = own_tree_empty()
+    for i in 0..expression.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, expression.b + i))
+        result = own_tree_join(result, mode_at(flow, own_block_tail(module, arm.body)))
+    }
+    return result
+}
+
+func tuple_mode(flow: *SumFlow, expression: ExprNode) -> OwnModeTree {
+    result: OwnModeTree = own_tree_empty()
+    for i in 0..expression.b {
+        child: int64 = vec_get((*(*(*flow).env).ast).kids, expression.a + i)
+        tree: OwnModeTree = mode_at(flow, child)
+        for j in 0..vec_len(tree.leaves) {
+            vec_push(result.leaves, vec_get(tree.leaves, j))
+            vec_push(result.paths, own_member_path(i, vec_get(tree.paths, j)))
+        }
+    }
+    return result
+}
+
+func aggregate_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnModeTree {
+    members: *Vector<OwnMode> = alloc(vec_new())
+    mut offset: int64 = expression.a
+    mut count: int64 = expression.b
+    mut stride: int64 = 1
+    if own_expr_shape(expression.kind) == xs_struct() { offset = expression.b + 1; count = expression.c; stride = 2 }
+    for i in 0..count { vec_push(members, own_tree_whole(mode_at(flow, vec_get((*(*(*flow).env).ast).kids, offset + i * stride)))) }
+    if expression_type(flow, id) < 0 { return own_tree_one(own_mode_refused(why_join())) }
+    return own_tree_one(own_aggregate_of((*flow).env, expression_type(flow, id), members))
+}
+
+// Operand inspection uses K's exhaustive shape table; traversal lives in ownsumwalk
+func has_scoped_operand(flow: *SumFlow, expression: ExprNode) -> bool {
+    shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_unary() { return map_has((*flow).scoped_values, expression.b) }
+    if shape == xs_binary() { return map_has((*flow).scoped_values, expression.b) || map_has((*flow).scoped_values, expression.c) }
+    if shape == xs_field() || shape == xs_index() { return map_has((*flow).scoped_values, expression.a) }
+    if shape != xs_call() { return false }
+    for i in 0..expression.c {
+        if map_has((*flow).scoped_values, vec_get((*(*(*flow).env).ast).kids, expression.b + i)) { return true }
+    }
+    return false
+}
+
+func add_take(flow: *SumFlow, id: int64, expression: ExprNode) -> void {
+    env: *OwnModeEnv = (*flow).env
+    if !str_eq(base_type_name(own_callee_name(env, id)), "move") || sig_has_fn((*(*env).ot).sigs, "move") { return }
+    argument: int64 = own_arg_for_param(env, id, 0)
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, argument)
+    if !is_place || own_place_hops(place) > 0 { return }
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    // S6a: a member of self is through a borrowed receiver, never a by value take
+    if binding.param < 0 || (str_eq(place.root, "self") && str_len((*flow).node.receiver) > 0) { return }
+    moved_type: int64 = expression_type(flow, argument)
+    if moved_type >= 0 && own_is_plainish((*env).ot, moved_type) { return }
+    // S1, MV3, PM3: free is a release, and only move reaches this writer
+    own_rec_set_take((*flow).record, binding.param)
+}
+
+func statement_done(flow: *SumFlow, id: int64) -> void {
+    statement: StmtNode = vec_get((*(*(*flow).env).ast).stmts, id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { bind_let(flow, statement); return }
+    if kind == sk_return() { add_return(flow, statement.a); return }
+    if kind == sk_assign() { assign_value(flow, statement.a, statement.b); return }
+    if kind == sk_assign_op() { assign_value(flow, statement.b, statement.c); return }
+    if kind == sk_dassign() { assign_tuple(flow, statement); return }
+    if kind == sk_defer() || kind == sk_expr() { return }
+    if kind == sk_if() || kind == sk_while() || kind == sk_for() || kind == sk_match() { return }
+    if kind == sk_break() || kind == sk_continue() { return }
+    fault_raise(FaultClass.Internal, "internal: summary computation met an unknown statement kind")
+}
+
+func add_return(flow: *SumFlow, id: int64) -> void {
+    if id < 0 { return }
+    tree: OwnModeTree = mode_at(flow, id)
+    for i in 0..own_rec_result_count((*flow).record) {
+        leaf: OwnResultRec = own_rec_result((*flow).record, i)
+        // S2: the declared plain result leaf never acquires an ownership mode
+        if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { continue }
+        for j in 0..vec_len(tree.leaves) {
+            if str_eq(leaf.path, vec_get(tree.paths, j)) { add_result_leaf(flow, i, vec_get(tree.leaves, j)) }
+        }
+        // S2: unknown or incomplete expression shapes cannot erase a resource leaf
+        if vec_len(tree.leaves) == 1 && str_len(leaf.path) > 0 && vec_get(tree.leaves, 0).kind == om_refused() { own_rec_join_result_mode((*flow).record, i, om_refused()) }
+    }
+}
+
+func add_result_leaf(flow: *SumFlow, index: int64, mode: OwnMode) -> void {
+    own_rec_join_result_mode((*flow).record, index, mode.kind)
+    if mode.kind != om_borrowed() { return }
+    mut has_parameter: bool = false
+    for i in 0..vec_len((*flow).node.names) {
+        name: string = vec_get((*flow).node.names, i)
+        if own_dset_has(mode.d, name) || has_param_root(mode, i) {
+            has_parameter = true
+            steps: *Vector<OwnStep> = alloc(vec_new())
+            // TODO S5a step 3: retain all owning paths; step 1 deliberately records far
+            own_rec_add_result_view((*flow).record, index, OwnNearPath { param: i, steps: steps, unknown: true }, false)
+        }
+    }
+    // V4 and OP5: a frame or capture view has no representable view{i}; K would read
+    // An empty view set as none, so keep a refused result until step 2 reports its span
+    if !has_parameter { own_rec_join_result_mode((*flow).record, index, om_refused()) }
+}
+
+func has_param_root(mode: OwnMode, index: int64) -> bool {
+    for i in 0..vec_len(mode.roots) {
+        root: OwnRoot = vec_get(mode.roots, i)
+        if root.kind == rk_param() && root.idx == index { return true }
+    }
+    return false
+}
+
+func binding_of(mode: OwnMode, declared: int64, is_ref: bool) -> OwnBind {
+    mut binding: OwnBind = own_bind(bf_plain(), declared)
+    if mode.kind == om_owned() { binding.kind = bf_owner(); binding.share = mode.share }
+    if mode.kind == om_static() { binding.kind = bf_static() }
+    if mode.kind == om_refused() { binding.share = -1 }
+    if mode.kind == om_borrowed() || mode.kind == om_refused() {
+        binding.kind = bf_view()
+        if is_ref { binding.kind = bf_handle() }
+        binding.d = mode.d
+        binding.roots = mode.roots
+        binding.key = mode.key
+        binding.anchor = mode.key.anchor
+    }
+    return binding
+}
+
+func bind_let(flow: *SumFlow, statement: StmtNode) -> void {
+    module: *Ast = (*(*flow).env).ast
+    tree: OwnModeTree = mode_at(flow, statement.c)
+    for i in 0..statement.b {
+        binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a + i))
+        if !is_discard(module, binding.name) {
+            mut declared: int64 = own_sum_type((*flow).env, binding.ty)
+            if declared < 0 { declared = expression_type(flow, statement.c) }
+            if statement.b > 1 { declared = member_type(flow, declared, i) }
+            note_declaration(flow, ast_name(module, binding.name))
+            bind_tree(flow, ast_name(module, binding.name), declared, tree, i, statement.b, (statement.d & 2) != 0)
+        }
+    }
+}
+
+func bind_tree(flow: *SumFlow, name: string, declared: int64, tree: OwnModeTree, member: int64, count: int64, is_ref: bool) -> void {
+    map_put((*(*flow).env).binds, name, binding_of(own_tree_whole(tree), declared, is_ref))
+    for i in 0..vec_len(tree.leaves) {
+        mut path: string = vec_get(tree.paths, i)
+        if count > 1 {
+            prefix: string = int_to_string(member)
+            if !str_eq(path, prefix) && !starts_with(path, prefix + ".") { continue }
+            if str_eq(path, prefix) { path = "" }
+            else { path = substring(path, str_len(prefix) + 1, str_len(path)) }
+        }
+        mut label: string = name
+        if str_len(path) > 0 { label = name + "." + path }
+        mut actual: int64 = declared
+        if actual < 0 { actual = binding_type(flow, name) }
+        if str_len(path) > 0 { actual = leaf_type(flow, actual, path) }
+        note_declaration(flow, label)
+        map_put((*(*flow).env).binds, label, binding_of(vec_get(tree.leaves, i), actual, is_ref))
+    }
+}
+
+func binding_type(flow: *SumFlow, name: string) -> int64 {
+    // The test typer and a future real type table include uses of inferred locals
+    events: *Vector<OwnSumEvent> = (*flow).node.events
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == 1 {
+            expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, event.id)
+            if expression.kind == xk_ident() && str_eq(ast_name((*(*flow).env).ast, expression.a), name) { return expression_type(flow, event.id) }
+        }
+    }
+    return -1
+}
+
+func assign_value(flow: *SumFlow, target: int64, value: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, target)
+    if !is_place || !map_has((*env).binds, place.root) { return }
+    old_mode: OwnMode = own_tree_whole(mode_at(flow, target))
+    new_mode: OwnMode = own_tree_whole(mode_at(flow, value))
+    // MD7 and MD7a: weak updates keep every value written on any path
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    mut merged: OwnBind = binding_of(own_mode_join(old_mode, new_mode), binding.ty, false)
+    merged.param = binding.param
+    update_visible(flow, place.root, merged)
+}
+
+func update_visible(flow: *SumFlow, name: string, binding: OwnBind) -> void {
+    current: OwnBind = unwrap_or(map_get((*(*flow).env).binds, name), own_bind(bf_plain(), -1))
+    map_put((*(*flow).env).binds, name, binding)
+    // Update snapshots only while the name still denotes this binding, stopping at shadowing
+    mut depth: int64 = (*flow).depth
+    while depth > 0 {
+        depth--
+        if map_has(vec_get((*flow).declarations, depth), name) { return }
+        scope: *Map<string, OwnBind> = vec_get((*flow).scopes, depth)
+        if !map_has(scope, name) { return }
+        previous: OwnBind = unwrap_or(map_get(scope, name), own_bind(bf_plain(), -1))
+        if previous.param != current.param || previous.ty != current.ty { return }
+        map_put(scope, name, binding)
+    }
+}
+
+func assign_tuple(flow: *SumFlow, statement: StmtNode) -> void {
+    // E6 is not seed syntax, but the walk and summary route remain explicit
+    module: *Ast = (*(*flow).env).ast
+    tree: OwnModeTree = mode_at(flow, statement.a)
+    for i in 0..statement.c {
+        target: ExprNode = vec_get((*module).exprs, vec_get((*module).kids, statement.b + i))
+        if target.kind != xk_ident() { fault_raise(FaultClass.Internal, "internal: destructuring assignment target is not a name") }
+        if !is_discard(module, target.a) { bind_tree(flow, ast_name(module, target.a), binding_type(flow, ast_name(module, target.a)), tree, i, statement.c, false) }
+    }
+}
+
+func bind_pattern(flow: *SumFlow, id: int64, subject: int64) -> void {
+    module: *Ast = (*(*flow).env).ast
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    // S2 and MV5: temporary payload binders stay borrowed until step 2 models their transfer
+    mode: OwnMode = own_mode_as_borrow(own_tree_whole(mode_at(flow, subject)), subject)
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        note_declaration(flow, name)
+        if str_len(variant_owner((*(*(*flow).env).ot).sigs, name)) == 0 {
+            mut binding: OwnBind = binding_of(mode, binding_type(flow, name), false)
+            binding.param = payload_parameter(flow, subject)
+            map_put((*(*flow).env).binds, name, binding)
+        }
+    }
+}
+
+func bind_for(flow: *SumFlow, id: int64) -> void {
+    module: *Ast = (*(*flow).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    name: string = ast_name(module, statement.a)
+    note_declaration(flow, name)
+    mode: OwnMode = own_mode_as_borrow(own_tree_whole(mode_at(flow, statement.b)), statement.b)
+    map_put((*(*flow).env).binds, name, binding_of(mode, binding_type(flow, name), false))
+    if statement.d != 0 {
+        second: string = ast_name(module, statement.d - 1)
+        note_declaration(flow, second)
+        map_put((*(*flow).env).binds, second, binding_of(mode, binding_type(flow, second), false))
+    }
+}
+
+func bindings_text(flow: *SumFlow) -> string {
+    names: *Vector<string> = own_sorted_strings(map_keys((*(*flow).env).binds))
+    mut result: string = ""
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        binding: OwnBind = unwrap_or(map_get((*(*flow).env).binds, name), own_bind(bf_plain(), -1))
+        result = result + name + ":" + int_to_string(binding.kind) + own_braced(binding.d) + own_roots_text((*(*(*flow).env).ot).ty, binding.roots)
+    }
+    return result
+}
+
+func loop_position(flow: *SumFlow, event: OwnSumEvent, position: int64) -> int64 {
+    if event.kind != 3 && event.kind != 4 { return position }
+    statement: StmtNode = vec_get((*(*(*flow).env).ast).stmts, event.id)
+    if statement.kind != sk_while() && statement.kind != sk_for() { return position }
+    current: string = bindings_text(flow)
+    if event.kind == 3 {
+        map_put((*flow).loop_starts, event.id, position)
+        map_put((*flow).loop_states, event.id, current)
+        return position
+    }
+    if str_eq(current, unwrap_or(map_get((*flow).loop_states, event.id), "")) { return position }
+    rounds: int64 = unwrap_or(map_get((*flow).loop_rounds, event.id), 0) + 1
+    if rounds > 1000000 { fault_raise(FaultClass.Internal, "internal: the local summary loop exceeded its finite lattice iteration cap") }
+    map_put((*flow).loop_rounds, event.id, rounds)
+    return unwrap_or(map_get((*flow).loop_starts, event.id), position) - 1
+}
+
+func note_declaration(flow: *SumFlow, name: string) -> void {
+    if (*flow).depth > 0 { map_put(vec_get((*flow).declarations, (*flow).depth - 1), name, true) }
+}
+
+func member_type(flow: *SumFlow, declared: int64, index: int64) -> int64 {
+    if declared < 0 { return -1 }
+    arena: *TyArena = (*(*(*flow).env).ot).ty
+    node: TyNode = ty_get(arena, declared)
+    if node.kind != tyk_tuple() || index >= node.len { return -1 }
+    return vec_get((*arena).kids, node.off + index)
+}
+
+func leaf_type(flow: *SumFlow, declared: int64, path: string) -> int64 {
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*(*(*flow).env).ot).ty, declared)
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        if str_eq(leaf.path, path) { return leaf.ty }
+    }
+    return -1
+}
+
+func is_refused_name(env: *OwnModeEnv, name: string) -> bool {
+    binding: OwnBind = unwrap_or(map_get((*env).binds, name), own_bind(bf_plain(), -1))
+    return binding.share == -1
+}
+
+func payload_parameter(flow: *SumFlow, subject: int64) -> int64 {
+    env: *OwnModeEnv = (*flow).env
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, subject)
+    if !is_place || own_place_hops(place) > 0 { return -1 }
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    if str_eq(place.root, "self") && str_len((*flow).node.receiver) > 0 { return -1 }
+    return binding.param
+}

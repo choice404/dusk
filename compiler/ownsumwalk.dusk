@@ -1,0 +1,152 @@
+@paradigm procedural
+
+@import std.vector
+@import std.fault
+@import ast
+@import ownclass
+
+/** A lexical walk event: 1/2 enter/leave expression, 3/4 enter/leave statement,
+ *  5/6 enter/leave scope, 7/8 enter/leave lambda, 9 pattern bind, 10 for bind
+ *  id names the node; aux is a pattern's scrutinee or a scope's block */
+export struct OwnSumEvent { kind: int64, id: int64, aux: int64 }
+
+/** Walks every expression and statement, preserving lexical scopes and evaluation order
+ *  @params module - The ground module
+ *  @params body - The body block
+ *  @returns {*Vector<OwnSumEvent>} - Events including nested lambda bodies */
+export func own_sum_events(module: *Ast, body: int64) -> *Vector<OwnSumEvent> {
+    events: *Vector<OwnSumEvent> = alloc(vec_new())
+    walk_block(module, body, events)
+    return events
+}
+
+func emit(events: *Vector<OwnSumEvent>, kind: int64, id: int64, aux: int64) -> void {
+    vec_push(events, OwnSumEvent { kind: kind, id: id, aux: aux })
+}
+
+func walk_block(module: *Ast, body: int64, events: *Vector<OwnSumEvent>) -> void {
+    if body < 0 { return }
+    block: BlockNode = vec_get((*module).blocks, body)
+    emit(events, 5, body, body)
+    for i in 0..block.len {
+        statement: int64 = vec_get((*module).kids, block.off + i)
+        emit(events, 3, statement, body)
+        walk_statement(module, statement, events)
+        emit(events, 4, statement, body)
+    }
+    emit(events, 6, body, body)
+}
+
+func walk_statement(module: *Ast, id: int64, events: *Vector<OwnSumEvent>) -> void {
+    statement: StmtNode = vec_get((*module).stmts, id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { walk_expression(module, statement.c, events); return }
+    if kind == sk_assign() { walk_pair(module, statement.a, statement.b, events); return }
+    if kind == sk_assign_op() { walk_pair(module, statement.b, statement.c, events); return }
+    if kind == sk_dassign() {
+        walk_expression(module, statement.a, events)
+        walk_list(module, statement.b, statement.c, 1, events)
+        return
+    }
+    if kind == sk_return() || kind == sk_defer() || kind == sk_expr() {
+        walk_expression(module, statement.a, events)
+        return
+    }
+    if kind == sk_if() { walk_conditional(module, statement.a, statement.b, statement.c, events); return }
+    if kind == sk_while() { walk_conditional(module, statement.a, statement.b, -1, events); return }
+    if kind == sk_for() { walk_for(module, id, statement, events); return }
+    if kind == sk_match() { walk_match(module, statement.a, statement.b, statement.c, events); return }
+    if kind == sk_break() || kind == sk_continue() { return }
+    fault_raise(FaultClass.Internal, "internal: the summary walk met an unknown statement kind")
+}
+
+func walk_for(module: *Ast, id: int64, statement: StmtNode, events: *Vector<OwnSumEvent>) -> void {
+    walk_expression(module, statement.b, events)
+    emit(events, 5, -1, -1)
+    emit(events, 10, id, statement.b)
+    walk_block(module, statement.c, events)
+    emit(events, 6, -1, -1)
+}
+
+func walk_conditional(module: *Ast, condition: int64, then_body: int64, else_body: int64, events: *Vector<OwnSumEvent>) -> void {
+    walk_expression(module, condition, events)
+    walk_block(module, then_body, events)
+    walk_block(module, else_body, events)
+}
+
+func walk_match(module: *Ast, scrutinee: int64, offset: int64, count: int64, events: *Vector<OwnSumEvent>) -> void {
+    walk_expression(module, scrutinee, events)
+    for i in 0..count {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, offset + i))
+        emit(events, 5, -1, -1)
+        emit(events, 9, arm.pat, scrutinee)
+        walk_block(module, arm.body, events)
+        emit(events, 6, -1, -1)
+    }
+}
+
+func walk_expression(module: *Ast, id: int64, events: *Vector<OwnSumEvent>) -> void {
+    if id < 0 { return }
+    emit(events, 1, id, 0)
+    expression: ExprNode = vec_get((*module).exprs, id)
+    walk_expression_parts(module, id, expression, events)
+    emit(events, 2, id, 0)
+}
+
+func walk_expression_parts(module: *Ast, id: int64, expression: ExprNode, events: *Vector<OwnSumEvent>) -> void {
+    shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_literal() || shape == xs_str() || shape == xs_ident() { return }
+    if shape == xs_sizeof() || shape == xs_zero() { return }
+    if shape == xs_unary() { walk_expression(module, expression.b, events); return }
+    if shape == xs_binary() { walk_pair(module, expression.b, expression.c, events); return }
+    if shape == xs_field() { walk_expression(module, expression.a, events); return }
+    if shape == xs_index() || shape == xs_range() { walk_pair(module, expression.a, expression.b, events); return }
+    if shape == xs_tuple() || shape == xs_array() || shape == xs_fstr() {
+        walk_list(module, expression.a, expression.b, 1, events)
+        return
+    }
+    if shape == xs_struct() { walk_list(module, expression.b + 1, expression.c, 2, events); return }
+    if shape == xs_call() {
+        walk_expression(module, expression.a, events)
+        walk_list(module, expression.b, expression.c, 1, events)
+        return
+    }
+    walk_expression_blocks(module, id, expression, events)
+}
+
+func walk_expression_blocks(module: *Ast, id: int64, expression: ExprNode, events: *Vector<OwnSumEvent>) -> void {
+    kind: int64 = expression.kind
+    if kind == xk_lambda() {
+        emit(events, 7, id, 0)
+        walk_block(module, expression.d, events)
+        emit(events, 8, id, 0)
+        return
+    }
+    if kind == xk_match() { walk_match(module, expression.a, expression.b, expression.c, events); return }
+    if kind == xk_ifexpr() { walk_conditional(module, expression.a, expression.b, expression.c, events); return }
+    if kind == xk_await() || kind == xk_incdec() || kind == xk_try() {
+        walk_expression(module, expression.a, events)
+        return
+    }
+    if kind == xk_collect() { walk_expression(module, expression.b, events); return }
+    if kind == xk_do() {
+        // Section 0: desugar removes do before S, but discovery still walks its operands
+        for i in 0..expression.c {
+            binding: DoBindNode = vec_get((*module).do_binds, vec_get((*module).kids, expression.b + i))
+            walk_expression(module, binding.expr, events)
+        }
+        return
+    }
+    fault_raise(FaultClass.Internal, "internal: the summary walk met an unknown expression kind")
+}
+
+func walk_pair(module: *Ast, first: int64, second: int64, events: *Vector<OwnSumEvent>) -> void {
+    walk_expression(module, first, events)
+    walk_expression(module, second, events)
+}
+
+func walk_list(module: *Ast, offset: int64, count: int64, stride: int64, events: *Vector<OwnSumEvent>) -> void {
+    for i in 0..count {
+        walk_expression(module, vec_get((*module).kids, offset + i * stride), events)
+    }
+}

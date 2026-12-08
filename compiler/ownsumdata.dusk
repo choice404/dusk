@@ -1,0 +1,190 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownrec
+@import ownmode
+@import ownsumwalk
+
+/** One ground body, with receiver first and written parameters in S7 order */
+export struct OwnSumNode {
+    name: string,
+    body: int64,
+    function_id: int64,
+    lambda_id: int64,
+    receiver: string,
+    names: *Vector<string>,
+    types: *Vector<int64>,
+    result: int64,
+    events: *Vector<OwnSumEvent>,
+    edges: *Vector<int64>,
+    opaque_calls: *Vector<int64>,
+}
+
+/** The graph and its callee first SCCs, all indices address nodes */
+export struct OwnSumGraph {
+    nodes: *Vector<OwnSumNode>,
+    indices: *Map<string, int64>,
+    components: *Vector<*Vector<int64>>,
+    largest_scc: int64,
+    max_iterations: int64,
+}
+
+/** The single method key shared by inventory, dispatch resolution, and records
+ *  @params receiver - The exact ground impl name, including mono's mangling
+ *  @params method - The bare method name mono preserves
+ *  @returns {string} - The Type.method key */
+export func own_sum_method_key(receiver: string, method: string) -> string {
+    return receiver + "." + method
+}
+
+/** A stable name for a lambda in this ground arena
+ *  @params id - Its expression id
+ *  @returns {string} - Its summary key */
+export func own_sum_lambda_key(id: int64) -> string {
+    return "lambda#" + int_to_string(id)
+}
+
+/** Lowers a ground annotation without interface erasure
+ *  @params env - The module environment
+ *  @params id - An AST type id, negative for absent
+ *  @returns {int64} - Its arena type, or -1 */
+export func own_sum_type(env: *OwnModeEnv, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    generics: *Map<string, int64> = alloc(map_new())
+    return lower((*(*env).ot).ty, (*env).ast, id, generics)
+}
+
+/** Copies a lexical name table
+ *  @params source - The table to snapshot
+ *  @returns {*Map<string, int64>} - An independent map */
+export func own_sum_copy_names(source: *Map<string, int64>) -> *Map<string, int64> {
+    result: *Map<string, int64> = alloc(map_new())
+    keys: *Vector<string> = map_keys(source)
+    for i in 0..vec_len(keys) {
+        name: string = vec_get(keys, i)
+        map_put(result, name, unwrap_or(map_get(source, name), -1))
+    }
+    return result
+}
+
+/** Collects bodies from ground items only, never stale pre-mono arenas
+ *  @params env - The module environment
+ *  @returns {*OwnSumGraph} - The indexed nodes, with empty edges and SCCs */
+export func own_sum_inventory(env: *OwnModeEnv) -> *OwnSumGraph {
+    nodes: *Vector<OwnSumNode> = alloc(vec_new())
+    indices: *Map<string, int64> = alloc(map_new())
+    components: *Vector<*Vector<int64>> = alloc(vec_new())
+    graph: *OwnSumGraph = alloc(OwnSumGraph { nodes: nodes, indices: indices, components: components, largest_scc: 0, max_iterations: 0 })
+    module: *Ast = (*env).ast
+    for i in 0..vec_len((*module).items) {
+        item: ItemNode = vec_get((*module).items, i)
+        if item.kind == ik_func() { add_function(env, graph, item.id, "") }
+        if item.kind == ik_impl() { add_impl(env, graph, item.id) }
+    }
+    count: int64 = vec_len(nodes)
+    for j in 0..count { add_lambdas(env, graph, vec_get(nodes, j).events) }
+    return graph
+}
+
+func add_impl(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
+    module: *Ast = (*env).ast
+    implementation: ImplNode = vec_get((*module).impls, id)
+    receiver: string = ast_name(module, implementation.ty)
+    for i in 0..implementation.methods_len {
+        add_function(env, graph, vec_get((*module).kids, implementation.methods_off + i), receiver)
+    }
+}
+
+func add_function(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, receiver: string) -> void {
+    module: *Ast = (*env).ast
+    function: FuncNode = vec_get((*module).funcs, id)
+    if function.body < 0 { return }
+    if function.generics_len != 0 { fault_raise(FaultClass.Internal, "internal: a generic body reached ground summaries") }
+    mut name: string = ast_name(module, function.name)
+    if str_len(receiver) > 0 { name = own_sum_method_key(receiver, name) }
+    node: OwnSumNode = make_node(env, name, function.body, id, -1, receiver, function.ret)
+    if str_len(receiver) > 0 {
+        vec_push(node.names, "self")
+        vec_push(node.types, ty_named((*(*env).ot).ty, receiver))
+    }
+    add_parameters(env, node, function.params_off, function.params_len)
+    insert_node(graph, node)
+}
+
+func make_node(env: *OwnModeEnv, name: string, body: int64, function_id: int64, lambda_id: int64, receiver: string, ret: int64) -> OwnSumNode {
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    edges: *Vector<int64> = alloc(vec_new())
+    opaque: *Vector<int64> = alloc(vec_new())
+    return OwnSumNode { name: name, body: body, function_id: function_id, lambda_id: lambda_id, receiver: receiver,
+        names: names, types: types, result: own_sum_type(env, ret), events: own_sum_events((*env).ast, body), edges: edges, opaque_calls: opaque }
+}
+
+func add_parameters(env: *OwnModeEnv, node: OwnSumNode, offset: int64, count: int64) -> void {
+    module: *Ast = (*env).ast
+    for i in 0..count {
+        parameter: ParamNode = vec_get((*module).params, vec_get((*module).kids, offset + i))
+        vec_push(node.names, ast_name(module, parameter.name))
+        vec_push(node.types, own_sum_type(env, parameter.ty))
+    }
+}
+
+func insert_node(graph: *OwnSumGraph, node: OwnSumNode) -> void {
+    if map_has((*graph).indices, node.name) { fault_raise(FaultClass.Internal, "internal: duplicate ground summary key " + node.name) }
+    map_put((*graph).indices, node.name, vec_len((*graph).nodes))
+    vec_push((*graph).nodes, node)
+}
+
+func add_lambdas(env: *OwnModeEnv, graph: *OwnSumGraph, events: *Vector<OwnSumEvent>) -> void {
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == 7 {
+            name: string = own_sum_lambda_key(event.id)
+            if !map_has((*graph).indices, name) {
+                expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
+                node: OwnSumNode = make_node(env, name, expression.d, -1, event.id, "", expression.c)
+                add_parameters(env, node, expression.a, expression.b)
+                insert_node(graph, node)
+            }
+        }
+    }
+}
+
+/** Resolves a concrete receiver to the inventory's method key
+ *  @params env - The module environment
+ *  @params receiver_ty - The receiver's arena type, possibly unknown
+ *  @params method - The bare method name
+ *  @returns {string} - A concrete or interface key, empty for an unknown receiver */
+export func own_sum_receiver_key(env: *OwnModeEnv, receiver_ty: int64, method: string) -> string {
+    if receiver_ty < 0 { return "" }
+    arena: *TyArena = (*(*env).ot).ty
+    mut actual: int64 = receiver_ty
+    if ty_get(arena, actual).kind == tyk_ptr() { actual = ty_get(arena, actual).a }
+    if actual < 0 || ty_get(arena, actual).kind != tyk_named() { return "" }
+    return own_sum_method_key(ty_name(arena, actual), method)
+}
+
+/** Reads a pattern's bound names, rejecting unknown pattern kinds
+ *  @params module - The module
+ *  @params id - The pattern
+ *  @returns {*Vector<string>} - Names introduced by this arm */
+export func own_sum_pattern_names(module: *Ast, id: int64) -> *Vector<string> {
+    names: *Vector<string> = alloc(vec_new())
+    pattern: PatternNode = vec_get((*module).patterns, id)
+    if pattern.kind == pk_wildcard() { return names }
+    if pattern.kind == pk_ident() { vec_push(names, ast_name(module, pattern.a)); return names }
+    if pattern.kind == pk_variant() {
+        for i in 0..pattern.c { vec_push(names, ast_name(module, vec_get((*module).kids, pattern.b + i))) }
+        return names
+    }
+    fault_raise(FaultClass.Internal, "internal: the summary walk met an unknown pattern kind")
+    return names
+}

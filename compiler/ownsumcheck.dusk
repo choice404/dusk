@@ -1,0 +1,131 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsum
+@import ownsumdata
+@import ownsumscc
+
+/** Asserts semantic properties of the printed SCC fixture
+ *  @params result - The fixture's summaries
+ *  @returns {void} - Faults on an incorrect edge, component, capture, or result */
+export func own_sum_check_fixture(result: *OwnSumModule) -> void {
+    require((*result).scc_count == 19 && (*result).largest_scc == 3 && (*result).function_count == 22, "fixture component counts")
+    require((*result).max_iterations >= 2, "fixed point reached its stability pass")
+    check_order((*result).graph)
+    require(edge_exists(result, "method_user", "Widget.text"), "resolved receiver edge")
+    require(edge_exists(result, "Widget.text", "top"), "method to free function edge")
+    require(edge_exists(result, "named_user", "named_callback"), "named callback argument edge")
+    require(edge_exists(result, "generic_user", "identity$int64") && edge_exists(result, "generic_user", "identity$string"), "two ground generic instances")
+    check_view(result, "borrow", 0)
+    check_view(result, "borrow_chain", 0)
+    check_view(result, "identity$string", 0)
+    require(own_rec_result(record_named(result, "identity$int64"), 0).mode == om_none(), "plain generic result")
+    require(own_rec_result(record_named(result, "three_c"), 0).mode == om_static(), "mutual recursion propagated a static result")
+    require(vec_len(own_rec_result(record_named(result, "choose"), 0).views) == 2, "all returning parameters are retained")
+    check_lambda(result)
+    index: int64 = unwrap_or(map_get((*(*result).graph).indices, "apply"), -1)
+    require(vec_len(vec_get((*(*result).graph).nodes, index).opaque_calls) == 1, "function value invocation is recorded")
+}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: summary self test failed: " + message) }
+}
+
+func record_named(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: the summary fixture has no record for " + name) }
+    }
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    return own_rec_new((*(*(*result).env).ot).ty, name, names, types, -1)
+}
+
+func check_view(result: *OwnSumModule, name: string, parameter: int64) -> void {
+    leaf: OwnResultRec = own_rec_result(record_named(result, name), 0)
+    require(leaf.mode == om_borrowed() && vec_contains(leaf.views, parameter) && !leaf.near, "far view of parameter in " + name)
+}
+
+func edge_exists(result: *OwnSumModule, caller: string, callee: string) -> bool {
+    graph: *OwnSumGraph = (*result).graph
+    source: int64 = unwrap_or(map_get((*graph).indices, caller), -1)
+    target: int64 = unwrap_or(map_get((*graph).indices, callee), -1)
+    if source < 0 || target < 0 { return false }
+    return vec_contains(vec_get((*graph).nodes, source).edges, target)
+}
+
+func check_order(graph: *OwnSumGraph) -> void {
+    positions: *Map<int64, int64> = alloc(map_new())
+    for i in 0..vec_len((*graph).components) {
+        members: *Vector<int64> = vec_get((*graph).components, i)
+        for j in 0..vec_len(members) {
+            require(!map_has(positions, vec_get(members, j)), "each body belongs to exactly one SCC")
+            map_put(positions, vec_get(members, j), i)
+        }
+    }
+    require(map_len(positions) == vec_len((*graph).nodes), "every body belongs to an SCC")
+    for k in 0..vec_len((*graph).nodes) {
+        edges: *Vector<int64> = vec_get((*graph).nodes, k).edges
+        for j in 0..vec_len(edges) {
+            require(unwrap_or(map_get(positions, vec_get(edges, j)), -1) <= unwrap_or(map_get(positions, k), -1), "callee first component order")
+        }
+    }
+}
+
+func check_lambda(result: *OwnSumModule) -> void {
+    nodes: *Vector<OwnSumNode> = (*(*result).graph).nodes
+    mut count: int64 = 0
+    for i in 0..vec_len(nodes) {
+        node: OwnSumNode = vec_get(nodes, i)
+        if node.lambda_id >= 0 {
+            count++
+            captures: *Vector<string> = unwrap_or(map_get((*(*result).env).captures, node.lambda_id), own_dset_empty())
+            require(vec_len(captures) == 1 && vec_contains(captures, "offset"), "lexical lambda captures")
+            require(edge_exists(result, "callback_user", node.name), "lambda argument dependency")
+        }
+    }
+    require(count == 1, "exactly one ground lambda body")
+}
+
+/** Checks Tarjan on twenty thousand nodes, a long chain and a large cycle
+ *  @params prototype - A body used only as immutable metadata for synthetic nodes
+ *  @returns {void} - Faults on incorrect counts or ordering */
+export func own_sum_check_stress(prototype: OwnSumNode) -> void {
+    nodes: *Vector<OwnSumNode> = alloc(vec_new())
+    indices: *Map<string, int64> = alloc(map_new())
+    components: *Vector<*Vector<int64>> = alloc(vec_new())
+    graph: *OwnSumGraph = alloc(OwnSumGraph { nodes: nodes, indices: indices, components: components, largest_scc: 0, max_iterations: 0 })
+    for i in 0..20000 {
+        mut node: OwnSumNode = prototype
+        node.name = "stress#" + int_to_string(i)
+        edges: *Vector<int64> = alloc(vec_new())
+        if i != 9999 && i != 19999 { vec_push(edges, i + 1) }
+        if i == 19999 { vec_push(edges, 10000) }
+        node.edges = edges
+        vec_push(nodes, node)
+    }
+    own_sum_components(graph)
+    require(vec_len((*graph).components) == 10001 && (*graph).largest_scc == 10000, "iterative Tarjan stress counts")
+    check_order(graph)
+}
+
+/** Checks the S1 synthetic moves and the release-only body
+ *  @params result - The ground fixture after its synthetic move insertion
+ *  @returns {void} - Faults if a pointer hop or free is mistaken for a take */
+export func own_sum_check_takes(result: *OwnSumModule) -> void {
+    require(own_rec_param(record_named(result, "take_root"), 0).take, "MV3 takes a whole parameter")
+    require(own_rec_param(record_named(result, "take_member"), 0).take, "PM3 takes a by value member")
+    require(!own_rec_param(record_named(result, "take_hop"), 0).take, "S6a does not take a handle when its pointee member moves")
+    require(!own_rec_param(record_named(result, "release_only"), 0).take, "free is a release, not a take")
+    require(own_rec_result(record_named(result, "take_member"), 0).mode == om_owned(), "moved result is owned")
+}

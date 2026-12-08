@@ -1,0 +1,369 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+
+struct SumTy {
+    env: *OwnModeEnv,
+    graph: *OwnSumGraph,
+    locals: *Map<string, int64>,
+    scopes: *Vector<*Map<string, int64>>,
+    depth: int64,
+}
+
+/** A test and census typer, independent of summary computation and mode judgment
+ *  Every reachable expression gets an entry, including callee expressions and nested
+ *  lambda bodies; unresolved types are -1. Ground annotations retain their names
+ *  @params types - Ground type arena and signatures
+ *  @params module - The mono expanded module
+ *  @returns {*Map<int64, int64>} - Expression ids to ground type ids, or -1 */
+export func own_sum_type_module(types: *OwnTypes, module: *Ast) -> *Map<int64, int64> {
+    table: *Map<int64, int64> = alloc(map_new())
+    env: *OwnModeEnv = own_env_new(types, module, table)
+    graph: *OwnSumGraph = own_sum_inventory(env)
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 { type_body(env, graph, node) }
+    }
+    return table
+}
+
+func type_body(env: *OwnModeEnv, graph: *OwnSumGraph, node: OwnSumNode) -> void {
+    locals: *Map<string, int64> = alloc(map_new())
+    scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
+    state: *SumTy = alloc(SumTy { env: env, graph: graph, locals: locals, scopes: scopes, depth: 0 })
+    for i in 0..vec_len(node.names) { map_put(locals, vec_get(node.names, i), vec_get(node.types, i)) }
+    for j in 0..vec_len(node.events) { type_event(state, vec_get(node.events, j)) }
+    if (*state).depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary typer scopes") }
+}
+
+func type_event(state: *SumTy, event: OwnSumEvent) -> void {
+    if event.kind == 5 { type_push(state); return }
+    if event.kind == 6 || event.kind == 8 { type_pop(state); return }
+    if event.kind == 7 { type_lambda_params(state, event.id); return }
+    if event.kind == 2 { map_put((*(*state).env).expr_ty, event.id, infer_expression(state, event.id)); return }
+    if event.kind == 4 { type_let(state, event.id); return }
+    if event.kind == 9 { type_pattern(state, event.id, event.aux); return }
+    if event.kind == 10 { type_for(state, event.id); return }
+    if event.kind == 1 || event.kind == 3 { return }
+    fault_raise(FaultClass.Internal, "internal: the summary typer met an unknown walk event")
+}
+
+func type_push(state: *SumTy) -> void {
+    if (*state).depth == vec_len((*state).scopes) { vec_push((*state).scopes, (*state).locals) }
+    else { vec_set((*state).scopes, (*state).depth, (*state).locals) }
+    (*state).depth++
+    (*state).locals = own_sum_copy_names((*state).locals)
+}
+
+func type_pop(state: *SumTy) -> void {
+    if (*state).depth <= 0 { fault_raise(FaultClass.Internal, "internal: the summary typer scope stack underflowed") }
+    (*state).depth--
+    (*state).locals = vec_get((*state).scopes, (*state).depth)
+}
+
+func type_lambda_params(state: *SumTy, id: int64) -> void {
+    type_push(state)
+    module: *Ast = (*(*state).env).ast
+    expression: ExprNode = vec_get((*module).exprs, id)
+    for i in 0..expression.b {
+        parameter: ParamNode = vec_get((*module).params, vec_get((*module).kids, expression.a + i))
+        map_put((*state).locals, ast_name(module, parameter.name), own_sum_type((*state).env, parameter.ty))
+    }
+}
+
+func known(state: *SumTy, id: int64) -> int64 {
+    return unwrap_or(map_get((*(*state).env).expr_ty, id), -1)
+}
+
+func infer_expression(state: *SumTy, id: int64) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    arena: *TyArena = (*(*env).ot).ty
+    expression: ExprNode = vec_get((*(*env).ast).exprs, id)
+    shape: int64 = own_expr_shape(expression.kind)
+    if expression.kind == xk_int() { return ty_int(arena, 64) }
+    if expression.kind == xk_float() { return ty_float(arena, 64) }
+    if expression.kind == xk_char() { return ty_char(arena) }
+    if expression.kind == xk_rune() { return ty_rune(arena) }
+    if expression.kind == xk_bool() { return ty_bool(arena) }
+    if shape == xs_str() || shape == xs_fstr() { return ty_str(arena) }
+    if shape == xs_ident() { return type_name(state, ast_name((*env).ast, expression.a)) }
+    if shape == xs_unary() { return type_unary(state, expression) }
+    if shape == xs_binary() { return type_binary(state, expression) }
+    if shape == xs_field() { return type_field(state, expression) }
+    if shape == xs_index() { return type_index(state, expression) }
+    if shape == xs_call() { return type_call(state, expression) }
+    return type_other(state, expression)
+}
+
+func type_other(state: *SumTy, expression: ExprNode) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    arena: *TyArena = (*(*env).ot).ty
+    shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_tuple() { return ty_tuple(arena, list_types(state, expression.a, expression.b)) }
+    if shape == xs_array() {
+        if expression.b == 0 { return -1 }
+        return ty_array(arena, safe_type(state, known(state, vec_get((*(*env).ast).kids, expression.a))), expression.b)
+    }
+    if shape == xs_struct() { return ty_named(arena, ast_name((*env).ast, expression.a)) }
+    if shape == xs_lambda() { return type_lambda(state, expression) }
+    if shape == xs_match() { return type_match(state, expression) }
+    if expression.kind == xk_ifexpr() { return merge_types(state, known(state, own_block_tail((*env).ast, expression.b)), known(state, own_block_tail((*env).ast, expression.c))) }
+    if expression.kind == xk_await() { return element_type(state, known(state, expression.a)) }
+    if expression.kind == xk_incdec() { return known(state, expression.a) }
+    if expression.kind == xk_collect() { return ty_collector(arena, own_sum_type(env, expression.a)) }
+    if expression.kind == xk_try() || shape == xs_do() { return -1 }
+    if shape == xs_sizeof() || shape == xs_range() { return ty_int(arena, 64) }
+    if shape == xs_zero() { return own_sum_type(env, expression.a) }
+    fault_raise(FaultClass.Internal, "internal: the summary typer met an unknown expression kind")
+    return -1
+}
+
+func type_name(state: *SumTy, name: string) -> int64 {
+    if map_has((*state).locals, name) { return unwrap_or(map_get((*state).locals, name), -1) }
+    env: *OwnModeEnv = (*state).env
+    signatures: *TypeSigs = (*(*env).ot).sigs
+    if sig_has_fn(signatures, name) {
+        signature: FnSig = sig_fn(signatures, name)
+        parameters: *Vector<int64> = alloc(vec_new())
+        for i in 0..signature.raw_params.len { vec_push(parameters, sig_ty_at(signatures, signature.raw_params, i)) }
+        return ty_func((*(*env).ot).ty, parameters, signature.ret)
+    }
+    owner: string = variant_owner(signatures, name)
+    if str_len(owner) > 0 { return ty_named((*(*env).ot).ty, owner) }
+    return -1
+}
+
+func type_unary(state: *SumTy, expression: ExprNode) -> int64 {
+    inner: int64 = known(state, expression.b)
+    if expression.a != uop_deref() { return inner }
+    return element_type(state, inner)
+}
+
+func element_type(state: *SumTy, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    arena: *TyArena = (*(*(*state).env).ot).ty
+    node: TyNode = ty_get(arena, id)
+    if node.kind == tyk_str() { return ty_char(arena) }
+    if node.kind == tyk_ptr() || node.kind == tyk_rawptr() || node.kind == tyk_array() || node.kind == tyk_slice() || node.kind == tyk_future() || node.kind == tyk_collector() { return node.a }
+    return -1
+}
+
+func type_binary(state: *SumTy, expression: ExprNode) -> int64 {
+    if expression.a >= bop_eq() && expression.a <= bop_or() { return ty_bool((*(*(*state).env).ot).ty) }
+    return merge_types(state, known(state, expression.b), known(state, expression.c))
+}
+
+func merge_types(state: *SumTy, first: int64, second: int64) -> int64 {
+    if first < 0 || second < 0 { return -1 }
+    if ty_strict_eq((*(*(*state).env).ot).ty, first, second) { return first }
+    return -1
+}
+
+func type_field(state: *SumTy, expression: ExprNode) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    arena: *TyArena = (*(*env).ot).ty
+    name: string = ast_name((*env).ast, expression.b)
+    mut base: int64 = known(state, expression.a)
+    if base < 0 { return -1 }
+    if ty_get(arena, base).kind == tyk_ptr() { base = ty_get(arena, base).a }
+    if base < 0 { return -1 }
+    node: TyNode = ty_get(arena, base)
+    if str_eq(name, "len") && (node.kind == tyk_array() || node.kind == tyk_slice() || node.kind == tyk_str()) { return ty_int(arena, 64) }
+    if node.kind == tyk_tuple() { return tuple_field(arena, node, name) }
+    if node.kind != tyk_named() { return -1 }
+    return own_field_type((*env).ot, ty_name(arena, base), name)
+}
+
+func tuple_field(arena: *TyArena, node: TyNode, name: string) -> int64 {
+    for i in 0..node.len {
+        if str_eq(name, int_to_string(i)) { return vec_get((*arena).kids, node.off + i) }
+    }
+    return -1
+}
+
+func type_index(state: *SumTy, expression: ExprNode) -> int64 {
+    element: int64 = element_type(state, known(state, expression.a))
+    index: ExprNode = vec_get((*(*(*state).env).ast).exprs, expression.b)
+    if index.kind == xk_range() { return ty_slice((*(*(*state).env).ot).ty, safe_type(state, element)) }
+    return element
+}
+
+func list_types(state: *SumTy, offset: int64, count: int64) -> *Vector<int64> {
+    result: *Vector<int64> = alloc(vec_new())
+    for i in 0..count { vec_push(result, safe_type(state, known(state, vec_get((*(*(*state).env).ast).kids, offset + i)))) }
+    return result
+}
+
+func type_lambda(state: *SumTy, expression: ExprNode) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    parameters: *Vector<int64> = alloc(vec_new())
+    for i in 0..expression.b {
+        parameter: ParamNode = vec_get((*(*env).ast).params, vec_get((*(*env).ast).kids, expression.a + i))
+        vec_push(parameters, own_sum_type(env, parameter.ty))
+    }
+    return ty_func((*(*env).ot).ty, parameters, own_sum_type(env, expression.c))
+}
+
+func type_match(state: *SumTy, expression: ExprNode) -> int64 {
+    module: *Ast = (*(*state).env).ast
+    mut result: int64 = -1
+    for i in 0..expression.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, expression.b + i))
+        tail: int64 = own_block_tail(module, arm.body)
+        if tail >= 0 {
+            if result < 0 { result = known(state, tail) }
+            else { result = merge_types(state, result, known(state, tail)) }
+        }
+    }
+    return result
+}
+
+func type_call(state: *SumTy, expression: ExprNode) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    callee: ExprNode = vec_get((*(*env).ast).exprs, expression.a)
+    if callee.kind == xk_field() { return type_method(state, callee) }
+    callee_type: int64 = known(state, expression.a)
+    if callee_type >= 0 && ty_get((*(*env).ot).ty, callee_type).kind == tyk_func() { return ty_get((*(*env).ot).ty, callee_type).a }
+    if callee.kind != xk_ident() { return -1 }
+    name: string = ast_name((*env).ast, callee.a)
+    owner: string = variant_owner((*(*env).ot).sigs, name)
+    if str_len(owner) > 0 { return ty_named((*(*env).ot).ty, owner) }
+    mut first: int64 = -1
+    if expression.c > 0 { first = known(state, vec_get((*(*env).ast).kids, expression.b)) }
+    return builtin_type(state, name, first)
+}
+
+func type_method(state: *SumTy, callee: ExprNode) -> int64 {
+    env: *OwnModeEnv = (*state).env
+    module: *Ast = (*env).ast
+    name: string = ast_name(module, callee.b)
+    base: ExprNode = vec_get((*module).exprs, callee.a)
+    if base.kind == xk_ident() {
+        owner: string = ast_name(module, base.a)
+        if sig_has_variant_in((*(*env).ot).sigs, owner, name) { return ty_named((*(*env).ot).ty, owner) }
+    }
+    key: string = own_sum_receiver_key(env, known(state, callee.a), name)
+    index: int64 = unwrap_or(map_get((*(*state).graph).indices, key), -1)
+    if index >= 0 { return vec_get((*(*state).graph).nodes, index).result }
+    return interface_result(state, known(state, callee.a), name)
+}
+
+func interface_result(state: *SumTy, receiver: int64, name: string) -> int64 {
+    if receiver < 0 { return -1 }
+    env: *OwnModeEnv = (*state).env
+    module: *Ast = (*env).ast
+    arena: *TyArena = (*(*env).ot).ty
+    if ty_get(arena, receiver).kind != tyk_named() { return -1 }
+    for i in 0..vec_len((*module).items) {
+        item: ItemNode = vec_get((*module).items, i)
+        if item.kind == ik_interface() {
+            declaration: InterfaceNode = vec_get((*module).interfaces, item.id)
+            if str_eq(ast_name(module, declaration.name), ty_name(arena, receiver)) { return interface_member(state, declaration, name) }
+        }
+    }
+    return -1
+}
+
+func interface_member(state: *SumTy, declaration: InterfaceNode, name: string) -> int64 {
+    module: *Ast = (*(*state).env).ast
+    for i in 0..declaration.methods_len {
+        method: MethodSigNode = vec_get((*module).method_sigs, vec_get((*module).kids, declaration.methods_off + i))
+        if str_eq(ast_name(module, method.name), name) { return own_sum_type((*state).env, method.ret) }
+    }
+    return -1
+}
+
+func builtin_type(state: *SumTy, name: string, first: int64) -> int64 {
+    arena: *TyArena = (*(*(*state).env).ot).ty
+    if str_eq(name, "alloc") { return ty_ptr(arena, safe_type(state, first)) }
+    if str_eq(name, "move") || str_eq(name, "leak") || str_eq(name, "ptr_add") { return first }
+    if str_eq(name, "free") || str_eq(name, "print") || str_eq(name, "println") || str_eq(name, "printerr") { return ty_unit(arena) }
+    if str_eq(name, "cstr") || str_eq(name, "str_view") || str_eq(name, "str_from_raw") || str_eq(name, "str_copy_from") || str_eq(name, "str_adopt") || str_eq(name, "str_leak") { return ty_str(arena) }
+    if str_eq(name, "cptr") || str_eq(name, "str_ptr") || str_eq(name, "alloc_bytes") { return ty_rawptr(arena, ty_char(arena)) }
+    if str_eq(name, "sizeof") || str_eq(name, "hash") || starts_with(name, "debug_") { return ty_int(arena, 64) }
+    if starts_with(name, "int") || starts_with(name, "uint") || str_eq(name, "char") || str_eq(name, "rune") || starts_with(name, "float") { return named_ty(arena, name) }
+    if str_eq(name, "join") || str_eq(name, "write_file") { return ty_error(arena) }
+    if str_eq(name, "async_run") { return element_type(state, first) }
+    if str_eq(name, "read_file") || str_eq(name, "read_all") || str_eq(name, "read_line") { return value_error(arena, ty_str(arena)) }
+    if str_eq(name, "parse_float") { return value_error(arena, ty_float(arena, 64)) }
+    if str_eq(name, "spawn") { return value_error(arena, ty_thread(arena)) }
+    return -1
+}
+
+func value_error(arena: *TyArena, value: int64) -> int64 {
+    members: *Vector<int64> = alloc(vec_new())
+    vec_push(members, value)
+    vec_push(members, ty_error(arena))
+    return ty_tuple(arena, members)
+}
+
+func type_let(state: *SumTy, id: int64) -> void {
+    module: *Ast = (*(*state).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    if statement.kind != sk_let() { return }
+    for i in 0..statement.b {
+        binding: BindNode = vec_get((*module).binds, vec_get((*module).kids, statement.a + i))
+        mut inferred: int64 = known(state, statement.c)
+        if statement.b > 1 { inferred = tuple_member(state, inferred, i) }
+        if binding.ty >= 0 {
+            inferred = own_sum_type((*state).env, binding.ty)
+            if statement.b == 1 { map_put((*(*state).env).expr_ty, statement.c, inferred) }
+        }
+        if !is_discard(module, binding.name) { map_put((*state).locals, ast_name(module, binding.name), inferred) }
+    }
+}
+
+func tuple_member(state: *SumTy, id: int64, index: int64) -> int64 {
+    if id < 0 { return -1 }
+    arena: *TyArena = (*(*(*state).env).ot).ty
+    node: TyNode = ty_get(arena, id)
+    if node.kind != tyk_tuple() || index >= node.len { return -1 }
+    return vec_get((*arena).kids, node.off + index)
+}
+
+func type_pattern(state: *SumTy, id: int64, subject: int64) -> void {
+    env: *OwnModeEnv = (*state).env
+    module: *Ast = (*env).ast
+    pattern: PatternNode = vec_get((*module).patterns, id)
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    subject_type: int64 = known(state, subject)
+    mut owner: string = ""
+    if subject_type >= 0 { owner = ty_name((*(*env).ot).ty, subject_type) }
+    if pattern.kind == pk_ident() && sig_has_variant_in((*(*env).ot).sigs, owner, ast_name(module, pattern.a)) { return }
+    payload: VariantSig = sig_variant_for_enum((*(*env).ot).sigs, owner, ast_name(module, pattern.a))
+    for i in 0..vec_len(names) {
+        mut member: int64 = subject_type
+        if pattern.kind == pk_variant() {
+            member = -1
+            if i < payload.len { member = sig_ty_at((*(*env).ot).sigs, TyList { off: payload.off, len: payload.len }, i) }
+        }
+        map_put((*state).locals, vec_get(names, i), member)
+    }
+}
+
+func type_for(state: *SumTy, id: int64) -> void {
+    module: *Ast = (*(*state).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    iterand: ExprNode = vec_get((*module).exprs, statement.b)
+    mut element: int64 = element_type(state, known(state, statement.b))
+    if iterand.kind == xk_range() { element = ty_int((*(*(*state).env).ot).ty, 64) }
+    map_put((*state).locals, ast_name(module, statement.a), element)
+    if statement.d != 0 { map_put((*state).locals, ast_name(module, statement.d - 1), -1) }
+}
+
+func safe_type(state: *SumTy, id: int64) -> int64 {
+    if id >= 0 { return id }
+    return ty_unknown((*(*(*state).env).ot).ty)
+}
