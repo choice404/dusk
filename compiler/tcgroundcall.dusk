@@ -108,9 +108,13 @@ export func ground_call_result(tc: *TypeChecker, call: ExprNode, inferred: int64
     if ty_get((*tc).ty, inferred).kind != tyk_unknown() { return inferred }
     a: *Ast = (*tc).ast
     callee: ExprNode = vec_get((*a).exprs, call.a)
-    if callee.kind == xk_field() { return member_call_result(tc, callee) }
-    if callee.kind == xk_ident() { return builtin_call_result(tc, ast_name(a, callee.a), call) }
-    return inferred
+    if callee.kind == xk_field() { return method_call_result(tc, callee, ground_operand_ty(tc, callee.a)) }
+    if callee.kind != xk_ident() { return inferred }
+    name: string = ast_name(a, callee.a)
+    if !is_hof_name(name) || call.c < 2 { return inferred }
+    collection: int64 = ground_operand_ty(tc, vec_get((*a).kids, call.b))
+    callback: int64 = ground_operand_ty(tc, vec_get((*a).kids, call.b + call.c - 1))
+    return builtin_call_result(tc, name, call.c, collection, callback)
 }
 
 // Read the last inference, including an unresolved answer, without walking the
@@ -122,11 +126,19 @@ func ground_operand_ty(tc: *TypeChecker, id: int64) -> int64 {
     return chain_ty(tc, id)
 }
 
-func member_call_result(tc: *TypeChecker, callee: ExprNode) -> int64 {
+/** The declared result of a method call or of a call through a function typed field,
+ *  on either pass: the field's function result first, as codegen dispatches it, then
+ *  the method the receiver's struct or interface declares. A receiver whose type is
+ *  still open, a type parameter on the surface, answers unknown for the ground pass
+ *  to resolve on the instance.
+ *  @params tc - The type checker
+ *  @params callee - The field expression the call is made through
+ *  @params base_ty - The receiver's inferred type
+ *  @returns {int64} - The declared result, or unknown */
+export func method_call_result(tc: *TypeChecker, callee: ExprNode, base_ty: int64) -> int64 {
     a: *Ast = (*tc).ast
     unknown: int64 = ty_unknown((*tc).ty)
     member: string = ast_name(a, callee.b)
-    base_ty: int64 = ground_operand_ty(tc, callee.a)
     // Codegen calls a function typed field of a struct value ahead of any method of
     // the same name, so the field answers first
     has_field, field := struct_field(tc, base_ty, member)
@@ -243,20 +255,35 @@ export func struct_field(tc: *TypeChecker, owner_ty: int64, name: string) -> (bo
 // The higher order builtins, which the call inference checks for arity and leaves
 // open. Each result is the one codegen builds: map a slice of the callback's result,
 // filter a slice of the collection's element, fold the callback's result, and reduce
-// the collection's element beside the error an empty collection reports
-func builtin_call_result(tc: *TypeChecker, name: string, call: ExprNode) -> int64 {
+// the collection's element beside the error an empty collection reports. The surface
+// pass hands in the argument types it just inferred, the ground pass the ones it kept
+func builtin_call_result(tc: *TypeChecker, name: string, argc: int64, collection: int64, callback: int64) -> int64 {
     unknown: int64 = ty_unknown((*tc).ty)
     if is_local(tc, name) || sig_has_fn((*tc).sigtab, name) { return unknown }
-    a: *Ast = (*tc).ast
-    if str_eq(name, "map") && call.c == 2 {
-        return slice_of(tc, callback_result(tc, vec_get((*a).kids, call.b + 1)))
-    }
-    if str_eq(name, "filter") && call.c == 2 {
-        return slice_of(tc, collection_elem(tc, vec_get((*a).kids, call.b)))
-    }
-    if str_eq(name, "fold") && call.c == 3 { return callback_result(tc, vec_get((*a).kids, call.b + 2)) }
-    if str_eq(name, "reduce") && call.c == 2 { return reduce_result(tc, collection_elem(tc, vec_get((*a).kids, call.b))) }
+    if str_eq(name, "map") && argc == 2 { return slice_of(tc, callback_result(tc, callback)) }
+    if str_eq(name, "filter") && argc == 2 { return slice_of(tc, collection_elem(tc, collection)) }
+    if str_eq(name, "fold") && argc == 3 { return callback_result(tc, callback) }
+    if str_eq(name, "reduce") && argc == 2 { return reduce_result(tc, collection_elem(tc, collection)) }
+    if str_eq(name, "foreach") && argc == 2 { return ty_unit((*tc).ty) }
     return unknown
+}
+
+/** The result of a higher order builtin call on the surface pass, from the argument
+ *  types the call inference just inferred, so a binding of the result is judged there
+ *  like any other. An element or callback still open answers unknown.
+ *  @params tc - The type checker
+ *  @params name - The builtin's name
+ *  @params arg_tys - The inferred argument types, in order
+ *  @returns {int64} - The result, or unknown */
+export func hof_call_result(tc: *TypeChecker, name: string, arg_tys: *Vector<int64>) -> int64 {
+    argc: int64 = vec_len(arg_tys)
+    if argc < 2 { return ty_unknown((*tc).ty) }
+    return builtin_call_result(tc, name, argc, vec_get(arg_tys, 0), vec_get(arg_tys, argc - 1))
+}
+
+func is_hof_name(name: string) -> bool {
+    if str_eq(name, "map") || str_eq(name, "filter") || str_eq(name, "fold") { return true }
+    return str_eq(name, "reduce") || str_eq(name, "foreach")
 }
 
 func reduce_result(tc: *TypeChecker, elem: int64) -> int64 {
@@ -268,15 +295,15 @@ func reduce_result(tc: *TypeChecker, elem: int64) -> int64 {
     return ty_tuple(arena, members)
 }
 
-func callback_result(tc: *TypeChecker, callback_id: int64) -> int64 {
-    callback: TyNode = ty_get((*tc).ty, ground_operand_ty(tc, callback_id))
+func callback_result(tc: *TypeChecker, callback_ty: int64) -> int64 {
+    callback: TyNode = ty_get((*tc).ty, callback_ty)
     if callback.kind == tyk_func() { return callback.a }
     return ty_unknown((*tc).ty)
 }
 
 // A higher order builtin walks a slice or an array and nothing else
-func collection_elem(tc: *TypeChecker, collection_id: int64) -> int64 {
-    collection: TyNode = ty_get((*tc).ty, ground_operand_ty(tc, collection_id))
+func collection_elem(tc: *TypeChecker, collection_ty: int64) -> int64 {
+    collection: TyNode = ty_get((*tc).ty, collection_ty)
     if collection.kind == tyk_slice() || collection.kind == tyk_array() { return collection.a }
     return ty_unknown((*tc).ty)
 }
