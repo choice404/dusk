@@ -1,0 +1,112 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumstate
+@import ownsumpath
+
+/** Refreshes fold/reduce result contracts from the current callback summaries
+ *  @params flow - The caller after evaluating its arguments
+ *  @params id - The call expression
+ *  @returns {void} - Installs a call-specific record in both judgment environments */
+export func own_sum_functional_call(flow: *SumFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    (*(*flow).mode_env).binds = (*env).binds
+    name: string = base_type_name(own_callee_name(env, id))
+    if !str_eq(name, "fold") && !str_eq(name, "reduce") && !str_eq(name, "vec_fold") { return }
+    mut callback: int64 = 2
+    if str_eq(name, "reduce") { callback = 1 }
+    functions: *Vector<string> = own_sum_value_at((*flow).effects, own_arg_for_param(env, id, callback)).functions
+    if vec_len(functions) == 0 { return }
+    record: *OwnRec = call_record(flow, id, name, callback + 1)
+    for i in 0..vec_len(functions) { add_callback(flow, record, vec_get(functions, i), callback) }
+    // Spec Functional Concepts: an empty fold returns its seed; reduce starts at element 0
+    add_seed(flow, id, record, callback)
+    own_rec_set_calls(record, callback)
+    map_put((*env).recs, (*record).name, record)
+    map_put((*env).callees, id, (*record).name)
+    map_put((*(*flow).mode_env).recs, (*record).name, record)
+    map_put((*(*flow).mode_env).callees, id, (*record).name)
+}
+
+func call_record(flow: *SumFlow, id: int64, name: string, count: int64) -> *OwnRec {
+    env: *OwnModeEnv = (*flow).env
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    for i in 0..count {
+        vec_push(names, "arg" + int_to_string(i))
+        vec_push(types, own_sum_expr_type(env, own_arg_for_param(env, id, i)))
+    }
+    key: string = name + "$ground$call" + int_to_string(id)
+    return own_rec_new((*(*env).ot).ty, key, names, types, own_sum_expr_type(env, id))
+}
+
+func add_callback(flow: *SumFlow, target: *OwnRec, name: string, callback: int64) -> void {
+    match map_get((*(*flow).env).recs, name) {
+        Some(source) => {
+            for i in 0..own_rec_result_count(target) {
+                leaf: OwnResultRec = own_rec_result(target, i)
+                if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { continue }
+                if callback == 1 && str_eq(leaf.path, "1") { own_rec_join_result_mode(target, i, om_static()); continue }
+                mut path: string = leaf.path
+                if callback == 1 && str_eq(path, "0") { path = "" }
+                if callback == 1 && starts_with(path, "0.") { path = substring(path, 2, str_len(path)) }
+                copy_callback_leaf(target, i, source, path, callback)
+            }
+        }
+        None => { fault_raise(FaultClass.Internal, "internal: a fold callback has no summary for " + name) }
+    }
+}
+
+func copy_callback_leaf(target: *OwnRec, index: int64, source: *OwnRec, path: string, callback: int64) -> void {
+    for i in 0..own_rec_result_count(source) {
+        leaf: OwnResultRec = own_rec_result(source, i)
+        if !str_eq(leaf.path, path) { continue }
+        own_rec_join_result_mode(target, index, leaf.mode)
+        if leaf.shared_result { own_rec_set_shared_result(target, index) }
+        for j in 0..vec_len(leaf.views) {
+            parameter: int64 = vec_get(leaf.views, j)
+            mut argument: int64 = 0
+            if callback == 2 && parameter == 0 { argument = 1 }
+            // S5a: iteration and capture routing lose a concrete owning path
+            if parameter >= 2 { argument = callback }
+            own_rec_add_result_view(target, index, own_sum_unknown_path(argument, bk_content()), false)
+        }
+        return
+    }
+}
+
+func add_seed(flow: *SumFlow, id: int64, record: *OwnRec, callback: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    mut argument: int64 = 0
+    if callback == 2 { argument = 1 }
+    tree: OwnModeTree = own_judge((*flow).mode_env, own_arg_for_param(env, id, argument))
+    for i in 0..own_rec_result_count(record) {
+        leaf: OwnResultRec = own_rec_result(record, i)
+        if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { continue }
+        if callback == 1 && str_eq(leaf.path, "1") { continue }
+        mode: OwnMode = seed_mode(tree, leaf.path, callback)
+        if mode.kind == om_borrowed() || (mode.kind == om_owned() && str_len(mode.named) > 0) {
+            own_rec_add_result_view(record, i, own_sum_unknown_path(argument, bk_content()), false)
+        } else { own_rec_join_result_mode(record, i, mode.kind) }
+        if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result(record, i) }
+    }
+}
+
+func seed_mode(tree: OwnModeTree, path: string, callback: int64) -> OwnMode {
+    if callback == 1 { return own_mode_as_borrow(own_tree_whole(tree), -1) }
+    for i in 0..vec_len(tree.paths) {
+        if str_eq(vec_get(tree.paths, i), path) { return vec_get(tree.leaves, i) }
+    }
+    return own_mode_of(om_owned(), sh_shared())
+}

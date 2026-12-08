@@ -44,6 +44,10 @@ func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) 
     if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { return }
     rule: int64 = own_builtin_rule(env, name)
     if rule == bt_none() { return }
+    if ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() && listed(name, "|read_file|read_line|read_all|spawn|join|submit|") {
+        // Spec Builtin Functions: these failures contain static runtime messages
+        own_rec_join_result_mode(record, index, om_static()); return
+    }
     if rule == bt_zero() && leaf.ty >= 0 && own_has_drop((*env).ot, leaf.ty) { own_rec_join_result_mode(record, index, om_owned()); return }
     if rule == bt_zero() || rule == bt_leak() || rule == own_sum_bt_static() {
         own_rec_join_result_mode(record, index, om_static())
@@ -56,20 +60,39 @@ func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) 
     }
     if rule == own_sum_bt_calls_one() || rule == own_sum_bt_calls_two() { functional_result(env, record, index, name); return }
     own_rec_join_result_mode(record, index, om_owned())
+    if listed(name, "|vec_map|vec_filter|map_keys|") && has_alias_elements(env, leaf.ty) { own_rec_set_shared_result(record, index) }
     if rule == bt_move() || rule == own_sum_bt_arrived() { own_rec_set_shared_result(record, index) }
 }
 
-// I3 specifies callback effects, but no storage lifetime for the allocating slice
-// results of map/filter, or ownership of fold's seed and reduce's first element
-// K1 forbids guessing owned for a slice; leave those mode-carrying cases faulting
+// Spec Functional Concepts/Core Builtins: map/filter allocate fresh storage
+// Elements are copied scalars or aliases of resources/views, not deep clones
+// S2 has no collection-element leaves; shared_result records those aliases
 func functional_result(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
+    if str_eq(name, "foreach") { return }
     leaf: OwnResultRec = own_rec_result(record, index)
-    if leaf.ty < 0 || own_class((*env).ot, leaf.ty) == oc_unground() { return }
-    if str_eq(name, "reduce") && ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() {
-        // E1/MD1: reduce's error is constructed from static text
+    if str_eq(name, "reduce") && leaf.ty >= 0 && ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() {
         own_rec_join_result_mode(record, index, om_static()); return
     }
-    fault_raise(FaultClass.Internal, "internal: the builtin '" + name + "' has a calls rule but no result ownership rule yet")
+    own_rec_join_result_mode(record, index, om_owned())
+    if str_eq(name, "fold") || str_eq(name, "reduce") || str_eq(name, "vec_fold") {
+        // S4 is the fixed callback shape; concrete calls refine it from their records
+        own_rec_set_shared_result(record, index); return
+    }
+    if has_alias_elements(env, leaf.ty) { own_rec_set_shared_result(record, index) }
+}
+
+func has_alias_elements(env: *OwnModeEnv, actual: int64) -> bool {
+    if actual < 0 { return true }
+    node: TyNode = ty_get((*(*env).ot).ty, actual)
+    if node.kind == tyk_array() || node.kind == tyk_slice() { return !own_is_plainish((*env).ot, node.a) }
+    if node.kind == tyk_ptr() {
+        element: int64 = own_field_type((*env).ot, ty_name((*(*env).ot).ty, node.a), "data")
+        if element >= 0 && ty_get((*(*env).ot).ty, element).kind == tyk_rawptr() {
+            return !own_is_plainish((*env).ot, ty_get((*(*env).ot).ty, element).a)
+        }
+        return true
+    }
+    return own_class((*env).ot, actual) == oc_unground()
 }
 
 func take_to(env: *OwnModeEnv, record: *OwnRec, index: int64, destination: int64, parameter: int64) -> void {
@@ -82,13 +105,19 @@ func take_to(env: *OwnModeEnv, record: *OwnRec, index: int64, destination: int64
 func transfer_bits(env: *OwnModeEnv, record: *OwnRec, name: string) -> void {
     if listed(name, "|alloc|move|locked_new|") { take_to(env, record, 0, dest_result(), -1) }
     if listed(name, "|join|await|await_timeout|try_poll|async_run|detach|thread_detach|unlock_guard|") { take_to(env, record, 0, dest_released(), -1) }
+    if listed(name, "|spawn|submit|") { take_to(env, record, 0, dest_unknown(), -1) }
     if listed(name, "|leak|str_leak|into_raw|") { take_to(env, record, 0, dest_unknown(), -1) }
     if listed(name, "|vec_push|chan_send|chan_try_send|") { take_to(env, record, 1, dest_unknown(), 0) }
     if str_eq(name, "vec_set") { take_to(env, record, 2, dest_unknown(), 0) }
     if str_eq(name, "map_put") { take_to(env, record, 1, dest_unknown(), 0); take_to(env, record, 2, dest_unknown(), 0) }
     if str_eq(name, "complete") { take_to(env, record, 1, dest_unknown(), 0); take_to(env, record, 2, dest_unknown(), 0) }
     if str_eq(name, "complete_raw") { take_to(env, record, 2, dest_unknown(), 0); take_to(env, record, 3, dest_unknown(), 0) }
-    if listed(name, "|cptr|str_ptr|into_raw|") { own_rec_set_raw(record, 0) }
+    if listed(name, "|cptr|str_ptr|into_raw|str_from_raw|str_copy_from|str_adopt|cstr|ptr_add|void_to_raw|from_raw|future_wrap|complete_raw|") { own_rec_set_raw(record, 0) }
+    if str_eq(name, "str_adopt") {
+        // Spec The string builtins: adoption transfers the raw buffer to the string
+        own_rec_set_take(record, 0); own_rec_add_dest(record, 0, dest_result(), -1)
+    }
+    if str_eq(name, "future_free") { take_to(env, record, 0, dest_released(), -1) }
     if listed(name, "|free|debug_free|future_free|") {
         own_rec_set_mutates(record, 0)
         release_whole(env, record, 0)
