@@ -1,0 +1,109 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ty
+@import ownclass
+@import ownrec
+@import ownsum
+@import ownsumstate
+
+/** Checks the contract facts that separate the matrix's legal and refused shapes
+ *  @params result - Stable summary records and conformance findings
+ *  @params name - The case name of a legal record or its refused twin
+ *  @returns {void} - Faults if a required owner-pass fact was lost */
+export func own_sum_check_case(result: *OwnSumModule, name: string) -> void {
+    require((*result).function_count > 0, name + " has a ground body")
+    check_take(result, name)
+    check_results(result, name)
+    check_effects(result, name)
+    check_conformance(result, name)
+    check_generics(result, name)
+}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: summary matrix failed: " + message) }
+}
+
+func record_named(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: summary matrix lacks record " + name) }
+    }
+    return own_rec_new((*(*(*result).env).ot).ty, name, alloc(vec_new()), alloc(vec_new()), -1)
+}
+
+func check_take(result: *OwnSumModule, name: string) -> void {
+    if str_eq(name, "take_with_move_ok") || str_eq(name, "own_take_needs_move_fail") {
+        require(own_rec_param(record_named(result, "take_member"), 0).take, "S1 member move takes the whole parameter")
+    }
+    if str_eq(name, "free_does_not_take") { require(!own_rec_param(record_named(result, "release_only"), 0).take, "S1 free does not take") }
+    if !str_contains(name, "using_method_") { return }
+    record: *OwnRec = record_named(result, "Rec.alloc_into")
+    require(own_rec_param_count(record) == 3, "S7 receiver, allocator, ordinary argument")
+    require(!own_rec_param(record, 0).take && !own_rec_param(record, 1).take, "S7 receiver and allocator borrow")
+    require(own_rec_param(record, 2).take, "S7 takes the ordinary argument")
+    caller: *OwnRec = record_named(result, "caller")
+    require(!own_rec_param(caller, 0).take && !own_rec_param(caller, 1).take && own_rec_param(caller, 2).take, "S7 call propagation keeps alignment")
+}
+
+func check_results(result: *OwnSumModule, name: string) -> void {
+    if str_eq(name, "error_literal") { require(own_rec_result(record_named(result, "literal"), 0).mode == om_static(), "K2 error literal has the builtin type") }
+    if str_eq(name, "owning_assertion_ok") { require(own_rec_result(record_named(result, "give"), 0).mode == om_owned(), "S2 owning assertion inferred") }
+    if str_eq(name, "owning_assertion_fail") { require(own_rec_result(record_named(result, "give"), 0).mode == om_borrowed(), "S2 owning assertion is not trusted") }
+    if str_eq(name, "owned_static_join") { require(own_rec_result(record_named(result, "choose"), 0).mode == om_owned(), "S2 owned joins static") }
+    if str_eq(name, "owning_tuple_ok") || str_eq(name, "owned_view_tuple") {
+        record: *OwnRec = record_named(result, "pair")
+        require(own_rec_result_count(record) == 2 && own_rec_result(record, 0).mode == om_owned(), "S2 owned tuple member")
+        mut expected: int64 = om_owned()
+        if str_eq(name, "owned_view_tuple") { expected = om_borrowed() }
+        require(own_rec_result(record, 1).mode == expected, "S2 independent tuple leaves")
+    }
+    if str_contains(name, "passthrough") { require(vec_contains(own_rec_result(record_named(result, "id"), 0).views, 0), "S5 passthrough views its argument") }
+    if str_contains(name, "own_call_field_") { require(vec_contains(own_rec_result(record_named(result, "read_field"), 0).views, 0), "S8 field retains call-result origin") }
+    if str_contains(name, "summary_view_") || str_eq(name, "near_view_deep_store_fail") {
+        require(own_rec_result(record_named(result, "name_of"), 0).near == !str_eq(name, "summary_view_far_fail"), "S5a owning versus nonowning path")
+    }
+}
+
+func check_effects(result: *OwnSumModule, name: string) -> void {
+    if str_eq(name, "summary_plain_store_releases_nothing_ok") || str_eq(name, "summary_transitive_release_fail") {
+        bump: OwnParamRec = own_rec_param(record_named(result, "bump"), 0)
+        require(bump.mutates && vec_len(bump.releases) == 0 && !bump.releases_top, "S3 plain store has no release")
+        require(vec_len(own_rec_param(record_named(result, "bump2"), 0).releases) > 0, "S3 transitive resource release")
+    }
+    if str_eq(name, "iface_method_call_ends_view_fail") { require(own_rec_param(record_named(result, "caller"), 1).releases_top, "S4 interface call releases top") }
+    if str_eq(name, "method_reads_self_ok") { require(!own_rec_param(record_named(result, "Rec.show"), 0).take, "S6 self borrows") }
+    if str_eq(name, "self_owned_field_store_ok") { require(vec_len(own_rec_param(record_named(result, "Rec.add"), 0).releases) > 0, "S6a store releases self member") }
+    if str_eq(name, "self_borrowed_store_fail") { require(!own_rec_param(record_named(result, "Rec.keep"), 1).take, "S6a borrowed store never invents a take") }
+}
+
+func has_finding(result: *OwnSumModule, rule: string) -> bool {
+    for i in 0..vec_len((*result).findings) { if str_eq(vec_get((*result).findings, i).rule, rule) { return true } }
+    return false
+}
+
+func check_conformance(result: *OwnSumModule, name: string) -> void {
+    if str_eq(name, "own_fnvalue_view_result_fail") || str_eq(name, "own_iface_getter_view_fail") { require(has_finding(result, "V7"), "V7 borrowed result refuses conversion") }
+    if str_eq(name, "own_fnvalue_owned_result_ok") { require(!has_finding(result, "V7"), "V7 owned result conforms") }
+    if str_eq(name, "method_moves_self_fail") { require(has_finding(result, "S6"), "S6 cannot move self") }
+    if !starts_with(name, "iface_method_") || str_eq(name, "iface_method_call_ends_view_fail") { return }
+    require(has_finding(result, "V7a") == ends_with(name, "_fail"), "V7a inline resource/raw boundary")
+}
+
+func check_generics(result: *OwnSumModule, name: string) -> void {
+    if !starts_with(name, "vec_filter_") && !str_eq(name, "map_keys_string_fail") { return }
+    names: *Vector<string> = map_keys((*result).recs)
+    mut has_instance: bool = false
+    for i in 0..vec_len(names) {
+        key: string = vec_get(names, i)
+        if !str_eq(base_type_name(key), "vec_push") || str_eq(key, "vec_push") { continue }
+        has_instance = true
+        parameter: OwnParamRec = own_rec_param(record_named(result, key), 1)
+        require(parameter.take == !str_eq(name, "vec_filter_plain_ok"), "G1 only the resource instance takes the copied element")
+    }
+    require(has_instance, "G1 exercised a concrete vec_push instance")
+}

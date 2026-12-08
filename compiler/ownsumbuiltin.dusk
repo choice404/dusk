@@ -23,15 +23,31 @@
  *  @params graph - The ground graph
  *  @returns {void} - Populates fixed records before any mode judgment */
 export func own_sum_seed_records(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
+    own_sum_seed_census(env, graph, false)
+}
+
+/** Seeds fixed records with an optional census approximation for known unruled names
+ *  @params env - The environment with resolved callees
+ *  @params graph - The ground graph
+ *  @params is_unruled_bodyless - True only when a census explicitly requests S4
+ *  @returns {*Map<string, int64>} - Unruled builtin names and distinct ground call counts */
+export func own_sum_seed_census(env: *OwnModeEnv, graph: *OwnSumGraph, is_unruled_bodyless: bool) -> *Map<string, int64> {
+    counts: *Map<string, int64> = alloc(map_new())
+    seen: *Map<int64, bool> = alloc(map_new())
     own_sum_register_builtins(env)
     seed_foreigns(env, has_callbacks(env, graph))
     for k in 0..vec_len((*graph).nodes) {
         events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, k).events
         for j in 0..vec_len(events) {
             event: OwnSumEvent = vec_get(events, j)
-            if event.kind == ev_enter_expr() && own_expr_shape(vec_get((*(*env).ast).exprs, event.id).kind) == xs_call() { seed_call(env, graph, event.id) }
+            if event.kind != ev_enter_expr() || map_has(seen, event.id) { continue }
+            if own_expr_shape(vec_get((*(*env).ast).exprs, event.id).kind) != xs_call() { continue }
+            // Lambda bodies also occur in their enclosing function's events
+            map_put(seen, event.id, true)
+            seed_call(env, graph, event.id, is_unruled_bodyless, counts)
         }
     }
+    return counts
 }
 
 func seed_foreigns(env: *OwnModeEnv, can_callback: bool) -> void {
@@ -79,7 +95,7 @@ func callback_call(env: *OwnModeEnv, id: int64) -> bool {
     return false
 }
 
-func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
+func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, is_unruled_bodyless: bool, counts: *Map<string, int64>) -> void {
     name: string = own_callee_name(env, id)
     if map_has((*graph).indices, name) || sig_is_foreign((*(*env).ot).sigs, name) { return }
     if str_len(variant_owner((*(*env).ot).sigs, name)) > 0 { return }
@@ -87,13 +103,35 @@ func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
     result: int64 = unwrap_or(map_get((*env).expr_ty, id), -1)
     base: string = base_type_name(name)
     rule: int64 = own_builtin_rule(env, base)
-    if rule == bt_unruled() { fault_raise(FaultClass.Internal, "internal: the builtin '" + base + "' has no summary rule in the book") }
+    if rule == bt_unruled() {
+        if !is_unruled_bodyless { fault_raise(FaultClass.Internal, "internal: the builtin '" + base + "' has no summary rule yet") }
+        seed_unruled_call(env, id, base, parameters, result)
+        map_put(counts, base, unwrap_or(map_get(counts, base), 0) + 1)
+        return
+    }
     if rule > 0 { seed_builtin_call(env, id, base, parameters, result); return }
     if starts_with(name, "fnvalue#") || str_contains(name, "#dispatch") {
         if !map_has((*env).recs, name) { map_put((*env).recs, name, own_sum_opaque_record(env, name, parameters, result)) }
         return
     }
     fault_raise(FaultClass.Internal, "internal: the summary call '" + name + "' has no body, foreign declaration, dispatch, or builtin rule")
+}
+
+func seed_unruled_call(env: *OwnModeEnv, id: int64, name: string, parameters: *Vector<int64>, result: int64) -> void {
+    mut declared: int64 = result
+    if declared < 0 { declared = ty_unknown((*(*env).ot).ty) }
+    key: string = name + "$ground$" + ty_src((*(*env).ot).ty, ty_func((*(*env).ot).ty, parameters, declared))
+    if !map_has((*env).recs, key) {
+        record: *OwnRec = own_sum_opaque_record(env, key, parameters, declared)
+        // S4 census approximation: widen every parameter, even a known plain value
+        // Keep S4's refused view/function results rather than inventing their storage
+        for i in 0..vec_len(parameters) {
+            own_rec_set_mutates(record, i)
+            own_rec_set_releases_top(record, i)
+        }
+        map_put((*env).recs, key, record)
+    }
+    map_put((*env).callees, id, key)
 }
 
 // S3/G1: share a name's fixed result shape; a polymorphic result uses a ground
