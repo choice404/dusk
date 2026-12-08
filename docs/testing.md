@@ -193,7 +193,9 @@ the clean bit `ok` already checks.
 
 `tests/goldens.manifest` is the golden suite, and it holds only records the
 previous release's runner can read, since `tools/runner-differential.sh` runs
-that runner over it: no `flags` field and no special newer than the release.
+that runner over it: no `flags` field and no special newer than the release. A
+record holding an `env` field stays in the suite, and the differential leaves it
+out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
 the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
@@ -547,7 +549,9 @@ release's runner source out of git at the tag you name, builds it with the
 previous release's compiler in a tree of its own, and runs it over the current
 manifest beside the runner built from this tree. Both reports must be byte
 identical and both must pass, so a reworded line or a comparison that drifted
-shows up as a difference rather than as a suite that still says green.
+shows up as a difference rather than as a suite that still says green. A record holding a field the previous runner's lint does not know, listed in the
+script, is dropped from the shared copy both runners read, and the script prints
+how many it dropped and their names.
 
 ```sh
 tools/runner-differential.sh v1.15.0 /path/to/v1.15.0/dusk target/dusk-out/dusk
