@@ -1,0 +1,114 @@
+// tcgroundmerge: the two ways the ground pass combines written types. Branch tails merge
+// position by position, an interface winning over a struct or the wildcard at any depth,
+// and a written type is laid over the erased one the pass inferred, keeping the erased
+// type everywhere the written one adds no interface.
+
+@paradigm procedural
+
+@import std.vector
+@import std.map
+@import ty
+@import tcstate
+@import tciface
+
+/** Two branch tails' written types merged: an interface over a struct or the wildcard,
+ *  child by child within a tuple, an array, a slice, a pointer, a collector, a future, or
+ *  a function signature of one shape, otherwise the first that holds no wildcard
+ *  @params tc - The ground checker
+ *  @params first - The merge so far, or -1
+ *  @params second - The next tail's written type, or -1
+ *  @returns {int64} - The merged type, or -1 when neither has one */
+export func merge_written(tc: *TypeChecker, first: int64, second: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    if first < 0 { return second }
+    if second < 0 { return first }
+    if is_iface_ty(tc, first) { return first }
+    if is_iface_ty(tc, second) { return second }
+    f: TyNode = ty_get(t, first)
+    g: TyNode = ty_get(t, second)
+    if f.kind == tyk_unknown() { return second }
+    if g.kind == tyk_unknown() || !same_shape(f, g) { return first }
+    if is_wrapper(f.kind) { return rewrap(t, f, merge_written(tc, f.a, g.a)) }
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..f.len { vec_push(members, merge_written(tc, kid(t, f, i), kid(t, g, i))) }
+    if f.kind == tyk_tuple() { return ty_tuple(t, members) }
+    if f.kind == tyk_func() { return ty_func(t, members, merge_written(tc, f.a, g.a)) }
+    return first
+}
+
+/** A written type laid over the erased type the pass inferred: each interface the
+ *  written type holds put back where it stands, the erased type kept everywhere else
+ *  @params tc - The ground checker
+ *  @params written - The written type
+ *  @params erased - The erased type, or -1 when the pass kept none
+ *  @returns {int64} - The combined type */
+export func overlay_written(tc: *TypeChecker, written: int64, erased: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    if erased < 0 || is_iface_ty(tc, written) { return written }
+    w: TyNode = ty_get(t, written)
+    e: TyNode = ty_get(t, erased)
+    if e.kind == tyk_unknown() { return written }
+    if !same_shape(w, e) || !ty_holds_iface(tc, written) { return erased }
+    if is_wrapper(e.kind) { return rewrap(t, e, overlay_written(tc, w.a, e.a)) }
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.len { vec_push(members, overlay_written(tc, kid(t, w, i), kid(t, e, i))) }
+    if e.kind == tyk_tuple() { return ty_tuple(t, members) }
+    if e.kind == tyk_func() { return ty_func(t, members, overlay_written(tc, w.a, e.a)) }
+    return erased
+}
+
+/** Whether a type holds a declared interface anywhere: itself, a member, an element, a
+ *  pointee, a function's parameter or return
+ *  @params tc - The checker holding the declared interfaces
+ *  @params id - The type
+ *  @returns {bool} - True when an interface is anywhere in it */
+export func ty_holds_iface(tc: *TypeChecker, id: int64) -> bool {
+    t: *TyArena = (*tc).ty
+    if id < 0 { return false }
+    if is_iface_ty(tc, id) { return true }
+    n: TyNode = ty_get(t, id)
+    if (is_wrapper(n.kind) || n.kind == tyk_func()) && ty_holds_iface(tc, n.a) { return true }
+    if n.kind != tyk_tuple() && n.kind != tyk_func() { return false }
+    for i in 0..n.len {
+        if ty_holds_iface(tc, kid(t, n, i)) { return true }
+    }
+    return false
+}
+
+/** Whether a type is a declared interface by name
+ *  @params tc - The checker holding the declared interfaces
+ *  @params id - The type
+ *  @returns {bool} - True for a named interface */
+export func is_iface_ty(tc: *TypeChecker, id: int64) -> bool {
+    n: TyNode = ty_get((*tc).ty, id)
+    if n.kind != tyk_named() { return false }
+    return tc_has_iface(tc, ty_name((*tc).ty, id))
+}
+
+// The kinds that wrap one inner type
+func is_wrapper(k: int64) -> bool {
+    return k == tyk_ptr() || k == tyk_rawptr() || k == tyk_slice() || k == tyk_array() || k == tyk_collector() || k == tyk_future()
+}
+
+// Two types of one kind whose children line up: one arity for a tuple or a signature,
+// one length for an array
+func same_shape(f: TyNode, g: TyNode) -> bool {
+    if f.kind != g.kind { return false }
+    if f.kind == tyk_array() { return f.w == g.w }
+    if f.kind == tyk_tuple() || f.kind == tyk_func() { return f.len == g.len }
+    return is_wrapper(f.kind)
+}
+
+// A wrapper of one kind over a new inner type
+func rewrap(t: *TyArena, n: TyNode, inner: int64) -> int64 {
+    if n.kind == tyk_ptr() { return ty_ptr(t, inner) }
+    if n.kind == tyk_rawptr() { return ty_rawptr(t, inner) }
+    if n.kind == tyk_slice() { return ty_slice(t, inner) }
+    if n.kind == tyk_collector() { return ty_collector(t, inner) }
+    if n.kind == tyk_future() { return ty_future(t, inner) }
+    return ty_array(t, inner, n.w)
+}
+
+func kid(t: *TyArena, n: TyNode, i: int64) -> int64 {
+    return vec_get((*t).kids, n.off + i)
+}
