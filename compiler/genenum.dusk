@@ -404,9 +404,15 @@ func ge_tail_ty_of(s: *GenFuncState, tail_id: int64, ename: string, pat_id: int6
     // A try is no branch; it types through the static walk, which knows it
     if ex.kind == xk_try() { return static_expr_ty(s, tail_id) }
     ty: int64 = static_expr_ty(s, tail_id)
-    // A tuple literal naming a payload binder or an arm local types those members through
-    // the frame chain, since the static walk answers void for them
-    if ex.kind == xk_tuple() && ge_tuple_has_void(c, ty) { return ge_tuple_tail_ty(s, ex, ename, pat_id, body_id, chain) }
+    // A tail reading a payload binder or an arm local types through the frame chain, which
+    // knows those names first: the static walk answers void for them, or the type of an
+    // outer local they shadow
+    isChained: bool = ge_reads_chain(s, tail_id, ename, pat_id, body_id, chain)
+    if ex.kind == xk_tuple() && (isChained || ge_cty_has_void(c, ty)) { return ge_tuple_tail_ty(s, ex, ty, ename, pat_id, body_id, chain) }
+    if isChained {
+        ct: int64 = ge_expr_ty(s, tail_id, ename, pat_id, body_id, chain)
+        if ct >= 0 { return ct }
+    }
     if vec_get(cty_nodes(c), ty).kind != ctyk_void() { return ty }
     if ex.kind == xk_int() { return cty_int(c, 64) }
     if ex.kind == xk_float() { return cty_f64(c) }
@@ -433,26 +439,53 @@ func ge_tail_ty_of(s: *GenFuncState, tail_id: int64, ename: string, pat_id: int6
     return -1
 }
 
-func ge_tuple_has_void(c: *CTyArena, ty: int64) -> bool {
+// Whether a cty is void or a tuple holding a void member at any depth
+func ge_cty_has_void(c: *CTyArena, ty: int64) -> bool {
     n: CTyNode = vec_get(cty_nodes(c), ty)
+    if n.kind == ctyk_void() { return true }
     if n.kind != ctyk_tuple() { return false }
     for i in 0..n.b {
-        if vec_get(cty_nodes(c), cty_tuple_elem(c, ty, i)).kind == ctyk_void() { return true }
+        if ge_cty_has_void(c, cty_tuple_elem(c, ty, i)) { return true }
     }
     return false
 }
 
-// A tuple literal tail typed member by member through the frame chain, or -1 when a
-// member does not answer
-func ge_tuple_tail_ty(s: *GenFuncState, ex: ExprNode, ename: string, pat_id: int64, body_id: int64, chain: *Vector<GeArmFrame>) -> int64 {
+// Whether an expression reads a name the frame chain binds, a payload binder or an arm's
+// own local, through the operand forms ge_expr_ty types
+func ge_reads_chain(s: *GenFuncState, id: int64, ename: string, pat_id: int64, body_id: int64, chain: *Vector<GeArmFrame>) -> bool {
     a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() { return ge_chain_local(s, ast_name(a, e.a), ename, pat_id, body_id, chain) >= 0 }
+    if e.kind == xk_field() || e.kind == xk_index() { return ge_reads_chain(s, e.a, ename, pat_id, body_id, chain) }
+    if e.kind == xk_unary() { return ge_reads_chain(s, e.b, ename, pat_id, body_id, chain) }
+    if e.kind == xk_binary() && e.a <= bop_mod() {
+        return ge_reads_chain(s, e.b, ename, pat_id, body_id, chain) || ge_reads_chain(s, e.c, ename, pat_id, body_id, chain)
+    }
+    if e.kind != xk_tuple() { return false }
+    for i in 0..e.b {
+        if ge_reads_chain(s, vec_get((*a).kids, e.a + i), ename, pat_id, body_id, chain) { return true }
+    }
+    return false
+}
+
+// A tuple literal tail typed member by member: a member reading a chained name, or one the
+// static walk left void, through the frame chain, and every other member at the type the
+// static walk gave it, so a suffixed literal keeps its width. -1 when a member does not
+// answer
+func ge_tuple_tail_ty(s: *GenFuncState, ex: ExprNode, static_ty: int64, ename: string, pat_id: int64, body_id: int64, chain: *Vector<GeArmFrame>) -> int64 {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
     members: *Vector<int64> = alloc(vec_new())
     for i in 0..ex.b {
-        t: int64 = ge_tail_ty(s, vec_get((*a).kids, ex.a + i), ename, pat_id, body_id, chain)
+        member_id: int64 = vec_get((*a).kids, ex.a + i)
+        mut t: int64 = cty_tuple_elem(c, static_ty, i)
+        if ge_reads_chain(s, member_id, ename, pat_id, body_id, chain) || ge_cty_has_void(c, t) {
+            t = ge_tail_ty(s, member_id, ename, pat_id, body_id, chain)
+        }
         if t < 0 { return -1 }
         vec_push(members, t)
     }
-    return cty_tuple_make(genctx_ctys((*s).ctx), members)
+    return cty_tuple_make(c, members)
 }
 
 // The cty of an expression a result-slot walk must type before the arm's own bindings

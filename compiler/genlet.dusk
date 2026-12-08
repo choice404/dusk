@@ -57,11 +57,64 @@ func gl_branching(e: ExprNode) -> bool {
     return e.kind == xk_ifexpr() || e.kind == xk_match()
 }
 
+// Whether a block ends by leaving it: a return, a break, a continue, or a branching value
+// every arm of which leaves
+func gl_block_diverges(a: *Ast, block_id: int64) -> bool {
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    if b.len == 0 { return false }
+    st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1))
+    if st.kind == sk_return() || st.kind == sk_break() || st.kind == sk_continue() { return true }
+    if st.kind == sk_expr() { return gen_value_diverges(a, st.a) }
+    return false
+}
+
+/** Whether a branching value leaves on every arm, so it yields nothing to store
+ *  @params a - The module
+ *  @params id - The value expression
+ *  @returns {bool} - True for an if or a match whose every arm returns, breaks, or continues */
+export func gen_value_diverges(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ifexpr() { return gl_block_diverges(a, e.b) && gl_block_diverges(a, e.c) }
+    if e.kind != xk_match() || e.c == 0 { return false }
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        if !gl_block_diverges(a, arm.body) { return false }
+    }
+    return true
+}
+
+/** Lowers a value every arm of which leaves: no arm stores, so a word slot stands in for
+ *  the value nothing receives, and the code after it is unreachable
+ *  @params s - The function state to emit into
+ *  @params id - The value expression */
+export func gen_diverging_value(s: *GenFuncState, id: int64) -> void {
+    word: int64 = cty_int(genctx_ctys((*s).ctx), 64)
+    gen_into_slot(s, id, word, gen_alloca(s, word))
+}
+
+// A destructuring binding whose value leaves on every arm binds each name to a slot of its
+// declared type, or a word, that nothing reachable reads
+func gl_diverging_let(s: *GenFuncState, st: StmtNode) -> void {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    gen_diverging_value(s, st.c)
+    for i in 0..st.b {
+        db: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a + i))
+        mut ty: int64 = cty_int(c, 64)
+        if db.ty >= 0 { ty = cty_lower_ast(c, a, db.ty) }
+        gs_bind(s, gs_copy(ast_name(a, db.name)), LocalVal { ty: ty, op: gen_alloca(s, ty) })
+    }
+}
+
 // Lowers a scalar binding and records its stack slot for later loads and stores.
 export func gen_let(s: *GenFuncState, sid: int64) -> void {
     a: *Ast = (*(*s).ctx).ast
     st: StmtNode = vec_get((*a).stmts, sid)
     c: *CTyArena = genctx_ctys((*s).ctx)
+    if st.b != 1 && gen_value_diverges(a, st.c) {
+        gl_diverging_let(s, st)
+        return
+    }
     if st.b != 1 {
         v0: Val = gen_expr(s, st.c)
         for di in 0..st.b {
