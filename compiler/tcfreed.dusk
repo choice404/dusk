@@ -1,0 +1,158 @@
+// tcfreed: The names a function frees anywhere in its body, read once before the body is
+// checked. A free or a deferred free of a name, or of a place rooted at it, counts in any
+// order and at any depth, and so does a binding whose value is rooted at a freed name,
+// since its pointer dies with the allocation.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import walkfault
+
+/** The names a function body frees, directly, through a place rooted at the name, or
+ *  through a binding rooted at a freed name
+ *  @params a - The module
+ *  @params body - The function's body block
+ *  @returns {*Map<string, int64>} - The freed names */
+export func body_freed_names(a: *Ast, body: int64) -> *Map<string, int64> {
+    freed: *Map<string, int64> = alloc(map_new())
+    roots: *Map<string, string> = alloc(map_new())
+    fw_block(a, body, freed, roots)
+    // A binding rooted at a freed name dies with it; a few rounds reach a chain of them
+    mut rounds: int64 = 0
+    while rounds < 4 {
+        for i in 0..map_len(roots) {
+            if map_has(freed, map_val_at(roots, i)) { map_put(freed, map_key_at(roots, i), 1) }
+        }
+        rounds++
+    }
+    return freed
+}
+
+// The name a place is rooted at, through fields, elements, and dereferences, or empty
+func fw_root(a: *Ast, id: int64) -> string {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() { return ast_name(a, e.a) }
+    if e.kind == xk_field() || e.kind == xk_index() { return fw_root(a, e.a) }
+    if e.kind == xk_unary() && e.a == uop_deref() { return fw_root(a, e.b) }
+    return ""
+}
+
+func fw_block(a: *Ast, id: int64, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    b: BlockNode = vec_get((*a).blocks, id)
+    for i in 0..b.len {
+        fw_stmt(a, vec_get((*a).kids, b.off + i), freed, roots)
+    }
+}
+
+func fw_stmt(a: *Ast, id: int64, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    s: StmtNode = vec_get((*a).stmts, id)
+    if s.kind == sk_let() {
+        fw_let(a, s, freed, roots)
+    } else if s.kind == sk_assign() || s.kind == sk_dassign() {
+        fw_expr(a, s.a, freed, roots)
+        if s.kind == sk_assign() { fw_expr(a, s.b, freed, roots) } else { fw_slice(a, s.b, s.c, freed, roots) }
+    } else if s.kind == sk_assign_op() {
+        fw_expr(a, s.b, freed, roots)
+        fw_expr(a, s.c, freed, roots)
+    } else if s.kind == sk_return() {
+        if s.a >= 0 { fw_expr(a, s.a, freed, roots) }
+    } else if s.kind == sk_defer() || s.kind == sk_expr() {
+        fw_expr(a, s.a, freed, roots)
+    } else if s.kind == sk_if() {
+        fw_expr(a, s.a, freed, roots)
+        fw_block(a, s.b, freed, roots)
+        if s.c >= 0 { fw_block(a, s.c, freed, roots) }
+    } else if s.kind == sk_while() {
+        fw_expr(a, s.a, freed, roots)
+        fw_block(a, s.b, freed, roots)
+    } else if s.kind == sk_for() {
+        fw_expr(a, s.b, freed, roots)
+        fw_block(a, s.c, freed, roots)
+    } else if s.kind == sk_match() {
+        fw_match(a, s.a, s.b, s.c, freed, roots)
+    } else if s.kind != sk_break() && s.kind != sk_continue() {
+        walker_unknown_stmt("fw_stmt", s.kind)
+    }
+}
+
+// A binding of one name records the root of its value, so a free of that root frees it
+func fw_let(a: *Ast, s: StmtNode, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    fw_expr(a, s.c, freed, roots)
+    if s.b != 1 { return }
+    root: string = fw_root(a, s.c)
+    if str_len(root) == 0 { return }
+    b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a))
+    map_put(roots, ast_name(a, b.name), root)
+}
+
+func fw_match(a: *Ast, scrut: int64, off: int64, len: int64, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    fw_expr(a, scrut, freed, roots)
+    for i in 0..len {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
+        fw_block(a, arm.body, freed, roots)
+    }
+}
+
+func fw_slice(a: *Ast, off: int64, len: int64, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    for i in 0..len {
+        fw_expr(a, vec_get((*a).kids, off + i), freed, roots)
+    }
+}
+
+// Records the root of a free's argument
+func fw_note_free(a: *Ast, e: ExprNode, freed: *Map<string, int64>) -> void {
+    if e.c != 1 { return }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    if callee.kind != xk_ident() || !str_eq(ast_name(a, callee.a), "free") { return }
+    root: string = fw_root(a, vec_get((*a).kids, e.b))
+    if str_len(root) > 0 { map_put(freed, root, 1) }
+}
+
+func fw_expr(a: *Ast, id: int64, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    if id < 0 { return }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_call() {
+        fw_note_free(a, e, freed)
+        fw_expr(a, e.a, freed, roots)
+        fw_slice(a, e.b, e.c, freed, roots)
+    } else if e.kind == xk_unary() || e.kind == xk_collect() {
+        fw_expr(a, e.b, freed, roots)
+    } else if e.kind == xk_binary() {
+        fw_expr(a, e.b, freed, roots)
+        fw_expr(a, e.c, freed, roots)
+    } else if e.kind == xk_field() || e.kind == xk_await() || e.kind == xk_try() || e.kind == xk_incdec() {
+        fw_expr(a, e.a, freed, roots)
+    } else if e.kind == xk_index() || e.kind == xk_range() {
+        fw_expr(a, e.a, freed, roots)
+        fw_expr(a, e.b, freed, roots)
+    } else if e.kind == xk_tuple() || e.kind == xk_array() || e.kind == xk_fstr() {
+        fw_slice(a, e.a, e.b, freed, roots)
+    } else {
+        fw_compound(a, e, freed, roots)
+    }
+}
+
+// The expression forms that hold blocks, fields by pairs, or do steps
+func fw_compound(a: *Ast, e: ExprNode, freed: *Map<string, int64>, roots: *Map<string, string>) -> void {
+    if e.kind == xk_struct_lit() {
+        for j in 1..e.c by 2 { fw_expr(a, vec_get((*a).kids, e.b + j), freed, roots) }
+    } else if e.kind == xk_lambda() {
+        fw_block(a, e.d, freed, roots)
+    } else if e.kind == xk_match() {
+        fw_match(a, e.a, e.b, e.c, freed, roots)
+    } else if e.kind == xk_ifexpr() {
+        fw_expr(a, e.a, freed, roots)
+        fw_block(a, e.b, freed, roots)
+        fw_block(a, e.c, freed, roots)
+    } else if e.kind == xk_do() {
+        for k in 0..e.c {
+            d: DoBindNode = vec_get((*a).do_binds, vec_get((*a).kids, e.b + k))
+            fw_expr(a, d.expr, freed, roots)
+        }
+    } else if !is_leaf_literal(e.kind) && e.kind != xk_ident() && e.kind != xk_sizeof_type() && e.kind != xk_zero_type() {
+        walker_unknown_expr("fw_expr", e.kind)
+    }
+}
