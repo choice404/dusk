@@ -1,0 +1,176 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.os
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import loader
+@import dump
+@import diag
+@import desugar
+@import resolve
+@import tcrun
+@import tcstate
+@import foriter
+@import mono
+@import monoemit
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownsum
+@import ownsumdata
+@import ownsumty
+@import ownsumreview
+@import ownsumentrysources
+
+/** Exercises authoritative std identity and the single file-aware summary entry
+ *  @params section - Positive projects or a missing/partial provenance refusal
+ *  @params program - Test executable path for loader discovery
+ *  @returns {void} - Prints stable records and faults if an entry guarantee is lost */
+export func own_sum_check_entry(section: string, program: string) -> void {
+    if str_eq(section, "review2entry-missing") || str_eq(section, "review2entry-partial") {
+        entry_case("R2_4_std_contracts", section, program)
+        return
+    }
+    require(str_eq(section, "review2entry"), "unknown entry section")
+    cases: string[] = ["R2_3_user_std_path", "R2_3_user_names", "R2_4_std_contracts"]
+    for i in 0..cases.len { entry_case(cases[i], section, program) }
+}
+
+func entry_case(name: string, section: string, program: string) -> void {
+    path: string = own_sum_entry_project(name)
+    println("case " + name)
+    loaded: Program = load_project(path, program, false)
+    for i in 0..vec_len(loaded.errors) { printerr(vec_get(loaded.errors, i).msg) }
+    require(loaded.has_module && vec_len(loaded.errors) == 0, "entry project failed to load")
+    check_files(loaded.files, name)
+    expanded: *Mono = ground_project(loaded)
+    summarize_project(loaded, expanded, name, section)
+}
+
+func ground_project(loaded: Program) -> *Mono {
+    desugar(loaded.module)
+    check_errors(resolve_check(loaded.module, loaded.files), "resolve")
+    checker: *TypeChecker = typeck_run_with_info(loaded.module, compute_escape_info(loaded.module), loaded.files)
+    check_errors((*checker).errors, "surface")
+    foriter(loaded.module, (*checker).for_iters, (*checker).for_iter_asts)
+    mut root_end: int64 = 9223372036854775807
+    if vec_len(loaded.files) > 1 { root_end = vec_get(loaded.files, 1).base }
+    expanded: *Mono = mono_expand_at(loaded.module, (*checker).ty, root_end)
+    check_errors((*expanded).diags, "mono")
+    return expanded
+}
+
+func summarize_project(loaded: Program, expanded: *Mono, name: string, section: string) -> void {
+    module: *Ast = mono_ground(expanded)
+    own_sum_review_edits(module)
+    signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
+    collect_sigs(signatures)
+    types: *OwnTypes = own_types_new((*signatures).ty, signatures)
+    table: *Map<int64, int64> = own_sum_type_module(types, module)
+    files: *Vector<FileSrc> = entry_files(loaded.files, section)
+    result: *OwnSumModule = own_sum_module(types, module, table, files, false, ignore_phase)
+    if str_eq(name, "R2_4_std_contracts") { check_std(result) }
+    else { check_user(result, name) }
+    print_records(result)
+    print_findings(result)
+}
+
+func entry_files(files: *Vector<FileSrc>, section: string) -> *Vector<FileSrc> {
+    if str_eq(section, "review2entry-missing") { return alloc(vec_new()) }
+    if !str_eq(section, "review2entry-partial") { return files }
+    partial: *Vector<FileSrc> = alloc(vec_new())
+    vec_push(partial, vec_get(files, 0))
+    return partial
+}
+
+func check_files(files: *Vector<FileSrc>, name: string) -> void {
+    mut has_expected_file: bool = false
+    for i in 0..vec_len(files) {
+        file: FileSrc = vec_get(files, i)
+        if str_eq(name, "R2_3_user_std_path") && str_eq(file.module, "lib.std.vector") {
+            require(!file.is_std, "a user lib/std path acquired the loader std marker")
+            has_expected_file = true
+        }
+        if str_eq(name, "R2_3_user_names") && str_eq(file.module, "helper") {
+            require(!file.is_std, "user names acquired the loader std marker")
+            has_expected_file = true
+        }
+        if str_eq(name, "R2_4_std_contracts") && str_eq(file.module, "std.vector") {
+            require(file.is_std, "the real vector module lost the loader std marker")
+            has_expected_file = true
+        }
+    }
+    require(has_expected_file, "the loader did not register the expected project module")
+}
+
+func check_user(result: *OwnSumModule, name: string) -> void {
+    if str_eq(name, "R2_3_user_std_path") {
+        names: string[] = ["vec_len", "vec_get", "caller", "caller_get"]
+        for i in 0..names.len { require_release(result, names[i], 0) }
+        require(!map_has((*(*result).graph).builtin_names, "vec_len"), "user vector retained a std identity")
+        return
+    }
+    names: string[] = ["trim", "vec_len", "atom_str$int64", "detach", "use_trim", "use_len", "use_generic", "use_detach", "local_named"]
+    for i in 0..names.len { require_release(result, names[i], 0) }
+    require_release(result, "param_named", 1)
+    require_release(result, "param_named2", 1)
+    require(own_rec_param(record_at(result, "param_named"), 0).calls, "intrinsic-named callback lost calls")
+    require(own_rec_param(record_at(result, "param_named2"), 0).calls, "std-named callback lost calls")
+}
+
+func check_std(result: *OwnSumModule) -> void {
+    push: OwnParamRec = own_rec_param(record_at(result, "audit_push"), 1)
+    require(push.take && vec_contains(push.dest_params, 0), "std vec_push lost its taking destination")
+    replace: OwnParamRec = own_rec_param(record_at(result, "audit_set"), 2)
+    require(replace.take && vec_contains(replace.dest_params, 0), "std vec_set lost its taking destination")
+    require_release(result, "audit_set", 0)
+    require_release(result, "audit_take", 0)
+    require(own_rec_param(record_at(result, "audit_remove"), 0).releases_top, "std map_remove lost top")
+    require(str_eq(unwrap_or(map_get((*(*result).graph).builtin_names, "vec_push$string"), ""), "vec_push"), "ground std instance lost its identity")
+    leaf: OwnResultRec = own_rec_result(record_at(result, "audit_get"), 0)
+    require(leaf.mode == om_borrowed() && vec_contains(leaf.views, 0), "std vec_get lost its result view")
+}
+
+func require_release(result: *OwnSumModule, name: string, index: int64) -> void {
+    parameter: OwnParamRec = own_rec_param(record_at(result, name), index)
+    require(parameter.mutates && (parameter.releases_top || vec_len(parameter.releases) > 0), "release lost in " + name)
+}
+
+func record_at(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: an entry fixture lost record " + name) }
+    }
+    return own_rec_new((*(*(*result).env).ot).ty, name, alloc(vec_new()), alloc(vec_new()), -1)
+}
+
+func print_records(result: *OwnSumModule) -> void {
+    names: *Vector<string> = own_sorted_strings(map_keys((*result).recs))
+    for i in 0..vec_len(names) {
+        print(own_rec_text((*(*(*result).env).ot).ty, record_at(result, vec_get(names, i))))
+    }
+}
+
+func print_findings(result: *OwnSumModule) -> void {
+    for i in 0..vec_len((*result).findings) {
+        finding: OwnSumFinding = vec_get((*result).findings, i)
+        println("finding " + finding.function + " " + finding.rule + " " + int_to_string(finding.lo) + ":" + int_to_string(finding.hi))
+    }
+}
+
+func check_errors(errors: *Vector<SpanDiagnostic>, phase: string) -> void {
+    for i in 0..vec_len(errors) { printerr(phase + ": " + vec_get(errors, i).msg) }
+    require(vec_len(errors) == 0, "entry project failed " + phase)
+}
+
+func ignore_phase(phase: string) -> void {}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: " + message) }
+}

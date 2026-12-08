@@ -46,6 +46,7 @@
 @import ownsumuntypedtest
 @import ownsumanchorscheck
 @import ownsumprecisioncheck
+@import ownsumentrycheck
 
 func source_text() -> string {
     lines: string[] = [
@@ -99,9 +100,12 @@ func check_errors(errors: *Vector<SpanDiagnostic>, phase: string) -> void {
     if vec_len(errors) > 0 { fault_raise(FaultClass.Internal, "internal: the summary fixture failed " + phase) }
 }
 
-func ground_source(source: string) -> *Mono {
+struct OwnSumTestGround { expanded: *Mono, files: *Vector<FileSrc> }
+
+func ground_source(source: string) -> OwnSumTestGround {
     module: *Ast = parse_source(source)
     files: *Vector<FileSrc> = alloc(vec_new())
+    vec_push(files, FileSrc { path: "ownsumtest.dusk", base: 0, src: source, len: str_len(source), lines: line_table_new(), module: "ownsumtest", is_std: false })
     desugar(module)
     check_errors(resolve_check(module, files), "resolve")
     // The real front end exposes this through tcrun's dependencies; S imports no 1.x summaries
@@ -110,20 +114,21 @@ func ground_source(source: string) -> *Mono {
     foriter(module, (*checker).for_iters, (*checker).for_iter_asts)
     expanded: *Mono = mono_expand(module, (*checker).ty)
     check_errors((*expanded).diags, "mono")
-    return expanded
+    return OwnSumTestGround { expanded: expanded, files: files }
 }
 
 func section_scc() -> void {
-    expanded: *Mono = ground_source(source_text())
+    ground: OwnSumTestGround = ground_source(source_text())
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
-    result: *OwnSumModule = own_sum_module(types, module, table)
+    result: *OwnSumModule = own_sum_module(types, module, table, ground.files, false, ignore_phase)
     own_sum_check_fixture(result)
     own_sum_check_stress(vec_get((*(*result).graph).nodes, 0))
-    check_incomplete(module)
+    check_incomplete(module, ground.files)
     check_moves()
     print_components(result)
     print_stats(result)
@@ -158,6 +163,7 @@ func print_records(types: *OwnTypes, result: *OwnSumModule) -> void {
 }
 
 func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len == 2 && starts_with(argv[1], "review2entry") { own_sum_check_entry(argv[1], argv[0]); return 0 }
     if argv.len == 2 && str_eq(argv[1], "review2anchorprecision") { section_review2anchorprecision(); return 0 }
     if argv.len == 2 && str_eq(argv[1], "review2anchors") { section_review2anchors(); return 0 }
     if argv.len == 2 && starts_with(argv[1], "probe-") { own_sum_run_probe(substring(argv[1], 6, str_len(argv[1])), argv[0]); return 0 }
@@ -179,14 +185,15 @@ func section_review3(program: string) -> void {
 }
 
 func section_untyped() -> void {
-    expanded: *Mono = ground_source(own_sum_untyped_source())
+    ground: OwnSumTestGround = ground_source(own_sum_untyped_source())
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
     own_sum_untyped_edits(module, table)
-    result: *OwnSumModule = own_sum_module(types, module, table)
+    result: *OwnSumModule = own_sum_module(types, module, table, ground.files, false, ignore_phase)
     own_sum_check_untyped(result)
     own_sum_check_objects(types, module)
 }
@@ -194,26 +201,27 @@ func section_untyped() -> void {
 func section_census(section: string) -> void {
     mut source: string = own_sum_census_source()
     if str_eq(section, "census-unknown") { source = own_sum_fault_source("unknown") }
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     if str_eq(section, "census-unknown") { own_sum_fault_edits(module) }
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
-    result: *OwnSumModule = own_sum_module_for_census(types, module, table, true)
+    result: *OwnSumModule = own_sum_module(types, module, table, ground.files, true, ignore_phase)
     own_sum_check_census(result)
-    if str_eq(section, "census-strict") { own_sum_module(types, module, table); return }
+    if str_eq(section, "census-strict") { own_sum_module(types, module, table, ground.files, false, ignore_phase); return }
     println("census: complete builtin rules, recursive raw effects, and tuple results passed")
 }
 
-func check_incomplete(module: *Ast) -> void {
+func check_incomplete(module: *Ast, files: *Vector<FileSrc>) -> void {
     future: *Map<string, int64> = alloc(map_new())
     signatures: *TypeSigs = tysigs_new(module, ty_arena_new(), future)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     missing: *Map<int64, int64> = alloc(map_new())
-    result: *OwnSumModule = own_sum_module(types, module, missing)
+    result: *OwnSumModule = own_sum_module(types, module, missing, files, false, ignore_phase)
     match map_get((*result).recs, "borrow") {
         Some(record) => {
             leaf: OwnResultRec = own_rec_result(record, 0)
@@ -225,7 +233,8 @@ func check_incomplete(module: *Ast) -> void {
 
 func check_moves() -> void {
     source: string = "@paradigm procedural\nstruct Parcel { text: string }\nfunc take_root(text: string) -> string { return text }\nfunc take_member(box: Parcel) -> string { return box.text }\nfunc take_hop(box: *Parcel) -> string { return (*box).text }\nfunc release_only(box: *Parcel) -> void { box }\n"
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     // MV3 is not seed syntax: insert the already-ground move calls as AST test data
     for i in 0..vec_len((*module).items) {
@@ -235,7 +244,7 @@ func check_moves() -> void {
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
-    own_sum_check_takes(own_sum_module(types, module, own_sum_type_module(types, module)))
+    own_sum_check_takes(own_sum_module(types, module, own_sum_type_module(types, module), ground.files, false, ignore_phase))
 }
 
 func insert_test_call(module: *Ast, id: int64) -> void {
@@ -258,14 +267,15 @@ func section_records(section: string) -> void {
     mut source: string = ""
     if str_eq(section, "revision2") { source = own_sum_revision2_source() }
     else { source = own_sum_fixture_source(section) }
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_fixture_edits(module, section)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
-    result: *OwnSumModule = own_sum_module_files(types, module, table, own_sum_fixture_files(module), false, ignore_phase)
+    result: *OwnSumModule = own_sum_module(types, module, table, own_sum_fixture_files(module, ground.files), false, ignore_phase)
     print_fixture_records(types, result, section)
     own_sum_check_bits(result, section)
     if str_eq(section, "revised") { own_sum_check_revised(result) }
@@ -304,13 +314,14 @@ func section_matrix() -> void {
 func matrix_case(name: string) -> void {
     println("case " + name)
     source: string = own_sum_case_source(name)
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_case_edits(module, name)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
-    result: *OwnSumModule = own_sum_module_files(types, module, own_sum_type_module(types, module), own_sum_fixture_files(module), false, ignore_phase)
+    result: *OwnSumModule = own_sum_module(types, module, own_sum_type_module(types, module), own_sum_fixture_files(module, ground.files), false, ignore_phase)
     print_fixture_records(types, result, "matrix")
     print_findings(result, source)
     own_sum_check_case(result, name)
@@ -332,22 +343,23 @@ func section_review() -> void {
 func review_case(name: string) -> void {
     println("case " + name)
     source: string = own_sum_review_source(name)
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_review_edits(module)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
-    files: *Vector<FileSrc> = review_files(module, name)
-    result: *OwnSumModule = own_sum_module_files(types, module, own_sum_type_module(types, module), files, false, ignore_phase)
+    files: *Vector<FileSrc> = review_files(module, name, ground.files)
+    result: *OwnSumModule = own_sum_module(types, module, own_sum_type_module(types, module), files, false, ignore_phase)
     print_fixture_records(types, result, "review")
     print_findings(result, source)
     own_sum_check_review(result, name)
 }
 
-func review_files(module: *Ast, name: string) -> *Vector<FileSrc> {
-    if str_eq(name, "F7_hollow_places") { return own_sum_fixture_files(module) }
-    return alloc(vec_new())
+func review_files(module: *Ast, name: string, files: *Vector<FileSrc>) -> *Vector<FileSrc> {
+    if str_eq(name, "F7_hollow_places") { return own_sum_fixture_files(module, files) }
+    return files
 }
 
 func section_review2() -> void {
@@ -358,7 +370,8 @@ func section_review2() -> void {
 func review2_case(name: string) -> void {
     println("case " + name)
     source: string = own_sum_review2_source(name)
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_review_edits(module)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
@@ -366,16 +379,16 @@ func review2_case(name: string) -> void {
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
     own_sum_review2_erase(module, table, name)
-    files: *Vector<FileSrc> = review2_files(module, name)
-    result: *OwnSumModule = own_sum_module_files(types, module, table, files, false, ignore_phase)
+    files: *Vector<FileSrc> = review2_files(module, name, ground.files)
+    result: *OwnSumModule = own_sum_module(types, module, table, files, false, ignore_phase)
     print_fixture_records(types, result, "review2")
     print_findings(result, source)
     own_sum_check_review2(result, name)
 }
 
-func review2_files(module: *Ast, name: string) -> *Vector<FileSrc> {
-    if starts_with(name, "F9_") { return own_sum_fixture_files(module) }
-    return alloc(vec_new())
+func review2_files(module: *Ast, name: string, files: *Vector<FileSrc>) -> *Vector<FileSrc> {
+    if starts_with(name, "F9_") { return own_sum_fixture_files(module, files) }
+    return files
 }
 
 func section_review2anchors() -> void {
@@ -386,14 +399,15 @@ func section_review2anchors() -> void {
 func review2anchors_case(name: string) -> void {
     println("case " + name)
     source: string = own_sum_anchors_source(name)
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_review_edits(module)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
-    result: *OwnSumModule = own_sum_module_files(types, module, table, alloc(vec_new()), false, ignore_phase)
+    result: *OwnSumModule = own_sum_module(types, module, table, ground.files, false, ignore_phase)
     print_fixture_records(types, result, "review2anchors")
     print_findings(result, source)
     own_sum_check_anchors(result, name)
@@ -402,14 +416,15 @@ func review2anchors_case(name: string) -> void {
 func section_review2anchorprecision() -> void {
     println("case R2_1_parameter_slot_precision")
     source: string = own_sum_precision_source()
-    expanded: *Mono = ground_source(source)
+    ground: OwnSumTestGround = ground_source(source)
+    expanded: *Mono = ground.expanded
     module: *Ast = mono_ground(expanded)
     own_sum_review_edits(module)
     signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
     collect_sigs(signatures)
     types: *OwnTypes = own_types_new((*signatures).ty, signatures)
     table: *Map<int64, int64> = own_sum_type_module(types, module)
-    result: *OwnSumModule = own_sum_module_files(types, module, table, alloc(vec_new()), false, ignore_phase)
+    result: *OwnSumModule = own_sum_module(types, module, table, ground.files, false, ignore_phase)
     print_fixture_records(types, result, "review2anchorprecision")
     print_findings(result, source)
     own_sum_check_precision(result)
