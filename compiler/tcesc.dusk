@@ -569,7 +569,7 @@ export func tail_view_kind(tc: *TypeChecker, tail_id: int64) -> int64 {
 // now, since a name the branch declared is out of scope once the branch closed
 func tail_escape(tc: *TypeChecker, tail_id: int64) -> EscPair {
     now: EscPair = value_escape(tc, tail_id)
-    if !map_has((*tc).tail_escapes, tail_id) { return now }
+    if !map_has((*tc).tail_escapes, tail_id) || store_kept_tail(tc, tail_id) { return now }
     bits: int64 = unwrap_or(map_get((*tc).tail_escapes, tail_id), 0)
     return EscPair { slice: now.slice || (bits & 1) != 0, closure: now.closure || (bits & 2) != 0 }
 }
@@ -664,7 +664,11 @@ export func value_escape(tc: *TypeChecker, expr_id: int64) -> EscPair {
         return projection_escape(tc, expr_id)
     }
     if e.kind == xk_lambda() { return esc_pair(false, lambda_captures_local(tc, e)) }
-    if e.kind == xk_ident() { return esc_pair(is_esc_slice(tc, ast_name(a, e.a)), is_esc_closure(tc, ast_name(a, e.a))) }
+    if e.kind == xk_ident() {
+        name: string = ast_name(a, e.a)
+        kept: bool = (*tc).range_store_exempt && is_store_heap_view(tc, name)
+        return esc_pair(is_esc_slice(tc, name) && !kept, is_esc_closure(tc, name))
+    }
     if e.kind == xk_unary() && e.a == uop_deref() {
         if member_carries_view(tc, chain_ty(tc, expr_id)) {
             root: string = store_root(tc, expr_id)
@@ -708,8 +712,11 @@ export func value_escape(tc: *TypeChecker, expr_id: int64) -> EscPair {
  *  @params base_id - The ranged expression
  *  @returns {int64} - 0, 1, or -1 */
 func range_backing(tc: *TypeChecker, base_id: int64) -> int64 {
+    if !(*tc).range_store_exempt { return -1 }
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, base_id)
+    // A slice bound to a range such a store keeps views what that range views
+    if e.kind == xk_ident() && ty_get((*tc).ty, chain_ty(tc, base_id)).kind == tyk_slice() && is_store_heap_view(tc, ast_name(a, e.a)) { return 0 }
     if e.kind == xk_unary() && e.a == uop_deref() { return lent_heap_backing(tc, e.b) }
     if e.kind == xk_field() {
         if ty_get((*tc).ty, chain_ty(tc, e.a)).kind == tyk_ptr() { return lent_heap_backing(tc, e.a) }
@@ -721,14 +728,19 @@ func range_backing(tc: *TypeChecker, base_id: int64) -> int64 {
     return 0
 }
 
-// The backing behind a pointer: off the frame when the pointer is a parameter or lent
-// out of one, which outlives this call, or a local the function never frees; one it
-// frees anywhere, or a binding rooted at one, may be gone before the view is read, so
-// the place does not say
+// The backing behind a pointer, for a store through a parameter: off the frame when the
+// pointer is the function's parameter, a local bound to a fresh allocation that is only
+// ever read through and never freed, or one bound to a place a parameter lends; any
+// other root, a lambda's parameter, a call's result, a loop binder, or a destructured
+// name, leaves the place silent
 func lent_heap_backing(tc: *TypeChecker, ptr_id: int64) -> int64 {
     root: string = store_root(tc, ptr_id)
-    if store_param_index(tc, root) >= 0 { return 0 }
-    if str_len(root) == 0 || !map_has((*tc).fn_freed, root) { return 0 }
+    if str_len(root) == 0 || map_has((*tc).lambda_params, root) { return -1 }
+    if map_has((*tc).cur_param_index, root) { return 0 }
+    freed: *Map<string, int64> = (*tc).fn_freed
+    if map_has(freed, root) || map_has(freed, "#other:" + root) { return -1 }
+    if map_has(freed, "#alloc:" + root) && !map_has(freed, "#bare:" + root) { return 0 }
+    if map_has(freed, "#place:" + root) && place_reaches_param(tc, root) { return 0 }
     return -1
 }
 
