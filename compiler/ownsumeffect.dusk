@@ -1,0 +1,245 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumstate
+@import ownsumorigin
+@import ownsumcall
+
+/** Applies effects after an expression's operands have been evaluated
+ *  @params flow - The body state
+ *  @params id - The completed expression
+ *  @returns {void} - Adds local and interprocedural facts */
+export func own_sum_expression_effect(flow: *SumFlow, id: int64) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    env: *OwnModeEnv = (*flow).env
+    expression: ExprNode = vec_get((*(*env).ast).exprs, id)
+    shape: int64 = own_expr_shape(expression.kind)
+    map_put((*state).values, id, own_sum_expression_value(state, id))
+    if shape == xs_call() { own_sum_apply_call(flow, id); return }
+    if shape == xs_await() {
+        own_sum_take_value(flow, expression.a)
+        own_sum_destination(state, own_sum_value_at(state, expression.a), dest_released(), -1)
+        if !own_sum_is_async(env, (*flow).node) { own_rec_set_pumps((*flow).record) }
+    }
+    if shape == xs_incdec() { own_sum_write(flow, expression.a, false, false) }
+    if shape == xs_lambda() { share_captures(flow, id) }
+    // Conversion types are ground facts; Ref's surface spelling belongs to lane T
+    actual: int64 = own_sum_expr_type(env, id)
+    if actual >= 0 && own_is_ref_type((*env).ot, actual) { mark_ref_value(state, id) }
+}
+
+func mark_ref_value(state: *OwnSumEffects, id: int64) -> void {
+    mut value: OwnSumValue = own_sum_value_at(state, id)
+    own_sum_union(value.refs, value.params)
+    map_put((*state).values, id, value)
+}
+
+func share_captures(flow: *SumFlow, id: int64) -> void {
+    names: *Vector<string> = unwrap_or(map_get((*(*flow).env).captures, id), own_dset_empty())
+    for i in 0..vec_len(names) { own_sum_share_name(flow, vec_get(names, i)) }
+}
+
+/** Marks a local owner shared, preserving this fact in visible snapshots
+ *  @params flow - The body state
+ *  @params name - The binding shared by capture, raw conversion, or refs
+ *  @returns {void} - Raises the sharing component */
+export func own_sum_share_name(flow: *SumFlow, name: string) -> void {
+    env: *OwnModeEnv = (*flow).env
+    if !map_has((*env).binds, name) { return }
+    mut binding: OwnBind = unwrap_or(map_get((*env).binds, name), own_bind(bf_plain(), -1))
+    if binding.kind != bf_owner() { return }
+    binding.share = sh_shared()
+    map_put((*env).binds, name, binding)
+    mut depth: int64 = (*flow).depth
+    while depth > 0 {
+        depth--
+        if map_has(vec_get((*flow).declarations, depth), name) { return }
+        scope: *Map<string, OwnBind> = vec_get((*flow).scopes, depth)
+        if !map_has(scope, name) { return }
+        map_put(scope, name, binding)
+    }
+}
+
+/** Records a take without confusing a pointee move with consuming its handle
+ *  @params flow - The current body
+ *  @params id - The taking argument or await operand
+ *  @returns {void} - Sets S1 and reports S6 for whole self */
+export func own_sum_take_value(flow: *SumFlow, id: int64) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    taken: *Vector<int64> = own_sum_taken_at(state, id)
+    for i in 0..vec_len(taken) { own_rec_set_take((*flow).record, vec_get(taken, i)) }
+    is_place, place := own_place_of((*(*flow).env).ast, (*(*(*flow).env).ot).ty, (*(*flow).env).expr_ty, id)
+    if is_place && str_eq(place.root, "self") && vec_len(place.steps) == 0 && str_len((*flow).node.receiver) > 0 {
+        own_rec_set_take((*flow).record, 0)
+        own_sum_finding(state, "S6", id)
+    }
+}
+
+/** Routes the possible owners in a value to an exit destination
+ *  @params state - The current body
+ *  @params value - The value transferred or released
+ *  @params kind - A dest_ tag
+ *  @params target - A destination parameter, or -1
+ *  @returns {void} - Records destinations for transferred parameter owners */
+export func own_sum_destination(state: *OwnSumEffects, value: OwnSumValue, kind: int64, target: int64) -> void {
+    for i in 0..vec_len(value.taken) { own_rec_add_dest((*state).record, vec_get(value.taken, i), kind, target) }
+}
+
+/** Models a store or release, using K's path and anchor walk
+ *  @params flow - The current body
+ *  @params id - The place written, moved, or freed
+ *  @params is_release - True for a move or free
+ *  @params is_free - True for free, whose raw operand releases a buffer
+ *  @returns {void} - Adds mutates and release classes, plus S6/V7a findings */
+export func own_sum_write(flow: *SumFlow, id: int64, is_release: bool, is_free: bool) -> void {
+    env: *OwnModeEnv = (*flow).env
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = own_sum_value_at(state, id)
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, id)
+    if is_place && str_eq(place.root, "self") && vec_len(place.steps) == 0 && str_len((*flow).node.receiver) > 0 {
+        own_rec_set_take((*flow).record, 0); own_sum_finding(state, "S6", id)
+    }
+    // S3: rebinding a local alias does not mutate the parameter it happens to view
+    if !is_release && is_place && vec_len(place.steps) == 0 && !str_eq(place.root, "self") { return }
+    actual: int64 = own_sum_expr_type(env, id)
+    mut is_raw_slot: bool = false
+    if is_place && vec_len(place.steps) > 0 { is_raw_slot = vec_get(place.steps, vec_len(place.steps) - 1).kind == pe_raw() }
+    for i in 0..vec_len(value.params) { own_rec_set_mutates((*flow).record, vec_get(value.params, i)) }
+    if !is_release && is_raw_slot { return }
+    if actual >= 0 && own_is_plainish((*env).ot, actual) && !is_free {
+        check_inline_raw(flow, id, is_place, place, actual)
+        return
+    }
+    add_place_release(flow, id, is_place, place, value.params, is_free)
+}
+
+func check_inline_raw(flow: *SumFlow, id: int64, is_place: bool, place: OwnPlace, actual: int64) -> void {
+    if own_class((*(*flow).env).ot, actual) != oc_raw() { return }
+    if is_place {
+        key: OwnViewKey = own_sum_place_key((*flow).env, place)
+        parameters: *Vector<int64> = own_sum_value_at((*flow).effects, id).params
+        for i in 0..vec_len(parameters) {
+            // V7a/RL2: this auxiliary record describes raw slot writes only, never
+            // lifetime releases, and is read solely by interface conformance
+            own_rec_add_release((*(*flow).effects).raw_record, vec_get(parameters, i), OwnRelClass {
+                kind: bk_buffer(), holder: key.holder, anchor: key.anchor, sigma: actual })
+        }
+    }
+    // V7a explicitly forbids raw member stores although RL2 gives them no release class
+    if (*flow).node.is_interface && is_place && is_inline_self(place) { own_sum_finding((*flow).effects, "V7a", id) }
+}
+
+func is_inline_self(place: OwnPlace) -> bool {
+    return str_eq(place.root, "self") && own_place_hops(place) <= 1
+}
+
+func add_place_release(flow: *SumFlow, id: int64, is_place: bool, place: OwnPlace, parameters: *Vector<int64>, is_free: bool) -> void {
+    env: *OwnModeEnv = (*flow).env
+    actual: int64 = own_sum_expr_type(env, id)
+    if actual < 0 || own_class((*env).ot, actual) == oc_unground() {
+        for i in 0..vec_len(parameters) { own_rec_set_releases_top((*flow).record, vec_get(parameters, i)) }
+        if (*flow).node.is_interface && is_place && is_inline_self(place) { own_sum_finding((*flow).effects, "V7a", id) }
+        return
+    }
+    mut key: OwnViewKey = own_key_unknown(actual)
+    if is_place { key = own_sum_place_key(env, place) }
+    mut kind: int64 = bk_content()
+    if is_free && own_class((*env).ot, actual) == oc_raw() { kind = bk_buffer() }
+    // 1.7: a whole parameter release is the closure class, not its stack slot
+    if is_place && vec_len(place.steps) == 0 && kind == bk_content() { key.holder = -1; key.anchor = own_anchor_unknown() }
+    for j in 0..vec_len(parameters) {
+        own_rec_add_release((*flow).record, vec_get(parameters, j), OwnRelClass { kind: kind, holder: key.holder, anchor: key.anchor, sigma: actual })
+    }
+    if (*flow).node.is_interface && is_place && is_inline_self(place) { own_sum_finding((*flow).effects, "V7a", id) }
+}
+
+/** Finds the content key of a place, including S6a's implicit receiver dereference
+ *  @params env - The lexical environment
+ *  @params place - The place to walk
+ *  @returns {OwnViewKey} - Holder and anchor, unknown when not provable */
+export func own_sum_place_key(env: *OwnModeEnv, place: OwnPlace) -> OwnViewKey {
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    mut root_type: int64 = binding.ty
+    if str_eq(place.root, "self") && vec_len(place.steps) > 0 && root_type >= 0 {
+        if ty_get((*(*env).ot).ty, root_type).kind != tyk_ptr() { root_type = ty_ptr((*(*env).ot).ty, root_type) }
+    }
+    if binding.kind == bf_raw() && binding.key.holder >= 0 {
+        return binding.key
+    }
+    return own_place_key((*env).ot, place, root_type, own_bind_anchor(env, place.root, binding))
+}
+
+/** Gets the anchor of the object an argument designates, rather than its pointer slot
+ *  @params env - The lexical environment
+ *  @params id - The argument expression
+ *  @returns {OwnAnchor} - The anchor used by own_relclass_at_call */
+export func own_sum_argument_anchor(env: *OwnModeEnv, id: int64) -> OwnAnchor {
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, id)
+    if !is_place { return own_anchor_unknown() }
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    mut root_type: int64 = binding.ty
+    if str_eq(place.root, "self") && vec_len(place.steps) > 0 && root_type >= 0 { root_type = ty_ptr((*(*env).ot).ty, root_type) }
+    anchor: OwnAnchor = own_bind_anchor(env, place.root, binding)
+    mut walk: OwnPathWalk = OwnPathWalk { ty: root_type, holder: root_type, anchor: anchor, slot: anchor }
+    for i in 0..vec_len(place.steps) { walk = own_walk_step((*env).ot, walk, vec_get(place.steps, i)) }
+    if walk.ty < 0 { return own_anchor_unknown() }
+    if ty_get((*(*env).ot).ty, walk.ty).kind == tyk_ptr() { return own_anchor_for_holder((*env).ot, ty_get((*(*env).ot).ty, walk.ty).a, walk.slot) }
+    return own_anchor_for_holder((*env).ot, walk.holder, walk.anchor)
+}
+
+/** Adds the ownership and escape effects of a store before updating local modes
+ *  @params flow - The current body
+ *  @params target - Assignment target
+ *  @params source - Value stored
+ *  @returns {void} - Records releases, parameter destinations, refs, and raw exposure */
+export func own_sum_store_effect(flow: *SumFlow, target: int64, source: int64) -> void {
+    own_sum_write(flow, target, false, false)
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = own_sum_value_at(state, source)
+    env: *OwnModeEnv = (*flow).env
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, target)
+    if is_place && vec_len(place.steps) == 0 { return }
+    targets: *Vector<int64> = own_sum_value_at(state, target).params
+    for i in 0..vec_len(targets) { own_sum_destination(state, value, dest_unknown(), vec_get(targets, i)) }
+    if vec_len(targets) == 0 { own_sum_destination(state, value, dest_unknown(), -1) }
+    target_type: int64 = own_sum_expr_type(env, target)
+    own_sum_conversion(flow, source, target_type, true)
+    for j in 0..vec_len(value.refs) { own_rec_set_refs((*flow).record, vec_get(value.refs, j)) }
+}
+
+/** Records a typed conversion at a binding, argument, store, or return
+ *  @params flow - The current body
+ *  @params id - Source expression
+ *  @params expected - Destination type, possibly unknown
+ *  @params is_escape - Whether a Ref outlives this call
+ *  @returns {void} - Adds raw and refs facts */
+export func own_sum_conversion(flow: *SumFlow, id: int64, expected: int64, is_escape: bool) -> void {
+    if expected < 0 { return }
+    env: *OwnModeEnv = (*flow).env
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = own_sum_value_at(state, id)
+    actual: int64 = own_sum_expr_type(env, id)
+    is_raw: bool = own_class((*env).ot, expected) == oc_raw() && (actual < 0 || own_class((*env).ot, actual) != oc_raw())
+    is_ref: bool = own_is_ref_type((*env).ot, expected)
+    for i in 0..vec_len(value.params) {
+        if is_raw { own_rec_set_raw((*flow).record, vec_get(value.params, i)) }
+        if is_ref && is_escape { own_rec_set_refs((*flow).record, vec_get(value.params, i)) }
+    }
+    if is_raw || is_ref {
+        is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, id)
+        if is_place { own_sum_share_name(flow, place.root) }
+    }
+}

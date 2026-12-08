@@ -1,0 +1,147 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+
+/** A finding belongs to its ground body and byte span, never to its callers */
+export struct OwnSumFinding { function: string, rule: string, lo: int64, hi: int64 }
+
+/** Provenance travels separately from modes, including moved owners and raw values */
+export struct OwnSumValue {
+    params: *Vector<int64>,
+    taken: *Vector<int64>,
+    refs: *Vector<int64>,
+    allocators: *Vector<int64>,
+    functions: *Vector<string>,
+}
+
+/** Effect state shares the mode walk's lexical scopes */
+export struct OwnSumEffects {
+    env: *OwnModeEnv,
+    node: OwnSumNode,
+    raw_record: *OwnRec,
+    record: *OwnRec,
+    values: *Map<int64, OwnSumValue>,
+    locals: *Map<string, OwnSumValue>,
+    scopes: *Vector<*Map<string, OwnSumValue>>,
+    findings: *Vector<OwnSumFinding>,
+    depth: int64,
+}
+
+export struct SumFlow {
+    effects: *OwnSumEffects,
+    env: *OwnModeEnv,
+    node: OwnSumNode,
+    record: *OwnRec,
+    modes: *Map<int64, OwnModeTree>,
+    scoped_values: *Map<int64, bool>,
+    scopes: *Vector<*Map<string, OwnBind>>,
+    declarations: *Vector<*Map<string, bool>>,
+    depth: int64,
+    lambda_depth: int64,
+    loop_starts: *Map<int64, int64>,
+    loop_states: *Map<int64, string>,
+    loop_rounds: *Map<int64, int64>,
+}
+
+/** Constructs empty provenance
+ *  @returns {OwnSumValue} - No source parameters or allocations */
+export func own_sum_value_new() -> OwnSumValue {
+    params: *Vector<int64> = alloc(vec_new())
+    taken: *Vector<int64> = alloc(vec_new())
+    refs: *Vector<int64> = alloc(vec_new())
+    allocators: *Vector<int64> = alloc(vec_new())
+    functions: *Vector<string> = alloc(vec_new())
+    return OwnSumValue { params: params, taken: taken, refs: refs, allocators: allocators, functions: functions }
+}
+
+/** Unions provenance without mutating either input
+ *  @params first - One possible value
+ *  @params second - Another possible value
+ *  @returns {OwnSumValue} - Every possible source */
+export func own_sum_value_join(first: OwnSumValue, second: OwnSumValue) -> OwnSumValue {
+    result: OwnSumValue = own_sum_value_new()
+    own_sum_union(result.params, first.params); own_sum_union(result.params, second.params)
+    own_sum_union(result.taken, first.taken); own_sum_union(result.taken, second.taken)
+    own_sum_union(result.refs, first.refs); own_sum_union(result.refs, second.refs)
+    own_sum_union(result.allocators, first.allocators); own_sum_union(result.allocators, second.allocators)
+    for i in 0..vec_len(first.functions) { vec_push(result.functions, vec_get(first.functions, i)) }
+    for j in 0..vec_len(second.functions) {
+        name: string = vec_get(second.functions, j)
+        if !vec_contains(result.functions, name) { vec_push(result.functions, name) }
+    }
+    return result
+}
+
+/** Adds distinct indices to a set
+ *  @params target - The set to grow
+ *  @params source - Indices to include
+ *  @returns {void} - Updates target */
+export func own_sum_union(target: *Vector<int64>, source: *Vector<int64>) -> void {
+    for i in 0..vec_len(source) {
+        value: int64 = vec_get(source, i)
+        if !vec_contains(target, value) { vec_push(target, value) }
+    }
+}
+
+/** Reads a completed expression's provenance
+ *  @params state - The current body
+ *  @params id - Expression id, negative for an absent value
+ *  @returns {OwnSumValue} - Its provenance */
+export func own_sum_value_at(state: *OwnSumEffects, id: int64) -> OwnSumValue {
+    if id < 0 { return own_sum_value_new() }
+    match map_get((*state).values, id) {
+        Some(value) => { return value }
+        None => { fault_raise(FaultClass.Internal, "internal: an expression has no provenance after its summary walk") }
+    }
+    return own_sum_value_new()
+}
+
+/** Records a refusal at its definition, deduplicated across local loop rounds
+ *  @params state - The current body
+ *  @params rule - The rule being checked
+ *  @params id - The offending expression, or -1 for the declaration
+ *  @returns {void} - Adds a finding */
+export func own_sum_finding(state: *OwnSumEffects, rule: string, id: int64) -> void {
+    module: *Ast = (*(*state).env).ast
+    mut lo: int64 = 0
+    mut hi: int64 = 0
+    if (*state).node.function_id >= 0 {
+        function: FuncNode = vec_get((*module).funcs, (*state).node.function_id)
+        lo = function.lo; hi = function.hi
+    }
+    if id >= 0 { expression: ExprNode = vec_get((*module).exprs, id); lo = expression.lo; hi = expression.hi }
+    for i in 0..vec_len((*state).findings) {
+        finding: OwnSumFinding = vec_get((*state).findings, i)
+        if str_eq(finding.rule, rule) && finding.lo == lo && finding.hi == hi { return }
+    }
+    vec_push((*state).findings, OwnSumFinding { function: (*state).node.name, rule: rule, lo: lo, hi: hi })
+}
+
+/** Reads a type, preserving an incomplete table's unknown value
+ *  @params env - The ground environment
+ *  @params id - Expression id
+ *  @returns {int64} - Type id or -1 */
+export func own_sum_expr_type(env: *OwnModeEnv, id: int64) -> int64 {
+    return unwrap_or(map_get((*env).expr_ty, id), -1)
+}
+
+/** Whether this node is an async function
+ *  @params env - The ground environment
+ *  @params node - The function or lambda
+ *  @returns {bool} - Its async flag */
+export func own_sum_is_async(env: *OwnModeEnv, node: OwnSumNode) -> bool {
+    return node.function_id >= 0 && vec_get((*(*env).ast).funcs, node.function_id).is_async
+}

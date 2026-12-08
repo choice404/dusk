@@ -1,0 +1,132 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsumcatalog
+
+/** Constructs an audited builtin record, specialized to one call's ground types
+ *  @params env - The ground environment
+ *  @params key - The record's identity
+ *  @params name - The catalog spelling
+ *  @params parameters - Types in S7 order
+ *  @params result - The call's result type, or -1
+ *  @returns {*OwnRec} - Its complete fixed contract */
+export func own_sum_builtin_record(env: *OwnModeEnv, key: string, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
+    row: OwnSumBuiltin = own_sum_builtin_row(name)
+    names: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(parameters) { vec_push(names, "arg" + int_to_string(i)) }
+    mut declared: int64 = result
+    if declared < 0 { declared = own_sum_builtin_result_type((*(*env).ot).ty, row) }
+    record: *OwnRec = own_rec_new((*(*env).ot).ty, key, names, parameters, declared)
+    for j in 0..own_rec_result_count(record) { result_bits(env, record, j, name) }
+    transfer_bits(env, record, name)
+    container_bits(env, record, name)
+    callback_bits(record, name)
+    return record
+}
+
+func listed(name: string, names: string) -> bool {
+    return str_contains(names, "|" + name + "|")
+}
+
+func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
+    leaf: OwnResultRec = own_rec_result(record, index)
+    if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { return }
+    if listed(name, "|zero|leak|str_leak|atom|atom_str|") {
+        own_rec_join_result_mode(record, index, om_static()); return
+    }
+    if listed(name, "|str_view|str_from_raw|cstr|sb_cstr|vec_get|vec_at|map_get|map_key_at|map_val_at|") {
+        steps: *Vector<OwnStep> = alloc(vec_new())
+        // TODO S5a step 3: keep builtin views far until all owning paths are retained
+        own_rec_add_result_view(record, index, OwnNearPath { param: 0, steps: steps, unknown: true }, false)
+        return
+    }
+    own_rec_join_result_mode(record, index, om_owned())
+    if listed(name, "|move|vec_take|map_take|from_raw|str_adopt|chan_recv|chan_try_recv|chan_recv_timeout|await|await_timeout|try_poll|async_run|acquire|") {
+        own_rec_set_shared_result(record, index)
+    }
+}
+
+func take_to(env: *OwnModeEnv, record: *OwnRec, index: int64, destination: int64, parameter: int64) -> void {
+    actual: int64 = own_rec_param(record, index).ty
+    if actual >= 0 && own_is_plainish((*env).ot, actual) { return }
+    own_rec_set_take(record, index)
+    own_rec_add_dest(record, index, destination, parameter)
+}
+
+func transfer_bits(env: *OwnModeEnv, record: *OwnRec, name: string) -> void {
+    if listed(name, "|alloc|move|locked_new|") { take_to(env, record, 0, dest_result(), -1) }
+    if listed(name, "|join|await|await_timeout|try_poll|async_run|detach|thread_detach|unlock_guard|") { take_to(env, record, 0, dest_released(), -1) }
+    if listed(name, "|leak|str_leak|into_raw|") { take_to(env, record, 0, dest_unknown(), -1) }
+    if listed(name, "|vec_push|chan_send|chan_try_send|") { take_to(env, record, 1, dest_unknown(), 0) }
+    if str_eq(name, "vec_set") { take_to(env, record, 2, dest_unknown(), 0) }
+    if str_eq(name, "map_put") { take_to(env, record, 1, dest_unknown(), 0); take_to(env, record, 2, dest_unknown(), 0) }
+    if str_eq(name, "complete") { take_to(env, record, 1, dest_unknown(), 0); take_to(env, record, 2, dest_unknown(), 0) }
+    if str_eq(name, "complete_raw") { take_to(env, record, 2, dest_unknown(), 0); take_to(env, record, 3, dest_unknown(), 0) }
+    if listed(name, "|cptr|str_ptr|into_raw|") { own_rec_set_raw(record, 0) }
+    if listed(name, "|free|debug_free|future_free|") {
+        own_rec_set_mutates(record, 0)
+        release_whole(env, record, 0)
+    }
+    if listed(name, "|async_run|await|await_timeout|try_poll|") { own_rec_set_pumps(record) }
+    if str_eq(name, "cond_wait_guard") {
+        own_rec_set_mutates(record, 1); own_rec_set_releases_top(record, 1)
+    }
+    // LK2's live guard borrow is an owner-pass transfer; acquire borrows the lock
+    if str_eq(name, "acquire") { own_rec_set_mutates(record, 0) }
+}
+
+func release_whole(env: *OwnModeEnv, record: *OwnRec, index: int64) -> void {
+    declared: int64 = own_rec_param(record, index).ty
+    if declared < 0 || own_class((*env).ot, declared) == oc_unground() {
+        own_rec_set_releases_top(record, index); return
+    }
+    mut kind: int64 = bk_content()
+    if own_class((*env).ot, declared) == oc_raw() { kind = bk_buffer() }
+    own_rec_add_release(record, index, OwnRelClass { kind: kind, holder: -1,
+        anchor: own_anchor_param(index), sigma: declared })
+}
+
+func container_bits(env: *OwnModeEnv, record: *OwnRec, name: string) -> void {
+    if listed(name, "|vec_push|vec_set|vec_pop|vec_take|vec_free|vec_clear|vec_append|vec_sort|vec_retain|map_put|map_remove|map_take|map_free|map_clear|sb_push|sb_push_char|sb_push_int|sb_push_rune|sb_free|sb_take|chan_send|chan_try_send|chan_recv|chan_try_recv|chan_recv_timeout|chan_recv_async|chan_close|chan_free|complete|complete_raw|") {
+        own_rec_set_mutates(record, 0)
+    }
+    if listed(name, "|vec_push|vec_append|map_put|sb_push|sb_push_char|sb_push_int|sb_push_rune|sb_free|sb_take|") { container_release(env, record, 0, bk_buffer()) }
+    if listed(name, "|vec_set|vec_pop|vec_take|vec_free|vec_clear|vec_sort|vec_retain|map_put|map_remove|map_take|map_free|map_clear|chan_recv|chan_try_recv|chan_recv_timeout|chan_free|") { container_release(env, record, 0, bk_content()) }
+    if listed(name, "|vec_free|map_free|chan_free|") { container_release(env, record, 0, bk_buffer()) }
+    // 1.7: cross-buffer copies rehome source elements and release the source buffer
+    if str_eq(name, "vec_append") {
+        own_rec_set_mutates(record, 1)
+        container_release(env, record, 1, bk_content()); container_release(env, record, 1, bk_buffer())
+    }
+}
+
+func container_release(env: *OwnModeEnv, record: *OwnRec, index: int64, kind: int64) -> void {
+    declared: int64 = own_rec_param(record, index).ty
+    if declared < 0 || own_class((*env).ot, declared) == oc_unground() {
+        own_rec_set_releases_top(record, index); return
+    }
+    arena: *TyArena = (*(*env).ot).ty
+    mut holder: int64 = declared
+    if ty_get(arena, declared).kind == tyk_ptr() { holder = ty_get(arena, declared).a }
+    // 1.7: raw data fields name the element content even on the H2 container layout
+    mut sigma: int64 = own_field_type((*env).ot, ty_name(arena, holder), "data")
+    if sigma >= 0 && ty_get(arena, sigma).kind == tyk_rawptr() { sigma = ty_get(arena, sigma).a }
+    if sigma < 0 { sigma = ty_unknown(arena) }
+    own_rec_add_release(record, index, OwnRelClass { kind: kind, holder: holder,
+        anchor: own_anchor_for_holder((*env).ot, holder, own_anchor_param(index)), sigma: sigma })
+}
+
+func callback_bits(record: *OwnRec, name: string) -> void {
+    if listed(name, "|spawn|submit|") { own_rec_set_calls(record, 0) }
+    if listed(name, "|map|filter|reduce|foreach|vec_map|vec_filter|vec_sort|vec_retain|") { own_rec_set_calls(record, 1) }
+    if listed(name, "|fold|vec_fold|") { own_rec_set_calls(record, 2) }
+    // S3: callback invocation sets calls; only the actual callback decides pumps
+}

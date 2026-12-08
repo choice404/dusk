@@ -49,14 +49,14 @@ func type_body(env: *OwnModeEnv, graph: *OwnSumGraph, node: OwnSumNode) -> void 
 }
 
 func type_event(state: *SumTy, event: OwnSumEvent) -> void {
-    if event.kind == 5 { type_push(state); return }
-    if event.kind == 6 || event.kind == 8 { type_pop(state); return }
-    if event.kind == 7 { type_lambda_params(state, event.id); return }
-    if event.kind == 2 { map_put((*(*state).env).expr_ty, event.id, infer_expression(state, event.id)); return }
-    if event.kind == 4 { type_let(state, event.id); return }
-    if event.kind == 9 { type_pattern(state, event.id, event.aux); return }
-    if event.kind == 10 { type_for(state, event.id); return }
-    if event.kind == 1 || event.kind == 3 { return }
+    if event.kind == ev_enter_scope() { type_push(state); return }
+    if event.kind == ev_leave_scope() || event.kind == ev_leave_lambda() { type_pop(state); return }
+    if event.kind == ev_enter_lambda() { type_lambda_params(state, event.id); return }
+    if event.kind == ev_leave_expr() { map_put((*(*state).env).expr_ty, event.id, infer_expression(state, event.id)); return }
+    if event.kind == ev_leave_stmt() { type_let(state, event.id); return }
+    if event.kind == ev_pattern() { type_pattern(state, event.id, event.aux); return }
+    if event.kind == ev_for() { type_for(state, event.id); return }
+    if event.kind == ev_enter_expr() || event.kind == ev_enter_stmt() { return }
     fault_raise(FaultClass.Internal, "internal: the summary typer met an unknown walk event")
 }
 
@@ -120,7 +120,7 @@ func type_other(state: *SumTy, expression: ExprNode) -> int64 {
     if shape == xs_lambda() { return type_lambda(state, expression) }
     if shape == xs_match() { return type_match(state, expression) }
     if expression.kind == xk_ifexpr() { return merge_types(state, known(state, own_block_tail((*env).ast, expression.b)), known(state, own_block_tail((*env).ast, expression.c))) }
-    if expression.kind == xk_await() { return element_type(state, known(state, expression.a)) }
+    if expression.kind == xk_await() { return value_error(arena, safe_type(state, element_type(state, known(state, expression.a)))) }
     if expression.kind == xk_incdec() { return known(state, expression.a) }
     if expression.kind == xk_collect() { return ty_collector(arena, own_sum_type(env, expression.a)) }
     if expression.kind == xk_try() || shape == xs_do() { return -1 }
@@ -254,7 +254,12 @@ func type_method(state: *SumTy, callee: ExprNode) -> int64 {
         owner: string = ast_name(module, base.a)
         if sig_has_variant_in((*(*env).ot).sigs, owner, name) { return ty_named((*(*env).ot).ty, owner) }
     }
-    key: string = own_sum_receiver_key(env, known(state, callee.a), name)
+    receiver: int64 = known(state, callee.a)
+    if receiver >= 0 && ty_get((*(*env).ot).ty, receiver).kind == tyk_error() {
+        if str_eq(name, "exists") { return ty_bool((*(*env).ot).ty) }
+        if str_eq(name, "ignore") || str_eq(name, "check") { return ty_unit((*(*env).ot).ty) }
+    }
+    key: string = own_sum_receiver_key(env, receiver, name)
     index: int64 = unwrap_or(map_get((*(*state).graph).indices, key), -1)
     if index >= 0 { return vec_get((*(*state).graph).nodes, index).result }
     return interface_result(state, known(state, callee.a), name)
@@ -366,4 +371,22 @@ func type_for(state: *SumTy, id: int64) -> void {
 func safe_type(state: *SumTy, id: int64) -> int64 {
     if id >= 0 { return id }
     return ty_unknown((*(*(*state).env).ot).ty)
+}
+
+/** Lowers mono's AST future-element map into the test arena before collecting sigs
+ *  @params module - The ground AST
+ *  @params future_table - Mono's mangled names to AST type ids
+ *  @returns {*TypeSigs} - Ground signatures in one consistent arena */
+export func own_sum_test_signatures(module: *Ast, future_table: *Map<string, int64>) -> *TypeSigs {
+    arena: *TyArena = ty_arena_new()
+    elements: *Map<string, int64> = alloc(map_new())
+    generics: *Map<string, int64> = alloc(map_new())
+    names: *Vector<string> = map_keys(future_table)
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        ast_type: int64 = unwrap_or(map_get(future_table, name), -1)
+        if ast_type < 0 { fault_raise(FaultClass.Internal, "internal: mono has an absent future element type") }
+        map_put(elements, name, lower(arena, module, ast_type, generics))
+    }
+    return tysigs_new(module, arena, elements)
 }

@@ -1,0 +1,128 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownrec
+@import ownsum
+@import ownsumstate
+@import ownsumcatalog
+
+/** Checks semantic contracts alongside the human-readable record fixtures
+ *  @params module - The summarized fixture
+ *  @params section - Its section
+ *  @returns {void} - Faults if a rule's contract regresses */
+export func own_sum_check_bits(module: *OwnSumModule, section: string) -> void {
+    rows: *Vector<OwnSumBuiltin> = own_sum_builtin_catalog()
+    for i in 0..vec_len(rows) { require(map_has((*module).recs, vec_get(rows, i).name), "unused builtin is seeded") }
+    if str_eq(section, "bits") { check_bits(module) }
+    if str_eq(section, "builtins") { check_builtins(module) }
+    if str_eq(section, "bodyless") { check_bodyless(module) }
+    if str_eq(section, "self") { check_self(module) }
+    if str_eq(section, "async") { check_async(module) }
+    if str_eq(section, "conform") { check_conform(module) }
+    names: *Vector<string> = map_keys((*module).recs)
+    for j in 0..vec_len(names) {
+        record: *OwnRec = get_record(module, vec_get(names, j))
+        for k in 0..own_rec_result_count(record) { require(own_rec_result(record, k).mode != om_refused(), "definition refusals never poison caller records") }
+    }
+}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: summary bits test failed: " + message) }
+}
+
+func get_record(module: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*module).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: missing test record " + name) }
+    }
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    return own_rec_new((*(*(*module).env).ot).ty, name, names, types, -1)
+}
+
+func parameter(module: *OwnSumModule, name: string, index: int64) -> OwnParamRec {
+    return own_rec_param(get_record(module, name), index)
+}
+
+func check_bits(module: *OwnSumModule) -> void {
+    require((*get_record(module, "pump_opaque")).pumps, "opaque method pumps")
+    quiet: OwnParamRec = parameter(module, "quiet", 0)
+    require(!quiet.take && !quiet.mutates && !quiet.raw && !quiet.calls && !quiet.refs && vec_len(quiet.releases) == 0, "read-only body has no effects")
+    require(parameter(module, "bump", 0).mutates && vec_len(parameter(module, "bump", 0).releases) == 0, "plain store releases nothing")
+    require(vec_len(parameter(module, "bump3", 0).releases) == 1, "release crosses two call edges")
+    require(parameter(module, "take_result", 0).take && parameter(module, "take_result", 0).dest_result, "take returned to caller")
+    require(parameter(module, "take_release", 0).take && parameter(module, "take_release", 0).dest_released, "taken local is released")
+    require(vec_contains(parameter(module, "take_store", 1).dest_params, 0), "taken parameter stored through another")
+    require(parameter(module, "take_unknown", 0).dest_unknown, "leaked ownership has unknown destination")
+    require(parameter(module, "forward", 0).calls && !(*get_record(module, "forward")).pumps, "callback parameter propagation does not pump")
+    require(parameter(module, "expose_chain", 0).raw, "raw exposure propagates")
+    require(parameter(module, "keep_ref", 1).refs, "escaping Ref records its source")
+    require(vec_contains(own_rec_result(get_record(module, "alloc_forward"), 0).allocs_from, 0), "allocator origin propagates")
+    require(vec_contains(own_rec_result(get_record(module, "field_of"), 0).views, 0), "S8 field read preserves call result's view")
+    require(!parameter(module, "free_parameter", 0).take && vec_len(parameter(module, "free_parameter", 0).releases) > 0, "free is a release without take")
+}
+
+func check_builtins(module: *OwnSumModule) -> void {
+    require(!parameter(module, "read_only", 0).mutates, "println and str_len only read")
+    require(parameter(module, "push", 1).take && vec_contains(parameter(module, "push", 1).dest_params, 0), "vec_push consumes its element")
+    require(own_rec_result(get_record(module, "take"), 0).shared_result, "vec_take returns arrived ownership")
+    require(own_rec_result(get_record(module, "get"), 0).mode == om_borrowed(), "vec_get returns a view")
+    require(vec_len(parameter(module, "append", 1).releases) == 2, "cross-buffer append releases source content and buffer")
+    require(parameter(module, "put", 1).take && parameter(module, "put", 2).take, "map_put takes key and value")
+    require(own_rec_result(get_record(module, "copy"), 0).mode == om_owned(), "substring makes a copy")
+}
+
+func check_bodyless(module: *OwnSumModule) -> void {
+    require(parameter(module, "dispatch", 1).releases_top && (*get_record(module, "dispatch")).pumps, "interface dispatch has top effects and pumps")
+    require(parameter(module, "call_value", 0).calls && !(*get_record(module, "call_value")).pumps, "own function parameter sets calls")
+    require(parameter(module, "call_value", 1).releases_top, "function value call mutates pointer argument")
+    require(vec_len(parameter(module, "raw_call", 0).releases_reach) == 1, "foreign raw reach")
+    require(parameter(module, "void_call", 0).releases_top, "foreign void top")
+    require(!(*get_record(module, "scalar_call")).pumps, "foreign scalar call has callback relief")
+}
+
+func has_finding(module: *OwnSumModule, function: string, rule: string) -> bool {
+    for i in 0..vec_len((*module).findings) {
+        finding: OwnSumFinding = vec_get((*module).findings, i)
+        if str_eq(finding.function, function) && str_eq(finding.rule, rule) { return true }
+    }
+    return false
+}
+
+func check_self(module: *OwnSumModule) -> void {
+    require(has_finding(module, "Rec.whole", "S6"), "whole receiver move is reported")
+    require(has_finding(module, "Rec.replace", "S6"), "whole receiver store is reported")
+    require(vec_len(parameter(module, "Rec.twice", 0).releases) > 0, "receiver method chain propagates releases")
+    require(!parameter(module, "Rec.rename", 0).take, "member store borrows receiver")
+}
+
+func check_async(module: *OwnSumModule) -> void {
+    require(parameter(module, "work", 0).take && !parameter(module, "work", 1).take, "async takes resources and borrows pointers")
+    require(parameter(module, "consume_future", 0).take && (*get_record(module, "consume_future")).pumps, "non async await consumes future and pumps")
+    require((*get_record(module, "pump")).pumps, "async_run pumps")
+    require(parameter(module, "launch", 0).take, "spawn takes resource capture")
+    require(parameter(module, "send", 1).take, "channel send takes value")
+    require(own_rec_result(get_record(module, "acquire"), 0).mode == om_owned(), "acquire returns guard ownership")
+    require(!parameter(module, "acquire", 0).take, "acquire borrows its lock")
+}
+
+func check_conform(module: *OwnSumModule) -> void {
+    require(has_finding(module, "take_value", "V7") && has_finding(module, "keep_ref", "V7"), "function values cannot take or escape Ref parameters")
+    require(has_finding(module, "mixed", "S2"), "mixed returns are definition findings")
+    require(has_finding(module, "borrow", "V7"), "function value cannot return a view")
+    require(!has_finding(module, "owned", "V7"), "owned callback conforms")
+    require(has_finding(module, "Rec.name", "V7"), "interface getter must return ownership")
+    require(has_finding(module, "Rec.set", "V7a"), "interface cannot replace inline resources")
+    require(has_finding(module, "Rec.raw", "V7a"), "interface cannot store inline raw members")
+    require(has_finding(module, "Rec.raw_chain", "V7a") && has_finding(module, "Rec.raw_free", "V7a"), "raw stores and frees propagate through methods")
+    require(has_finding(module, "Rec.raw_callback", "V7a") && has_finding(module, "Rec.raw_closure", "V7a"), "raw stores propagate through callback captures")
+    require(!has_finding(module, "Rec.deep", "V7a"), "interface can write through pointer member")
+    require(has_finding(module, "local_view", "V4"), "local return finding is kept at definition")
+    require((*get_record(module, "fire")).pumps, "registered C callback makes scalar foreign calls pump")
+}

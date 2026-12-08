@@ -1,0 +1,264 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumstate
+@import ownsumorigin
+@import ownsumeffect
+
+/** Propagates a call through the single S7 alignment helper
+ *  @params flow - The caller's body state
+ *  @params id - The call expression
+ *  @returns {void} - Adds every callee effect to derived caller parameters */
+export func own_sum_apply_call(flow: *SumFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    name: string = own_callee_name(env, id)
+    if str_len(variant_owner((*(*env).ot).sigs, name)) > 0 { return }
+    if !map_has((*env).recs, name) { fault_raise(FaultClass.Internal, "internal: a call has no summary record for " + name) }
+    record: *OwnRec = unwrap_or(map_get((*env).recs, name), (*flow).record)
+    base: string = base_type_name(name)
+    if direct_intrinsic(flow, id, base) { return }
+    anchors: *Vector<OwnAnchor> = argument_anchors(env, id, own_rec_param_count(record))
+    is_parameter_call: bool = called_parameter(flow, id, record)
+    if (*record).pumps && !is_parameter_call { own_rec_set_pumps((*flow).record) }
+    if (*record).bodyless { apply_known_callee(flow, id) }
+    for i in 0..own_rec_param_count(record) {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument < 0 { continue }
+        parameter: OwnParamRec = own_rec_param(record, i)
+        apply_parameter(flow, id, argument, parameter, anchors)
+        propagate_raw_writes(flow, name, i, argument, anchors)
+        if parameter.calls { apply_callback(flow, id, argument) }
+    }
+    if str_eq(base, "spawn") || str_eq(base, "submit") { take_captures(flow, own_arg_for_param(env, id, 0)) }
+}
+
+func apply_known_callee(flow: *SumFlow, call: int64) -> void {
+    expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, call)
+    callee: ExprNode = vec_get((*(*(*flow).env).ast).exprs, expression.a)
+    if callee.kind == xk_ident() && !map_has((*(*flow).effects).locals, ast_name((*(*flow).env).ast, callee.a)) { return }
+    value: OwnSumValue = own_sum_value_at((*flow).effects, expression.a)
+    if vec_len(value.functions) == 0 { return }
+    // I3a: S4 remains the call contract, but known captures also contribute
+    // effects needed by the caller's S3 summary and V7a conformance
+    apply_callback(flow, call, expression.a)
+}
+
+func direct_intrinsic(flow: *SumFlow, id: int64, name: string) -> bool {
+    if !str_eq(name, "move") && !str_eq(name, "free") && !str_eq(name, "debug_free") { return false }
+    argument: int64 = own_arg_for_param((*flow).env, id, 0)
+    if argument < 0 { return true }
+    is_move: bool = str_eq(name, "move")
+    if is_move { own_sum_take_value(flow, argument) }
+    own_sum_write(flow, argument, true, !is_move)
+    if !is_move { own_sum_destination((*flow).effects, own_sum_value_at((*flow).effects, argument), dest_released(), -1) }
+    return true
+}
+
+func argument_anchors(env: *OwnModeEnv, id: int64, count: int64) -> *Vector<OwnAnchor> {
+    result: *Vector<OwnAnchor> = alloc(vec_new())
+    for i in 0..count { vec_push(result, own_sum_argument_anchor(env, own_arg_for_param(env, id, i))) }
+    return result
+}
+
+func called_parameter(flow: *SumFlow, id: int64, record: *OwnRec) -> bool {
+    if !(*record).bodyless { return false }
+    expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, id)
+    callee: ExprNode = vec_get((*(*(*flow).env).ast).exprs, expression.a)
+    if callee.kind != xk_ident() { return false }
+    value: OwnSumValue = own_sum_value_at((*flow).effects, expression.a)
+    if vec_len(value.params) == 0 || vec_len(value.functions) > 0 { return false }
+    for i in 0..vec_len(value.params) { own_rec_set_calls((*flow).record, vec_get(value.params, i)) }
+    // S3, I3a: invoking an own callback sets calls instead of pumps; the owner pass
+    // still treats that invocation as I4 while checking this body's live views
+    return true
+}
+
+func apply_parameter(flow: *SumFlow, call: int64, argument: int64, parameter: OwnParamRec, anchors: *Vector<OwnAnchor>) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = own_sum_value_at(state, argument)
+    mut effects: OwnParamRec = parameter
+    if vec_len(value.functions) > 0 { effects.calls = false }
+    propagate_bits(flow, argument, effects, value.params, anchors)
+    own_sum_conversion(flow, argument, parameter.ty, parameter.refs)
+    if !parameter.take { return }
+    own_sum_take_value(flow, argument)
+    taken: *Vector<int64> = own_sum_taken_at(state, argument)
+    for i in 0..vec_len(taken) {
+        source: int64 = vec_get(taken, i)
+        if parameter.dest_released { own_rec_add_dest((*flow).record, source, dest_released(), -1) }
+        if parameter.dest_unknown { own_rec_add_dest((*flow).record, source, dest_unknown(), -1) }
+        for j in 0..vec_len(parameter.dest_params) {
+            target: int64 = own_arg_for_param((*flow).env, call, vec_get(parameter.dest_params, j))
+            route_destination(flow, source, target)
+        }
+    }
+}
+
+func route_destination(flow: *SumFlow, source: int64, target: int64) -> void {
+    destinations: *Vector<int64> = own_sum_value_at((*flow).effects, target).params
+    for i in 0..vec_len(destinations) { own_rec_add_dest((*flow).record, source, dest_unknown(), vec_get(destinations, i)) }
+    if vec_len(destinations) == 0 {
+        // S3: a callee store into a local object may later escape; unknown is safe
+        own_rec_add_dest((*flow).record, source, dest_unknown(), -1)
+    }
+}
+
+func propagate_bits(flow: *SumFlow, site: int64, parameter: OwnParamRec, sources: *Vector<int64>, anchors: *Vector<OwnAnchor>) -> void {
+    for i in 0..vec_len(sources) {
+        source: int64 = vec_get(sources, i)
+        if parameter.mutates { own_rec_set_mutates((*flow).record, source) }
+        if parameter.releases_top { own_rec_set_releases_top((*flow).record, source) }
+        if parameter.calls { own_rec_set_calls((*flow).record, source) }
+        if parameter.refs { own_rec_set_refs((*flow).record, source) }
+        if parameter.raw { own_rec_set_raw((*flow).record, source) }
+        for j in 0..vec_len(parameter.releases) {
+            release: OwnRelClass = own_relclass_at_call(vec_get(parameter.releases, j), anchors)
+            own_rec_add_release((*flow).record, source, release)
+            check_receiver_release(flow, site, source, release)
+        }
+        for k in 0..vec_len(parameter.releases_reach) { own_rec_add_releases_reach((*flow).record, source, vec_get(parameter.releases_reach, k)) }
+        if source == 0 && (*flow).node.is_interface && (parameter.releases_top || vec_len(parameter.releases_reach) > 0) { own_sum_finding((*flow).effects, "V7a", site) }
+    }
+    if parameter.refs || parameter.raw { share_argument(flow, site) }
+}
+
+func check_receiver_release(flow: *SumFlow, site: int64, source: int64, release: OwnRelClass) -> void {
+    if source != 0 || !(*flow).node.is_interface { return }
+    receiver: int64 = vec_get((*flow).node.types, 0)
+    has_inline_anchor: bool = release.anchor.kind == ak_unknown() || (release.anchor.kind == ak_param() && release.anchor.idx == 0)
+    if has_inline_anchor && (release.holder < 0 || release.holder == receiver) { own_sum_finding((*flow).effects, "V7a", site) }
+}
+
+func share_argument(flow: *SumFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    is_place, place := own_place_of((*env).ast, (*(*env).ot).ty, (*env).expr_ty, id)
+    if is_place { own_sum_share_name(flow, place.root) }
+}
+
+func apply_callback(flow: *SumFlow, call: int64, argument: int64) -> void {
+    value: OwnSumValue = own_sum_value_at((*flow).effects, argument)
+    if vec_len(value.functions) == 0 {
+        if vec_len(value.params) > 0 { return }
+        own_rec_set_pumps((*flow).record)
+        return
+    }
+    for i in 0..vec_len(value.functions) {
+        name: string = vec_get(value.functions, i)
+        if !map_has((*(*flow).env).recs, name) { fault_raise(FaultClass.Internal, "internal: a callback has no summary record for " + name) }
+        record: *OwnRec = unwrap_or(map_get((*(*flow).env).recs, name), (*flow).record)
+        if (*record).pumps { own_rec_set_pumps((*flow).record) }
+        callback_effects(flow, call, argument, record)
+    }
+}
+
+func callback_effects(flow: *SumFlow, call: int64, argument: int64, record: *OwnRec) -> void {
+    env: *OwnModeEnv = (*flow).env
+    mut written: int64 = own_rec_param_count(record)
+    lambda_id: int64 = lambda_number((*record).name)
+    if lambda_id >= 0 { written = vec_get((*(*env).ast).exprs, lambda_id).b }
+    anchors: *Vector<OwnAnchor> = alloc(vec_new())
+    for i in 0..own_rec_param_count(record) {
+        parameter: OwnParamRec = own_rec_param(record, i)
+        mut anchor: OwnAnchor = own_anchor_unknown()
+        if i >= written {
+            binding: OwnBind = unwrap_or(map_get((*env).binds, parameter.name), own_bind(bf_plain(), -1))
+            anchor = own_bind_anchor(env, parameter.name, binding)
+        }
+        vec_push(anchors, anchor)
+    }
+    for j in 0..own_rec_param_count(record) {
+        parameter: OwnParamRec = own_rec_param(record, j)
+        sources: *Vector<int64> = callback_sources(flow, call, argument, parameter.name, j >= written)
+        propagate_bits(flow, argument, parameter, sources, anchors)
+        propagate_raw_sources(flow, (*record).name, j, argument, sources, anchors)
+        if j >= written && parameter.take { take_callback_capture(flow, parameter) }
+    }
+}
+
+func take_callback_capture(flow: *SumFlow, parameter: OwnParamRec) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = unwrap_or(map_get((*state).locals, parameter.name), own_sum_value_new())
+    binding: OwnBind = unwrap_or(map_get((*(*flow).env).binds, parameter.name), own_bind(bf_plain(), -1))
+    sources: *Vector<int64> = alloc(vec_new())
+    own_sum_union(sources, value.taken)
+    if binding.param >= 0 { own_sum_union(sources, value.params) }
+    for i in 0..vec_len(sources) {
+        source: int64 = vec_get(sources, i)
+        own_rec_set_take((*flow).record, source)
+        if parameter.dest_released { own_rec_add_dest((*flow).record, source, dest_released(), -1) }
+        // S3: callback result/destination routing is absent from OwnRec; retain
+        // an unknown destination rather than losing a captured owner's escape
+        if parameter.dest_result || parameter.dest_unknown || vec_len(parameter.dest_params) > 0 { own_rec_add_dest((*flow).record, source, dest_unknown(), -1) }
+    }
+}
+
+func callback_sources(flow: *SumFlow, call: int64, argument: int64, name: string, is_capture: bool) -> *Vector<int64> {
+    if is_capture { return unwrap_or(map_get((*(*flow).effects).locals, name), own_sum_value_new()).params }
+    result: *Vector<int64> = alloc(vec_new())
+    mut index: int64 = 0
+    mut actual: int64 = own_arg_for_param((*flow).env, call, index)
+    // S3 approximation: OwnRec has no callback-argument routing relation, so a
+    // callback's written parameter effects may reach any other argument at this call
+    while actual >= 0 {
+        if actual != argument { own_sum_union(result, own_sum_value_at((*flow).effects, actual).params) }
+        index++; actual = own_arg_for_param((*flow).env, call, index)
+    }
+    return result
+}
+
+func lambda_number(name: string) -> int64 {
+    if !starts_with(name, "lambda#") { return -1 }
+    mut result: int64 = 0
+    for i in 7..str_len(name) { result = result * 10 + int64(name[i]) - 48 }
+    return result
+}
+
+func take_captures(flow: *SumFlow, argument: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    expression: ExprNode = vec_get((*(*env).ast).exprs, argument)
+    if expression.kind != xk_lambda() { return }
+    captures: *Vector<string> = unwrap_or(map_get((*env).captures, argument), own_dset_empty())
+    for i in 0..vec_len(captures) {
+        name: string = vec_get(captures, i)
+        binding: OwnBind = unwrap_or(map_get((*env).binds, name), own_bind(bf_plain(), -1))
+        if binding.ty >= 0 && own_is_plainish((*env).ot, binding.ty) { continue }
+        if binding.kind == bf_static() { continue }
+        value: OwnSumValue = unwrap_or(map_get((*(*flow).effects).locals, name), own_sum_value_new())
+        for j in 0..vec_len(value.params) {
+            source: int64 = vec_get(value.params, j)
+            own_rec_set_take((*flow).record, source)
+            own_rec_add_dest((*flow).record, source, dest_unknown(), -1)
+        }
+    }
+}
+
+func propagate_raw_writes(flow: *SumFlow, name: string, index: int64, argument: int64, anchors: *Vector<OwnAnchor>) -> void {
+    sources: *Vector<int64> = own_sum_value_at((*flow).effects, argument).params
+    propagate_raw_sources(flow, name, index, argument, sources, anchors)
+}
+
+func propagate_raw_sources(flow: *SumFlow, name: string, index: int64, site: int64, sources: *Vector<int64>, anchors: *Vector<OwnAnchor>) -> void {
+    if !map_has((*flow).node.raw_writes, name) { return }
+    record: *OwnRec = unwrap_or(map_get((*flow).node.raw_writes, name), (*(*flow).effects).raw_record)
+    writes: *Vector<OwnRelClass> = own_rec_param(record, index).releases
+    for i in 0..vec_len(writes) {
+        write: OwnRelClass = own_relclass_at_call(vec_get(writes, i), anchors)
+        for j in 0..vec_len(sources) {
+            source: int64 = vec_get(sources, j)
+            own_rec_add_release((*(*flow).effects).raw_record, source, write)
+            check_receiver_release(flow, site, source, write)
+        }
+    }
+}

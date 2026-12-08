@@ -13,8 +13,10 @@
 @import ownmode
 @import ownsumwalk
 @import ownsumdata
+@import ownsumresult
 
 struct GraphWalk {
+    direct_callees: *Map<int64, bool>,
     env: *OwnModeEnv,
     graph: *OwnSumGraph,
     owners: *Map<string, int64>,
@@ -34,6 +36,7 @@ export func own_sum_graph(env: *OwnModeEnv) -> *OwnSumGraph {
         node: OwnSumNode = vec_get((*graph).nodes, i)
         if node.lambda_id < 0 { graph_body(env, graph, i) }
     }
+    prepare_captures(env, graph)
     own_sum_components(graph)
     return graph
 }
@@ -42,10 +45,17 @@ func graph_body(env: *OwnModeEnv, graph: *OwnSumGraph, index: int64) -> void {
     owners: *Map<string, int64> = alloc(map_new())
     scopes: *Vector<*Map<string, int64>> = alloc(vec_new())
     functions: *Vector<int64> = alloc(vec_new())
-    walk: *GraphWalk = alloc(GraphWalk { env: env, graph: graph, owners: owners, scopes: scopes, depth: 0,
+    direct_callees: *Map<int64, bool> = alloc(map_new())
+    events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, index).events
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
+        if own_expr_shape(expression.kind) == xs_call() { map_put(direct_callees, expression.a, true) }
+    }
+    walk: *GraphWalk = alloc(GraphWalk { direct_callees: direct_callees, env: env, graph: graph, owners: owners, scopes: scopes, depth: 0,
         functions: functions, function_depth: 0, current: index })
     bind_parameters(walk)
-    events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, index).events
     for i in 0..vec_len(events) { graph_event(walk, vec_get(events, i)) }
     if (*walk).depth != 0 || (*walk).function_depth != 0 { fault_raise(FaultClass.Internal, "internal: unbalanced summary graph scopes") }
 }
@@ -69,15 +79,15 @@ func pop_scope(walk: *GraphWalk) -> void {
 }
 
 func graph_event(walk: *GraphWalk, event: OwnSumEvent) -> void {
-    if event.kind == 5 { push_scope(walk); return }
-    if event.kind == 6 { pop_scope(walk); return }
-    if event.kind == 7 { enter_lambda(walk, event.id); return }
-    if event.kind == 8 { leave_lambda(walk); return }
-    if event.kind == 1 { graph_expression(walk, event.id); return }
-    if event.kind == 4 { graph_binding(walk, event.id); return }
-    if event.kind == 9 { graph_pattern(walk, event.id, event.aux); return }
-    if event.kind == 10 { graph_for(walk, event.id); return }
-    if event.kind == 2 || event.kind == 3 { return }
+    if event.kind == ev_enter_scope() { push_scope(walk); return }
+    if event.kind == ev_leave_scope() { pop_scope(walk); return }
+    if event.kind == ev_enter_lambda() { enter_lambda(walk, event.id); return }
+    if event.kind == ev_leave_lambda() { leave_lambda(walk); return }
+    if event.kind == ev_enter_expr() { graph_expression(walk, event.id); return }
+    if event.kind == ev_leave_stmt() { graph_binding(walk, event.id); return }
+    if event.kind == ev_pattern() { graph_pattern(walk, event.id, event.aux); return }
+    if event.kind == ev_for() { graph_for(walk, event.id); return }
+    if event.kind == ev_leave_expr() || event.kind == ev_enter_stmt() { return }
     fault_raise(FaultClass.Internal, "internal: the graph met an unknown walk event")
 }
 
@@ -137,8 +147,15 @@ func graph_for(walk: *GraphWalk, id: int64) -> void {
 func graph_expression(walk: *GraphWalk, id: int64) -> void {
     module: *Ast = (*(*walk).env).ast
     expression: ExprNode = vec_get((*module).exprs, id)
-    if expression.kind == xk_ident() { graph_name(walk, ast_name(module, expression.a)) }
-    if expression.kind == xk_call() { graph_call(walk, id, expression) }
+    if expression.kind == xk_ident() {
+        name: string = ast_name(module, expression.a)
+        graph_name(walk, name)
+        if !map_has((*walk).owners, name) && !map_has((*walk).direct_callees, id) && map_has((*(*walk).graph).indices, name) {
+            values: *Vector<string> = (*(*walk).graph).value_functions
+            if !vec_contains(values, name) { vec_push(values, name) }
+        }
+    }
+    if own_expr_shape(expression.kind) == xs_call() { graph_call(walk, id, expression) }
 }
 
 func graph_name(walk: *GraphWalk, name: string) -> void {
@@ -192,6 +209,7 @@ func method_callee(walk: *GraphWalk, id: int64, callee: ExprNode) -> string {
     // Enum.Variant is a constructor, so S7 must not insert a receiver for it
     if base.kind == xk_ident() && map_has((*(*(*env).ot).sigs).enums, ast_name(module, base.a)) { return method }
     receiver_ty: int64 = unwrap_or(map_get((*env).expr_ty, callee.a), -1)
+    if receiver_ty >= 0 && ty_get((*(*env).ot).ty, receiver_ty).kind == tyk_error() { return "error." + method }
     key: string = own_sum_receiver_key(env, receiver_ty, method)
     if str_len(key) > 0 { return key }
     // S3: unknown receivers may call any concrete method with this spelling
@@ -317,6 +335,7 @@ export func own_sum_fixpoint(env: *OwnModeEnv, graph: *OwnSumGraph, compute: (*O
     for i in 0..vec_len((*graph).nodes) {
         node: OwnSumNode = vec_get((*graph).nodes, i)
         map_put((*env).recs, node.name, own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result))
+        map_put(node.raw_writes, node.name, own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result))
     }
     (*graph).max_iterations = 0
     for j in 0..vec_len((*graph).components) {
@@ -331,8 +350,11 @@ func solve_component(env: *OwnModeEnv, graph: *OwnSumGraph, members: *Vector<int
         for i in 0..vec_len(members) {
             node: OwnSumNode = vec_get((*graph).nodes, vec_get(members, i))
             previous: *OwnRec = record_at(env, node)
+            old_raw: *OwnRec = unwrap_or(map_get(node.raw_writes, node.name), previous)
             computed: *OwnRec = compute(env, node)
-            joined: *OwnRec = own_rec_join(previous, computed)
+            new_raw: *OwnRec = unwrap_or(map_get(node.raw_writes, node.name), old_raw)
+            if !own_rec_same((*(*env).ot).ty, old_raw, new_raw) { is_stable = false }
+            joined: *OwnRec = own_sum_safe_record(env, own_rec_join(previous, computed))
             if !own_rec_same((*(*env).ot).ty, previous, joined) { is_stable = false }
             map_put((*env).recs, node.name, joined)
         }
@@ -354,4 +376,31 @@ func is_enum_constructor(env: *OwnModeEnv, callee: ExprNode) -> bool {
     if callee.kind != xk_field() { return false }
     base: ExprNode = vec_get((*(*env).ast).exprs, callee.a)
     return base.kind == xk_ident() && map_has((*(*(*env).ot).sigs).enums, ast_name((*env).ast, base.a))
+}
+
+// I3: lambda records append capture slots after written parameters; S7 maps only
+// written arguments, while callback application reads these slots by capture name
+func prepare_captures(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 { continue }
+        captures: *Vector<string> = unwrap_or(map_get((*env).captures, node.lambda_id), empty_names())
+        for j in 0..vec_len(captures) {
+            name: string = vec_get(captures, j)
+            vec_push(node.names, name)
+            vec_push(node.types, capture_type(env, node.events, name))
+        }
+    }
+}
+
+func capture_type(env: *OwnModeEnv, events: *Vector<OwnSumEvent>, name: string) -> int64 {
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
+        if expression.kind == xk_ident() && str_eq(ast_name((*env).ast, expression.a), name) {
+            return unwrap_or(map_get((*env).expr_ty, event.id), -1)
+        }
+    }
+    return -1
 }

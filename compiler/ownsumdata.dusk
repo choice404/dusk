@@ -23,13 +23,18 @@ export struct OwnSumNode {
     names: *Vector<string>,
     types: *Vector<int64>,
     result: int64,
+    written_count: int64,
+    is_interface: bool,
+    using_params: *Vector<int64>,
     events: *Vector<OwnSumEvent>,
     edges: *Vector<int64>,
     opaque_calls: *Vector<int64>,
+    raw_writes: *Map<string, *OwnRec>,
 }
 
 /** The graph and its callee first SCCs, all indices address nodes */
 export struct OwnSumGraph {
+    value_functions: *Vector<string>,
     nodes: *Vector<OwnSumNode>,
     indices: *Map<string, int64>,
     components: *Vector<*Vector<int64>>,
@@ -59,7 +64,7 @@ export func own_sum_lambda_key(id: int64) -> string {
 export func own_sum_type(env: *OwnModeEnv, id: int64) -> int64 {
     if id < 0 { return -1 }
     generics: *Map<string, int64> = alloc(map_new())
-    return lower((*(*env).ot).ty, (*env).ast, id, generics)
+    return unmangle((*(*env).ot).ty, lower((*(*env).ot).ty, (*env).ast, id, generics), (*(*(*env).ot).sigs).future_elems)
 }
 
 /** Copies a lexical name table
@@ -82,15 +87,22 @@ export func own_sum_inventory(env: *OwnModeEnv) -> *OwnSumGraph {
     nodes: *Vector<OwnSumNode> = alloc(vec_new())
     indices: *Map<string, int64> = alloc(map_new())
     components: *Vector<*Vector<int64>> = alloc(vec_new())
-    graph: *OwnSumGraph = alloc(OwnSumGraph { nodes: nodes, indices: indices, components: components, largest_scc: 0, max_iterations: 0 })
+    values: *Vector<string> = alloc(vec_new())
+    graph: *OwnSumGraph = alloc(OwnSumGraph { value_functions: values, nodes: nodes, indices: indices, components: components, largest_scc: 0, max_iterations: 0 })
     module: *Ast = (*env).ast
     for i in 0..vec_len((*module).items) {
         item: ItemNode = vec_get((*module).items, i)
-        if item.kind == ik_func() { add_function(env, graph, item.id, "") }
+        if item.kind == ik_func() { add_function(env, graph, item.id, "", false) }
         if item.kind == ik_impl() { add_impl(env, graph, item.id) }
     }
     count: int64 = vec_len(nodes)
     for j in 0..count { add_lambdas(env, graph, vec_get(nodes, j).events) }
+    raw_writes: *Map<string, *OwnRec> = alloc(map_new())
+    for k in 0..vec_len(nodes) {
+        mut node: OwnSumNode = vec_get(nodes, k)
+        node.raw_writes = raw_writes
+        vec_set(nodes, k, node)
+    }
     return graph
 }
 
@@ -99,23 +111,26 @@ func add_impl(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
     implementation: ImplNode = vec_get((*module).impls, id)
     receiver: string = ast_name(module, implementation.ty)
     for i in 0..implementation.methods_len {
-        add_function(env, graph, vec_get((*module).kids, implementation.methods_off + i), receiver)
+        add_function(env, graph, vec_get((*module).kids, implementation.methods_off + i), receiver, implementation.iface >= 0)
     }
 }
 
-func add_function(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, receiver: string) -> void {
+func add_function(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, receiver: string, is_interface: bool) -> void {
     module: *Ast = (*env).ast
     function: FuncNode = vec_get((*module).funcs, id)
     if function.body < 0 { return }
-    if function.generics_len != 0 { fault_raise(FaultClass.Internal, "internal: a generic body reached ground summaries") }
+    // G1: unexpanded template bodies have no ground record
+    if function.generics_len != 0 { return }
     mut name: string = ast_name(module, function.name)
     if str_len(receiver) > 0 { name = own_sum_method_key(receiver, name) }
-    node: OwnSumNode = make_node(env, name, function.body, id, -1, receiver, function.ret)
+    mut node: OwnSumNode = make_node(env, name, function.body, id, -1, receiver, function.ret)
     if str_len(receiver) > 0 {
         vec_push(node.names, "self")
         vec_push(node.types, ty_named((*(*env).ot).ty, receiver))
     }
     add_parameters(env, node, function.params_off, function.params_len)
+    node.written_count = vec_len(node.names)
+    node.is_interface = is_interface
     insert_node(graph, node)
 }
 
@@ -124,14 +139,17 @@ func make_node(env: *OwnModeEnv, name: string, body: int64, function_id: int64, 
     types: *Vector<int64> = alloc(vec_new())
     edges: *Vector<int64> = alloc(vec_new())
     opaque: *Vector<int64> = alloc(vec_new())
+    using_params: *Vector<int64> = alloc(vec_new())
+    raw_writes: *Map<string, *OwnRec> = alloc(map_new())
     return OwnSumNode { name: name, body: body, function_id: function_id, lambda_id: lambda_id, receiver: receiver,
-        names: names, types: types, result: own_sum_type(env, ret), events: own_sum_events((*env).ast, body), edges: edges, opaque_calls: opaque }
+        raw_writes: raw_writes, written_count: 0, is_interface: false, using_params: using_params, names: names, types: types, result: own_sum_type(env, ret), events: own_sum_events((*env).ast, body), edges: edges, opaque_calls: opaque }
 }
 
 func add_parameters(env: *OwnModeEnv, node: OwnSumNode, offset: int64, count: int64) -> void {
     module: *Ast = (*env).ast
     for i in 0..count {
         parameter: ParamNode = vec_get((*module).params, vec_get((*module).kids, offset + i))
+        if parameter.is_using { vec_push(node.using_params, vec_len(node.names)) }
         vec_push(node.names, ast_name(module, parameter.name))
         vec_push(node.types, own_sum_type(env, parameter.ty))
     }
@@ -146,12 +164,13 @@ func insert_node(graph: *OwnSumGraph, node: OwnSumNode) -> void {
 func add_lambdas(env: *OwnModeEnv, graph: *OwnSumGraph, events: *Vector<OwnSumEvent>) -> void {
     for i in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, i)
-        if event.kind == 7 {
+        if event.kind == ev_enter_lambda() {
             name: string = own_sum_lambda_key(event.id)
             if !map_has((*graph).indices, name) {
                 expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
-                node: OwnSumNode = make_node(env, name, expression.d, -1, event.id, "", expression.c)
+                mut node: OwnSumNode = make_node(env, name, expression.d, -1, event.id, "", expression.c)
                 add_parameters(env, node, expression.a, expression.b)
+                node.written_count = vec_len(node.names)
                 insert_node(graph, node)
             }
         }

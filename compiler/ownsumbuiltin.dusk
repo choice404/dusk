@@ -3,6 +3,7 @@
 @import std.string
 @import std.vector
 @import std.map
+@import std.fault
 @import std.functional.maybe
 @import ast
 @import ty
@@ -14,24 +15,32 @@
 @import ownmode
 @import ownsumdata
 @import ownsumwalk
+@import ownsumcatalog
+@import ownsumfixed
 
-/** Seeds fixed records for every reachable non-body callee, including all builtins
- *  Generic std functions with ground bodies instead receive computed records
- *  @params env - The module environment with resolved callees
- *  @params graph - All ground bodies
- *  @returns {void} - Adds builtin, foreign, and S4 records before any judgment */
+/** Seeds all builtin rows, foreign declarations, and specialized opaque call shapes
+ *  @params env - The environment with resolved callees
+ *  @params graph - The ground graph
+ *  @returns {void} - Populates fixed records before any mode judgment */
 export func own_sum_seed_records(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
-    seed_foreigns(env)
-    for i in 0..vec_len((*graph).nodes) {
-        events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, i).events
+    rows: *Vector<OwnSumBuiltin> = own_sum_builtin_catalog()
+    for i in 0..vec_len(rows) {
+        row: OwnSumBuiltin = vec_get(rows, i)
+        parameters: *Vector<int64> = alloc(vec_new())
+        for j in 0..row.count { vec_push(parameters, ty_unknown((*(*env).ot).ty)) }
+        map_put((*env).recs, row.name, own_sum_builtin_record(env, row.name, row.name, parameters, own_sum_builtin_result_type((*(*env).ot).ty, row)))
+    }
+    seed_foreigns(env, has_callbacks(env, graph))
+    for k in 0..vec_len((*graph).nodes) {
+        events: *Vector<OwnSumEvent> = vec_get((*graph).nodes, k).events
         for j in 0..vec_len(events) {
             event: OwnSumEvent = vec_get(events, j)
-            if event.kind == 1 && vec_get((*(*env).ast).exprs, event.id).kind == xk_call() { seed_call(env, graph, event.id) }
+            if event.kind == ev_enter_expr() && own_expr_shape(vec_get((*(*env).ast).exprs, event.id).kind) == xs_call() { seed_call(env, graph, event.id) }
         }
     }
 }
 
-func seed_foreigns(env: *OwnModeEnv) -> void {
+func seed_foreigns(env: *OwnModeEnv, can_callback: bool) -> void {
     signatures: *TypeSigs = (*(*env).ot).sigs
     names: *Vector<string> = map_keys((*signatures).foreigns)
     for i in 0..vec_len(names) {
@@ -40,10 +49,40 @@ func seed_foreigns(env: *OwnModeEnv) -> void {
         parameters: *Vector<int64> = alloc(vec_new())
         for j in 0..signature.raw_params.len { vec_push(parameters, sig_ty_at(signatures, signature.raw_params, j)) }
         record: *OwnRec = own_rec_foreign((*env).ot, name, parameters, signature.raw_ret)
-        // TODO FFI4 step 2: narrow pumps once module-wide callback exposure is known
-        own_rec_set_pumps(record)
+        if can_callback { own_rec_set_pumps(record) }
         map_put((*env).recs, name, record)
     }
+}
+
+// FFI4 is module wide: exported C entries and any callback crossing enable it
+func has_callbacks(env: *OwnModeEnv, graph: *OwnSumGraph) -> bool {
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.function_id >= 0 && vec_get((*(*env).ast).funcs, node.function_id).abi_export { return true }
+        for j in 0..vec_len(node.events) {
+            event: OwnSumEvent = vec_get(node.events, j)
+            if event.kind != ev_enter_expr() { continue }
+            expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
+            if own_expr_shape(expression.kind) == xs_call() && callback_call(env, event.id) { return true }
+        }
+    }
+    return false
+}
+
+func callback_call(env: *OwnModeEnv, id: int64) -> bool {
+    if !sig_is_foreign((*(*env).ot).sigs, own_callee_name(env, id)) { return false }
+    mut index: int64 = 0
+    mut argument: int64 = own_arg_for_param(env, id, index)
+    while argument >= 0 {
+        expression: ExprNode = vec_get((*(*env).ast).exprs, argument)
+        actual: int64 = unwrap_or(map_get((*env).expr_ty, argument), -1)
+        if expression.kind == xk_lambda() { return true }
+        if expression.kind == xk_ident() && sig_has_fn((*(*env).ot).sigs, ast_name((*env).ast, expression.a)) { return true }
+        // S4: missing types might hide a callback, so callback relief requires evidence
+        if actual < 0 || ty_get((*(*env).ot).ty, actual).kind == tyk_unknown() || ty_get((*(*env).ot).ty, actual).kind == tyk_func() { return true }
+        index++; argument = own_arg_for_param(env, id, index)
+    }
+    return false
 }
 
 func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
@@ -52,11 +91,18 @@ func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> void {
     if str_len(variant_owner((*(*env).ot).sigs, name)) > 0 { return }
     parameters: *Vector<int64> = call_types(env, id)
     result: int64 = unwrap_or(map_get((*env).expr_ty, id), -1)
-    if is_summary_builtin(base_type_name(name)) {
-        seed_builtin_call(env, id, name, parameters, result)
+    base: string = base_type_name(name)
+    if own_sum_has_builtin(base) {
+        key: string = base + "$ownsum$" + int_to_string(id)
+        map_put((*env).callees, id, key)
+        map_put((*env).recs, key, own_sum_builtin_record(env, key, base, parameters, result))
         return
     }
-    map_put((*env).recs, name, opaque_record(env, name, parameters, result))
+    if is_builtin_name(base) { fault_raise(FaultClass.Internal, "internal: no ownership builtin record for " + base) }
+    // S4: each opaque site has its own type shape, including interface receivers
+    key: string = name + "$opaque$" + int_to_string(id)
+    map_put((*env).callees, id, key)
+    map_put((*env).recs, key, own_sum_opaque_record(env, key, parameters, result))
 }
 
 func call_types(env: *OwnModeEnv, id: int64) -> *Vector<int64> {
@@ -67,93 +113,31 @@ func call_types(env: *OwnModeEnv, id: int64) -> *Vector<int64> {
         actual: int64 = unwrap_or(map_get((*env).expr_ty, argument), -1)
         if actual < 0 { vec_push(result, ty_unknown((*(*env).ot).ty)) }
         else { vec_push(result, actual) }
-        index++
-        argument = own_arg_for_param(env, id, index)
+        index++; argument = own_arg_for_param(env, id, index)
     }
     return result
 }
 
-func opaque_record(env: *OwnModeEnv, name: string, parameters: *Vector<int64>, ret: int64) -> *OwnRec {
-    mut result: int64 = ret
-    if result < 0 { result = ty_unknown((*(*env).ot).ty) }
-    record: *OwnRec = own_rec_bodyless((*env).ot, name, parameters, result)
+/** Applies S4 even when a supplied type table is incomplete
+ *  @params env - The type and mode environment
+ *  @params name - The opaque call key
+ *  @params parameters - Its aligned parameter types
+ *  @params result - Result type, possibly absent
+ *  @returns {*OwnRec} - Borrowed parameters, top effects where unknown, shared owners */
+export func own_sum_opaque_record(env: *OwnModeEnv, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
+    mut declared: int64 = result
+    if declared < 0 { declared = ty_unknown((*(*env).ot).ty) }
+    record: *OwnRec = own_rec_bodyless((*env).ot, name, parameters, declared)
     for i in 0..vec_len(parameters) {
         if own_class((*env).ot, vec_get(parameters, i)) == oc_unground() {
-            own_rec_set_mutates(record, i)
-            own_rec_set_releases_top(record, i)
+            own_rec_set_mutates(record, i); own_rec_set_releases_top(record, i)
         }
     }
     for j in 0..own_rec_result_count(record) {
         leaf: OwnResultRec = own_rec_result(record, j)
         if leaf.ty < 0 || own_class((*env).ot, leaf.ty) == oc_unground() {
-            own_rec_join_result_mode(record, j, om_owned())
-            own_rec_set_shared_result(record, j)
+            own_rec_join_result_mode(record, j, om_owned()); own_rec_set_shared_result(record, j)
         }
     }
     return record
-}
-
-func is_summary_builtin(name: string) -> bool {
-    if str_len(name) == 0 { return false }
-    if is_builtin_name(name) { return true }
-    // Std bodies override these entries; the catalog also covers a bodyless test root
-    if starts_with(name, "vec_") || starts_with(name, "map_") || starts_with(name, "chan_") || starts_with(name, "sb_") { return true }
-    if starts_with(name, "str_") || str_eq(name, "substring") { return true }
-    if str_eq(name, "await") || str_eq(name, "detach") || str_eq(name, "thread_detach") { return true }
-    if str_eq(name, "leak") || str_eq(name, "into_raw") || str_eq(name, "from_raw") { return true }
-    if str_eq(name, "locked_new") || str_eq(name, "acquire") || str_eq(name, "unlock_guard") || str_eq(name, "cond_wait_guard") { return true }
-    if str_eq(name, "atom") || str_eq(name, "atom_str") { return true }
-    return false
-}
-
-func builtin_record(env: *OwnModeEnv, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
-    names: *Vector<string> = alloc(vec_new())
-    for i in 0..vec_len(parameters) { vec_push(names, "arg" + int_to_string(i)) }
-    record: *OwnRec = own_rec_new((*(*env).ot).ty, name, names, parameters, result)
-    for j in 0..own_rec_result_count(record) { builtin_result(env, record, j, name) }
-    // TODO S3, T, A, LK step 2: add exact release classes, refs, raw, destinations
-    if str_eq(name, "free") || str_eq(name, "vec_free") || str_eq(name, "map_free") || str_eq(name, "sb_free") {
-        own_rec_set_mutates(record, 0)
-        own_rec_set_releases_top(record, 0)
-    }
-    if str_eq(name, "move") || str_eq(name, "join") || str_eq(name, "async_run") || str_eq(name, "detach") || str_eq(name, "thread_detach") { own_rec_set_take(record, 0) }
-    if str_eq(name, "chan_send") || str_eq(name, "vec_push") { own_rec_set_take(record, 1) }
-    if str_eq(name, "spawn") || str_eq(name, "submit") { own_rec_set_calls(record, 0) }
-    if str_eq(name, "async_run") { own_rec_set_pumps(record) }
-    return record
-}
-
-func builtin_result(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
-    leaf: OwnResultRec = own_rec_result(record, index)
-    if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { return }
-    if str_eq(name, "str_leak") || str_eq(name, "leak") || str_eq(name, "atom_str") { own_rec_join_result_mode(record, index, om_static()); return }
-    if is_view_builtin(name) && own_rec_param_count(record) > 0 {
-        steps: *Vector<OwnStep> = alloc(vec_new())
-        // TODO S5a step 3: builtin views are far until their owning paths are recorded
-        own_rec_add_result_view(record, index, OwnNearPath { param: 0, steps: steps, unknown: true }, false)
-        return
-    }
-    // S2: fresh string copies, allocations, container constructors, and received owners
-    own_rec_join_result_mode(record, index, om_owned())
-}
-
-func is_view_builtin(name: string) -> bool {
-    return str_eq(name, "str_view") || str_eq(name, "str_from_raw") || str_eq(name, "cstr") || str_eq(name, "sb_cstr") || str_eq(name, "vec_get") || str_eq(name, "vec_at") || str_eq(name, "map_get")
-}
-
-func seed_builtin_call(env: *OwnModeEnv, id: int64, name: string, parameters: *Vector<int64>, result: int64) -> void {
-    base: string = base_type_name(name)
-    // S2 and S7: polymorphic builtins need a shape per call, never the last call's shape
-    if str_eq(base, "alloc") || str_eq(base, "move") || str_eq(base, "zero") || str_eq(base, "map") || str_eq(base, "filter") || str_eq(base, "reduce") || str_eq(base, "fold") || str_eq(base, "submit") || str_eq(base, "async_run") {
-        key: string = base + "$ownsum$" + int_to_string(id)
-        map_put((*env).callees, id, key)
-        record: *OwnRec = builtin_record(env, base, parameters, result)
-        // The public record writer owns names; construct the specialized shape before joining
-        names: *Vector<string> = alloc(vec_new())
-        for i in 0..vec_len(parameters) { vec_push(names, "arg" + int_to_string(i)) }
-        shape: *OwnRec = own_rec_new((*(*env).ot).ty, key, names, parameters, result)
-        map_put((*env).recs, key, own_rec_join(shape, record))
-        return
-    }
-    map_put((*env).recs, name, builtin_record(env, name, parameters, result))
 }

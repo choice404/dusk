@@ -1,0 +1,181 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumstate
+@import ownsumorigin
+@import ownsumeffect
+
+/** Keeps definition failures out of the contract presented to callers
+ *  @params env - The type environment
+ *  @params source - A computed or joined record
+ *  @returns {*OwnRec} - A writer-built record with S4 fallback for invalid leaves */
+export func own_sum_safe_record(env: *OwnModeEnv, source: *OwnRec) -> *OwnRec {
+    if (*source).bodyless { return source }
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    for i in 0..own_rec_param_count(source) {
+        parameter: OwnParamRec = own_rec_param(source, i)
+        vec_push(names, parameter.name); vec_push(types, parameter.ty)
+    }
+    // Reconstruct the original tuple shape from its flattened paths
+    result: int64 = result_type((*(*env).ot).ty, source, "")
+    target: *OwnRec = own_rec_new((*(*env).ot).ty, (*source).name, names, types, result)
+    for j in 0..own_rec_param_count(source) { copy_parameter(target, source, j) }
+    for k in 0..own_rec_result_count(source) { copy_result(target, source, k) }
+    if (*source).pumps { own_rec_set_pumps(target) }
+    return target
+}
+
+func result_type(arena: *TyArena, source: *OwnRec, prefix: string) -> int64 {
+    for i in 0..own_rec_result_count(source) {
+        leaf: OwnResultRec = own_rec_result(source, i)
+        if str_eq(leaf.path, prefix) { return leaf.ty }
+    }
+    members: *Vector<int64> = alloc(vec_new())
+    mut index: int64 = 0
+    mut child: string = own_member_path(index, "")
+    if str_len(prefix) > 0 { child = prefix + "." + child }
+    while has_path(source, child) {
+        vec_push(members, result_type(arena, source, child))
+        index++
+        child = int_to_string(index)
+        if str_len(prefix) > 0 { child = prefix + "." + child }
+    }
+    return ty_tuple(arena, members)
+}
+
+func has_path(record: *OwnRec, prefix: string) -> bool {
+    for i in 0..own_rec_result_count(record) {
+        path: string = own_rec_result(record, i).path
+        if str_eq(path, prefix) || starts_with(path, prefix + ".") { return true }
+    }
+    return false
+}
+
+func copy_parameter(target: *OwnRec, source: *OwnRec, index: int64) -> void {
+    parameter: OwnParamRec = own_rec_param(source, index)
+    if parameter.take {
+        own_rec_set_take(target, index)
+        if parameter.dest_released { own_rec_add_dest(target, index, dest_released(), -1) }
+        if parameter.dest_result { own_rec_add_dest(target, index, dest_result(), -1) }
+        if parameter.dest_unknown { own_rec_add_dest(target, index, dest_unknown(), -1) }
+        for i in 0..vec_len(parameter.dest_params) { own_rec_add_dest(target, index, dest_unknown(), vec_get(parameter.dest_params, i)) }
+    }
+    if parameter.mutates { own_rec_set_mutates(target, index) }
+    if parameter.releases_top { own_rec_set_releases_top(target, index) }
+    for j in 0..vec_len(parameter.releases) { own_rec_add_release(target, index, vec_get(parameter.releases, j)) }
+    for k in 0..vec_len(parameter.releases_reach) { own_rec_add_releases_reach(target, index, vec_get(parameter.releases_reach, k)) }
+    if parameter.calls { own_rec_set_calls(target, index) }
+    if parameter.refs { own_rec_set_refs(target, index) }
+    if parameter.raw { own_rec_set_raw(target, index) }
+}
+
+func copy_result(target: *OwnRec, source: *OwnRec, index: int64) -> void {
+    leaf: OwnResultRec = own_rec_result(source, index)
+    if leaf.mode == om_refused() {
+        // S2, V4: invalid definitions get findings; S4 supplies the caller contract
+        // This also widens an invalid mixed return to an absorbing owned/shared leaf
+        own_rec_join_result_mode(target, index, om_owned())
+        own_rec_set_shared_result(target, index)
+        return
+    }
+    own_rec_join_result_mode(target, index, leaf.mode)
+    for i in 0..vec_len(leaf.views) {
+        steps: *Vector<OwnStep> = alloc(vec_new())
+        // TODO S5a step 3: preserve all near paths when that producer lands
+        own_rec_add_result_view(target, index, OwnNearPath { param: vec_get(leaf.views, i), steps: steps, unknown: true }, false)
+    }
+    if leaf.shared_result { own_rec_set_shared_result(target, index) }
+    for j in 0..vec_len(leaf.allocs_from) { own_rec_add_allocs_from(target, index, vec_get(leaf.allocs_from, j)) }
+}
+
+/** Records a return's mode, parameter destinations, and allocation provenance
+ *  @params flow - The current body
+ *  @params id - Returned expression
+ *  @params tree - The scoped mode tree at that return
+ *  @returns {void} - Adds S2/S3/S5 facts and definition findings */
+export func own_sum_return(flow: *SumFlow, id: int64, tree: OwnModeTree) -> void {
+    if id < 0 { return }
+    state: *OwnSumEffects = (*flow).effects
+    value: OwnSumValue = own_sum_value_at(state, id)
+    if own_tree_whole(tree).kind == om_owned() { own_sum_destination(state, value, dest_result(), -1) }
+    own_sum_conversion(flow, id, (*flow).node.result, true)
+    for i in 0..vec_len(value.refs) { own_rec_set_refs((*flow).record, vec_get(value.refs, i)) }
+    for j in 0..own_rec_result_count((*flow).record) { return_leaf(flow, id, tree, j) }
+}
+
+func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> void {
+    leaf: OwnResultRec = own_rec_result((*flow).record, index)
+    if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { return }
+    mut mode: OwnMode = own_mode_none()
+    mut has_leaf: bool = false
+    for i in 0..vec_len(tree.leaves) {
+        if str_eq(leaf.path, vec_get(tree.paths, i)) { mode = vec_get(tree.leaves, i); has_leaf = true }
+    }
+    if !has_leaf { mode = own_mode_of(om_owned(), sh_shared()) }
+    if mode.kind == om_borrowed() { return_view(flow, id, index, mode) }
+    else { own_rec_join_result_mode((*flow).record, index, mode.kind) }
+    if mode.kind == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
+    if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result((*flow).record, index) }
+    value: OwnSumValue = result_origin(flow, id, leaf.path)
+    for j in 0..vec_len(value.allocators) { own_rec_add_allocs_from((*flow).record, index, vec_get(value.allocators, j)) }
+    if own_rec_result((*flow).record, index).mode == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
+}
+
+func return_view(flow: *SumFlow, id: int64, index: int64, mode: OwnMode) -> void {
+    mut has_frame: bool = false
+    for i in 0..vec_len(mode.roots) { if own_root_is_frame(vec_get(mode.roots, i)) { has_frame = true } }
+    value: OwnSumValue = result_origin(flow, id, own_rec_result((*flow).record, index).path)
+    if has_frame || vec_len(value.params) == 0 {
+        own_sum_finding((*flow).effects, "V4", id)
+        own_rec_join_result_mode((*flow).record, index, om_owned()); own_rec_set_shared_result((*flow).record, index)
+        return
+    }
+    if own_sum_is_async((*flow).env, (*flow).node) { own_sum_finding((*flow).effects, "A2", id) }
+    for j in 0..vec_len(value.params) {
+        steps: *Vector<OwnStep> = alloc(vec_new())
+        // TODO S5a step 3: all owning paths are retained by the later path pass
+        own_rec_add_result_view((*flow).record, index, OwnNearPath { param: vec_get(value.params, j), steps: steps, unknown: true }, false)
+    }
+}
+
+func result_origin(flow: *SumFlow, id: int64, path: string) -> OwnSumValue {
+    expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, id)
+    // S2: keep tuple literal origins separate; other composite aliases conservatively
+    // retain their union until the path pass supplies member provenance
+    if own_expr_shape(expression.kind) != xs_tuple() || str_len(path) == 0 { return own_sum_value_at((*flow).effects, id) }
+    for i in 0..expression.b {
+        prefix: string = int_to_string(i)
+        if str_eq(path, prefix) { return own_sum_value_at((*flow).effects, vec_get((*(*(*flow).env).ast).kids, expression.a + i)) }
+        if starts_with(path, prefix + ".") { return result_origin(flow, vec_get((*(*(*flow).env).ast).kids, expression.a + i), substring(path, str_len(prefix) + 1, str_len(path))) }
+    }
+    return own_sum_value_at((*flow).effects, id)
+}
+
+/** Completes implicit releases of taken parameters and closure release classes
+ *  @params flow - The completed body
+ *  @returns {void} - Completes the finite effect record */
+export func own_sum_finish_effects(flow: *SumFlow) -> void {
+    for i in 0..own_rec_param_count((*flow).record) {
+        mut parameter: OwnParamRec = own_rec_param((*flow).record, i)
+        if !parameter.take { continue }
+        if !parameter.dest_result && !parameter.dest_released && !parameter.dest_unknown && vec_len(parameter.dest_params) == 0 { own_rec_add_dest((*flow).record, i, dest_released(), -1) }
+        parameter = own_rec_param((*flow).record, i)
+        if parameter.dest_released || parameter.dest_unknown || vec_len(parameter.dest_params) > 0 {
+            // 1.7 closure: a taken object released or rehomed can release its whole tree
+            own_rec_set_mutates((*flow).record, i)
+            own_rec_add_release((*flow).record, i, OwnRelClass { kind: bk_content(), holder: -1, anchor: own_anchor_unknown(), sigma: parameter.ty })
+        }
+    }
+}
