@@ -26,7 +26,7 @@
  *  @returns {void} - Saves a path snapshot independent of later local updates */
 export func own_sum_path_expression(flow: *SumFlow, id: int64) -> void {
     routes: *Vector<OwnSumRoute> = checked_paths(flow, id)
-    map_put((*(*flow).paths).values, id, own_sum_routes_join(routes, own_sum_routes_new()))
+    map_put((*(*flow).paths).values, id, own_sum_routes_join(routes, (*(*flow).paths).empty_routes))
 }
 
 func checked_paths(flow: *SumFlow, id: int64) -> *Vector<OwnSumRoute> {
@@ -42,8 +42,8 @@ func expression_paths(flow: *SumFlow, id: int64) -> *Vector<OwnSumRoute> {
     env: *OwnModeEnv = (*flow).env
     expression: ExprNode = vec_get((*(*env).ast).exprs, id)
     shape: int64 = own_expr_shape(expression.kind)
-    if shape == xs_literal() || shape == xs_str() || shape == xs_sizeof() || shape == xs_zero() { return own_sum_routes_new() }
-    if shape == xs_ident() { return unwrap_or(map_get((*(*flow).paths).locals, own_ident_key(env, id)), own_sum_routes_new()) }
+    if shape == xs_literal() || shape == xs_str() || shape == xs_sizeof() || shape == xs_zero() { return (*(*flow).paths).empty_routes }
+    if shape == xs_ident() { return unwrap_or(map_get((*(*flow).paths).locals, own_ident_key(env, id)), (*(*flow).paths).empty_routes) }
     if shape == xs_unary() { return unary_paths(flow, expression) }
     if shape == xs_field() { return field_paths(flow, expression) }
     if shape == xs_index() { return index_paths(flow, expression) }
@@ -51,8 +51,8 @@ func expression_paths(flow: *SumFlow, id: int64) -> *Vector<OwnSumRoute> {
     if shape == xs_tuple() { return tuple_paths(flow, expression) }
     if shape == xs_array() || shape == xs_struct() { return literal_paths(flow, expression) }
     if shape == xs_match() || shape == xs_ifexpr() { return branch_paths(flow, expression) }
-    if shape == xs_binary() || shape == xs_range() || shape == xs_fstr() || shape == xs_lambda() { return own_sum_routes_new() }
-    if shape == xs_await() || shape == xs_incdec() || shape == xs_collect() { return own_sum_routes_new() }
+    if shape == xs_binary() || shape == xs_range() || shape == xs_fstr() || shape == xs_lambda() { return (*(*flow).paths).empty_routes }
+    if shape == xs_await() || shape == xs_incdec() || shape == xs_collect() { return (*(*flow).paths).empty_routes }
     if shape == xs_do() || expression.kind == xk_try() {
         fault_raise(FaultClass.Internal, "internal: a do or try reached ground summary paths")
     }
@@ -61,6 +61,7 @@ func expression_paths(flow: *SumFlow, id: int64) -> *Vector<OwnSumRoute> {
 }
 
 func far_routes(source: *Vector<OwnSumRoute>) -> *Vector<OwnSumRoute> {
+    if vec_len(source) == 0 { return source }
     result: *Vector<OwnSumRoute> = own_sum_routes_new()
     for i in 0..vec_len(source) {
         mut route: OwnSumRoute = vec_get(source, i)
@@ -72,7 +73,7 @@ func far_routes(source: *Vector<OwnSumRoute>) -> *Vector<OwnSumRoute> {
 }
 
 func unary_paths(flow: *SumFlow, expression: ExprNode) -> *Vector<OwnSumRoute> {
-    if expression.a != uop_deref() { return own_sum_routes_new() }
+    if expression.a != uop_deref() { return (*(*flow).paths).empty_routes }
     return extend_paths(flow, expression.b, OwnStep { kind: pe_deref(), name: "", idx: -1 })
 }
 
@@ -85,7 +86,7 @@ func field_paths(flow: *SumFlow, expression: ExprNode) -> *Vector<OwnSumRoute> {
     routes: *Vector<OwnSumRoute> = own_sum_paths_at((*flow).paths, expression.a)
     // S6a: record self relative to its declared by-value receiver type; a pointer
     // receiver argument contributes its implicit dereference when paths compose
-    return own_sum_extend_routes((*(*flow).env).ot, routes, actual, OwnStep { kind: pe_field(), name: field, idx: -1 })
+    return own_sum_extend_routes_cached((*(*flow).env).ot, routes, actual, OwnStep { kind: pe_field(), name: field, idx: -1 }, (*flow).node.alias_reach)
 }
 
 func index_paths(flow: *SumFlow, expression: ExprNode) -> *Vector<OwnSumRoute> {
@@ -108,7 +109,7 @@ func extend_paths(flow: *SumFlow, id: int64, step: OwnStep) -> *Vector<OwnSumRou
     if actual >= 0 && ty_get((*(*(*flow).env).ot).ty, actual).kind == tyk_slice() && step.kind == pe_elem() {
         return slice_element_paths(flow, source, actual, step)
     }
-    return own_sum_extend_routes((*(*flow).env).ot, source, actual, step)
+    return own_sum_extend_routes_cached((*(*flow).env).ot, source, actual, step, (*flow).node.alias_reach)
 }
 
 func slice_element_paths(flow: *SumFlow, source: *Vector<OwnSumRoute>, actual: int64, step: OwnStep) -> *Vector<OwnSumRoute> {
@@ -123,7 +124,7 @@ func slice_element_paths(flow: *SumFlow, source: *Vector<OwnSumRoute>, actual: i
         if reached >= 0 && ty_get((*types).ty, reached).kind == tyk_array() { backing = reached }
         one: *Vector<OwnSumRoute> = own_sum_routes_new()
         vec_push(one, route)
-        own_sum_routes_include(result, own_sum_extend_routes(types, one, backing, step))
+        own_sum_routes_include(result, own_sum_extend_routes_cached(types, one, backing, step, (*flow).node.alias_reach))
     }
     return result
 }
@@ -142,13 +143,25 @@ func route_type(flow: *SumFlow, path: OwnNearPath) -> int64 {
  *  @params step - The read's place step
  *  @returns {*Vector<OwnSumRoute>} - Extended paths, far when any edge is nonowning */
 export func own_sum_extend_routes(types: *OwnTypes, source: *Vector<OwnSumRoute>, actual: int64, step: OwnStep) -> *Vector<OwnSumRoute> {
+    cache: *Map<int64, OwnReach> = alloc(map_new())
+    return own_sum_extend_routes_cached(types, source, actual, step, cache)
+}
+
+/** Extends parameter routes with K's alias reaches cached for the ground module
+ *  @params types - Ground class and alias tables
+ *  @params source - Immutable routes of the base value
+ *  @params actual - The base expression's type
+ *  @params step - The read's place step
+ *  @params cache - K alias reaches belonging to these ground types
+ *  @returns {*Vector<OwnSumRoute>} - The same paths as own_sum_extend_routes */
+export func own_sum_extend_routes_cached(types: *OwnTypes, source: *Vector<OwnSumRoute>, actual: int64, step: OwnStep, cache: *Map<int64, OwnReach>) -> *Vector<OwnSumRoute> {
     result: *Vector<OwnSumRoute> = own_sum_routes_new()
     next: OwnPathWalk = own_walk_step(types, own_sum_path_walk(actual), step)
     steps: *Vector<OwnStep> = alloc(vec_new())
     vec_push(steps, step)
     for i in 0..vec_len(source) {
         mut route: OwnSumRoute = vec_get(source, i)
-        route.is_near = route.is_near && own_sum_owning_step(types, actual, next.ty, step, route.has_buffer)
+        route.is_near = route.is_near && own_sum_owning_step_cached(types, actual, next.ty, step, route.has_buffer, cache)
         route.has_buffer = route.is_near && step.kind == pe_field() && next.ty >= 0 && ty_get((*types).ty, next.ty).kind == tyk_rawptr()
         route.path = own_sum_path_append(route.path, steps)
         // The new read views its slot's content; a storage conversion sets buffer later
@@ -266,7 +279,7 @@ func argument_paths(flow: *SumFlow, id: int64, expected: int64) -> *Vector<OwnSu
     if actual < 0 || expected < 0 { return far_routes(source) }
     node: TyNode = ty_get((*(*(*flow).env).ot).ty, actual)
     if node.kind == tyk_ptr() && node.a == expected {
-        return own_sum_extend_routes((*(*flow).env).ot, source, actual, OwnStep { kind: pe_deref(), name: "", idx: -1 })
+        return own_sum_extend_routes_cached((*(*flow).env).ot, source, actual, OwnStep { kind: pe_deref(), name: "", idx: -1 }, (*flow).node.alias_reach)
     }
     return source
 }

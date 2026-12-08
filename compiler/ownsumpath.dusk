@@ -4,6 +4,7 @@
 @import std.vector
 @import std.map
 @import std.fault
+@import std.functional.maybe
 @import ty
 @import tysigs
 @import ownclass
@@ -93,19 +94,32 @@ func push_distinct(paths: *Vector<OwnNearPath>, path: OwnNearPath) -> void {
  *  @params has_buffer - A raw member of a declared aggregate supplied the pointer
  *  @returns {bool} - True only for a known owning edge */
 export func own_sum_owning_step(types: *OwnTypes, source: int64, target: int64, step: OwnStep, has_buffer: bool) -> bool {
+    cache: *Map<int64, OwnReach> = alloc(map_new())
+    return own_sum_owning_step_cached(types, source, target, step, has_buffer, cache)
+}
+
+/** Checks an S5a edge using memoized results of K's alias reach
+ *  @params types - One ground module's immutable type definitions
+ *  @params source - Type before the edge
+ *  @params target - Type after the edge
+ *  @params step - The field, dereference, or element edge
+ *  @params has_buffer - Whether an aggregate supplied the raw buffer
+ *  @params cache - Alias reaches belonging only to these ground types
+ *  @returns {bool} - The same owning-edge proof as own_sum_owning_step */
+export func own_sum_owning_step_cached(types: *OwnTypes, source: int64, target: int64, step: OwnStep, has_buffer: bool, cache: *Map<int64, OwnReach>) -> bool {
     if !own_sum_path_type(types, source) || !own_sum_path_type(types, target) { return false }
     parent: TyNode = ty_get((*types).ty, source)
     if parent.kind == tyk_slice() || own_class(types, source) == oc_view() { return false }
     if own_class(types, target) == oc_view() { return false }
     if step.kind == pe_deref() {
-        return parent.kind == tyk_ptr() && own_ptr_class(types, parent) == oc_owned() && own_reach_has(own_areach(types, source), target)
+        return parent.kind == tyk_ptr() && own_ptr_class(types, parent) == oc_owned() && alias_has(types, cache, source, target)
     }
     if step.kind == pe_raw() { return has_buffer && parent.kind == tyk_rawptr() && parent.a == target }
     if step.kind == pe_field() && ty_get((*types).ty, target).kind == tyk_rawptr() {
         // S5a uses alias reach, including H2 containers without an impl Drop
-        return parent.kind == tyk_named() && own_reach_has(own_areach(types, source), ty_get((*types).ty, target).a)
+        return parent.kind == tyk_named() && alias_has(types, cache, source, ty_get((*types).ty, target).a)
     }
-    if step.kind == pe_field() || step.kind == pe_elem() { return own_reach_has(own_areach(types, source), target) }
+    if step.kind == pe_field() || step.kind == pe_elem() { return alias_has(types, cache, source, target) }
     fault_raise(FaultClass.Internal, "internal: the summary path met an unknown place step")
     return false
 }
@@ -158,9 +172,35 @@ export func own_sum_payload_paths(types: *OwnTypes, source: OwnSumPathSet, subje
  *  @params payload - The selected payload type
  *  @returns {bool} - False for unknown or nonowning payloads */
 export func own_sum_owning_payload(types: *OwnTypes, subject: int64, payload: int64) -> bool {
+    cache: *Map<int64, OwnReach> = alloc(map_new())
+    return own_sum_owning_payload_cached(types, subject, payload, cache)
+}
+
+/** Checks an S5a payload edge against a ground-module alias reach cache
+ *  @params types - Ground class tables
+ *  @params subject - The enum type
+ *  @params payload - The selected payload type
+ *  @params cache - Reaches returned by K for this module
+ *  @returns {bool} - False for unknown or nonowning payloads */
+export func own_sum_owning_payload_cached(types: *OwnTypes, subject: int64, payload: int64, cache: *Map<int64, OwnReach>) -> bool {
     if !own_sum_path_type(types, subject) || !own_sum_path_type(types, payload) { return false }
     if own_class(types, subject) == oc_view() || own_class(types, payload) == oc_view() { return false }
-    return own_reach_has(own_areach(types, subject), payload)
+    return alias_has(types, cache, subject, payload)
+}
+
+// G1/S5a: ground definitions do not change during solving; retain K's alias reach
+// by type id, without inventing another reach or caching across modules
+func alias_has(types: *OwnTypes, cache: *Map<int64, OwnReach>, source: int64, target: int64) -> bool {
+    match map_get(cache, source) {
+        Some(reach) => { return own_reach_has(reach, target) }
+        None => {
+            reach: OwnReach = own_areach(types, source)
+            map_put(cache, source, reach)
+            return own_reach_has(reach, target)
+        }
+    }
+    fault_raise(FaultClass.Internal, "internal: the alias reach cache lookup did not return")
+    return false
 }
 
 /** Extends a view result by an S8 field, element, or payload read at a call

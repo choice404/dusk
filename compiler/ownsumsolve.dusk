@@ -1,0 +1,89 @@
+@paradigm procedural
+
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ownclass
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumresult
+
+/** Solves one SCC, revisiting only callers of records that changed
+ *  @params env - Current records, seeded at bottom before solving
+ *  @params graph - Ground dependencies in callee first order
+ *  @params members - This component's node indices in stable traversal order
+ *  @params compute - Computes fresh facts without changing previous records
+ *  @returns {int64} - Ordered rounds, including the final stability round */
+export func own_sum_solve_component(env: *OwnModeEnv, graph: *OwnSumGraph, members: *Vector<int64>, compute: (*OwnModeEnv, OwnSumNode) -> *OwnRec) -> int64 {
+    callers: *Vector<*Vector<int64>> = component_callers(graph, members)
+    is_dirty: *Vector<bool> = alloc(vec_new())
+    for i in 0..vec_len(members) { vec_push(is_dirty, true) }
+    // S3: the finite monotone lattice terminates; a million rounds catches a broken transfer
+    for iteration in 1..1000001 {
+        mut is_stable: bool = true
+        for i in 0..vec_len(members) {
+            if !vec_get(is_dirty, i) { continue }
+            vec_set(is_dirty, i, false)
+            node: OwnSumNode = vec_get((*graph).nodes, vec_get(members, i))
+            if !solve_member(env, node, compute) { continue }
+            is_stable = false
+            dependents: *Vector<int64> = vec_get(callers, i)
+            for j in 0..vec_len(dependents) { vec_set(is_dirty, vec_get(dependents, j), true) }
+        }
+        if is_stable { free_worklist(callers, is_dirty); free(callers); free(is_dirty); return iteration }
+    }
+    fault_raise(FaultClass.Internal, "internal: the summary fixed point exceeded its finite lattice iteration cap")
+    return 0
+}
+
+// S3: preserve the original Gauss-Seidel order and iteration statistic, including
+// an empty stability round, but a stable callee cannot change a caller's transfer
+func component_callers(graph: *OwnSumGraph, members: *Vector<int64>) -> *Vector<*Vector<int64>> {
+    positions: *Map<int64, int64> = alloc(map_new())
+    callers: *Vector<*Vector<int64>> = alloc(vec_new())
+    for i in 0..vec_len(members) {
+        map_put(positions, vec_get(members, i), i)
+        incoming: *Vector<int64> = alloc(vec_new())
+        vec_push(callers, incoming)
+    }
+    for j in 0..vec_len(members) {
+        edges: *Vector<int64> = vec_get((*graph).nodes, vec_get(members, j)).edges
+        for k in 0..vec_len(edges) {
+            position: int64 = unwrap_or(map_get(positions, vec_get(edges, k)), -1)
+            if position >= 0 { vec_push(vec_get(callers, position), j) }
+        }
+    }
+    map_free(positions); free(positions)
+    return callers
+}
+
+func solve_member(env: *OwnModeEnv, node: OwnSumNode, compute: (*OwnModeEnv, OwnSumNode) -> *OwnRec) -> bool {
+    previous: *OwnRec = record_at(env, node)
+    old_raw: *OwnRec = unwrap_or(map_get(node.raw_writes, node.name), previous)
+    computed: *OwnRec = compute(env, node)
+    new_raw: *OwnRec = unwrap_or(map_get(node.raw_writes, node.name), old_raw)
+    has_raw_change: bool = !own_rec_same((*(*env).ot).ty, old_raw, new_raw)
+    joined: *OwnRec = own_sum_safe_record(env, own_rec_join(previous, computed))
+    has_change: bool = !own_rec_same((*(*env).ot).ty, previous, joined)
+    map_put((*env).recs, node.name, joined)
+    return has_change || has_raw_change
+}
+
+func record_at(env: *OwnModeEnv, node: OwnSumNode) -> *OwnRec {
+    match map_get((*env).recs, node.name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: a summary fixed point member has no bottom record") }
+    }
+    return own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result)
+}
+
+func free_worklist(callers: *Vector<*Vector<int64>>, is_dirty: *Vector<bool>) -> void {
+    while vec_len(callers) > 0 {
+        incoming: *Vector<int64> = vec_take(callers, vec_len(callers) - 1)
+        vec_free(incoming); free(incoming)
+    }
+    vec_free(callers)
+    vec_free(is_dirty)
+}
