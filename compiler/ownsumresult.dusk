@@ -21,10 +21,10 @@
 @import ownsumpathwalk
 @import ownsumunknown
 
-/** Keeps definition failures out of caller contracts and canonicalizes S5a paths
+/** Keeps borrow upper bounds at refused joins and canonicalizes S5a paths
  *  @params env - The type environment
  *  @params source - A computed or joined record
- *  @returns {*OwnRec} - Writer-built S4 fallbacks and finite, unknown-absorbing paths */
+ *  @returns {*OwnRec} - Writer-built conservative borrows and finite, unknown-absorbing paths */
 export func own_sum_safe_record(env: *OwnModeEnv, source: *OwnRec) -> *OwnRec {
     if (*source).bodyless || !needs_normalization(source) { return source }
     names: *Vector<string> = alloc(vec_new())
@@ -37,7 +37,7 @@ export func own_sum_safe_record(env: *OwnModeEnv, source: *OwnRec) -> *OwnRec {
     result: int64 = result_type((*(*env).ot).ty, source, "")
     target: *OwnRec = own_rec_new((*(*env).ot).ty, (*source).name, names, types, result)
     for j in 0..own_rec_param_count(source) { copy_parameter(target, source, j) }
-    for k in 0..own_rec_result_count(source) { copy_result(target, source, k) }
+    for k in 0..own_rec_result_count(source) { copy_result(env, target, source, k) }
     if (*source).pumps { own_rec_set_pumps(target) }
     return target
 }
@@ -86,13 +86,21 @@ func copy_parameter(target: *OwnRec, source: *OwnRec, index: int64) -> void {
     if parameter.raw { own_rec_set_raw(target, index) }
 }
 
-func copy_result(target: *OwnRec, source: *OwnRec, index: int64) -> void {
+func copy_result(env: *OwnModeEnv, target: *OwnRec, source: *OwnRec, index: int64) -> void {
     leaf: OwnResultRec = own_rec_result(source, index)
     if leaf.mode == om_refused() {
-        // S2, V4: invalid definitions get findings; S4 supplies the caller contract
-        // This also widens an invalid mixed return to an absorbing owned/shared leaf
-        own_rec_join_result_mode(target, index, om_owned())
-        own_rec_set_shared_result(target, index)
+        // S2/F9: a refused owner/view join must keep every possible borrow
+        // The finding rejects the definition; an owned alternative can safely leak
+        if vec_len(leaf.views) > 0 || own_sum_type_unknown((*env).ot, leaf.ty) {
+            own_rec_join_result_mode(target, index, om_borrowed())
+            for i in 0..vec_len(leaf.views) {
+                own_rec_add_result_view(target, index, own_sum_unknown_path(vec_get(leaf.views, i), bk_content()), false)
+            }
+            if leaf.shared_result { own_rec_set_shared_result(target, index) }
+            return
+        }
+        own_sum_unknown_result(target, index)
+        if leaf.shared_result { own_rec_set_shared_result(target, index) }
         return
     }
     own_rec_join_result_mode(target, index, leaf.mode)
@@ -123,14 +131,22 @@ export func own_sum_return(flow: *SumFlow, id: int64, tree: OwnModeTree) -> void
 
 func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> void {
     leaf: OwnResultRec = own_rec_result((*flow).record, index)
-    if own_sum_type_unknown((*(*flow).env).ot, leaf.ty) || own_sum_type_unknown((*(*flow).env).ot, own_sum_expr_type((*flow).env, id)) {
-        // S2/S4: a known operand cannot prove the storage of an unknown result leaf
-        own_sum_note_unknown((*flow).node.unknown, (*flow).env, id, "result_owned_shared")
-        own_rec_join_result_mode((*flow).record, index, om_owned())
-        own_rec_set_shared_result((*flow).record, index)
+    value: OwnSumValue = result_origin(flow, id, leaf.path)
+    if own_sum_type_unknown((*(*flow).env).ot, leaf.ty) || own_sum_type_unknown((*(*flow).env).ot, own_sum_expr_type((*flow).env, id)) || value.has_unknown {
+        // S2/F9: unknown storage may borrow any parameter, never promise an owner
+        own_sum_note_unknown((*flow).node.unknown, (*flow).env, id, "result_far_view")
+        own_sum_unknown_result((*flow).record, index)
+        own_sum_finding((*flow).effects, "S2", id)
         return
     }
-    if leaf.ty >= 0 && own_is_plainish((*(*flow).env).ot, leaf.ty) { return }
+    if own_class((*(*flow).env).ot, leaf.ty) == oc_raw() {
+        // RL8/F3: K has no separate raw-result provenance slot, so use far views
+        for i in 0..vec_len(value.params) {
+            own_rec_add_result_view((*flow).record, index, own_sum_unknown_path(vec_get(value.params, i), bk_buffer()), false)
+        }
+        return
+    }
+    if own_is_plainish((*(*flow).env).ot, leaf.ty) { return }
     mut mode: OwnMode = own_mode_none()
     mut has_leaf: bool = false
     for i in 0..vec_len(tree.leaves) {
@@ -141,7 +157,6 @@ func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> 
     else { own_rec_join_result_mode((*flow).record, index, mode.kind) }
     if mode.kind == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
     if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result((*flow).record, index) }
-    value: OwnSumValue = result_origin(flow, id, leaf.path)
     for j in 0..vec_len(value.allocators) { own_rec_add_allocs_from((*flow).record, index, vec_get(value.allocators, j)) }
     if own_rec_result((*flow).record, index).mode == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
 }
@@ -157,16 +172,17 @@ func return_view(flow: *SumFlow, id: int64, index: int64, mode: OwnMode) -> void
     }
     if own_sum_is_async((*flow).env, (*flow).node) { own_sum_finding((*flow).effects, "A2", id) }
     routes: *Vector<OwnSumRoute> = own_sum_return_paths(flow, id, own_rec_result((*flow).record, index))
-    if vec_len(routes) > 0 {
-        for i in 0..vec_len(routes) {
-            route: OwnSumRoute = vec_get(routes, i)
-            own_rec_add_result_view((*flow).record, index, own_sum_bound_path(route.path), route.is_near)
-        }
-        return
+    routed: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(routes) {
+        route: OwnSumRoute = vec_get(routes, i)
+        own_rec_add_result_view((*flow).record, index, own_sum_bound_path(route.path), route.is_near)
+        if !vec_contains(routed, route.path.param) { vec_push(routed, route.path.param) }
     }
     for j in 0..vec_len(value.params) {
-        // S5a: provenance alone cannot prove that an untracked route is owning
-        own_rec_add_result_view((*flow).record, index, own_sum_unknown_path(vec_get(value.params, j), own_sum_far_kind((*(*flow).env).ot, own_rec_result((*flow).record, index).ty)), false)
+        parameter: int64 = vec_get(value.params, j)
+        if vec_contains(routed, parameter) { continue }
+        // S5a/F2: missing routes widen provenance; they never remove a source
+        own_rec_add_result_view((*flow).record, index, own_sum_unknown_path(parameter, own_sum_far_kind((*(*flow).env).ot, own_rec_result((*flow).record, index).ty)), false)
     }
 }
 
