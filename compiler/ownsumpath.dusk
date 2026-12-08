@@ -1,0 +1,287 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import ty
+@import tysigs
+@import ownclass
+@import ownreach
+@import ownroot
+@import ownhit
+@import ownrec
+
+/** Paths relative to one argument, with a universal near verdict */
+export struct OwnSumPathSet { is_near: bool, paths: *Vector<OwnNearPath> }
+
+/** The S5a roots and release key; the owner pass supplies D and keeps the paths */
+export struct OwnSumPathRoot { is_local: bool, roots: *Vector<OwnRoot>, key: OwnViewKey }
+
+/** Bounds recursive next-field traversal without losing its owning-edge proof
+ *  S3 bounds release classes, not paths; S5a needs this additional widening
+ *  @returns {int64} - Maximum concrete path length */
+export func own_sum_path_step_limit() -> int64 { return 8 }
+
+/** Bounds branching path sets before their finite alphabet becomes impractical
+ *  @returns {int64} - Maximum concrete paths per parameter and result leaf */
+export func own_sum_path_set_limit() -> int64 { return 32 }
+
+/** Creates the canonical unknown path, retaining its backing kind
+ *  @params parameter - The source parameter
+ *  @params kind - Content or buffer backing
+ *  @returns {OwnNearPath} - Unknown steps, overlapping every path */
+export func own_sum_unknown_path(parameter: int64, kind: int64) -> OwnNearPath {
+    steps: *Vector<OwnStep> = alloc(vec_new())
+    mut result: OwnNearPath = own_near_path(parameter, steps, true)
+    result.kind = kind
+    return result
+}
+
+/** Normalizes one path at the recursive widening boundary
+ *  @params path - The path to bound
+ *  @returns {OwnNearPath} - A concrete bounded path or its unknown upper bound */
+export func own_sum_bound_path(path: OwnNearPath) -> OwnNearPath {
+    if path.unknown || vec_len(path.steps) > own_sum_path_step_limit() {
+        return own_sum_unknown_path(path.param, path.kind)
+    }
+    return path
+}
+
+/** Reads every near path for one result leaf and argument, with widening
+ *  Unknown dominates concrete paths; buffer dominates content when widened
+ *  @params leaf - The callee's result leaf
+ *  @params parameter - The aligned argument index
+ *  @returns {*Vector<OwnNearPath>} - Canonical paths, empty for a far or absent view */
+export func own_sum_result_paths(leaf: OwnResultRec, parameter: int64) -> *Vector<OwnNearPath> {
+    result: *Vector<OwnNearPath> = alloc(vec_new())
+    if !leaf.near || !vec_contains(leaf.views, parameter) { return result }
+    mut is_unknown: bool = false
+    mut kind: int64 = bk_content()
+    for i in 0..vec_len(leaf.near_paths) {
+        path: OwnNearPath = own_sum_bound_path(vec_get(leaf.near_paths, i))
+        if path.param != parameter { continue }
+        if path.unknown { is_unknown = true }
+        if path.kind == bk_buffer() { kind = bk_buffer() }
+        push_distinct(result, path)
+    }
+    if is_unknown || vec_len(result) == 0 || vec_len(result) > own_sum_path_set_limit() {
+        widened: *Vector<OwnNearPath> = alloc(vec_new())
+        vec_push(widened, own_sum_unknown_path(parameter, kind))
+        return widened
+    }
+    return result
+}
+
+func push_distinct(paths: *Vector<OwnNearPath>, path: OwnNearPath) -> void {
+    text: string = own_place_text(OwnPlace { root: "", steps: path.steps })
+    for i in 0..vec_len(paths) {
+        previous: OwnNearPath = vec_get(paths, i)
+        if previous.param != path.param || previous.unknown != path.unknown || previous.kind != path.kind { continue }
+        if str_eq(own_place_text(OwnPlace { root: "", steps: previous.steps }), text) { return }
+    }
+    vec_push(paths, path)
+}
+
+/** Checks the owning-edge half of S5a using K's alias reach
+ *  @params types - Ground class and alias tables
+ *  @params source - Type before the edge
+ *  @params target - Type after the edge
+ *  @params step - The field, dereference, or element edge
+ *  @params has_buffer - A raw member of a declared aggregate supplied the pointer
+ *  @returns {bool} - True only for a known owning edge */
+export func own_sum_owning_step(types: *OwnTypes, source: int64, target: int64, step: OwnStep, has_buffer: bool) -> bool {
+    if !own_sum_path_type(types, source) || !own_sum_path_type(types, target) { return false }
+    parent: TyNode = ty_get((*types).ty, source)
+    if parent.kind == tyk_slice() || own_class(types, source) == oc_view() { return false }
+    if own_class(types, target) == oc_view() { return false }
+    if step.kind == pe_deref() {
+        return parent.kind == tyk_ptr() && own_ptr_class(types, parent) == oc_owned() && own_reach_has(own_areach(types, source), target)
+    }
+    if step.kind == pe_raw() { return has_buffer && parent.kind == tyk_rawptr() && parent.a == target }
+    if step.kind == pe_field() && ty_get((*types).ty, target).kind == tyk_rawptr() {
+        // S5a uses alias reach, including H2 containers without an impl Drop
+        return parent.kind == tyk_named() && own_reach_has(own_areach(types, source), ty_get((*types).ty, target).a)
+    }
+    if step.kind == pe_field() || step.kind == pe_elem() { return own_reach_has(own_areach(types, source), target) }
+    fault_raise(FaultClass.Internal, "internal: the summary path met an unknown place step")
+    return false
+}
+
+/** Checks that a path type has a known nonopaque meaning
+ *  @params types - Ground class tables
+ *  @params actual - A possibly absent type id
+ *  @returns {bool} - False for unknown, Ref, interface, and function types */
+export func own_sum_path_type(types: *OwnTypes, actual: int64) -> bool {
+    if actual < 0 { return false }
+    node: TyNode = ty_get((*types).ty, actual)
+    if node.kind == tyk_unknown() || node.kind == tyk_func() { return false }
+    if own_is_ref_type(types, actual) { return false }
+    if node.kind == tyk_named() && map_has((*(*types).sigs).ifaces, ty_name((*types).ty, actual)) { return false }
+    return own_class(types, actual) != oc_unground()
+}
+
+/** Appends steps while applying S5a's finite path widening
+ *  @params base - The argument's path
+ *  @params suffix - Steps relative to the argument value
+ *  @returns {OwnNearPath} - The concatenation, unknown absorbing */
+export func own_sum_path_append(base: OwnNearPath, suffix: *Vector<OwnStep>) -> OwnNearPath {
+    if base.unknown { return own_sum_bound_path(base) }
+    place: OwnPlace = own_place_then_all(OwnPlace { root: "", steps: base.steps }, suffix)
+    mut result: OwnNearPath = own_near_path(base.param, place.steps, false)
+    result.kind = base.kind
+    return own_sum_bound_path(result)
+}
+
+/** Applies S8 to a payload selected from a composed call-result place
+ *  K has no payload step, so the owning proof survives as a near unknown path
+ *  @params types - Ground class and alias tables
+ *  @params source - Paths of the result before selecting its payload
+ *  @params subject_type - The result's enum type
+ *  @params payload_type - The selected payload's type
+ *  @returns {OwnSumPathSet} - Unknown paths and the universal owning verdict */
+export func own_sum_payload_paths(types: *OwnTypes, source: OwnSumPathSet, subject_type: int64, payload_type: int64) -> OwnSumPathSet {
+    paths: *Vector<OwnNearPath> = alloc(vec_new())
+    for i in 0..vec_len(source.paths) {
+        path: OwnNearPath = vec_get(source.paths, i)
+        vec_push(paths, own_sum_unknown_path(path.param, path.kind))
+    }
+    is_near: bool = source.is_near && own_sum_owning_payload(types, subject_type, payload_type)
+    return OwnSumPathSet { is_near: is_near, paths: paths }
+}
+
+/** Checks a payload's owning edge through K's alias reach
+ *  @params types - Ground class and alias tables
+ *  @params subject - The enum type
+ *  @params payload - The selected payload type
+ *  @returns {bool} - False for unknown or nonowning payloads */
+export func own_sum_owning_payload(types: *OwnTypes, subject: int64, payload: int64) -> bool {
+    if !own_sum_path_type(types, subject) || !own_sum_path_type(types, payload) { return false }
+    if own_class(types, subject) == oc_view() || own_class(types, payload) == oc_view() { return false }
+    return own_reach_has(own_areach(types, subject), payload)
+}
+
+/** Extends a view result by an S8 field, element, or payload read at a call
+ *  Tuple selectors already represented by leaf.path must be removed from reads
+ *  Use own_sum_payload_paths for payloads until K exposes a payload step
+ *  @params types - Ground class tables
+ *  @params leaf - The selected callee result leaf
+ *  @params parameter - S7's aligned argument index
+ *  @params parameter_type - The record's declared parameter type, before receiver coercion
+ *  @params argument - The argument place, rooted at its original binding
+ *  @params root_type - Type of that binding
+ *  @params reads - The steps after selecting the result leaf
+ *  @returns {OwnSumPathSet} - Paths over argument.root, with their universal verdict */
+export func own_sum_call_member_path(types: *OwnTypes, leaf: OwnResultRec, parameter: int64, parameter_type: int64, argument: OwnPlace, root_type: int64, reads: *Vector<OwnStep>) -> OwnSumPathSet {
+    result: *Vector<OwnNearPath> = alloc(vec_new())
+    if !vec_contains(leaf.views, parameter) { return OwnSumPathSet { is_near: false, paths: result } }
+    if !leaf.near {
+        vec_push(result, own_sum_unknown_path(parameter, bk_content()))
+        return OwnSumPathSet { is_near: false, paths: result }
+    }
+    adjusted: OwnPlace = receiver_place(types, argument, root_type, parameter_type)
+    mut is_near: bool = path_edges_near(types, root_type, adjusted.steps)
+    paths: *Vector<OwnNearPath> = own_sum_result_paths(leaf, parameter)
+    for i in 0..vec_len(paths) {
+        path: OwnNearPath = vec_get(paths, i)
+        mut combined: OwnNearPath = own_near_path(parameter, adjusted.steps, path.unknown)
+        combined.kind = path.kind
+        combined = own_sum_path_append(combined, path.steps)
+        backing: int64 = read_backing_type(types, leaf.ty, adjusted, root_type, path)
+        if !path_edges_near(types, backing, reads) { is_near = false }
+        if vec_len(reads) > 0 { combined.kind = bk_content() }
+        vec_push(result, own_sum_path_append(combined, reads))
+    }
+    return OwnSumPathSet { is_near: is_near, paths: result }
+}
+
+func read_backing_type(types: *OwnTypes, actual: int64, argument: OwnPlace, root_type: int64, path: OwnNearPath) -> int64 {
+    if actual < 0 || path.unknown || ty_get((*types).ty, actual).kind != tyk_slice() { return actual }
+    place: OwnPlace = own_place_then_all(argument, path.steps)
+    mut walk: OwnPathWalk = own_sum_path_walk(root_type)
+    for i in 0..vec_len(place.steps) { walk = own_walk_step(types, walk, vec_get(place.steps, i)) }
+    if walk.ty >= 0 && ty_get((*types).ty, walk.ty).kind == tyk_array() { return walk.ty }
+    return actual
+}
+
+func receiver_place(types: *OwnTypes, argument: OwnPlace, root_type: int64, parameter_type: int64) -> OwnPlace {
+    mut walk: OwnPathWalk = own_sum_path_walk(root_type)
+    for i in 0..vec_len(argument.steps) { walk = own_walk_step(types, walk, vec_get(argument.steps, i)) }
+    if walk.ty < 0 || parameter_type < 0 { return argument }
+    node: TyNode = ty_get((*types).ty, walk.ty)
+    if node.kind == tyk_ptr() && node.a == parameter_type {
+        return own_place_then(argument, OwnStep { kind: pe_deref(), name: "", idx: -1 })
+    }
+    return argument
+}
+
+func path_edges_near(types: *OwnTypes, actual: int64, steps: *Vector<OwnStep>) -> bool {
+    if !own_sum_path_type(types, actual) { return false }
+    mut walk: OwnPathWalk = own_sum_path_walk(actual)
+    mut has_buffer: bool = false
+    for i in 0..vec_len(steps) {
+        step: OwnStep = vec_get(steps, i)
+        next: OwnPathWalk = own_walk_step(types, walk, step)
+        if !own_sum_owning_step(types, walk.ty, next.ty, step, has_buffer) { return false }
+        has_buffer = step.kind == pe_field() && next.ty >= 0 && ty_get((*types).ty, next.ty).kind == tyk_rawptr()
+        walk = next
+    }
+    return true
+}
+
+/** Starts K's holder walk at a parameter, without inventing a separate reach
+ *  @params actual - Root type
+ *  @returns {OwnPathWalk} - Initial holder and unknown anchor */
+export func own_sum_path_walk(actual: int64) -> OwnPathWalk {
+    anchor: OwnAnchor = own_anchor_unknown()
+    return OwnPathWalk { ty: actual, holder: actual, anchor: anchor, slot: anchor, in_buffer: false }
+}
+
+/** Applies S5a's hop rule to paths already composed over an argument root
+ *  Unknown paths count as deep, since widening has discarded their hop bound
+ *  @params types - Ground class and leaked-type tables
+ *  @params paths - Near verdict and composed paths
+ *  @params root - The original argument's binding key
+ *  @params root_type - Type of the original binding
+ *  @params anchor - Its object anchor from K's binding helper
+ *  @params is_fresh - Whether the owner pass proves this root fresh and unshared
+ *  @returns {OwnSumPathRoot} - L only when every path stays within one hop, else H */
+export func own_sum_path_root(types: *OwnTypes, paths: OwnSumPathSet, root: string, root_type: int64, anchor: OwnAnchor, is_fresh: bool) -> OwnSumPathRoot {
+    if !paths.is_near || !own_sum_path_type(types, root_type) {
+        // S4/S5a: absent types use *void's top reach; an opaque backing may be a
+        // buffer, so both content and buffer releases must be able to hit its key
+        mut actual: int64 = root_type
+        if !own_sum_path_type(types, actual) { actual = ty_ptr((*types).ty, ty_unit((*types).ty)) }
+        return OwnSumPathRoot { is_local: false, roots: own_roots_one(own_root_heap(actual)), key: own_key(bk_buffer(), -1, own_anchor_unknown(), actual) }
+    }
+    mut is_local: bool = paths.is_near && is_fresh && vec_len(paths.paths) > 0
+    if root_type < 0 || own_meets_leaked(types, root_type) { is_local = false }
+    roots: *Vector<OwnRoot> = alloc(vec_new())
+    mut key: OwnViewKey = own_key_unknown(root_type)
+    for i in 0..vec_len(paths.paths) {
+        path: OwnNearPath = vec_get(paths.paths, i)
+        place: OwnPlace = OwnPlace { root: root, steps: path.steps }
+        if path.unknown || own_place_hops(place) > 1 { is_local = false }
+        got: OwnViewKey = path_key(types, paths.is_near, path, place, root_type, anchor)
+        if i == 0 { key = got } else { key = own_key_join(key, got) }
+        mut holder: int64 = got.holder
+        if holder < 0 { holder = root_type }
+        append_root(roots, own_root_heap(holder))
+    }
+    if is_local { return OwnSumPathRoot { is_local: true, roots: own_roots_one(own_root_local(root)), key: key } }
+    if vec_len(roots) == 0 { vec_push(roots, own_root_heap(root_type)) }
+    return OwnSumPathRoot { is_local: is_local, roots: roots, key: key }
+}
+
+func path_key(types: *OwnTypes, is_near: bool, path: OwnNearPath, place: OwnPlace, root_type: int64, anchor: OwnAnchor) -> OwnViewKey {
+    if !is_near || path.unknown {
+        return own_key(path.kind, -1, own_anchor_unknown(), root_type)
+    }
+    if path.kind == bk_buffer() { return own_place_storage_key(types, place, root_type, anchor) }
+    return own_place_key(types, place, root_type, anchor)
+}
+
+func append_root(roots: *Vector<OwnRoot>, root: OwnRoot) -> void {
+    for i in 0..vec_len(roots) { if own_root_eq(vec_get(roots, i), root) { return } }
+    vec_push(roots, root)
+}

@@ -15,11 +15,14 @@
 @import ownsumstate
 @import ownsumorigin
 @import ownsumeffect
+@import ownsumpath
+@import ownsumpathdata
+@import ownsumpathwalk
 
-/** Keeps definition failures out of the contract presented to callers
+/** Keeps definition failures out of caller contracts and canonicalizes S5a paths
  *  @params env - The type environment
  *  @params source - A computed or joined record
- *  @returns {*OwnRec} - A writer-built record with S4 fallback for invalid leaves */
+ *  @returns {*OwnRec} - Writer-built S4 fallbacks and finite, unknown-absorbing paths */
 export func own_sum_safe_record(env: *OwnModeEnv, source: *OwnRec) -> *OwnRec {
     if (*source).bodyless { return source }
     names: *Vector<string> = alloc(vec_new())
@@ -92,9 +95,10 @@ func copy_result(target: *OwnRec, source: *OwnRec, index: int64) -> void {
     }
     own_rec_join_result_mode(target, index, leaf.mode)
     for i in 0..vec_len(leaf.views) {
-        steps: *Vector<OwnStep> = alloc(vec_new())
-        // TODO S5a step 3: preserve all near paths when that producer lands
-        own_rec_add_result_view(target, index, own_near_path(vec_get(leaf.views, i), steps, true), false)
+        parameter: int64 = vec_get(leaf.views, i)
+        if !leaf.near { own_rec_add_result_view(target, index, own_sum_unknown_path(parameter, bk_content()), false); continue }
+        paths: *Vector<OwnNearPath> = own_sum_result_paths(leaf, parameter)
+        for j in 0..vec_len(paths) { own_rec_add_result_view(target, index, vec_get(paths, j), true) }
     }
     if leaf.shared_result { own_rec_set_shared_result(target, index) }
     for j in 0..vec_len(leaf.allocs_from) { own_rec_add_allocs_from(target, index, vec_get(leaf.allocs_from, j)) }
@@ -143,17 +147,24 @@ func return_view(flow: *SumFlow, id: int64, index: int64, mode: OwnMode) -> void
         return
     }
     if own_sum_is_async((*flow).env, (*flow).node) { own_sum_finding((*flow).effects, "A2", id) }
+    routes: *Vector<OwnSumRoute> = own_sum_return_paths(flow, id, own_rec_result((*flow).record, index))
+    if vec_len(routes) > 0 {
+        for i in 0..vec_len(routes) {
+            route: OwnSumRoute = vec_get(routes, i)
+            own_rec_add_result_view((*flow).record, index, own_sum_bound_path(route.path), route.is_near)
+        }
+        return
+    }
     for j in 0..vec_len(value.params) {
-        steps: *Vector<OwnStep> = alloc(vec_new())
-        // TODO S5a step 3: all owning paths are retained by the later path pass
-        own_rec_add_result_view((*flow).record, index, own_near_path(vec_get(value.params, j), steps, true), false)
+        // S5a: provenance alone cannot prove that an untracked route is owning
+        own_rec_add_result_view((*flow).record, index, own_sum_unknown_path(vec_get(value.params, j), bk_content()), false)
     }
 }
 
 func result_origin(flow: *SumFlow, id: int64, path: string) -> OwnSumValue {
     expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, id)
-    // S2: keep tuple literal origins separate; other composite aliases conservatively
-    // retain their union until the path pass supplies member provenance
+    // S2: allocation origins retain a conservative union through composite aliases
+    // S5a's scoped path snapshots separately select each borrowed result leaf
     if own_expr_shape(expression.kind) != xs_tuple() || str_len(path) == 0 { return own_sum_value_at((*flow).effects, id) }
     for i in 0..expression.b {
         prefix: string = int_to_string(i)

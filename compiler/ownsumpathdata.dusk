@@ -1,0 +1,165 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ty
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownrec
+@import ownsumpath
+
+/** One parameter route of an expression's selected tuple leaf */
+export struct OwnSumRoute { leaf: string, path: OwnNearPath, is_near: bool, has_buffer: bool }
+
+/** Snapshots of evaluated expressions and declaration-keyed local routes */
+export struct OwnSumPaths {
+    values: *Map<int64, *Vector<OwnSumRoute>>,
+    locals: *Map<string, *Vector<OwnSumRoute>>,
+}
+
+/** Allocates independent path state for one body computation
+ *  @returns {*OwnSumPaths} - Empty expression and binding maps */
+export func own_sum_paths_new() -> *OwnSumPaths {
+    values: *Map<int64, *Vector<OwnSumRoute>> = alloc(map_new())
+    locals: *Map<string, *Vector<OwnSumRoute>> = alloc(map_new())
+    return alloc(OwnSumPaths { values: values, locals: locals })
+}
+
+/** Constructs the bottom route set
+ *  @returns {*Vector<OwnSumRoute>} - No parameter provenance */
+export func own_sum_routes_new() -> *Vector<OwnSumRoute> {
+    result: *Vector<OwnSumRoute> = alloc(vec_new())
+    return result
+}
+
+/** Looks up a completed expression; absent tails carry no paths
+ *  @params state - The path state
+ *  @params id - Expression id or -1
+ *  @returns {*Vector<OwnSumRoute>} - Its immutable route snapshot */
+export func own_sum_paths_at(state: *OwnSumPaths, id: int64) -> *Vector<OwnSumRoute> {
+    return unwrap_or(map_get((*state).values, id), own_sum_routes_new())
+}
+
+/** Joins route sets with finite path widening and no mutation of either input
+ *  @params first - One possible value
+ *  @params second - Another possible value
+ *  @returns {*Vector<OwnSumRoute>} - Canonical union */
+export func own_sum_routes_join(first: *Vector<OwnSumRoute>, second: *Vector<OwnSumRoute>) -> *Vector<OwnSumRoute> {
+    all: *Vector<OwnSumRoute> = own_sum_routes_new()
+    for i in 0..vec_len(first) { push_route(all, vec_get(first, i)) }
+    for j in 0..vec_len(second) { push_route(all, vec_get(second, j)) }
+    result: *Vector<OwnSumRoute> = own_sum_routes_new()
+    for k in 0..vec_len(all) { push_route(result, widen_route(all, vec_get(all, k))) }
+    return result
+}
+
+func route_text(route: OwnSumRoute) -> string {
+    return route.leaf + ":" + int_to_string(route.path.param) + ":" + int_to_string(route.path.kind) + ":" + own_place_text(OwnPlace { root: "", steps: route.path.steps })
+}
+
+func push_route(routes: *Vector<OwnSumRoute>, route: OwnSumRoute) -> void {
+    for i in 0..vec_len(routes) {
+        previous: OwnSumRoute = vec_get(routes, i)
+        if previous.is_near != route.is_near || previous.has_buffer != route.has_buffer || previous.path.unknown != route.path.unknown { continue }
+        if str_eq(route_text(previous), route_text(route)) { return }
+    }
+    vec_push(routes, route)
+}
+
+/** Appends distinct routes to a newly allocated accumulator
+ *  @params target - The private accumulator
+ *  @params source - Immutable routes to include
+ *  @returns {void} - Adds routes without changing the source */
+export func own_sum_routes_include(target: *Vector<OwnSumRoute>, source: *Vector<OwnSumRoute>) -> void {
+    for i in 0..vec_len(source) { push_route(target, vec_get(source, i)) }
+}
+
+func widen_route(routes: *Vector<OwnSumRoute>, source: OwnSumRoute) -> OwnSumRoute {
+    mut result: OwnSumRoute = source
+    result.path = own_sum_bound_path(result.path)
+    mut count: int64 = 0
+    mut is_unknown: bool = result.path.unknown
+    mut kind: int64 = result.path.kind
+    for i in 0..vec_len(routes) {
+        route: OwnSumRoute = vec_get(routes, i)
+        if route.path.param != source.path.param || !str_eq(route.leaf, source.leaf) { continue }
+        count++
+        if route.path.unknown || vec_len(route.path.steps) > own_sum_path_step_limit() { is_unknown = true }
+        if !route.is_near { result.is_near = false; is_unknown = true }
+        if !route.has_buffer { result.has_buffer = false }
+        if route.path.kind == bk_buffer() { kind = bk_buffer() }
+    }
+    if is_unknown || count > own_sum_path_set_limit() { result.path = own_sum_unknown_path(source.path.param, kind) }
+    return result
+}
+
+/** Selects a tuple subtree while retaining its parameter-relative places
+ *  @params source - Routes of the complete value
+ *  @params prefix - Tuple member path, empty to keep the whole value
+ *  @returns {*Vector<OwnSumRoute>} - Selected routes with the prefix removed */
+export func own_sum_routes_select(source: *Vector<OwnSumRoute>, prefix: string) -> *Vector<OwnSumRoute> {
+    if str_len(prefix) == 0 { return source }
+    result: *Vector<OwnSumRoute> = own_sum_routes_new()
+    for i in 0..vec_len(source) {
+        mut route: OwnSumRoute = vec_get(source, i)
+        if str_eq(route.leaf, prefix) { route.leaf = ""; vec_push(result, route); continue }
+        if !starts_with(route.leaf, prefix + ".") { continue }
+        route.leaf = substring(route.leaf, str_len(prefix) + 1, str_len(route.leaf))
+        vec_push(result, route)
+    }
+    return result
+}
+
+/** Seeds each tuple leaf of a parameter at its own member path
+ *  @params types - Ground class tables
+ *  @params actual - Parameter type
+ *  @params parameter - Summary parameter index
+ *  @returns {*Vector<OwnSumRoute>} - Routes from the parameter to its own leaves */
+export func own_sum_parameter_paths(types: *OwnTypes, actual: int64, parameter: int64) -> *Vector<OwnSumRoute> {
+    result: *Vector<OwnSumRoute> = own_sum_routes_new()
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*types).ty, actual)
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        steps: *Vector<OwnStep> = own_sum_tuple_steps(leaf.path)
+        vec_push(result, OwnSumRoute { leaf: leaf.path, path: own_near_path(parameter, steps, false),
+            is_near: own_sum_path_type(types, actual) && own_sum_path_type(types, leaf.ty), has_buffer: false })
+    }
+    return result
+}
+
+/** Converts a flattened tuple path to K's numeric field steps
+ *  @params path - A dot-separated tuple path
+ *  @returns {*Vector<OwnStep>} - Its field steps */
+export func own_sum_tuple_steps(path: string) -> *Vector<OwnStep> {
+    result: *Vector<OwnStep> = alloc(vec_new())
+    mut start: int64 = 0
+    for i in 0..str_len(path) + 1 {
+        if i < str_len(path) && path[i] != 46 { continue }
+        if i > start { vec_push(result, OwnStep { kind: pe_field(), name: substring(path, start, i), idx: -1 }) }
+        start = i + 1
+    }
+    return result
+}
+
+/** Includes path state in local-loop convergence, including backedge-only changes
+ *  @params state - Current path bindings
+ *  @returns {string} - Stable text of every declaration-keyed route */
+export func own_sum_paths_text(state: *OwnSumPaths) -> string {
+    texts: *Vector<string> = alloc(vec_new())
+    for i in 0..map_len((*state).locals) {
+        name: string = map_key_at((*state).locals, i)
+        routes: *Vector<OwnSumRoute> = unwrap_or(map_get((*state).locals, name), own_sum_routes_new())
+        for j in 0..vec_len(routes) {
+            route: OwnSumRoute = vec_get(routes, j)
+            mut text: string = name + ":" + route_text(route)
+            if route.is_near { text = text + ":near" }
+            if route.path.unknown { text = text + ":unknown" }
+            if route.has_buffer { text = text + ":buffer" }
+            vec_push(texts, text)
+        }
+    }
+    return own_braced(own_sorted_strings(texts))
+}

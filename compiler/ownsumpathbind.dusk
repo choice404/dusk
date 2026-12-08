@@ -1,0 +1,128 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownreach
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumstate
+@import ownsumkeys
+@import ownsumpath
+@import ownsumpathdata
+@import ownsumpathwalk
+
+/** Seeds paths for parameters and capture slots using declaration keys
+ *  @params flow - The newly initialized body
+ *  @returns {void} - Records each parameter's tuple leaves */
+export func own_sum_path_parameters(flow: *SumFlow) -> void {
+    for i in 0..vec_len((*flow).node.keys) {
+        routes: *Vector<OwnSumRoute> = own_sum_parameter_paths((*(*flow).env).ot, vec_get((*flow).node.types, i), i)
+        map_put((*(*flow).paths).locals, vec_get((*flow).node.keys, i), routes)
+    }
+}
+
+/** Records a let binding without conflating destructured tuple origins
+ *  @params flow - The body at the declaration
+ *  @params name - K's declaration key
+ *  @params id - Initializer expression
+ *  @params prefix - Selected tuple path, or empty
+ *  @params declared - Destination type
+ *  @returns {void} - Saves the initializer's paths */
+export func own_sum_path_bind(flow: *SumFlow, name: string, id: int64, prefix: string, declared: int64) -> void {
+    leaf: OwnResultRec = own_result_rec(prefix, declared)
+    map_put((*(*flow).paths).locals, name, own_sum_return_paths(flow, id, leaf))
+}
+
+/** Weakly joins an assignment's paths alongside B5's existing mode update
+ *  @params flow - The current body
+ *  @params target - The target expression
+ *  @params id - Assigned expression
+ *  @params prefix - A selected tuple member, or empty
+ *  @returns {void} - Retains every possible source through loop backedges */
+export func own_sum_path_assign(flow: *SumFlow, target: int64, id: int64, prefix: string) -> void {
+    is_place, place := own_env_place((*flow).env, target)
+    if !is_place { return }
+    paths: *OwnSumPaths = (*flow).paths
+    previous: *Vector<OwnSumRoute> = unwrap_or(map_get((*paths).locals, place.root), own_sum_routes_new())
+    source: *Vector<OwnSumRoute> = own_sum_routes_select(own_sum_paths_at(paths, id), prefix)
+    if vec_len(place.steps) > 0 {
+        // B5/S5a: a member store loses the source-to-destination member relation
+        // Keep the owner origins, but do not claim an owning path through the alias
+        map_put((*paths).locals, place.root, forgotten_paths(own_sum_routes_join(previous, source)))
+        return
+    }
+    map_put((*paths).locals, place.root, own_sum_routes_join(previous, source))
+}
+
+func forgotten_paths(source: *Vector<OwnSumRoute>) -> *Vector<OwnSumRoute> {
+    result: *Vector<OwnSumRoute> = own_sum_routes_new()
+    for i in 0..vec_len(source) {
+        mut route: OwnSumRoute = vec_get(source, i)
+        route.is_near = false; route.has_buffer = false
+        route.path = own_sum_unknown_path(route.path.param, route.path.kind)
+        vec_push(result, route)
+    }
+    return result
+}
+
+/** Records payload binder routes after the mode walk declares them
+ *  @params flow - The body at the match arm
+ *  @params id - Pattern id
+ *  @params subject - Evaluated subject expression
+ *  @returns {void} - Near unknown for known owning payload edges, far otherwise */
+export func own_sum_path_pattern(flow: *SumFlow, id: int64, subject: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    module: *Ast = (*env).ast
+    pattern: PatternNode = vec_get((*module).patterns, id)
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    source: *Vector<OwnSumRoute> = own_sum_paths_at((*flow).paths, subject)
+    actual: int64 = own_sum_expr_type(env, subject)
+    for i in 0..vec_len(names) {
+        name: string = own_sum_bind_key(module, vec_get(names, i), 1, id)
+        binding: OwnBind = unwrap_or(map_get((*env).binds, name), own_bind(bf_plain(), -1))
+        if pattern.kind == pk_variant() {
+            map_put((*(*flow).paths).locals, name, payload_paths((*env).ot, source, actual, binding.ty))
+        } else { map_put((*(*flow).paths).locals, name, source) }
+    }
+}
+
+func payload_paths(types: *OwnTypes, source: *Vector<OwnSumRoute>, actual: int64, payload: int64) -> *Vector<OwnSumRoute> {
+    is_owning: bool = own_sum_owning_payload(types, actual, payload)
+    result: *Vector<OwnSumRoute> = own_sum_routes_new()
+    for i in 0..vec_len(source) {
+        mut route: OwnSumRoute = vec_get(source, i)
+        // S5a/1.7: K has no payload step; unknown preserves nearness without
+        // inventing a field K's holder walk would misread, and makes the anchor ?
+        route.path = own_sum_unknown_path(route.path.param, route.path.kind)
+        route.is_near = route.is_near && is_owning
+        route.leaf = ""; route.has_buffer = false
+        vec_push(result, route)
+    }
+    return result
+}
+
+/** Records an iterand's dynamic element route on the H2 for surface
+ *  @params flow - The body at the loop binder
+ *  @params id - For statement id
+ *  @returns {void} - A checked element path for each binder */
+export func own_sum_path_for(flow: *SumFlow, id: int64) -> void {
+    module: *Ast = (*(*flow).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    source: *Vector<OwnSumRoute> = own_sum_paths_at((*flow).paths, statement.b)
+    actual: int64 = own_sum_expr_type((*flow).env, statement.b)
+    routes: *Vector<OwnSumRoute> = own_sum_extend_routes((*(*flow).env).ot, source, actual, OwnStep { kind: pe_elem(), name: "", idx: -1 })
+    name: string = own_sum_bind_key(module, ast_name(module, statement.a), 2, id)
+    map_put((*(*flow).paths).locals, name, routes)
+    if statement.d != 0 {
+        second: string = own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id)
+        map_put((*(*flow).paths).locals, second, routes)
+    }
+}
