@@ -483,6 +483,7 @@ Helpers over strings that carry their length: length and comparison, searching, 
 | `str_rfind(s: string, needle: string) -> int64`       | The byte offset of the last `needle` in `s`, or -1; the empty needle matches at `s.len`. |
 | `str_contains(s: string, needle: string) -> bool`     | True when `needle` occurs anywhere in `s`.  |
 | `substring(s: string, lo: int64, hi: int64) -> string`| A fresh heap string of `s[lo, hi)`, clamped to the string. |
+| `str_dup(s: string) -> string`                        | A fresh heap string of every byte of `s`, the owned copy of a borrowed string. |
 | `trim_start(s: string) -> string`                     | A fresh copy of `s` with leading whitespace removed: space, tab, CR, LF. |
 | `trim_end(s: string) -> string`                       | A fresh copy of `s` with trailing whitespace removed: space, tab, CR, LF. |
 | `trim(s: string) -> string`                           | A fresh copy of `s` with whitespace removed from both ends: space, tab, CR, LF. |
@@ -520,6 +521,15 @@ s := str_from_chars(a[0..5])   // "Hello", a heap string
 free(s)
 ```
 
+`str_dup` is the way to own text you only borrow: a parameter, an element `vec_get` reads, a field, or a view. It copies by length, so a NUL inside the string is copied with the rest, and a NUL follows the copy's last byte, so `cptr` of the copy hands C its bytes in place. The empty string and the zero string copy to an empty string that is still a block of its own, so every result is freed with `free`.
+
+```text
+name := str_dup(vec_get(names, 0))   // stays valid after the vector lets go
+vec_set(names, 0, "")
+println(name)
+free(name)
+```
+
 `str_from_chars` is the bridge back to the dynamic string world: a `char[N]` slices down to a `char[]` and `str_from_chars` copies its bytes into a fresh heap allocated `string`, the same ownership `substring` hands back.
 
 `cbuf` is the bridge the other way, out to a foreign call. A `string` is a fat view typed apart from a raw pointer, so a foreign signature, which takes only a scalar, a `*raw T`, or a `*void`, cannot read one directly; `cbuf` copies the bytes into a fresh, NUL terminated, heap allocated buffer the caller owns and frees once the call that reads it has returned. A C string ends at its first NUL, so a string holding a NUL byte cannot cross whole, and `cbuf` faults on one rather than hand C the bytes before it, `fatal: string holds a NUL byte at offset 3; a C string cannot carry it`. Text that comes from outside the program goes through `str_has_nul` or `cbuf_checked` first, which answer instead of faulting, and every std function that hands a caller's text to C as a path, a host, a command, or a name does that itself and returns `path holds a NUL byte`, `host holds a NUL byte`, or `command holds a NUL byte`. Two builtins cross without the copy: `cptr(s)` hands C an owned or static string's own bytes, and `str_ptr(s)` with `s.len` hands it any string's bytes as a pointer and a count. The spec's string builtins section describes both, with `str_view`, `str_from_raw`, `str_copy_from`, and `str_adopt`.
@@ -542,6 +552,7 @@ Float parsing is not a `std.string` export. `parse_float(s: string) -> (float64,
 | `sb_push_int(s: *StringBuilder, n: int64) -> void` | Append the base 10 text of `n`, no intermediate string. |
 | `sb_size(s: *StringBuilder) -> int64`              | The number of characters built.             |
 | `sb_cstr(s: *StringBuilder) -> string`             | View the built bytes as a string.           |
+| `sb_take(s: *StringBuilder) -> string`             | Take the built bytes as an owned string, no copy, and leave the builder empty. |
 | `sb_free(s: *StringBuilder) -> void`               | Free the backing buffer.                    |
 | `concat(a: string, b: string) -> *StringBuilder`   | Join two strings into a fresh heap builder. |
 
@@ -563,6 +574,20 @@ free(r)
 ```
 
 A builder owns its buffer. `sb_free` releases the buffer and `free` releases the builder struct, so a heap builder is freed with both. `concat` returns a builder whose ownership moves to the caller. `sb_cstr` is `str_from_raw` over the buffer and the builder's length, so it costs nothing, holds the length the builder had at the call, and stays valid until the builder next grows or is freed. The view is a borrow of the builder's buffer, so `free(sb_cstr(b))` is refused at check; `sb_free` releases the bytes.
+
+`sb_take` is how a builder's text becomes the caller's own without a copy: the string takes over the buffer, every byte pushed so far and the NUL after them, and the builder is left exactly as `sb_new` makes one, empty with a small fresh buffer of its own. So one builder builds many strings in turn, and `sb_free` afterwards releases only that fresh buffer, never a taken one. A view from `sb_cstr` taken before the take reads the taken string's bytes from then on, valid until that string is freed.
+
+```text
+b := alloc(sb_new())
+sb_push(b, "first")
+one := sb_take(b)            // "first", owned; b is empty again
+sb_push(b, "second")
+two := sb_take(b)
+sb_free(b)
+free(b)
+free(one)
+free(two)
+```
 
 ### Float constant tokens
 
@@ -595,6 +620,7 @@ A growable array, generic over its element type. The buffer lives on the heap an
 | `vec_filter<T>(v: *Vector<T>, p: (T) -> bool) -> *Vector<T>` | A fresh owned vector of the elements for which `p` is true, in order. |
 | `vec_fold<T, A>(v: *Vector<T>, init: A, f: (A, T) -> A) -> A` | Fold `f` left to right from `init` to one value. |
 | `vec_take<T>(v: *Vector<T>, i: int64) -> T` | Remove the element at `i` and hand it back as the caller's own value. |
+| `vec_append<T>(dst: *Vector<T>, src: *Vector<T>) -> void` | Move every element of `src` onto the end of `dst` and release `src`'s buffer. |
 
 ```text
 @import std.vector
@@ -665,6 +691,14 @@ vec_free(labels)
 free(labels)
 vec_free(v)
 free(v)
+```
+
+`vec_append` moves the elements rather than copying them: they arrive in `dst` bitwise, in order, the way a push stores one, so an owned string or a managed pointer element changes owner and nothing is freed twice. `dst` grows once, to the first doubling of its capacity that holds both, and `src` is left an empty vector with no buffer, which a push grows again and which `vec_free` and `free` release safely. Appending a vector to itself changes nothing, and an empty `src` only gives up its buffer.
+
+```text
+vec_append(all, batch)       // batch's elements now belong to all
+vec_free(batch)
+free(batch)
 ```
 
 `vec_filter` copies element values, so when `T` is a managed pointer type the returned vector holds the same pointers as the source and both vectors alias the pointed to objects. Freeing an element reachable through both is a double free the ownership checker does not catch across `vec_filter`, and the runtime generational free check is the backstop that faults the stale read rather than corrupting silently. `vec_map`'s results belong to whatever the closure returned: an allocating closure hands the caller owners, which you drain with `vec_take` before you free the outer vector, while plain values and borrowed pointers need only the outer `vec_free` and `free`.
