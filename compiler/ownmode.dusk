@@ -66,7 +66,9 @@ export func own_env_new(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>) -> 
 }
 
 /** The binding key an identifier expression names: its entry in idents, else its
- *  spelling.
+ *  spelling. The owner pass must map every identifier that names a binding once any
+ *  binding of that name is shadowed in the function, since an identifier with no entry
+ *  reads the first binding of its spelling; a free name (a function, a variant) has none.
  *  @params env - The environment
  *  @params id - An identifier expression
  *  @returns {string} - The key */
@@ -276,7 +278,8 @@ func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMod
     ot: *OwnTypes = (*env).ot
     if own_expr_shape(e.kind) == xs_index() && is_range_index(env, e) { return one(judge_slice(env, id, e)) }
     is_raw: bool = ty >= 0 && own_class(ot, ty) == oc_raw()
-    if ty >= 0 && !is_raw && !own_has_mode(ot, ty) { return one(own_mode_none()) }
+    if ty >= 0 && !is_raw && !own_has_mode(ot, ty) { return one(no_mode_member(env, id, e, ty)) }
+    if ty >= 0 && ty_get((*ot).ty, ty).kind == tyk_tuple() { return tuple_member(env, id, e, ty) }
     mut m: OwnMode = own_mode_none()
     ok, p := own_env_place(env, id)
     if ok && map_has((*env).binds, p.root) {
@@ -288,6 +291,51 @@ func judge_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMod
     }
     if is_raw { return one(own_mode_raw(m.d, m.roots)) }
     return one(m)
+}
+
+// A member of no mode reads nothing, except a dereference of a value that is no bound
+// place: the pointee's storage keeps the value's D and R, with H at the pointee, as raw
+// provenance, so a raw member read further down still roots there
+func no_mode_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMode {
+    if own_expr_shape(e.kind) != xs_unary() { return own_mode_none() }
+    ok, p := own_env_place(env, id)
+    if ok && map_has((*env).binds, p.root) { return own_mode_none() }
+    base: OwnMode = own_tree_whole(own_judge(env, e.b))
+    if base.kind == om_none() && vec_len(base.roots) == 0 { return own_mode_none() }
+    m: OwnMode = deref_of_value(env, base, e.b, ty)
+    return own_mode_raw(m.d, m.roots)
+}
+
+// A read of a place of tuple type, one leaf per member (1.4): each member's place read as
+// a place of its own type; a tuple member of a value that is no bound place is the whole
+// value's leaf at every member with a mode
+func tuple_member(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnModeTree {
+    ot: *OwnTypes = (*env).ot
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*ot).ty, ty)
+    out: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    ok, p := own_env_place(env, id)
+    is_bound: bool = ok && map_has((*env).binds, p.root)
+    b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        vec_push(paths, leaf.path)
+        if !own_has_mode(ot, leaf.ty) && own_class(ot, leaf.ty) != oc_raw() {
+            vec_push(out, own_mode_none())
+        } else if is_bound {
+            vec_push(out, member_leaf(env, own_place_member(p, leaf.path), b, leaf.ty))
+        } else {
+            vec_push(out, member_of_value(env, e, leaf.ty))
+        }
+    }
+    return OwnModeTree { leaves: out, paths: paths }
+}
+
+// One member's place: a raw member keeps the place's provenance (RL8)
+func member_leaf(env: *OwnModeEnv, q: OwnPlace, b: OwnBind, ty: int64) -> OwnMode {
+    m: OwnMode = own_place_mode(env, q, b)
+    if own_class((*env).ot, ty) == oc_raw() { return own_mode_raw(m.d, m.roots) }
+    return m
 }
 
 func is_range_index(env: *OwnModeEnv, e: ExprNode) -> bool {
@@ -650,7 +698,19 @@ func judge_lambda(env: *OwnModeEnv, id: int64) -> OwnMode {
             None => { fault_raise(FaultClass.Internal, "internal: the mode judgment met the capture '" + key + "' that no binding declares") }
         }
     }
-    return own_mode_borrowed(own_dset_union(d, own_dset_empty()), own_roots_union(roots, own_roots_none()), own_key_unknown(own_expr_ty(env, id)))
+    return own_mode_borrowed(own_dset_union(d, own_dset_empty()), own_roots_union(roots, own_roots_none()), captures_key(env, caps, 0))
+}
+
+// The join of the keys of the captures' borrowed reads, from capture i on; a closure that
+// captures no view reads no backing a release could end
+func captures_key(env: *OwnModeEnv, caps: *Vector<string>, i: int64) -> OwnViewKey {
+    if i >= vec_len(caps) { return own_key_none() }
+    rest: OwnViewKey = captures_key(env, caps, i + 1)
+    key: string = vec_get(caps, i)
+    b: OwnBind = unwrap_or(map_get((*env).binds, key), own_bind(bf_plain(), -1))
+    r: OwnMode = own_read_binding(env, key, b)
+    if r.kind != om_borrowed() { return rest }
+    return own_key_join(r.key, rest)
 }
 
 // Pushes what a capture's read derives from and roots onto vectors this file just made

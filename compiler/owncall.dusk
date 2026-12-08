@@ -235,8 +235,9 @@ func borrow_of_arg(env: *OwnModeEnv, arg: int64) -> OwnMode {
 }
 
 /** MD2's move, leaf by leaf: a tuple binding moves each leaf by the rule below, a view
- *  leaf staying the view it is; any other value of tuple type is its own tree; anything
- *  else the one leaf of own_judge_move.
+ *  leaf staying the view it is; a place of tuple type moves each member's place by
+ *  own_judge_move's rule; any other value of tuple type is its own tree; anything else
+ *  the one leaf of own_judge_move.
  *  @params env - The environment
  *  @params arg - The moved expression
  *  @params ty - The move's type
@@ -244,7 +245,7 @@ func borrow_of_arg(env: *OwnModeEnv, arg: int64) -> OwnMode {
 export func own_judge_move_tree(env: *OwnModeEnv, arg: int64, ty: int64) -> OwnModeTree {
     if ty < 0 || ty_get((*(*env).ot).ty, ty).kind != tyk_tuple() { return own_tree_one(own_judge_move(env, arg, ty)) }
     e: ExprNode = vec_get((*(*env).ast).exprs, arg)
-    if own_expr_shape(e.kind) != xs_ident() { return own_judge(env, arg) }
+    if own_expr_shape(e.kind) != xs_ident() { return move_tuple_place(env, arg, ty) }
     key: string = own_ident_key(env, arg)
     leaves: *Vector<OwnResultRec> = own_result_leaves((*(*env).ot).ty, ty)
     out: *Vector<OwnMode> = alloc(vec_new())
@@ -252,6 +253,22 @@ export func own_judge_move_tree(env: *OwnModeEnv, arg: int64, ty: int64) -> OwnM
     for i in 0..vec_len(leaves) {
         leaf: OwnResultRec = vec_get(leaves, i)
         vec_push(out, move_leaf(env, key + "." + leaf.path, leaf.ty))
+        vec_push(paths, leaf.path)
+    }
+    return OwnModeTree { leaves: out, paths: paths }
+}
+
+// A place of tuple type moved member by member, each member's place extended by its index
+// path; a tuple value that is no place is its own tree
+func move_tuple_place(env: *OwnModeEnv, arg: int64, ty: int64) -> OwnModeTree {
+    ok, p := own_env_place(env, arg)
+    if !ok { return own_judge(env, arg) }
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*(*env).ot).ty, ty)
+    out: *Vector<OwnMode> = alloc(vec_new())
+    paths: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        vec_push(out, own_move_place(env, own_place_member(p, leaf.path), leaf.ty))
         vec_push(paths, leaf.path)
     }
     return OwnModeTree { leaves: out, paths: paths }
@@ -275,9 +292,10 @@ func move_leaf(env: *OwnModeEnv, key: string, ty: int64) -> OwnMode {
  *  static binding is the static value, its sharing kept (MV1); a move through a pointer
  *  hop, of a raw slot, or of a place rooted at a parameter or a handle is an arrived
  *  owner unless its root is a fresh unshared local and its type, or a pointer's pointee,
- *  is not leaked; a move of a value that is no place is fresh; a collected value is
- *  static (MD1). A plain type moves nothing. A place whose root no binding declares
- *  stops the compiler.
+ *  is not leaked; a move of a value that is no place is the value's own leaf, so an
+ *  arrived owner stays arrived and a static value static; a collected value is static
+ *  (MD1). A plain type moves nothing. A place whose root no binding declares stops the
+ *  compiler.
  *  @params env - The environment
  *  @params arg - The moved expression
  *  @params ty - The move's type
@@ -287,7 +305,19 @@ export func own_judge_move(env: *OwnModeEnv, arg: int64, ty: int64) -> OwnMode {
     if ty >= 0 && !own_has_mode(ot, ty) { return own_mode_none() }
     if own_is_collected(ot, ty) { return own_mode_of(om_static(), sh_none()) }
     ok, p := own_env_place(env, arg)
-    if !ok { return own_mode_of(om_owned(), sh_fresh()) }
+    if !ok { return own_tree_whole(own_judge(env, arg)) }
+    return own_move_place(env, p, ty)
+}
+
+/** MD2's move of a place, as own_judge_move gives it for an expression.
+ *  @params env - The environment
+ *  @params p - The moved place
+ *  @params ty - Its type
+ *  @returns {OwnMode} - The leaf */
+export func own_move_place(env: *OwnModeEnv, p: OwnPlace, ty: int64) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    if ty >= 0 && !own_has_mode(ot, ty) { return own_mode_none() }
+    if own_is_collected(ot, ty) { return own_mode_of(om_static(), sh_none()) }
     if !map_has((*env).binds, p.root) {
         fault_raise(FaultClass.Internal, "internal: the mode judgment met a move of a place rooted at '" + p.root + "' that no binding declares")
     }
@@ -321,8 +351,10 @@ func by_record(env: *OwnModeEnv, id: int64, r: *OwnRec) -> OwnModeTree {
 
 func leaf_of_record(env: *OwnModeEnv, id: int64, r: *OwnRec, x: OwnResultRec) -> OwnMode {
     if own_is_collected((*env).ot, x.ty) { return own_mode_of(om_static(), sh_none()) }
+    if x.mode == om_refused() && (*r).bodyless { return own_mode_refused(why_bodyless()) }
     if x.mode == om_refused() { return own_mode_refused(why_join()) }
     if x.mode == om_owned() && x.shared_result { return own_mode_of(om_owned(), sh_arrived()) }
+    if x.mode == om_static() && x.shared_result { return own_mode_of(om_static(), sh_shared()) }
     if x.mode != om_borrowed() { return own_mode_of(x.mode, sh_fresh_if(x.mode)) }
     mut m: OwnMode = own_mode_none()
     for i in 0..vec_len(x.views) {
@@ -360,17 +392,48 @@ export func own_view_of_arg(env: *OwnModeEnv, arg: int64, want: int64, i: int64,
 }
 
 func view_of_arg(env: *OwnModeEnv, arg: int64, want: int64, i: int64, x: OwnResultRec) -> OwnMode {
-    am: OwnMode = own_judge_as(env, arg, want)
     key: OwnViewKey = near_key(env, arg, i, x)
     ok, p := own_env_place(env, arg)
-    if !ok || !map_has((*env).binds, p.root) { return own_mode_borrowed(am.d, am.roots, key) }
+    if !ok || !map_has((*env).binds, p.root) { return view_of_value(env, arg, want, i, x, key) }
     b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+    am: OwnMode = arg_read(env, arg, want, p, b)
     total: int64 = own_place_hops(p) + derived_hops(b) + near_hops(x, i)
+    if am.kind == om_static() { return static_view((*(*env).ot).ty, am, total, key, own_expr_ty(env, arg)) }
     if x.near && total == 0 { return own_mode_borrowed(am.d, am.roots, key) }
     if x.near && total == 1 && (b.kind != bf_owner() || own_bind_fresh(env, b)) { return own_mode_borrowed(am.d, am.roots, key) }
     if param_rooted(am.roots) { return own_mode_borrowed(am.d, am.roots, key) }
-    heap: OwnRoot = own_root_heap(holder_or_ty(key, own_expr_ty(env, arg)))
+    heap: OwnRoot = own_root_heap(holder_or_ty((*(*env).ot).ty, key, own_expr_ty(env, arg)))
     return own_mode_borrowed(am.d, own_roots_with(own_roots_past_first_hop(am.roots), heap), key)
+}
+
+// The argument read as its parameter's type; a plain or raw binding's place, which has
+// no mode, read as the place it is, rooted at the binding
+func arg_read(env: *OwnModeEnv, arg: int64, want: int64, p: OwnPlace, b: OwnBind) -> OwnMode {
+    am: OwnMode = own_judge_as(env, arg, want)
+    if am.kind != om_none() || vec_len(am.roots) > 0 { return am }
+    if b.kind == bf_plain() || b.kind == bf_raw() { return own_place_mode(env, p, b) }
+    return am
+}
+
+// A view of a static value: the static value itself when the view reads the argument
+// with no pointer hop, else H at the holder, at ?, which no binding's event ends
+func static_view(t: *TyArena, am: OwnMode, total: int64, key: OwnViewKey, arg_ty: int64) -> OwnMode {
+    if total == 0 { return am }
+    return own_mode_borrowed(own_dset_empty(), own_roots_one(own_root_heap(holder_or_ty(t, key, arg_ty))), key)
+}
+
+// A view read off an argument that is no bound place (S5, S5a, PT1): an owned temporary
+// roots at its slot, a static value as static_view gives it, a borrowed value keeps its
+// D and R; past a pointer hop the view adds H at the holder
+func view_of_value(env: *OwnModeEnv, arg: int64, want: int64, i: int64, x: OwnResultRec, key: OwnViewKey) -> OwnMode {
+    am: OwnMode = own_judge_as(env, arg, want)
+    mut hops: int64 = near_hops(x, i)
+    if !x.near { hops = 2 }
+    if am.kind == om_static() { return static_view((*(*env).ot).ty, am, hops, key, own_expr_ty(env, arg)) }
+    v: OwnMode = own_mode_as_borrow(am, arg)
+    if hops == 0 { return own_mode_borrowed(v.d, v.roots, key) }
+    heap: OwnRoot = own_root_heap(holder_or_ty((*(*env).ot).ty, key, own_expr_ty(env, arg)))
+    return own_mode_borrowed(v.d, own_roots_with(own_roots_past_first_hop(v.roots), heap), key)
 }
 
 // A view whose roots hold a P root and no binding L root: P stands for everything below
@@ -390,8 +453,12 @@ func derived_hops(b: OwnBind) -> int64 {
     return 0
 }
 
-func holder_or_ty(key: OwnViewKey, ty: int64) -> int64 {
-    if key.holder >= 0 { return key.holder }
+// The holder a deep view roots at: the key's, else the argument's type, a managed
+// pointer's pointee in its place
+func holder_or_ty(t: *TyArena, key: OwnViewKey, ty: int64) -> int64 {
+    if key.holder >= 0 || ty < 0 { return key.holder }
+    n: TyNode = ty_get(t, ty)
+    if n.kind == tyk_ptr() { return n.a }
     return ty
 }
 
