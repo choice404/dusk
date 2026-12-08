@@ -7,8 +7,7 @@
 
    The funnel, cool_fault and the std entry cool_std_fault:
 
-     1. Note the entry time on CLOCK_MONOTONIC, which every later wait is measured
-        from, and unlock every mutex on this thread's held lock list, newest first.
+     1. Unlock every mutex on this thread's held lock list, newest first.
      2. Move the state from idle or claimed to faulting, or from exiting when this
         thread is the one exiting. A thread that loses to an exit already under way
         parks for good without a line. One that loses to an earlier fault writes its
@@ -20,19 +19,22 @@
         static record, which the hook later reads in place.
      4. Write the line, "fatal: <text>[ at <loc>]", with write(2), then flush stdout
         when its descriptor has room within a quarter second and no other thread
-        holds its lock, never waiting on the lock and never longer than that for
-        the room.
+        holds its lock, never waiting on the lock. The quarter second is the fault's
+        in all: the flush in step 9 waits only for what this one left. Note the time
+        on CLOCK_MONOTONIC after it, which the hook's waits are measured from, so a
+        stopped reader spends none of the hook's limit.
      5. Run the runtime's fault actions in the order they were added.
      6. A library build aborts here; the wasm build traps.
      7. With no hook claimed, end the process.
      8. With one claimed: release the reserve for an out of memory fault, release the
         waiter, and wait for it to arrive, at most the smaller of the limit and one
-        second from entry, then for its thread to finish, until entry plus the limit.
-        Either wait running out writes its own line.
-     9. Flush stdout again the same way, for the hook's own prints, then _exit with
-        the class status, or abort under DUSK_FAULT=abort. A trap follows either
-        call, so a program that defines its own _exit or abort through export "C"
-        still cannot make a fault return.
+        second from that time, then for its thread to finish, until that time plus
+        the limit. Either wait running out writes its own line.
+     9. Flush stdout again the same way, for the hook's own prints, waiting at most
+        for what step 4 left of the quarter second, then _exit with the class status,
+        or abort under DUSK_FAULT=abort. A trap follows either call, so a program
+        whose C source defines its own _exit or abort still cannot make a fault
+        return.
 
    An exit commits too. The exit guard, the first to run of the program's exit
    handlers, and cool_proc_exit move the state from idle or claimed to exiting, so a
@@ -213,54 +215,55 @@ __attribute__((noreturn)) static void cool_fault_park(void) {
 }
 
 #ifdef COOL_FAULT_NATIVE
-/* The longest the funnel waits for room on descriptor 1 before it gives up on the
-   buffered lines, in milliseconds */
+/* The longest the funnel waits for room on descriptor 1, in milliseconds, across
+   every flush of one fault together */
 #define COOL_FAULT_FLUSH_WAIT_MS 250
 
-/* The milliseconds left until the CLOCK_MONOTONIC deadline, 0 once it has passed */
-static int cool_fault_ms_left(const struct timespec *deadline) {
+/* What is left of that wait. The flush before the hook spends it and the flush after
+   the hook gets the rest, so a reader that stopped costs the process one wait, not
+   one per flush */
+static int64_t cool_fault_flush_budget_ms = COOL_FAULT_FLUSH_WAIT_MS;
+
+/* Milliseconds on CLOCK_MONOTONIC */
+static int64_t cool_fault_now_ms(void) {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    int64_t ns = (int64_t)(deadline->tv_sec - now.tv_sec) * 1000000000 + (deadline->tv_nsec - now.tv_nsec);
-    if (ns <= 0) {
-        return 0;
-    }
-    return (int)((ns + 999999) / 1000000);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 
-/* Whether descriptor 1 takes a write within COOL_FAULT_FLUSH_WAIT_MS, so a slow
-   reader that drains the pipe gets the buffered lines. A pipe whose reader stopped,
-   or a terminal held by flow control, answers no once the wait runs out, and an
-   interrupted poll waits only for what is left of it. */
-static int cool_fault_stdout_room(void) {
-    struct timespec deadline;
-    clock_gettime(CLOCK_MONOTONIC, &deadline);
-    deadline.tv_nsec += (long)COOL_FAULT_FLUSH_WAIT_MS * 1000000L;
-    if (deadline.tv_nsec >= 1000000000L) {
-        deadline.tv_sec += deadline.tv_nsec / 1000000000L;
-        deadline.tv_nsec %= 1000000000L;
-    }
+/* Whether descriptor 1 takes a write within wait_ms, so a slow reader that drains the
+   pipe gets the buffered lines; *spent_ms is how long the answer took. A pipe whose
+   reader stopped, or a terminal held by flow control, answers no once the wait runs
+   out, and an interrupted poll waits only for what is left of it. */
+static int cool_fault_stdout_room(int64_t wait_ms, int64_t *spent_ms) {
+    int64_t start = cool_fault_now_ms();
     struct pollfd p;
     p.fd = 1;
     p.events = POLLOUT;
     p.revents = 0;
     int rc;
     do {
-        rc = poll(&p, 1, cool_fault_ms_left(&deadline));
+        int64_t left = wait_ms - (cool_fault_now_ms() - start);
+        rc = poll(&p, 1, left > 0 ? (int)left : 0);
     } while (rc < 0 && errno == EINTR);
+    *spent_ms = cool_fault_now_ms() - start;
     return rc == 1 && (p.revents & POLLOUT) && !(p.revents & (POLLERR | POLLNVAL));
 }
 #endif
 
-/* Flushes stdout when its descriptor has room within a quarter second and no other
-   thread holds its lock: a thread blocked writing a full pipe holds it, a reader
-   that stopped leaves the pipe full, and the funnel must never wait on either for
-   longer than that. A pipe with room takes at least a page, more than stdio holds
-   for a pipe, so the flush does not wait. The lock is recursive, so a flush under
-   it is legal. */
+/* Flushes stdout when its descriptor has room within what is left of the fault's
+   quarter second and no other thread holds its lock: a thread blocked writing a full
+   pipe holds it, a reader that stopped leaves the pipe full, and the funnel must never
+   wait on either for longer than that in all. A pipe with room takes at least a page,
+   more than stdio holds for a pipe, so the flush does not wait. The lock is
+   recursive, so a flush under it is legal. */
 static void cool_fault_flush_try(void) {
 #ifdef COOL_FAULT_NATIVE
-    if (!cool_fault_stdout_room()) {
+    int64_t budget = __atomic_load_n(&cool_fault_flush_budget_ms, __ATOMIC_SEQ_CST);
+    int64_t spent = 0;
+    int room = cool_fault_stdout_room(budget > 0 ? budget : 0, &spent);
+    __atomic_fetch_sub(&cool_fault_flush_budget_ms, spent, __ATOMIC_SEQ_CST);
+    if (!room) {
         return;
     }
     if (ftrylockfile(stdout) == 0) {
@@ -572,15 +575,15 @@ static int cool_fault_take_end(void) {
 }
 
 /* Step 8: releases the waiter and waits for it to arrive and then to finish, each
-   wait measured from the fault's entry. Returns once the hook is done or a wait ran
-   out, the state then done or ending. When the hook's thread took the end itself
-   through cool_proc_exit, the funnel parks and that thread's _exit ends the
-   process. */
-static void cool_fault_run_hook(const struct timespec *entry, int cls) {
+   wait measured from start, the moment after the fault's first flush of stdout.
+   Returns once the hook is done or a wait ran out, the state then done or ending.
+   When the hook's thread took the end itself through cool_proc_exit, the funnel
+   parks and that thread's _exit ends the process. */
+static void cool_fault_run_hook(const struct timespec *start, int cls) {
     int64_t limit = __atomic_load_n(&cool_fault_limit_ms, __ATOMIC_SEQ_CST);
     int64_t arrival = limit < COOL_F_ARRIVAL_MS ? limit : COOL_F_ARRIVAL_MS;
-    struct timespec arrive_by = cool_fault_after(*entry, arrival);
-    struct timespec done_by = cool_fault_after(*entry, limit);
+    struct timespec arrive_by = cool_fault_after(*start, arrival);
+    struct timespec done_by = cool_fault_after(*start, limit);
     if (cls == COOL_F_OOM) {
         cool_fault_reserve_release();
     }
@@ -665,8 +668,6 @@ static int cool_fault_commit_exit(void) {
    bytes at bytes when fmt is null. */
 __attribute__((noreturn)) static void cool_fault_enter(int cls, const char *loc, const char *bytes, int64_t n,
                                                        const char *fmt, va_list *ap) {
-    struct timespec entry;
-    clock_gettime(CLOCK_MONOTONIC, &entry);
     cool_fault_unhold();
     if (!loc) {
         loc = cool_fault_site();
@@ -694,13 +695,17 @@ __attribute__((noreturn)) static void cool_fault_enter(int cls, const char *loc,
                                     (size_t)cool_fault_rec.text_len, cool_fault_rec.loc, NULL);
     cool_fault_write(cool_fault_rec.line, len);
     cool_fault_flush_try();
+    /* The hook's limit runs from here, so a wait for room on stdout spends none of it */
+    struct timespec flushed;
+    clock_gettime(CLOCK_MONOTONIC, &flushed);
     cool_fault_run_actions();
 #ifdef COOL_FAULT_HOOK
     if (prev == COOL_FS_CLAIMED) {
-        cool_fault_run_hook(&entry, cls);
+        cool_fault_run_hook(&flushed, cls);
     }
 #else
     (void)prev;
+    (void)flushed;
 #endif
     cool_fault_end(status);
 }
