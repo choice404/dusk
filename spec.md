@@ -1112,7 +1112,7 @@ Ownership follows the value's shape:
 
 The escape rules see each target holding its own member, of a tuple literal or of each tuple tail of a branch, so a slice of the frame, a closure over a local, and a view handed through a passthrough call are refused leaving the frame exactly as they are after `t = member`. An error target holds a new error the function must examine in its turn.
 
-The statement checks in this release, and `build`, `run`, and `ir` stop on it by name until it lowers, `destructuring assignment checks but cannot be built yet; assign each name on its own line`.
+The statement lowers in the two phases its judgment reads. A tuple literal value evaluates its members left to right, each into a temporary of its target's type, and a member under `_` is evaluated for what it does and stored nowhere; only then is each temporary stored into its target, left to right. Any other value, a call, a binding, or a branch, is computed once, and each named target takes its member of that one value. No target is read after the value is computed and none is written before, so a program prints exactly what its sequential twin prints, the twin that binds each member to a fresh name first and then assigns the names: `a, b, c = (f(c), g(a), h(b))` calls `f`, `g`, and `h` in that order with the three old values. Each member reaches its target through the store a plain assignment of that member takes, so a `char` or a `rune` widens, a literal takes the target's width, an array lands in a slice target as a copy in this frame, a branch writes the temporary from each arm, and a string, a slice, an error, a closure, a struct, or a nested tuple is copied whole. The temporaries are reserved once per function, in its entry block or an async func's task frame, so the statement in a loop runs in a constant stack and a target an await follows keeps its value; a `match` or an `if` value whose arm returns stores nothing on that path.
 
 ### Compound assignment
 
@@ -2621,7 +2621,7 @@ Since 2.0.0 the string builtins move bytes by a string's length. `read_file(path
 `zero()` is the all zero value of the type its context declares. It takes no arguments, `zero(5)` giving `zero() takes no arguments; its type comes from where it stands`, and it stands only where a declared type receives it directly:
 
 - the initializer of an annotated binding, `x: T = zero()` or `mut x: T = zero()`, and the member a destructuring binding hands an annotated binder, `n: int64, s: string = (zero(), zero())`;
-- the right side of an assignment to a binding, a field, or an element, `x = zero()`, `(*p).f = zero()`, `xs[i] = zero()`;
+- the right side of an assignment to a binding, a field, or an element, `x = zero()`, `(*p).f = zero()`, `xs[i] = zero()`, and the member a destructuring assignment's tuple literal hands a named target, `v, n = (zero(), n + 1)`, at each instance of a generic body too;
 - the operand of a `return` in a function or a lambda;
 - a struct literal field value;
 - an argument of a call, a method call, a call through a function value, or a foreign call;
