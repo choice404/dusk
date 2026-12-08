@@ -69,7 +69,7 @@ func sigs_of(a: *Ast) -> *TypeSigs {
 }
 
 // The module: one function whose lets are the view shapes, with parameters x y s h v r c z
-// at param(0) to param(7)
+// q at param(0) to param(8)
 func mod_src() -> string {
     lines: string[] = [
         "@paradigm procedural",
@@ -82,15 +82,18 @@ func mod_src() -> string {
         "struct VecS { data: *raw string, len: int64, cap: int64 }",
         "struct Rec { label: string }",
         "struct VecR { data: *raw Rec, len: int64, cap: int64 }",
+        "struct RecA { arr: int64[4], n: int64 }",
+        "struct VecA { data: *raw RecA, len: int64, cap: int64 }",
         "struct IntBox { n: int64 }",
         "struct Outer2 { box: *IntBox }",
         "impl Drop for VecS { func drop() -> void { } }",
         "impl Drop for VecR { func drop() -> void { } }",
+        "impl Drop for VecA { func drop() -> void { } }",
         "impl Show for Named { func show() -> void { } }",
         "func name_of(r: *Named) -> string { return (*r).name }",
         "func far_name(r: *Named) -> string { return (*r).name }",
         "func mk_named() -> *Named { return alloc(Named { name: \"m\", n: 1 }) }",
-        "func mx(x: *Named, y: *Other, s: string, h: *HS, v: *VecS, r: *VecR, c: bool, z: *Named) -> void {",
+        "func mx(x: *Named, y: *Other, s: string, h: *HS, v: *VecS, r: *VecR, c: bool, z: *Named, q: *VecA) -> void {",
         "    vp: string = s",
         "    vf: string = (*x).name",
         "    va: int64[] = (*(*h).sa).arr[0..2]",
@@ -104,6 +107,8 @@ func mod_src() -> string {
         "    vi: Show = *x",
         "    vt: (int64, string) = (1, (*x).name)",
         "    vm: string = name_of(mk_named())",
+        "    vsa: int64[] = (*q).data[0].arr[0..2]",
+        "    ref vra := (*r).data[0]",
         "}",
         "func main() -> void { }"
     ]
@@ -163,10 +168,33 @@ func judged(is_leaked: bool) -> *OwnTestTy {
 }
 
 func key_of(tt: *OwnTestTy, name: string) -> OwnViewKey {
+    if str_eq(name, "vra") { return ref_key(tt, name) }
     match map_get((*(*tt).env).binds, name) {
         Some(b) => { return b.key }
         None => { println("ownhitmatrix: no binding " + name) }
     }
+    return own_key_none()
+}
+
+/** The key of a ref alias let, as an owner pass keys it: a view of the place's own
+ *  storage (1.7), which the mode judgment of the place read alone does not give.
+ *  @params tt - The typer
+ *  @params name - The let's name
+ *  @returns {OwnViewKey} - The storage key */
+func ref_key(tt: *OwnTestTy, name: string) -> OwnViewKey {
+    a: *Ast = (*(*tt).sigs).ast
+    env: *OwnModeEnv = (*tt).env
+    blk: BlockNode = vec_get((*a).blocks, func_named(a, "mx").body)
+    for i in 0..blk.len {
+        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
+        if st.kind == sk_let() && str_eq(ast_name(a, vec_get((*a).binds, vec_get((*a).kids, st.a)).name), name) {
+            ok, p := own_env_place(env, st.c)
+            if !ok { println("ownhitmatrix: the ref alias " + name + " names no place") }
+            b: OwnBind = unwrap_or(map_get((*env).binds, p.root), own_bind(bf_plain(), -1))
+            return own_bind_place_key(env, p, b, true)
+        }
+    }
+    println("ownhitmatrix: no let " + name)
     return own_key_none()
 }
 
@@ -193,7 +221,11 @@ func spec(t: *TyArena, row: string) -> RowSpec {
         vs: int64 = ty_named(t, "VecS")
         out = RowSpec { same: cls(bk_content(), vs, own_anchor_param(4), ty_str(t)), tau: ty_ptr(t, vs), buffer: cls(bk_buffer(), vs, own_anchor_param(4), ty_str(t)) }
     }
-    if str_eq(row, "ve") {
+    if str_eq(row, "vsa") {
+        va: int64 = ty_named(t, "VecA")
+        out = RowSpec { same: cls(bk_content(), va, own_anchor_param(8), ty_int(t, 64)), tau: ty_ptr(t, va), buffer: cls(bk_buffer(), va, own_anchor_param(8), ty_named(t, "RecA")) }
+    }
+    if str_eq(row, "ve") || str_eq(row, "vra") {
         vr: int64 = ty_named(t, "VecR")
         out = RowSpec { same: cls(bk_content(), vr, own_anchor_param(5), ty_str(t)), tau: ty_ptr(t, vr), buffer: cls(bk_buffer(), vr, own_anchor_param(5), ty_named(t, "Rec")) }
     }
@@ -230,11 +262,12 @@ func column(i: int64) -> string {
  *  ve, (*r).data[0].label, content VecR at param(5) (what an owning slot points to is
  *  content, 1.7): same h; I6 h; taken h; buffer n (a reallocation moves the slot, not the
  *  string it points to, 1.7 direct); unrelated n, n; leak n.
- *  vd, vb[0], a string read through the buffer slice vb: as vb, except the buffer column
- *  is ?: 1.7 lists the buffer views (a slice over the elements, a slice of an element's
- *  fixed array, a ref alias of an element) and calls what a slot points to content, which
- *  reads none, but a view derived through a view binding takes the binding's key, which
- *  reads a hit; the conservative hit is taken.
+ *  vd, vb[0], a string read through the buffer slice vb: as vb, except the buffer column,
+ *  n: reading the element copies its fat value out of the slot, and what the slot points
+ *  to is content (1.7), which a reallocation moving the slots leaves in place; the buffer
+ *  release class ends only the buffer views 1.7 lists (a slice over the elements, a slice
+ *  of an element's fixed array, a ref alias of an element), so the derived view keeps the
+ *  holder as a content key and s := v[0]; vec_push(v, x); use(s) stands.
  *  vn, name_of(x), near through (*r).name (S5a): as vf.
  *  vr, far_name(x), far (S5): holder unknown, x's types standing in (1.7 direct with an
  *  unknown holder reads the reach of the view's root): same h; I6 h; taken h; buffer n;
@@ -246,16 +279,22 @@ func column(i: int64) -> string {
  *  vi, an interface box of *x (OP6, a shallow copy sharing x's string): as vf.
  *  vt.1, a tuple member (1.4, the member's own leaf): as vf.
  *  vm, name_of(mk_named()), a near view of a temporary (S5a, the temporary's holder
- *  unknown, *Named standing in): as vr. */
+ *  unknown, *Named standing in): as vr.
+ *  vsa, (*q).data[0].arr[0..2], a slice of an element's fixed array, buffer VecA at
+ *  param(8) (1.7 lists it a buffer view; storage inline in the slot moves with the
+ *  buffer): the store into (*q).data[0].n, h (1.7 direct, a buffer view is hit by content
+ *  classes too); I6 h; taken h; buffer h (1.7 direct); unrelated n, n; leak n.
+ *  vra, ref (*r).data[0], a ref alias of an element, buffer VecR at param(5) (1.7 lists
+ *  it a buffer view): as vsa, the store a string into (*r).data[0].label. */
 func row_name(i: int64) -> string {
-    rs: string[] = ["vp", "vf", "va", "vb", "ve", "vd", "vn", "vr", "vj", "vc", "vi", "vt.1", "vm"]
+    rs: string[] = ["vp", "vf", "va", "vb", "ve", "vd", "vn", "vr", "vj", "vc", "vi", "vt.1", "vm", "vsa", "vra"]
     return rs[i]
 }
 
-func row_count() -> int64 { return 13 }
+func row_count() -> int64 { return 15 }
 
 func expected(i: int64) -> string {
-    ex: string[] = ["nnnnnnn", "hhhnnnh", "hhhnnnn", "hhhhnnn", "hhhnnnn", "hhh?nnn", "hhhnnnh", "hhhnnnh", "hhhnnhh", "hhhnnnh", "hhhnnnh", "hhhnnnh", "hhhnnnh"]
+    ex: string[] = ["nnnnnnn", "hhhnnnh", "hhhnnnn", "hhhhnnn", "hhhnnnn", "hhhnnnn", "hhhnnnh", "hhhnnnh", "hhhnnhh", "hhhnnnh", "hhhnnnh", "hhhnnnh", "hhhnnnh", "hhhhnnn", "hhhhnnn"]
     return ex[i]
 }
 
