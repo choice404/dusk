@@ -18,6 +18,8 @@
 @import ownsumstate
 @import ownsumorigin
 @import ownsumeffect
+@import ownsumobject
+@import ownsumunknown
 
 /** Propagates a call through the single S7 alignment helper
  *  @params flow - The caller's body state
@@ -26,6 +28,7 @@
 export func own_sum_apply_call(flow: *SumFlow, id: int64) -> void {
     env: *OwnModeEnv = (*flow).env
     name: string = own_callee_name(env, id)
+    unknown_arguments(flow, id)
     if str_len(variant_owner((*(*env).ot).sigs, name)) > 0 { return }
     if !map_has((*env).recs, name) { fault_raise(FaultClass.Internal, "internal: a call has no summary record for " + name) }
     record: *OwnRec = unwrap_or(map_get((*env).recs, name), (*flow).record)
@@ -72,7 +75,7 @@ func argument_objects(env: *OwnModeEnv, id: int64, count: int64) -> (*Vector<Own
     anchors: *Vector<OwnAnchor> = alloc(vec_new())
     holders: *Vector<int64> = alloc(vec_new())
     for i in 0..count {
-        anchor, holder := own_arg_object(env, own_arg_for_param(env, id, i), false)
+        anchor, holder := own_sum_arg_object(env, own_arg_for_param(env, id, i))
         vec_push(anchors, anchor); vec_push(holders, holder)
     }
     return (anchors, holders)
@@ -97,7 +100,12 @@ func apply_parameter(flow: *SumFlow, call: int64, argument: int64, parameter: Ow
     mut effects: OwnParamRec = parameter
     if vec_len(value.functions) > 0 { effects.calls = false }
     propagate_bits(flow, argument, effects, value.params, anchors, holders)
-    own_sum_conversion(flow, argument, parameter.ty, parameter.refs)
+    mut expected: int64 = parameter.ty
+    // Catalog parameter ? is a polymorphic slot; the argument supplies its ground type
+    if own_builtin_rule((*flow).env, base_type_name(own_callee_name((*flow).env, call))) > 0 && own_sum_type_unknown((*(*flow).env).ot, expected) {
+        expected = own_sum_expr_type((*flow).env, argument)
+    }
+    own_sum_conversion(flow, argument, expected, parameter.refs)
     if !parameter.take { return }
     own_sum_take_value(flow, argument)
     taken: *Vector<int64> = own_sum_taken_at(state, argument)
@@ -145,6 +153,8 @@ func propagate_bits(flow: *SumFlow, site: int64, parameter: OwnParamRec, sources
 
 func check_receiver_release(flow: *SumFlow, site: int64, source: int64, release: OwnRelClass) -> void {
     if source != 0 || !(*flow).node.is_interface { return }
+    // V7a/1.7: inside ? lost the enclosing holder, which may be self's inline storage
+    if release.anchor.kind == ak_inside() { own_sum_finding((*flow).effects, "V7a", site); return }
     receiver: int64 = vec_get((*flow).node.types, 0)
     has_inline_anchor: bool = release.anchor.kind == ak_unknown() || (release.anchor.kind == ak_param() && release.anchor.idx == 0)
     if has_inline_anchor && (release.holder < 0 || release.holder == receiver) { own_sum_finding((*flow).effects, "V7a", site) }
@@ -185,7 +195,7 @@ func callback_effects(flow: *SumFlow, call: int64, argument: int64, record: *Own
         mut holder: int64 = -1
         if i >= written {
             capture: int64 = capture_expression(flow, parameter.name)
-            object_anchor, object_holder := own_arg_object(env, capture, false)
+            object_anchor, object_holder := own_sum_arg_object(env, capture)
             anchor = object_anchor; holder = object_holder
         }
         vec_push(anchors, anchor); vec_push(holders, holder)
@@ -286,4 +296,23 @@ func capture_expression(flow: *SumFlow, name: string) -> int64 {
     }
     fault_raise(FaultClass.Internal, "internal: a callback capture has no identifier for " + name)
     return -1
+}
+
+func unknown_arguments(flow: *SumFlow, call: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    mut index: int64 = 0
+    mut argument: int64 = own_arg_for_param(env, call, index)
+    while argument >= 0 {
+        if own_sum_type_unknown((*env).ot, own_sum_expr_type(env, argument)) {
+            // S3/S4: unknown arguments may reach every holder, even at a known call
+            own_sum_note_unknown((*flow).node.unknown, env, argument, "argument_releases_top")
+            sources: *Vector<int64> = own_sum_value_at((*flow).effects, argument).params
+            for i in 0..vec_len(sources) {
+                own_rec_set_mutates((*flow).record, vec_get(sources, i))
+                own_rec_set_releases_top((*flow).record, vec_get(sources, i))
+                if vec_get(sources, i) == 0 && (*flow).node.is_interface { own_sum_finding((*flow).effects, "V7a", argument) }
+            }
+        }
+        index++; argument = own_arg_for_param(env, call, index)
+    }
 }

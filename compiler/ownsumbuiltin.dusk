@@ -17,6 +17,7 @@
 @import ownsumwalk
 @import ownsumcatalog
 @import ownsumfixed
+@import ownsumunknown
 
 /** Seeds all builtin rows, foreign declarations, and specialized opaque call shapes
  *  @params env - The environment with resolved callees
@@ -59,6 +60,7 @@ func seed_foreigns(env: *OwnModeEnv, can_callback: bool) -> void {
         parameters: *Vector<int64> = alloc(vec_new())
         for j in 0..signature.raw_params.len { vec_push(parameters, sig_ty_at(signatures, signature.raw_params, j)) }
         record: *OwnRec = own_rec_foreign((*env).ot, name, parameters, signature.raw_ret)
+        own_sum_widen_unknown((*env).ot, record)
         if can_callback { own_rec_set_pumps(record) }
         map_put((*env).recs, name, record)
     }
@@ -73,13 +75,13 @@ func has_callbacks(env: *OwnModeEnv, graph: *OwnSumGraph) -> bool {
             event: OwnSumEvent = vec_get(node.events, j)
             if event.kind != ev_enter_expr() { continue }
             expression: ExprNode = vec_get((*(*env).ast).exprs, event.id)
-            if own_expr_shape(expression.kind) == xs_call() && callback_call(env, event.id) { return true }
+            if own_expr_shape(expression.kind) == xs_call() && callback_call(env, graph, event.id) { return true }
         }
     }
     return false
 }
 
-func callback_call(env: *OwnModeEnv, id: int64) -> bool {
+func callback_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64) -> bool {
     if !sig_is_foreign((*(*env).ot).sigs, own_callee_name(env, id)) { return false }
     mut index: int64 = 0
     mut argument: int64 = own_arg_for_param(env, id, index)
@@ -89,7 +91,11 @@ func callback_call(env: *OwnModeEnv, id: int64) -> bool {
         if expression.kind == xk_lambda() { return true }
         if expression.kind == xk_ident() && sig_has_fn((*(*env).ot).sigs, ast_name((*env).ast, expression.a)) { return true }
         // S4: missing types might hide a callback, so callback relief requires evidence
-        if actual < 0 || ty_get((*(*env).ot).ty, actual).kind == tyk_unknown() || ty_get((*(*env).ot).ty, actual).kind == tyk_func() { return true }
+        if own_sum_type_unknown((*env).ot, actual) {
+            own_sum_note_unknown((*graph).unknown, env, argument, "foreign_callback_pumps")
+            return true
+        }
+        if ty_get((*(*env).ot).ty, actual).kind == tyk_func() { return true }
         index++; argument = own_arg_for_param(env, id, index)
     }
     return false
@@ -111,6 +117,9 @@ func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, is_unruled_body
     }
     if rule > 0 { seed_builtin_call(env, id, base, parameters, result); return }
     if starts_with(name, "fnvalue#") || str_contains(name, "#dispatch") {
+        // S4: count the actual bodyless branch, after recognizing fixed builtin methods
+        callee: int64 = vec_get((*(*env).ast).exprs, id).a
+        own_sum_note_unknown((*graph).unknown, env, callee, "callee_bodyless")
         if !map_has((*env).recs, name) { map_put((*env).recs, name, own_sum_opaque_record(env, name, parameters, result)) }
         return
     }
@@ -139,7 +148,7 @@ func seed_unruled_call(env: *OwnModeEnv, id: int64, name: string, parameters: *V
 func seed_builtin_call(env: *OwnModeEnv, id: int64, name: string, parameters: *Vector<int64>, result: int64) -> void {
     record: *OwnRec = builtin_record_at(env, name)
     mut key: string = name
-    if is_polymorphic_result(env, record) || has_parameter_effects(record) {
+    if is_polymorphic_result(env, record) || has_parameter_effects(record) || has_unknown_call_type(env, parameters, result) {
         mut actual: int64 = result
         if actual < 0 { actual = ty_unknown((*(*env).ot).ty) }
         key = name + "$ground$" + ty_src((*(*env).ot).ty, ty_func((*(*env).ot).ty, parameters, actual))
@@ -178,18 +187,15 @@ func call_types(env: *OwnModeEnv, id: int64) -> *Vector<int64> {
 export func own_sum_opaque_record(env: *OwnModeEnv, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
     mut declared: int64 = result
     if declared < 0 { declared = ty_unknown((*(*env).ot).ty) }
-    record: *OwnRec = own_rec_bodyless((*env).ot, name, parameters, declared)
+    // S4: K's bodyless builder requires arena ids, including its unknown type id
+    actuals: *Vector<int64> = alloc(vec_new())
     for i in 0..vec_len(parameters) {
-        if own_class((*env).ot, vec_get(parameters, i)) == oc_unground() {
-            own_rec_set_mutates(record, i); own_rec_set_releases_top(record, i)
-        }
+        mut actual: int64 = vec_get(parameters, i)
+        if actual < 0 { actual = ty_unknown((*(*env).ot).ty) }
+        vec_push(actuals, actual)
     }
-    for j in 0..own_rec_result_count(record) {
-        leaf: OwnResultRec = own_rec_result(record, j)
-        if leaf.ty < 0 || own_class((*env).ot, leaf.ty) == oc_unground() {
-            own_rec_join_result_mode(record, j, om_owned()); own_rec_set_shared_result(record, j)
-        }
-    }
+    record: *OwnRec = own_rec_bodyless((*env).ot, name, actuals, declared)
+    own_sum_widen_unknown((*env).ot, record)
     return record
 }
 
@@ -210,4 +216,12 @@ func builtin_record_at(env: *OwnModeEnv, name: string) -> *OwnRec {
         None => { fault_raise(FaultClass.Internal, "internal: a registered builtin has no canonical record for " + name) }
     }
     return own_rec_bodyless((*env).ot, name, alloc(vec_new()), -1)
+}
+
+func has_unknown_call_type(env: *OwnModeEnv, parameters: *Vector<int64>, result: int64) -> bool {
+    if own_sum_type_unknown((*env).ot, result) { return true }
+    for i in 0..vec_len(parameters) {
+        if own_sum_type_unknown((*env).ot, vec_get(parameters, i)) { return true }
+    }
+    return false
 }

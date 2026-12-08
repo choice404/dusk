@@ -27,6 +27,7 @@
 @import ownsumpathwalk
 @import ownsumpathbind
 @import ownsumfunctional
+@import ownsumunknown
 
 /** Computes a ground body's S1 to S8 contract against current callee records
  *  @params shared - Captures, callees, types, and the current fixed point
@@ -37,6 +38,7 @@ export func own_sum_compute(shared: *OwnModeEnv, node: OwnSumNode) -> *OwnRec {
     map_put(node.findings, node.name, (*(*flow).effects).findings)
     previous: *OwnRec = unwrap_or(map_get(node.raw_writes, node.name), (*(*flow).effects).raw_record)
     map_put(node.raw_writes, node.name, own_rec_join(previous, (*(*flow).effects).raw_record))
+    own_sum_widen_unknown((*shared).ot, (*flow).record)
     return own_sum_safe_record((*flow).env, (*flow).record)
 }
 
@@ -108,7 +110,7 @@ func bind_parameters(flow: *SumFlow) -> void {
 func bind_parameter(flow: *SumFlow, name: string, declared: int64, index: int64) -> void {
     env: *OwnModeEnv = (*flow).env
     mut binding: OwnBind = own_bind(bf_plain(), declared)
-    if declared < 0 || own_has_mode((*env).ot, declared) { binding = own_bind(bf_param(), declared) }
+    if own_sum_type_unknown((*env).ot, declared) || own_has_mode((*env).ot, declared) { binding = own_bind(bf_param(), declared) }
     if declared >= 0 && own_class((*env).ot, declared) == oc_raw() { binding = own_bind(bf_raw(), declared) }
     if str_eq(name, "self") && str_len((*flow).node.receiver) > 0 {
         binding.ty = ty_ptr((*(*env).ot).ty, declared)
@@ -117,9 +119,9 @@ func bind_parameter(flow: *SumFlow, name: string, declared: int64, index: int64)
     binding.param = index
     binding.d = own_dset_with(own_dset_empty(), vec_get((*flow).node.keys, index))
     binding.roots = own_roots_one(own_root_param(index, name))
-    if own_sum_is_async(env, (*flow).node) && index < (*flow).node.written_count && (declared < 0 || own_is_res((*env).ot, declared)) {
-        // A1: managed pointer parameters remain borrowed generation checked handles
-        if declared < 0 || ty_get((*(*env).ot).ty, declared).kind != tyk_ptr() {
+    if own_sum_is_async(env, (*flow).node) && index < (*flow).node.written_count && (own_sum_type_unknown((*env).ot, declared) || own_is_res((*env).ot, declared)) {
+        // A1/S4: known managed pointers borrow; an unknown may be a by-value resource
+        if own_sum_type_unknown((*env).ot, declared) || ty_get((*(*env).ot).ty, declared).kind != tyk_ptr() {
             binding.kind = bf_owner(); binding.share = sh_arrived()
             own_rec_set_take((*flow).record, index)
             value: OwnSumValue = unwrap_or(map_get((*(*flow).effects).locals, name), own_sum_value_new())
@@ -205,6 +207,13 @@ func expression_done(flow: *SumFlow, id: int64) -> void {
 func expression_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnModeTree {
     env: *OwnModeEnv = (*flow).env
     shape: int64 = own_expr_shape(expression.kind)
+    if shape == xs_do() || expression.kind == xk_try() { return own_judge(mode_environment(flow), id) }
+    // S4: no shape-specific rule may turn an unknown type into a copy or static leaf
+    if own_sum_type_unknown((*env).ot, expression_type(flow, id)) {
+        own_sum_note_unknown((*flow).node.unknown, env, id, "mode_owned_shared")
+        return own_tree_one(own_mode_of(om_owned(), sh_shared()))
+    }
+    if has_unknown_place_input(flow, expression) { return own_tree_one(own_mode_of(om_owned(), sh_shared())) }
     if shape == xs_ifexpr() || shape == xs_match() { return branch_mode(flow, id, expression) }
     if shape == xs_tuple() { return tuple_mode(flow, expression, expression_type(flow, id)) }
     if shape == xs_await() { return arrived_tree(flow, expression_type(flow, id)) }
@@ -219,11 +228,9 @@ func expression_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnMode
     }
     if shape == xs_array() || shape == xs_struct() { return aggregate_mode(flow, id, expression) }
     if shape == xs_field() && is_tuple_base(flow, expression.a) { return tuple_member_mode(flow, expression) }
-    if shape == xs_do() || expression.kind == xk_try() { return own_judge(mode_environment(flow), id) }
+    if shape == xs_ident() && has_unknown_binding(env, own_ident_key(env, id)) { return own_tree_one(own_mode_of(om_owned(), sh_shared())) }
     if shape == xs_ident() && is_refused_name(env, own_ident_key(env, id)) { return own_tree_one(own_mode_refused(why_join())) }
     if shape == xs_ident() && !has_judged_name(env, own_ident_key(env, id), ast_name((*env).ast, expression.a)) { return own_tree_one(own_mode_refused(why_join())) }
-    // S2/S4: absent types get an owned shared contract, never a refused caller leaf
-    if expression_type(flow, id) < 0 || own_class((*env).ot, expression_type(flow, id)) == oc_unground() { return own_tree_one(own_mode_of(om_owned(), sh_shared())) }
     return own_judge(mode_environment(flow), id)
 }
 
@@ -267,11 +274,34 @@ func tuple_mode(flow: *SumFlow, expression: ExprNode, want: int64) -> OwnModeTre
 }
 
 func aggregate_mode(flow: *SumFlow, id: int64, expression: ExprNode) -> OwnModeTree {
-    if expression_type(flow, id) < 0 { return own_tree_one(own_mode_of(om_owned(), sh_shared())) }
+    // S4: K recursively judges operands, so preserve S's upper bounds before that call
+    mut offset: int64 = expression.a
+    mut count: int64 = expression.b
+    mut stride: int64 = 1
+    if own_expr_shape(expression.kind) == xs_struct() { offset = expression.b + 1; count = expression.c / 2; stride = 2 }
+    for i in 0..count {
+        child: int64 = vec_get((*(*(*flow).env).ast).kids, offset + i * stride)
+        mode: OwnMode = own_tree_whole(mode_at(flow, child))
+        if own_sum_type_unknown((*(*flow).env).ot, expression_type(flow, child)) || (mode.kind == om_owned() && mode.share == sh_shared()) {
+            return own_tree_one(own_mode_of(om_owned(), sh_shared()))
+        }
+    }
     // MD3: K now converts payload, field, and element inputs using scoped tails
     return own_judge(mode_environment(flow), id)
 }
 
+// S4: a typed member does not establish the storage of an untyped base
+func has_unknown_place_input(flow: *SumFlow, expression: ExprNode) -> bool {
+    shape: int64 = own_expr_shape(expression.kind)
+    mut base: int64 = -1
+    if shape == xs_field() || shape == xs_index() { base = expression.a }
+    if shape == xs_unary() && expression.a == uop_deref() { base = expression.b }
+    if base < 0 { return false }
+    env: *OwnModeEnv = (*flow).env
+    if own_sum_type_unknown((*env).ot, expression_type(flow, base)) { return true }
+    source: ExprNode = vec_get((*(*env).ast).exprs, base)
+    return source.kind == xk_ident() && has_unknown_binding(env, own_ident_key(env, base))
+}
 
 func statement_done(flow: *SumFlow, id: int64) -> void {
     statement: StmtNode = vec_get((*(*(*flow).env).ast).stmts, id)
@@ -419,11 +449,11 @@ func assign_tuple(flow: *SumFlow, statement: StmtNode) -> void {
 func bind_pattern(flow: *SumFlow, id: int64, subject: int64) -> void {
     module: *Ast = (*(*flow).env).ast
     names: *Vector<string> = own_sum_pattern_names(module, id)
-    // MV5: an owned temporary transfers its payload unless the subject has drop glue
+    // MV5/S4: transfer needs proof that the subject has no drop glue
     mut mode: OwnMode = own_tree_whole(mode_at(flow, subject))
     actual: int64 = expression_type(flow, subject)
     is_place, place := own_env_place((*flow).env, subject)
-    if (is_place && str_len(place.root) > 0) || mode.kind != om_owned() || (actual >= 0 && own_has_drop((*(*flow).env).ot, actual)) { mode = own_mode_as_borrow(mode, subject) }
+    if (is_place && str_len(place.root) > 0) || mode.kind != om_owned() || (own_sum_type_unknown((*(*flow).env).ot, actual) || own_has_drop((*(*flow).env).ot, actual)) { mode = own_mode_as_borrow(mode, subject) }
     for i in 0..vec_len(names) {
         name: string = own_sum_bind_key(module, vec_get(names, i), 1, id)
         own_sum_bind_value((*flow).effects, name, subject)
@@ -524,7 +554,10 @@ func payload_parameter(flow: *SumFlow, subject: int64) -> int64 {
 }
 
 func typed_binding(flow: *SumFlow, mode: OwnMode, declared: int64, is_ref: bool) -> OwnBind {
-    mut binding: OwnBind = binding_of(mode, declared, is_ref)
+    mut actual_mode: OwnMode = mode
+    // S4: an unknown destination may itself hold a resource even for a plain source
+    if own_sum_type_unknown((*(*flow).env).ot, declared) { actual_mode = own_mode_of(om_owned(), sh_shared()) }
+    mut binding: OwnBind = binding_of(actual_mode, declared, is_ref)
     if declared >= 0 && own_class((*(*flow).env).ot, declared) == oc_raw() { binding.kind = bf_raw() }
     if declared >= 0 && ty_get((*(*(*flow).env).ot).ty, declared).kind == tyk_ptr() && mode.kind == om_borrowed() {
         binding.kind = bf_handle()
@@ -603,8 +636,9 @@ func read_as(flow: *SumFlow, id: int64, want: int64) -> OwnModeTree {
     env: *OwnModeEnv = (*flow).env
     if id < 0 { return own_tree_empty() }
     expression: ExprNode = vec_get((*(*env).ast).exprs, id)
-    if own_expr_shape(expression.kind) == xs_tuple() { return tuple_mode(flow, expression, want) }
     got: int64 = expression_type(flow, id)
+    if own_sum_type_unknown((*env).ot, got) { return mode_at(flow, id) }
+    if own_expr_shape(expression.kind) == xs_tuple() { return tuple_mode(flow, expression, want) }
     if want < 0 || got < 0 || want == got { return mode_at(flow, id) }
     arena: *TyArena = (*(*env).ot).ty
     if ty_get(arena, want).kind == tyk_slice() && ty_get(arena, got).kind == tyk_array() {
@@ -624,7 +658,10 @@ func intrinsic_tree(flow: *SumFlow, id: int64) -> (bool, OwnModeTree) {
     rule: int64 = own_builtin_rule(env, name)
     argument: int64 = own_arg_for_param(env, id, 0)
     actual: int64 = expression_type(flow, id)
-    if rule == bt_move() { return (true, own_judge_move_tree(mode_environment(flow), argument, actual)) }
+    if rule == bt_move() {
+        if own_sum_type_unknown((*env).ot, expression_type(flow, argument)) { return (true, mode_at(flow, argument)) }
+        return (true, own_judge_move_tree(mode_environment(flow), argument, actual))
+    }
     if rule == bt_zero() { return (true, own_judge_zero(env, actual)) }
     if rule == bt_leak() { return (true, own_tree_one(own_mode_of(om_static(), sh_shared()))) }
     if rule == bt_alloc() {
@@ -656,4 +693,10 @@ func binding_key_text(arena: *TyArena, binding: OwnBind) -> string {
         vec_push(parts, own_viewkey_text(arena, key))
     }
     return own_viewkey_text(arena, binding.key) + own_braced(own_sorted_strings(parts)) + own_anchor_text(arena, binding.anchor)
+}
+
+func has_unknown_binding(env: *OwnModeEnv, key: string) -> bool {
+    if !map_has((*env).binds, key) { return false }
+    binding: OwnBind = unwrap_or(map_get((*env).binds, key), own_bind(bf_plain(), -1))
+    return own_sum_type_unknown((*env).ot, binding.ty)
 }

@@ -17,6 +17,7 @@
 @import ownsumstate
 @import ownsumorigin
 @import ownsumcall
+@import ownsumunknown
 
 /** Applies effects after an expression's operands have been evaluated
  *  @params flow - The body state
@@ -38,11 +39,18 @@ export func own_sum_expression_effect(flow: *SumFlow, id: int64) -> void {
     if shape == xs_lambda() { share_captures(flow, id) }
     // Conversion types are ground facts; the type pass owns Ref's surface spelling
     actual: int64 = own_sum_expr_type(env, id)
-    if actual >= 0 && own_is_ref_type((*env).ot, actual) { mark_ref_value(state, id) }
+    if own_sum_type_unknown((*env).ot, actual) {
+        // S3/S4: missing class information cannot prove that a value carries no Ref
+        own_sum_note_unknown((*flow).node.unknown, env, id, "value_may_ref")
+        mark_ref_value(state, id)
+        return
+    }
+    if own_is_ref_type((*env).ot, actual) { mark_ref_value(state, id) }
 }
 
 func mark_ref_value(state: *OwnSumEffects, id: int64) -> void {
-    mut value: OwnSumValue = own_sum_value_at(state, id)
+    // S3: a value's possible Ref must not mutate its operand's shared provenance
+    value: OwnSumValue = own_sum_value_join(own_sum_value_at(state, id), own_sum_value_new())
     own_sum_union(value.refs, value.params)
     map_put((*state).values, id, value)
 }
@@ -149,7 +157,9 @@ func is_inline_self(place: OwnPlace) -> bool {
 func add_place_release(flow: *SumFlow, id: int64, is_place: bool, place: OwnPlace, parameters: *Vector<int64>, is_free: bool) -> void {
     env: *OwnModeEnv = (*flow).env
     actual: int64 = own_sum_expr_type(env, id)
-    if actual < 0 || own_class((*env).ot, actual) == oc_unground() {
+    binding: OwnBind = unwrap_or(map_get((*env).binds, place.root), own_bind(bf_plain(), -1))
+    if own_sum_type_unknown((*env).ot, actual) || (is_place && own_sum_type_unknown((*env).ot, binding.ty)) {
+        own_sum_note_unknown((*flow).node.unknown, env, id, "write_releases_top")
         for i in 0..vec_len(parameters) { own_rec_set_releases_top((*flow).record, vec_get(parameters, i)) }
         if (*flow).node.is_interface && is_place && is_inline_self(place) { own_sum_finding((*flow).effects, "V7a", id) }
         return
@@ -191,6 +201,7 @@ export func own_sum_store_effect(flow: *SumFlow, target: int64, source: int64) -
     for i in 0..vec_len(targets) { own_sum_destination(state, value, dest_unknown(), vec_get(targets, i)) }
     if vec_len(targets) == 0 { own_sum_destination(state, value, dest_unknown(), -1) }
     target_type: int64 = own_sum_expr_type(env, target)
+    if own_sum_type_unknown((*env).ot, target_type) { own_sum_note_unknown((*flow).node.unknown, env, target, "conversion_raw_refs") }
     own_sum_conversion(flow, source, target_type, true)
     for j in 0..vec_len(value.refs) { own_rec_set_refs((*flow).record, vec_get(value.refs, j)) }
 }
@@ -202,13 +213,15 @@ export func own_sum_store_effect(flow: *SumFlow, target: int64, source: int64) -
  *  @params is_escape - Whether a Ref outlives this call
  *  @returns {void} - Adds raw and refs facts */
 export func own_sum_conversion(flow: *SumFlow, id: int64, expected: int64, is_escape: bool) -> void {
-    if expected < 0 { return }
     env: *OwnModeEnv = (*flow).env
     state: *OwnSumEffects = (*flow).effects
     value: OwnSumValue = own_sum_value_at(state, id)
     actual: int64 = own_sum_expr_type(env, id)
-    is_raw: bool = own_class((*env).ot, expected) == oc_raw() && (actual < 0 || own_class((*env).ot, actual) != oc_raw())
-    is_ref: bool = own_is_ref_type((*env).ot, expected)
+    is_unknown: bool = own_sum_type_unknown((*env).ot, expected)
+    if is_unknown { own_sum_note_unknown((*flow).node.unknown, env, id, "conversion_raw_refs") }
+    // S3/S4: an unknown destination may expose raw storage or retain a Ref
+    is_raw: bool = is_unknown || own_class((*env).ot, expected) == oc_raw() && (actual < 0 || own_class((*env).ot, actual) != oc_raw())
+    is_ref: bool = is_unknown || own_is_ref_type((*env).ot, expected)
     for i in 0..vec_len(value.params) {
         if is_raw { own_rec_set_raw((*flow).record, vec_get(value.params, i)) }
         if is_ref && is_escape { own_rec_set_refs((*flow).record, vec_get(value.params, i)) }

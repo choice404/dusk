@@ -12,6 +12,7 @@
 @import owncall
 @import std.fault
 @import ownsumpathbuiltin
+@import ownsumunknown
 
 /** Constructs a builtin record, specialized to one call's ground types
  *  @params env - The ground environment
@@ -21,6 +22,20 @@
  *  @params result - The call's result type, or -1
  *  @returns {*OwnRec} - Its complete fixed contract */
 export func own_sum_builtin_record(env: *OwnModeEnv, key: string, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
+    record: *OwnRec = own_sum_builtin_template(env, key, name, parameters, result)
+    own_sum_widen_unknown((*env).ot, record)
+    return record
+}
+
+/** Builds a catalog schema whose ? parameter slots are polymorphic placeholders
+ *  Actual calls with missing types must use own_sum_builtin_record, which widens them
+ *  @params env - Ground environment and the closed builtin rules
+ *  @params key - Schema identity
+ *  @params name - Catalog spelling
+ *  @params parameters - Written schema slots, possibly polymorphic
+ *  @params result - Known result shape, or unknown for a polymorphic result
+ *  @returns {*OwnRec} - Exact builtin effects before instantiating argument types */
+export func own_sum_builtin_template(env: *OwnModeEnv, key: string, name: string, parameters: *Vector<int64>, result: int64) -> *OwnRec {
     rule: int64 = own_builtin_rule(env, name)
     if rule == 0 || rule == bt_unruled() { fault_raise(FaultClass.Internal, "internal: the builtin '" + name + "' has no summary rule yet") }
     names: *Vector<string> = alloc(vec_new())
@@ -41,7 +56,12 @@ func listed(name: string, names: string) -> bool {
 
 func result_bits(env: *OwnModeEnv, record: *OwnRec, index: int64, name: string) -> void {
     leaf: OwnResultRec = own_rec_result(record, index)
-    if leaf.ty >= 0 && own_is_plainish((*env).ot, leaf.ty) { return }
+    if own_sum_type_unknown((*env).ot, leaf.ty) {
+        own_rec_join_result_mode(record, index, om_owned())
+        own_rec_set_shared_result(record, index)
+        return
+    }
+    if own_is_plainish((*env).ot, leaf.ty) { return }
     rule: int64 = own_builtin_rule(env, name)
     if rule == bt_none() { return }
     if ty_get((*(*env).ot).ty, leaf.ty).kind == tyk_error() && listed(name, "|read_file|read_line|read_all|spawn|join|submit|") {
@@ -84,11 +104,11 @@ func functional_result(env: *OwnModeEnv, record: *OwnRec, index: int64, name: st
 func has_alias_elements(env: *OwnModeEnv, actual: int64) -> bool {
     if actual < 0 { return true }
     node: TyNode = ty_get((*(*env).ot).ty, actual)
-    if node.kind == tyk_array() || node.kind == tyk_slice() { return !own_is_plainish((*env).ot, node.a) }
+    if node.kind == tyk_array() || node.kind == tyk_slice() { return own_sum_type_unknown((*env).ot, node.a) || !own_is_plainish((*env).ot, node.a) }
     if node.kind == tyk_ptr() {
         element: int64 = own_field_type((*env).ot, ty_name((*(*env).ot).ty, node.a), "data")
         if element >= 0 && ty_get((*(*env).ot).ty, element).kind == tyk_rawptr() {
-            return !own_is_plainish((*env).ot, ty_get((*(*env).ot).ty, element).a)
+            return own_sum_type_unknown((*env).ot, ty_get((*(*env).ot).ty, element).a) || !own_is_plainish((*env).ot, ty_get((*(*env).ot).ty, element).a)
         }
         return true
     }
@@ -166,7 +186,8 @@ func container_release(env: *OwnModeEnv, record: *OwnRec, index: int64, kind: in
     // 1.7: raw data fields name the element content even on the H2 container layout
     mut sigma: int64 = own_field_type((*env).ot, ty_name(arena, holder), "data")
     if sigma >= 0 && ty_get(arena, sigma).kind == tyk_rawptr() { sigma = ty_get(arena, sigma).a }
-    if sigma < 0 { sigma = ty_unknown(arena) }
+    // 1.7/S4: an unknown element may own any subtree, so its closure is top
+    if own_sum_type_unknown((*env).ot, sigma) { own_rec_set_releases_top(record, index); return }
     own_rec_add_release(record, index, OwnRelClass { kind: kind, holder: holder,
         anchor: own_anchor_for_holder((*env).ot, holder, own_anchor_param(index)), sigma: sigma })
 }

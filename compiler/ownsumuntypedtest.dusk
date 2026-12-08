@@ -1,0 +1,173 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsum
+@import ownsumwalk
+@import ownsumfixed
+@import ownsumbuiltin
+@import ownsumunknown
+@import ownsumobject
+
+/** Gives the real front end a fixture before selected ground types are erased
+ *  @returns {string} - Typed source for S4 and S6a regressions */
+export func own_sum_untyped_source() -> string {
+    return "@paradigm procedural\nstruct Rec { name: string }\nstruct Future<T> { h: *void, gen: int64 }\n" +
+        "func literal() -> string { return \"text\" }\n" +
+        "func branch(flag: bool) -> string { return if flag { \"a\" } else { \"b\" } }\n" +
+        "func tuple() -> (string, string) { return (\"a\", \"b\") }\n" +
+        "func intrinsic() -> string { return zero() }\n" +
+        "func nested() -> Rec { return Rec { name: \"text\" } }\n" +
+        "func number() -> int64 { return 5 }\n" +
+        "func moving() -> string { return move(\"text\") }\n" +
+        "func argument(text: string) -> void { println(text) }\n" +
+        "func store(rec: *Rec) -> void { (*rec).name = \"new\" + \" text\" }\n" +
+        "func opaque(callback: (string) -> string, text: string) -> string { return callback(text) }\n" +
+        "func parameter(text: string) -> void { println(text) }\n" +
+        "func result() -> string { return \"text\" }\n" +
+        "async func work() -> string { return \"text\" }\n" +
+        "async func waiting() -> string { text, err := await work(); err.ignore(); return text }\n"
+}
+
+/** Erases types after mono and the small typer, exercising absent and -1 entries
+ *  @params module - The ground fixture
+ *  @params table - Its initially complete expression types
+ *  @returns {void} - Makes only the named regression types unknown */
+export func own_sum_untyped_edits(module: *Ast, table: *Map<int64, int64>) -> void {
+    for i in 0..vec_len((*module).items) {
+        item: ItemNode = vec_get((*module).items, i)
+        if item.kind != ik_func() { continue }
+        mut function: FuncNode = vec_get((*module).funcs, item.id)
+        name: string = ast_name(module, function.name)
+        erase_expressions(module, table, function.body, name)
+        if str_eq(name, "result") { function.ret = -1; vec_set((*module).funcs, item.id, function) }
+        if str_eq(name, "parameter") {
+            index: int64 = vec_get((*module).kids, function.params_off)
+            mut parameter: ParamNode = vec_get((*module).params, index)
+            parameter.ty = -1; vec_set((*module).params, index, parameter)
+        }
+    }
+}
+
+// The exhaustive event walker owns traversal; this hook erases selected observations
+func erase_expressions(module: *Ast, table: *Map<int64, int64>, body: int64, name: string) -> void {
+    events: *Vector<OwnSumEvent> = own_sum_events(module, body)
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        expression: ExprNode = vec_get((*module).exprs, event.id)
+        shape: int64 = own_expr_shape(expression.kind)
+        mut is_erased: bool = str_eq(name, "literal") && shape == xs_str()
+        if str_eq(name, "branch") && shape == xs_ifexpr() { is_erased = true }
+        if str_eq(name, "tuple") && shape == xs_tuple() { is_erased = true }
+        if str_eq(name, "intrinsic") && (shape == xs_call() || shape == xs_zero()) { is_erased = true }
+        if str_eq(name, "store") && shape == xs_field() { is_erased = true }
+        if str_eq(name, "waiting") && shape == xs_await() { is_erased = true }
+        if (str_eq(name, "nested") || str_eq(name, "moving")) && shape == xs_str() { is_erased = true }
+        if str_eq(name, "number") && shape == xs_literal() { is_erased = true }
+        if str_eq(name, "argument") && shape == xs_ident() && str_eq(ast_name(module, expression.a), "text") { is_erased = true }
+        if str_eq(name, "opaque") && shape == xs_ident() && str_eq(ast_name(module, expression.a), "callback") { is_erased = true }
+        if is_erased {
+            if str_eq(name, "literal") || str_eq(name, "tuple") { map_remove(table, event.id) }
+            else { map_put(table, event.id, -1) }
+        }
+    }
+}
+
+/** Checks upper bounds and the expression-site census independently of golden text
+ *  @params result - The summarized fixture after erasing types
+ *  @returns {void} - Faults if an unknown was made plain, static, or harmless */
+export func own_sum_check_untyped(result: *OwnSumModule) -> void {
+    names: string[] = ["literal", "branch", "tuple", "intrinsic", "opaque", "result", "waiting", "nested", "number", "moving"]
+    for i in 0..names.len { check_owned(record_at(result, names[i])) }
+    effects: string[] = ["argument", "store", "parameter"]
+    for j in 0..effects.len {
+        parameter: OwnParamRec = own_rec_param(record_at(result, effects[j]), 0)
+        require(parameter.mutates && parameter.releases_top, effects[j] + " must release top")
+    }
+    check_fixed_records((*result).env)
+    audit: *OwnSumUnknown = (*(*result).graph).unknown
+    require(map_len((*audit).sites) > 0, "unknown decisions were not counted")
+    branches: string[] = ["mode_owned_shared", "argument_releases_top", "callee_bodyless", "write_releases_top", "path_far"]
+    for k in 0..branches.len { require(map_has((*audit).branches, branches[k]), "missing branch " + branches[k]) }
+    println("untyped: results own and share; arguments, parameters, and stores release top; opaque calls stay bodyless")
+}
+
+func check_fixed_records(env: *OwnModeEnv) -> void {
+    parameters: *Vector<int64> = alloc(vec_new())
+    vec_push(parameters, -1)
+    opaque: *OwnRec = own_sum_opaque_record(env, "missing", parameters, -1)
+    builtin: *OwnRec = own_sum_builtin_record(env, "println$unknown", "println", parameters, -1)
+    check_owned(opaque); check_owned(builtin)
+    require(own_rec_param(opaque, 0).releases_top && own_rec_param(builtin, 0).releases_top, "negative parameter types are top")
+    explicit: *Vector<int64> = alloc(vec_new())
+    vec_push(explicit, ty_unknown((*(*env).ot).ty))
+    record: *OwnRec = own_sum_builtin_record(env, "zero$unknown", "zero", explicit, ty_unknown((*(*env).ot).ty))
+    check_owned(record)
+    require(own_rec_param(record, 0).releases_top, "explicit unknown parameter types are top")
+}
+
+func check_owned(record: *OwnRec) -> void {
+    for i in 0..own_rec_result_count(record) {
+        leaf: OwnResultRec = own_rec_result(record, i)
+        require(leaf.mode == om_owned() && leaf.shared_result, (*record).name + " result must own and share")
+    }
+}
+
+func record_at(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: untyped test has no record for " + name) }
+    }
+    return own_rec_bodyless((*(*result).env).ot, name, alloc(vec_new()), -1)
+}
+
+func require(is_valid: bool, message: string) -> void {
+    if !is_valid { fault_raise(FaultClass.Internal, "internal: untyped summary test failed: " + message) }
+}
+
+/** Checks the base API's pointer contract and S6a's implicit receiver adaptation
+ *  @params types - Fixture types containing Rec with a string name field
+ *  @params module - The fixture arena, used only to add probe expressions
+ *  @returns {void} - Pins Rec at param(0) without modifying the base */
+export func own_sum_check_objects(types: *OwnTypes, module: *Ast) -> void {
+    env: *OwnModeEnv = own_env_new(types, module, alloc(map_new()))
+    receiver: int64 = ty_named((*types).ty, "Rec")
+    pointer: int64 = ty_ptr((*types).ty, receiver)
+    argument: int64 = object_identifier(env, "rec", pointer, pointer)
+    anchor, holder := own_arg_object(env, argument, false)
+    require(anchor.kind == ak_param() && anchor.idx == 0 && holder == -1, "base pointer argument designates its own heap holder")
+    anchors: *Vector<OwnAnchor> = alloc(vec_new())
+    holders: *Vector<int64> = alloc(vec_new())
+    vec_push(anchors, anchor); vec_push(holders, holder)
+    release: OwnRelClass = OwnRelClass { kind: bk_content(), holder: receiver, anchor: own_anchor_param(0), sigma: ty_str((*types).ty) }
+    require(own_relclass_at_call(release, anchors, holders).holder == receiver, "base rebasing preserves the struct holder")
+    implicit: int64 = object_identifier(env, "self", receiver, pointer)
+    self_anchor, self_holder := own_sum_arg_object(env, implicit)
+    require(self_anchor.kind == ak_param() && self_anchor.idx == 0 && self_holder == -1, "implicit self designates its pointee")
+    place: OwnPlace = own_place_then(own_place_root(own_bind_key("rec", -1)), OwnStep { kind: pe_deref(), name: "", idx: -1 })
+    field: OwnPlace = own_place_then(place, OwnStep { kind: pe_field(), name: "name", idx: -1 })
+    key: OwnViewKey = own_place_key(types, field, pointer, own_anchor_param(0))
+    require(key.holder == receiver && key.anchor.kind == ak_param(), "base store key is the struct holder")
+    println("objects: pointer stores and implicit self use Rec at param(0), without an inline holder")
+}
+
+func object_identifier(env: *OwnModeEnv, name: string, expression_type: int64, binding_type: int64) -> int64 {
+    id: int64 = ast_expr((*env).ast, xk_ident(), 0, 0, ast_intern((*env).ast, name), 0, 0, 0)
+    key: string = own_bind_key(name, -1)
+    map_put((*env).idents, id, key)
+    map_put((*env).expr_ty, id, expression_type)
+    mut binding: OwnBind = own_bind(bf_param(), binding_type)
+    binding.param = 0
+    map_put((*env).binds, key, binding)
+    return id
+}
