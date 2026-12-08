@@ -1,9 +1,14 @@
-/** std.fs: files, directories, and paths. The low level foreign block binds libc
- *  directly, open, close, read, write, lseek, mkdir, rmdir, unlink, and rename, including
- *  the variadic form of open that carries the create mode as its optional third argument.
- *  Every wrapper that can fail returns its value alongside an error built from os_errno
- *  and errstr, std.os's own convention: read os_errno() immediately after the call that
- *  may have set it, before any other foreign call has a chance to overwrite it.
+/** std.fs: files, directories, and paths. The C library's open, close, read, write,
+ *  lseek, mkdir, rmdir, unlink, and rename are reached through cool_fs_ shims in the C
+ *  runtime, so this module declares no C library name and a program that imports it may
+ *  declare or define any of those names itself. A path crosses as its bytes and its
+ *  length and the shim copies it for C, refusing one that holds a NUL byte. A read, a
+ *  write, or an open a signal interrupts is made again, and every descriptor open_file
+ *  opens is close on exec; set_close_on_exec clears the flag for one a shell started by
+ *  run should be handed. Every wrapper that can fail returns its value alongside an
+ *  error built from os_errno and errstr, std.os's own convention: read os_errno()
+ *  immediately after the call that may have set it, before any other foreign call has a
+ *  chance to overwrite it.
  *
  *  file_stat and directory iteration are shims in the C runtime rather than a direct
  *  binding, since struct stat and DIR are C layouts dusk never reads: cool_stat fills
@@ -29,16 +34,22 @@
 @import std.string
 @import std.os
 
+// The file shims in the C runtime. A path crosses as a pointer and a byte count, and a
+// call answers its value, -1 with errno set, or -2 for a path holding a NUL byte.
+// cool_fs_open_n reads dusk's o_ flags, adds close on exec, and makes the call again
+// when a signal interrupts it, as cool_fs_read and cool_fs_write do; cool_fs_close is
+// never made again. cool_fs_set_cloexec sets the flag for an on of 1 and clears it for 0
 foreign "C" {
-    func open(path: *raw char, flags: int32, ...) -> int32
-    func close(fd: int32) -> int32
-    func read(fd: int32, buf: *void, count: int64) -> int64
-    func write(fd: int32, buf: *void, count: int64) -> int64
-    func lseek(fd: int32, offset: int64, whence: int32) -> int64
-    func mkdir(path: *raw char, mode: int32) -> int32
-    func rmdir(path: *raw char) -> int32
-    func unlink(path: *raw char) -> int32
-    func rename(oldpath: *raw char, newpath: *raw char) -> int32
+    func cool_fs_open_n(path: *raw char, n: int64, flags: int32, mode: int32) -> int32
+    func cool_fs_close(fd: int32) -> int32
+    func cool_fs_read(fd: int32, buf: *void, count: int64) -> int64
+    func cool_fs_write(fd: int32, buf: *void, count: int64) -> int64
+    func cool_fs_seek(fd: int32, offset: int64, whence: int32) -> int64
+    func cool_fs_mkdir_n(path: *raw char, n: int64, mode: int32) -> int32
+    func cool_fs_rmdir_n(path: *raw char, n: int64) -> int32
+    func cool_fs_unlink_n(path: *raw char, n: int64) -> int32
+    func cool_fs_rename_n(oldpath: *raw char, on: int64, newpath: *raw char, nn: int64) -> int32
+    func cool_fs_set_cloexec(fd: int32, on: int32) -> int32
 
     func cool_stat(path: *raw char, out_size: *raw int64, out_mode: *raw int64, out_mtime: *raw int64) -> int64
     func cool_dir_open(path: *raw char, out_handle: *raw int64) -> int64
@@ -52,9 +63,30 @@ func path_nul() -> error {
     return error { message: "path holds a NUL byte" }
 }
 
-/** The open flag for read only access, a Linux glibc value. Bitwise or the o_ flags
- *  together the way C does, for instance o_wronly() | o_creat() | o_trunc(), and pass the
- *  result to open_file.
+// The error a shim's status reads as: none for 0 and above, the NUL refusal for -2, and
+// otherwise the text of the errno the call left
+func fs_result(rc: int32, code: int64) -> error {
+    if rc == -2 {
+        return path_nul()
+    }
+    if rc < 0 {
+        return error { message: errstr(code) }
+    }
+    return error {}
+}
+
+// A bool as the int32 word a shim reads, 1 for true and 0 for false
+func fs_flag_word(on: bool) -> int32 {
+    if on {
+        return 1
+    }
+    return 0
+}
+
+/** The open flag for read only access. The o_ flags are dusk's own numbers, the Linux
+ *  values, which the runtime translates to the host's on a system whose values differ.
+ *  Bitwise or them together the way C does, for instance o_wronly() | o_creat() |
+ *  o_trunc(), and pass the result to open_file.
  *  @return the O_RDONLY flag bit */
 export func o_rdonly() -> int32 { return 0 }
 /** The open flag for write only access.
@@ -98,13 +130,18 @@ export func mode_0644() -> int32 { return 420 }
 export func mode_0755() -> int32 { return 493 }
 
 /** Opens path with the given open flags and, when flags includes o_creat(), the given
- *  create mode; mode is otherwise ignored by the OS but always passed, since an unread
- *  vararg is harmless. path is borrowed and copied across the C boundary.
+ *  create mode, which the OS otherwise ignores. path is borrowed and copied across the C
+ *  boundary. The descriptor is close on exec, so a program run or a shell started by run
+ *  never inherits it; set_close_on_exec(fd, false) hands it to one. The o_ flags are
+ *  dusk's own numbers, the Linux ones, which pass to a host whose numbers match as they
+ *  are, every other bit included; on a host whose numbers differ the runtime translates
+ *  the seven o_ values and refuses any other bit with EINVAL's text.
  *  @param path the file path to open
  *  @param flags the open flags, o_ values bitwise ored together
  *  @param mode the create permission mode, used only with o_creat()
  *  @return the new descriptor paired with an error; on success the error is empty, and on
- *  failure the descriptor is -1 and the error carries strerror's text
+ *  failure the descriptor is -1 and the error carries strerror's text, or "path holds a
+ *  NUL byte" for a path C would read short
  *  @example
  *  fd, e := open_file("out.txt", o_wronly() | o_creat() | o_trunc(), mode_0644())
  *  if e.exists() {
@@ -117,13 +154,11 @@ export func mode_0755() -> int32 { return 493 }
  *  ce := close_file(fd)
  *  ce.ignore() */
 export func open_file(path: string, flags: int32, mode: int32) -> (int32, error) {
-    if str_has_nul(path) {
+    fd: int32 = cool_fs_open_n(str_ptr(path), path.len, flags, mode)
+    code: int64 = os_errno()
+    if fd == -2 {
         return (-1, path_nul())
     }
-    buf: *raw char = cbuf(path)
-    fd: int32 = open(buf, flags, mode)
-    code: int64 = os_errno()
-    free(buf)
     if fd < 0 {
         return (-1, error { message: errstr(code) })
     }
@@ -135,7 +170,7 @@ export func open_file(path: string, flags: int32, mode: int32) -> (int32, error)
  *  @param fd the descriptor to close
  *  @return an empty error on success, or one carrying strerror's text on failure */
 export func close_file(fd: int32) -> error {
-    rc: int32 = close(fd)
+    rc: int32 = cool_fs_close(fd)
     code: int64 = os_errno()
     if rc < 0 {
         return error { message: errstr(code) }
@@ -152,7 +187,7 @@ export func close_file(fd: int32) -> error {
  *  @return the count read paired with an error; a count of 0 with an empty error is end of
  *  file, and a failure returns 0 with the error set */
 export func read_bytes(fd: int32, buf: *void, cap: int64) -> (int64, error) {
-    n: int64 = read(fd, buf, cap)
+    n: int64 = cool_fs_read(fd, buf, cap)
     code: int64 = os_errno()
     if n < 0 {
         return (0, error { message: errstr(code) })
@@ -168,7 +203,7 @@ export func read_bytes(fd: int32, buf: *void, cap: int64) -> (int64, error) {
  *  on a short write, so the caller loops when it must write every byte, and a failure
  *  returns 0 with the error set */
 export func write_bytes(fd: int32, buf: *void, n: int64) -> (int64, error) {
-    wr: int64 = write(fd, buf, n)
+    wr: int64 = cool_fs_write(fd, buf, n)
     code: int64 = os_errno()
     if wr < 0 {
         return (0, error { message: errstr(code) })
@@ -183,7 +218,7 @@ export func write_bytes(fd: int32, buf: *void, n: int64) -> (int64, error) {
  *  @return the resulting absolute offset from the start of the file paired with an error;
  *  a failure returns 0 with the error set */
 export func seek(fd: int32, offset: int64, whence: int32) -> (int64, error) {
-    pos: int64 = lseek(fd, offset, whence)
+    pos: int64 = cool_fs_seek(fd, offset, whence)
     code: int64 = os_errno()
     if pos < 0 {
         return (0, error { message: errstr(code) })
@@ -198,17 +233,9 @@ export func seek(fd: int32, offset: int64, whence: int32) -> (int64, error) {
  *  @return an empty error on success, or one carrying strerror's text on failure, for
  *  instance when the path already exists */
 export func make_dir(path: string, mode: int32) -> error {
-    if str_has_nul(path) {
-        return path_nul()
-    }
-    buf: *raw char = cbuf(path)
-    rc: int32 = mkdir(buf, mode)
+    rc: int32 = cool_fs_mkdir_n(str_ptr(path), path.len, mode)
     code: int64 = os_errno()
-    free(buf)
-    if rc < 0 {
-        return error { message: errstr(code) }
-    }
-    return error {}
+    return fs_result(rc, code)
 }
 
 /** Removes an empty directory at path. A non empty directory is not removed and returns an
@@ -216,17 +243,9 @@ export func make_dir(path: string, mode: int32) -> error {
  *  @param path the directory path to remove
  *  @return an empty error on success, or one carrying strerror's text on failure */
 export func remove_dir(path: string) -> error {
-    if str_has_nul(path) {
-        return path_nul()
-    }
-    buf: *raw char = cbuf(path)
-    rc: int32 = rmdir(buf)
+    rc: int32 = cool_fs_rmdir_n(str_ptr(path), path.len)
     code: int64 = os_errno()
-    free(buf)
-    if rc < 0 {
-        return error { message: errstr(code) }
-    }
-    return error {}
+    return fs_result(rc, code)
 }
 
 /** Removes a file at path, or a symlink itself, never the symlink's target. path is
@@ -234,17 +253,9 @@ export func remove_dir(path: string) -> error {
  *  @param path the file path to remove
  *  @return an empty error on success, or one carrying strerror's text on failure */
 export func remove_file(path: string) -> error {
-    if str_has_nul(path) {
-        return path_nul()
-    }
-    buf: *raw char = cbuf(path)
-    rc: int32 = unlink(buf)
+    rc: int32 = cool_fs_unlink_n(str_ptr(path), path.len)
     code: int64 = os_errno()
-    free(buf)
-    if rc < 0 {
-        return error { message: errstr(code) }
-    }
-    return error {}
+    return fs_result(rc, code)
 }
 
 /** Renames or moves old_path to new_path, replacing new_path when it already exists and
@@ -255,19 +266,29 @@ export func remove_file(path: string) -> error {
  *  @param new_path the destination path, replaced when it exists
  *  @return an empty error on success, or one carrying strerror's text on failure */
 export func move_file(old_path: string, new_path: string) -> error {
-    if str_has_nul(old_path) || str_has_nul(new_path) {
-        return path_nul()
-    }
-    obuf: *raw char = cbuf(old_path)
-    nbuf: *raw char = cbuf(new_path)
-    rc: int32 = rename(obuf, nbuf)
+    rc: int32 = cool_fs_rename_n(str_ptr(old_path), old_path.len, str_ptr(new_path), new_path.len)
     code: int64 = os_errno()
-    free(obuf)
-    free(nbuf)
-    if rc < 0 {
-        return error { message: errstr(code) }
-    }
-    return error {}
+    return fs_result(rc, code)
+}
+
+/** Sets or clears fd's close on exec flag. open_file sets it on every descriptor it
+ *  opens, so a program another one starts never inherits the descriptor by accident;
+ *  clear it for one a shell started by run should be handed, and set it again after.
+ *  std.command hands a descriptor to one child without the flag, through Stdio.Fd or
+ *  cmd_keep_fd.
+ *  @param fd the descriptor whose flag to change
+ *  @param on true to set the flag, false to clear it
+ *  @return an empty error on success, or one carrying strerror's text on failure, for
+ *  instance for a descriptor that is not open
+ *  @example
+ *  e := set_close_on_exec(fd, false)
+ *  if e.exists() {
+ *      return e
+ *  } */
+export func set_close_on_exec(fd: int32, on: bool) -> error {
+    rc: int32 = cool_fs_set_cloexec(fd, fs_flag_word(on))
+    code: int64 = os_errno()
+    return fs_result(rc, code)
 }
 
 /** The handful of stat fields exposed as plain scalars, never the raw struct stat layout.

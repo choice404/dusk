@@ -5,9 +5,9 @@
 #include <unistd.h>
 
 /* Runtime entries a program reaches here without std: the process exit std.process
-   does not offer yet, the fault entry std.fault calls, for a program that cannot
-   import std.fault since it defines a name std reserves, and the two the runtime
-   keeps for its own parts, the formatted funnel and its fault actions. */
+   does not offer yet, the fault entry std.fault calls, for a program that imports
+   no std module, and the two the runtime keeps for its own parts, the formatted
+   funnel and its fault actions. */
 void cool_proc_exit(int64_t code);
 void cool_std_fault(int64_t cls, const char *text, int64_t n);
 void cool_fault(int cls, const char *loc, const char *fmt, ...);

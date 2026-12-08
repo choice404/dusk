@@ -1,9 +1,9 @@
 /** std.rand: xoshiro256** over a heap allocated generator state, seeded through
  *  splitmix64 so every seed, zero included, lands the state away from the all zero fixed
  *  point. rng_next draws a raw 64 bit word; rng_range and rng_float narrow it to a
- *  bounded integer and a [0, 1) float. rng_seed_os folds eight bytes of kernel entropy
- *  from getrandom into a seed for a caller that wants one, without wiring true randomness
- *  into the deterministic generator itself.
+ *  bounded integer and a [0, 1) float. rng_seed_os folds eight bytes of the system's
+ *  entropy, through the runtime's cool_os_random, into a seed for a caller that wants
+ *  one, without wiring true randomness into the deterministic generator itself.
  *
  *  dusk's >> is an arithmetic shift, sign extending a negative operand, but xoshiro's
  *  rotation needs a zero filling shift instead: lshr64 recovers it by masking off the
@@ -13,8 +13,11 @@
 
 @import std.string
 
+// The runtime's entropy shim: getrandom on Linux and getentropy elsewhere, made again
+// over a short read and a signal's interruption. It answers n, or -1 with errno set
 foreign "C" {
-    func getrandom(buf: *void, n: int64, flags: int32) -> int64
+    func cool_os_random(buf: *void, n: int64) -> int64
+    func cool_std_fault(cls: int64, text: *raw char, n: int64) -> void
 }
 
 /** The four word state xoshiro256** advances on each draw. Build one with rng_new, which
@@ -205,15 +208,25 @@ export func shuffle(r: *Rng, xs: int64[]) -> void {
     }
 }
 
-/** A seed folded from eight bytes of kernel entropy through getrandom, for a caller that
- *  wants rng_new seeded off the OS rather than a fixed value. A short read is vanishingly
- *  unlikely for a request this small and is not retried here, so a caller after a
- *  hardened seed can call this again.
- *  @return eight bytes of kernel entropy as one int64 seed */
+/** A seed of eight bytes of the system's entropy, getrandom on Linux and getentropy
+ *  elsewhere, for a caller that wants rng_new seeded off the OS rather than a fixed value.
+ *  A short read or an interrupted call is made again until all eight bytes arrive. A
+ *  system with no entropy to give is an Internal fault, "fatal: rand: rng_seed_os: the
+ *  system gave no entropy", since a seed of zeros would pass for a random one.
+ *  @return eight bytes of the system's entropy as one int64 seed */
 export func rng_seed_os() -> int64 {
     buf: *raw int64 = alloc_bytes(sizeof(int64))
-    getrandom(buf, sizeof(int64), 0)
+    got: int64 = cool_os_random(buf, sizeof(int64))
+    if got != sizeof(int64) {
+        rng_entropy_fault()
+    }
     v: int64 = buf[0]
     free(buf)
     return v
+}
+
+// No entropy from the system, an Internal fault that ends the process with 117
+func rng_entropy_fault() -> void {
+    text: string = "rand: rng_seed_os: the system gave no entropy"
+    cool_std_fault(17, str_ptr(text), text.len)
 }

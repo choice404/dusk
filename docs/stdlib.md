@@ -1376,7 +1376,7 @@ Added in 1.4.0. xoshiro256**, D. Blackman and S. Vigna's generator, over a heap 
 | `rng_range(r: *Rng, lo: int64, hi: int64) -> int64` | An integer drawn uniformly from `[lo, hi)`.   |
 | `rng_float(r: *Rng) -> float64`                 | A float drawn uniformly from `[0, 1)`.         |
 | `shuffle(r: *Rng, xs: int64[]) -> void`         | Fisher-Yates shuffle, in place.                |
-| `rng_seed_os() -> int64`                        | A seed folded from eight bytes of kernel entropy through `getrandom`. |
+| `rng_seed_os() -> int64`                        | A seed of eight bytes of the system's entropy, `getrandom` on Linux and `getentropy` elsewhere. |
 
 ```text
 @import std.rand
@@ -1391,16 +1391,19 @@ shuffle(r, xs[0..5])
 free(r)
 ```
 
-`rng_new` owns the returned pointer; free it with `free` like any other heap value. `rng_range` halves the raw draw before reducing it, which costs one bit of entropy and is not itself uniform at spans near `2**63`, but keeps a plain `%` from carrying the wrong sign out of a negative draw. `rng_seed_os` is not itself a source of randomness wired into the generator; it is a seed for a caller that wants `rng_new` started from the OS rather than a fixed value, and a short read from `getrandom` is not retried, so a caller after a hardened seed can call it again.
+`rng_new` owns the returned pointer; free it with `free` like any other heap value. `rng_range` halves the raw draw before reducing it, which costs one bit of entropy and is not itself uniform at spans near `2**63`, but keeps a plain `%` from carrying the wrong sign out of a negative draw. `rng_seed_os` is not itself a source of randomness wired into the generator; it is a seed for a caller that wants `rng_new` started from the OS rather than a fixed value, and it reads through the runtime's `cool_os_random`, which makes the call again over a short read or a signal's interruption until all eight bytes arrive. A system with no entropy to give ends the process with an `Internal` fault, 117, `fatal: rand: rng_seed_os: the system gave no entropy`, since a seed of zeros would pass for a random one. Through 1.17.3 the module declared the C library's `getrandom`, ignored its result, and a failure seeded from whatever the buffer held.
 
 ## std.fs
 
-Added in 1.4.1. Files, directories, and paths. The low level `foreign` block binds `open`, `close`, `read`, `write`, `lseek`, `mkdir`, `rmdir`, `unlink`, and `rename` straight from libc; every wrapper below that can fail returns its value alongside an `error` built from `std.os`'s `os_errno()`/`errstr`, read immediately after the call that may have set it. A path holding a NUL byte is refused before any call with `path holds a NUL byte`, by `open_file`, `make_dir`, `remove_dir`, `remove_file`, `move_file` for either path, `file_stat`, and `dir_open`, since C would read it only up to the NUL and act on a different file.
+Added in 1.4.1. Files, directories, and paths. Since 2.0.0 the module reaches `open`, `close`, `read`, `write`, `lseek`, `mkdir`, `rmdir`, `unlink`, and `rename` through the runtime's `cool_fs_` shims and declares no C library name, so a program that imports it may define or declare any of those names itself; through 1.17.3 it bound them straight from libc. Every wrapper below that can fail returns its value alongside an `error` built from `std.os`'s `os_errno()`/`errstr`, read immediately after the call that may have set it. A path crosses as its bytes and its length, and one holding a NUL byte is refused before C sees it with `path holds a NUL byte`, by `open_file`, `make_dir`, `remove_dir`, `remove_file`, `move_file` for either path, `file_stat`, and `dir_open`, since C would read it only up to the NUL and act on a different file. An open, a read, or a write a signal interrupts is made again; a close is not, and an interrupted close counts as closed, since the descriptor is gone and its number may already be another thread's.
+
+Every descriptor `open_file` opens is close on exec, as `read_file` and `write_file` open theirs, so a program `run` or `std.command` starts never inherits it by accident. `set_close_on_exec(fd, false)` clears the flag for a descriptor a shell started by `run` should be handed, and `set_close_on_exec(fd, true)` sets it again; `std.command` hands one descriptor to one child without touching the flag, through `Stdio.Fd` or `cmd_keep_fd`. Through 1.17.3 `open_file` left the flag clear.
 
 | Function                                                    | Description                                                       |
 | ------------------------------------------------------------ | ------------------------------------------------------------------ |
 | `open_file(path: string, flags: int32, mode: int32) -> (int32, error)` | Opens `path`; `mode` applies only when `flags` includes `o_creat()`. |
 | `close_file(fd: int32) -> error`                            | Closes a descriptor.                                               |
+| `set_close_on_exec(fd: int32, on: bool) -> error`           | Sets or clears `fd`'s close on exec flag.                          |
 | `read_bytes(fd: int32, buf: *void, cap: int64) -> (int64, error)` | Reads up to `cap` bytes into `buf`; 0 with no error is end of file. |
 | `write_bytes(fd: int32, buf: *void, n: int64) -> (int64, error)` | Writes `n` bytes from `buf`; the count returned can be less than `n` on a short write. |
 | `seek(fd: int32, offset: int64, whence: int32) -> (int64, error)` | Repositions `fd`'s offset and returns the resulting absolute offset. |
@@ -1419,7 +1422,7 @@ Added in 1.4.1. Files, directories, and paths. The low level `foreign` block bin
 
 `path_join`, `path_dirname`, `path_basename`, and `path_extension` each return a fresh heap string the caller frees, the fallback branches included: the `"."` a path with no separator yields and the empty extension are heap copies like every other result, so a caller frees what it got without asking which branch produced it.
 
-`o_rdonly()`, `o_wronly()`, `o_rdwr()`, `o_creat()`, `o_excl()`, `o_trunc()`, and `o_append()` are `open`'s Linux/glibc flag values, bitwise ORed together; `seek_set()`, `seek_cur()`, and `seek_end()` are `lseek`'s whence values; `mode_0644()` and `mode_0755()` are the common create permission modes, spelled out so a caller never hand converts octal to decimal.
+`o_rdonly()`, `o_wronly()`, `o_rdwr()`, `o_creat()`, `o_excl()`, `o_trunc()`, and `o_append()` are dusk's own flag numbers, bitwise ORed together. They are the Linux values, so on a host whose `O_` values match they pass to `open` as they are, any other bit included; on a host whose values differ the runtime translates the seven to the host's and refuses any other bit with `EINVAL`'s text. `seek_set()`, `seek_cur()`, and `seek_end()` are the whence values 0, 1, and 2, the same on every POSIX host; `mode_0644()` and `mode_0755()` are the common create permission modes, spelled out so a caller never hand converts octal to decimal.
 
 ```text
 @import std.fs

@@ -24,6 +24,7 @@
 
 #include "cool_fault.h"
 #include "ctext.h"
+#include "stdc.h"
 
 
 /* AddressSanitizer's own sign that it instruments this file, which turns the
