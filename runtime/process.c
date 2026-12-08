@@ -2012,10 +2012,16 @@ static void cool_stream_done(int64_t handle) {
 
 /** Reads at most cap - 1 bytes, or up to and including the next newline, from the
  *  stream handle names into buf, NUL terminated as fgets does. The byte count, 0 at
- *  the end of the stream, or -1 for a read error before any byte, an unknown or
- *  closed handle, or a cap outside 1 to INT_MAX. The count is the bytes read, not a
- *  strlen of buf, so a line holding a NUL byte arrives whole. A Proc has one owner, so
- *  no close races the read. */
+ *  the end of the stream, or -1 for a read error, an unknown or closed handle, or a
+ *  cap outside 1 to INT_MAX. The count is the bytes fgets stored, not a strlen of
+ *  buf, so a line holding a NUL byte arrives whole. A Proc has one owner, so no
+ *  close races the read.
+ *
+ *  fgets reports no count, so buf is filled with newlines first and the count is
+ *  read off what fgets left. fgets stores no newline but a line's last byte, so the
+ *  first newline in buf is either that byte, followed by the NUL fgets wrote, or the
+ *  first filler byte, preceded by that NUL. With no newline at all fgets filled buf
+ *  to its last byte. */
 int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
     if (cap <= 0 || cap > (int64_t)INT_MAX) {
         errno = EINVAL;
@@ -2027,24 +2033,22 @@ int64_t cool_fgets(int64_t handle, char *buf, int64_t cap) {
         return -1;
     }
     errno = 0;
-    int64_t n = 0;
-    // One byte at a time under the stream's own lock, the loop fgets runs, but
-    // counting what it stores
-    flockfile(fp);
-    while (n < cap - 1) {
-        int c = getc_unlocked(fp);
-        if (c == EOF) {
-            break;
+    int64_t n = -1;
+    memset(buf, '\n', (size_t)cap);
+    if (fgets(buf, (int)cap, fp)) {
+        char *nl = memchr(buf, '\n', (size_t)cap);
+        if (!nl) {
+            n = cap - 1;
+        } else if (nl - buf + 1 < cap && nl[1] == '\0') {
+            n = (int64_t)(nl - buf) + 1;
+        } else {
+            n = (int64_t)(nl - buf) - 1;
         }
-        buf[n++] = (char)c;
-        if (c == '\n') {
-            break;
-        }
+    } else if (!ferror(fp)) {
+        n = 0;
     }
-    funlockfile(fp);
-    buf[n] = '\0';
-    if (n == 0 && ferror(fp)) {
-        n = -1;
+    if (n <= 0) {
+        buf[0] = '\0';
     }
     int saved = errno;
     cool_stream_done(handle);
