@@ -18,16 +18,20 @@
 @import ty
 @import tysigs
 @import ownclass
+@import ownreach
 @import ownroot
+@import ownhit
 @import ownrec
+@import ownbind
 @import ownmode
 
-/** The typer's state: the judgment's environment, the signatures, and the type of each
- *  local name in scope. */
+/** The typer's state: the judgment's environment, the signatures, the type of each
+ *  local name in scope, and the binding key each name in scope stands for. */
 export struct OwnTestTy {
     env: *OwnModeEnv,
     sigs: *TypeSigs,
     locals: *Map<string, int64>,
+    scope: *Map<string, string>,
 }
 
 /** A typer over a module whose signatures are collected.
@@ -37,7 +41,8 @@ export func own_test_ty_new(s: *TypeSigs) -> *OwnTestTy {
     ot: *OwnTypes = own_types_new((*s).ty, s)
     types: *Map<int64, int64> = alloc(map_new())
     locals: *Map<string, int64> = alloc(map_new())
-    return alloc(OwnTestTy { env: own_env_new(ot, (*s).ast, types), sigs: s, locals: locals })
+    scope: *Map<string, string> = alloc(map_new())
+    return alloc(OwnTestTy { env: own_env_new(ot, (*s).ast, types), sigs: s, locals: locals, scope: scope })
 }
 
 func arena(tt: *OwnTestTy) -> *TyArena {
@@ -186,6 +191,9 @@ func type_of_array(tt: *OwnTestTy, e: ExprNode) -> int64 {
 func type_of_call(tt: *OwnTestTy, id: int64, e: ExprNode) -> int64 {
     t: *TyArena = arena(tt)
     args: *Vector<int64> = types_of(tt, own_kid_ids(tast(tt), e.b, e.c, 1))
+    // A method's receiver is typed first, so an error receiver names its builtin method
+    callee: ExprNode = vec_get((*tast(tt)).exprs, e.a)
+    if own_expr_shape(callee.kind) == xs_field() { own_test_type(tt, callee.a) }
     name: string = own_callee_name((*tt).env, id)
     s: *TypeSigs = (*tt).sigs
     mut first: int64 = -1
@@ -193,9 +201,10 @@ func type_of_call(tt: *OwnTestTy, id: int64, e: ExprNode) -> int64 {
     if sig_has_fn(s, name) { return sig_fn(s, name).ret }
     owner: string = variant_owner(s, name)
     if str_len(owner) > 0 { return ty_named(t, owner) }
-    if str_eq(name, "alloc") { return ty_ptr(t, first) }
+    if str_eq(name, "alloc") && first >= 0 { return ty_ptr(t, first) }
     if str_eq(name, "move") || str_eq(name, "leak") { return first }
     if str_eq(name, "str_leak") || str_eq(name, "str_view") || str_eq(name, "cstr") { return ty_str(t) }
+    if str_eq(name, "str_from_raw") || str_eq(name, "sb_cstr") || str_eq(name, "toString") { return ty_str(t) }
     if str_eq(name, "free") { return ty_unit(t) }
     return -1
 }
@@ -223,7 +232,8 @@ func captures_of(tt: *OwnTestTy, lam: ExprNode, params: *Vector<string>) -> *Vec
         x: ExprNode = vec_get((*a).exprs, i)
         if x.kind == xk_ident() && x.lo > lam.lo && x.hi <= lam.hi {
             name: string = ast_name(a, x.a)
-            if map_has((*tt).locals, name) && !own_dset_has(params, name) && !own_dset_has(out, name) { vec_push(out, name) }
+            key: string = unwrap_or(map_get((*tt).scope, name), name)
+            if map_has((*tt).locals, name) && !own_dset_has(params, name) && !own_dset_has(out, key) { vec_push(out, key) }
         }
     }
     return own_sorted_strings(out)
@@ -247,7 +257,8 @@ func type_of_branches(tt: *OwnTestTy, e: ExprNode, s: int64) -> int64 {
 }
 
 /** Binds a function's parameters as an owner pass would: a parameter whose type has a
- *  mode is borrowed P(i), a raw one raw, any other plain.
+ *  mode is borrowed P(i), a raw one raw, any other plain; each is the first binding of
+ *  its name, so its key is its spelling.
  *  @params tt - The typer
  *  @params f - The function */
 export func own_test_bind_params(tt: *OwnTestTy, f: FuncNode) -> void {
@@ -258,40 +269,53 @@ export func own_test_bind_params(tt: *OwnTestTy, f: FuncNode) -> void {
         name: string = ast_name(a, p.name)
         ty: int64 = type_node(tt, p.ty)
         map_put((*tt).locals, name, ty)
+        map_put((*tt).scope, name, name)
         mut b: OwnBind = own_bind(bf_plain(), ty)
         if own_has_mode(ot, ty) { b = own_bind(bf_param(), ty) }
         if own_class(ot, ty) == oc_raw() { b = own_bind(bf_raw(), ty) }
         b.param = i
+        b.name = name
         map_put((*(*tt).env).binds, name, b)
     }
 }
 
-/** Binds a name to a judged leaf as an owner pass would: owned to an owner with the
- *  leaf's sharing, static to static, borrowed to a view binding with its D, R, and
- *  key, or a handle binding for a ref alias; no mode to raw or plain by class.
+/** Binds a key to a judged leaf as an owner pass would: owned to an owner with the
+ *  leaf's sharing, static to static with its sharing, borrowed to a view binding with
+ *  its D, R, key, and hops, or a handle binding for a ref alias; no mode to raw, with the
+ *  leaf's provenance, or plain, by class.
  *  @params tt - The typer
- *  @params name - The binding, "t.0" for a tuple leaf
+ *  @params key - The binding's key, "t.0" for a tuple leaf
  *  @params ty - Its type
  *  @params m - The leaf
  *  @params is_ref - Whether the let is a ref alias */
-export func own_test_bind(tt: *OwnTestTy, name: string, ty: int64, m: OwnMode, is_ref: bool) -> void {
+export func own_test_bind(tt: *OwnTestTy, key: string, ty: int64, m: OwnMode, is_ref: bool) -> void {
+    map_put((*(*tt).env).binds, key, own_test_bind_of(tt, ty, m, is_ref))
+}
+
+/** The facts own_test_bind records for a leaf.
+ *  @params tt - The typer
+ *  @params ty - The binding's type
+ *  @params m - The leaf
+ *  @params is_ref - Whether the let is a ref alias
+ *  @returns {OwnBind} - The facts */
+export func own_test_bind_of(tt: *OwnTestTy, ty: int64, m: OwnMode, is_ref: bool) -> OwnBind {
     ot: *OwnTypes = (*(*tt).env).ot
-    mut b: OwnBind = own_bind(bf_plain(), ty)
-    if m.kind == om_owned() {
-        b = own_bind(bf_owner(), ty)
-        b.share = m.share
-    }
-    if m.kind == om_static() { b = own_bind(bf_static(), ty) }
-    if m.kind == om_borrowed() {
-        b = own_bind(bf_view(), ty)
-        if is_ref { b = own_bind(bf_handle(), ty) }
+    mut kind: int64 = bf_plain()
+    if m.kind == om_owned() { kind = bf_owner() }
+    if m.kind == om_static() { kind = bf_static() }
+    if m.kind == om_borrowed() && is_ref { kind = bf_handle() }
+    if m.kind == om_borrowed() && !is_ref { kind = bf_view() }
+    if m.kind == om_none() && ty >= 0 && own_class(ot, ty) == oc_raw() { kind = bf_raw() }
+    mut b: OwnBind = own_bind(kind, ty)
+    if m.kind == om_owned() || m.kind == om_static() { b.share = m.share }
+    if m.kind == om_borrowed() || kind == bf_raw() {
         b.d = m.d
         b.roots = m.roots
         b.key = m.key
         b.anchor = m.key.anchor
+        b.hops = m.hops
     }
-    if m.kind == om_none() && ty >= 0 && own_class(ot, ty) == oc_raw() { b = own_bind(bf_raw(), ty) }
-    map_put((*(*tt).env).binds, name, b)
+    return b
 }
 
 /** Judges each top level let of a function in order and prints "name: leaf" for each
@@ -313,32 +337,158 @@ func judge_lets(tt: *OwnTestTy, f: FuncNode, is_loud: bool) -> void {
     a: *Ast = tast(tt)
     blk: BlockNode = vec_get((*a).blocks, f.body)
     for i in 0..blk.len {
-        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
-        if st.kind == sk_let() && st.b == 1 { judge_let(tt, st, is_loud) }
+        sid: int64 = vec_get((*a).kids, blk.off + i)
+        st: StmtNode = vec_get((*a).stmts, sid)
+        if st.kind == sk_let() && st.b == 1 { judge_let(tt, sid, st, is_loud) }
     }
 }
 
-func judge_let(tt: *OwnTestTy, st: StmtNode, is_loud: bool) -> void {
+/** Maps every identifier inside an expression's span to the key its name stands for
+ *  in the typer's scope, as an owner pass resolves names.
+ *  @params tt - The typer
+ *  @params id - The expression */
+export func own_test_resolve(tt: *OwnTestTy, id: int64) -> void {
+    a: *Ast = tast(tt)
+    if id < 0 { return }
+    span: ExprNode = vec_get((*a).exprs, id)
+    for i in 0..vec_len((*a).exprs) {
+        x: ExprNode = vec_get((*a).exprs, i)
+        if own_expr_shape(x.kind) == xs_ident() && x.lo >= span.lo && x.hi <= span.hi {
+            name: string = ast_name(a, x.a)
+            if map_has((*tt).scope, name) { map_put((*(*tt).env).idents, i, unwrap_or(map_get((*tt).scope, name), name)) }
+        }
+    }
+}
+
+// The key a new binding of a name takes: its spelling the first time, x@decl after
+func key_for(tt: *OwnTestTy, name: string, decl: int64) -> string {
+    if map_has((*tt).scope, name) { return own_bind_key(name, decl) }
+    return name
+}
+
+func judge_let(tt: *OwnTestTy, sid: int64, st: StmtNode, is_loud: bool) -> void {
     a: *Ast = tast(tt)
     bn: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a))
     name: string = ast_name(a, bn.name)
+    own_test_resolve(tt, st.c)
     mut ty: int64 = own_test_type(tt, st.c)
-    // A written type types the initializer too, as the type pass does for zero()
-    if bn.ty >= 0 {
-        ty = type_node(tt, bn.ty)
-        map_put((*(*tt).env).expr_ty, st.c, ty)
-    }
-    tree: OwnModeTree = own_judge((*tt).env, st.c)
+    mut want: int64 = -1
+    if bn.ty >= 0 { want = type_node(tt, bn.ty) }
+    // A call typed by its context, zero() among them, takes the written type
+    if ty < 0 && want >= 0 { map_put((*(*tt).env).expr_ty, st.c, want) }
+    own_test_fill_tails(tt, st.c)
+    tree: OwnModeTree = own_judge_tree_as((*tt).env, st.c, want)
+    if want >= 0 { ty = want }
+    key: string = key_for(tt, name, sid)
     map_put((*tt).locals, name, ty)
+    map_put((*tt).scope, name, key)
+    print_and_bind(tt, key, name, ty, tree, (st.d & 2) != 0, is_loud)
+}
+
+func print_and_bind(tt: *OwnTestTy, key: string, name: string, ty: int64, tree: OwnModeTree, is_ref: bool, is_loud: bool) -> void {
     leaves: *Vector<OwnResultRec> = own_result_leaves(arena(tt), ty)
     for k in 0..vec_len(tree.leaves) {
         path: string = vec_get(tree.paths, k)
         m: OwnMode = vec_get(tree.leaves, k)
         mut label: string = name
-        if str_len(path) > 0 { label = name + "." + path }
+        mut leaf_key: string = key
+        if str_len(path) > 0 {
+            label = name + "." + path
+            leaf_key = key + "." + path
+        }
         if is_loud { println("  " + label + ": " + own_mode_text(arena(tt), m)) }
         mut leaf_ty: int64 = ty
         if str_len(path) > 0 && k < vec_len(leaves) { leaf_ty = vec_get(leaves, k).ty }
-        own_test_bind(tt, label, leaf_ty, m, (st.d & 2) != 0)
+        own_test_bind(tt, leaf_key, leaf_ty, m, is_ref)
     }
+}
+
+/** Records the tail tree of every branch block of an if or match expression, as an
+ *  owner pass does while it walks each block: an arm's payload binders bound as views of
+ *  the scrutinee (static from a static one, nothing for a plain payload), the block's
+ *  lets judged and bound in order, then its tail judged with them in scope. A branch
+ *  initializer or tail nested directly in a block is filled the same way first.
+ *  @params tt - The typer
+ *  @params id - The expression */
+export func own_test_fill_tails(tt: *OwnTestTy, id: int64) -> void {
+    if id < 0 { return }
+    a: *Ast = tast(tt)
+    e: ExprNode = vec_get((*a).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ifexpr() {
+        fill_block(tt, e.b, -1, -1)
+        fill_block(tt, e.c, -1, -1)
+    }
+    if s != xs_match() { return }
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        fill_block(tt, arm.body, e.a, arm.pat)
+    }
+}
+
+func fill_block(tt: *OwnTestTy, block: int64, scrut: int64, pat: int64) -> void {
+    env: *OwnModeEnv = (*tt).env
+    a: *Ast = tast(tt)
+    outer_binds: *Map<string, OwnBind> = (*env).binds
+    outer_scope: *Map<string, string> = (*tt).scope
+    (*env).binds = copy_binds(outer_binds)
+    (*tt).scope = copy_scope(outer_scope)
+    if pat >= 0 { bind_pattern(tt, scrut, pat) }
+    blk: BlockNode = vec_get((*a).blocks, block)
+    for i in 0..blk.len {
+        sid: int64 = vec_get((*a).kids, blk.off + i)
+        st: StmtNode = vec_get((*a).stmts, sid)
+        if st.kind == sk_let() && st.b == 1 { judge_let(tt, sid, st, false) }
+    }
+    tail: int64 = own_block_tail(a, block)
+    own_test_resolve(tt, tail)
+    own_test_type(tt, tail)
+    own_test_fill_tails(tt, tail)
+    if tail >= 0 { map_put((*env).tails, block, own_judge(env, tail)) }
+    (*env).binds = outer_binds
+    (*tt).scope = outer_scope
+}
+
+func copy_binds(m: *Map<string, OwnBind>) -> *Map<string, OwnBind> {
+    out: *Map<string, OwnBind> = alloc(map_new())
+    for i in 0..map_len(m) {
+        k: string = map_key_at(m, i)
+        map_put(out, k, unwrap_or(map_get(m, k), own_bind(bf_plain(), -1)))
+    }
+    return out
+}
+
+func copy_scope(m: *Map<string, string>) -> *Map<string, string> {
+    out: *Map<string, string> = alloc(map_new())
+    for i in 0..map_len(m) {
+        k: string = map_key_at(m, i)
+        map_put(out, k, unwrap_or(map_get(m, k), k))
+    }
+    return out
+}
+
+// The payload binders of a variant pattern, each a view of the scrutinee's member
+func bind_pattern(tt: *OwnTestTy, scrut: int64, pat: int64) -> void {
+    a: *Ast = tast(tt)
+    s: *TypeSigs = (*tt).sigs
+    pn: PatternNode = vec_get((*a).patterns, pat)
+    if pn.kind != pk_variant() { return }
+    vname: string = ast_name(a, pn.a)
+    vs: VariantSig = sig_variant_for_enum(s, variant_owner(s, vname), vname)
+    whole: OwnMode = own_tree_whole(own_judge((*tt).env, scrut))
+    for j in 0..pn.c {
+        name: string = ast_name(a, vec_get((*a).kids, pn.b + j))
+        mut ty: int64 = -1
+        if j < vs.len { ty = sig_ty_at(s, TyList { off: vs.off, len: vs.len }, j) }
+        key: string = key_for(tt, name, pat)
+        map_put((*tt).locals, name, ty)
+        map_put((*tt).scope, name, key)
+        own_test_bind(tt, key, ty, binder_leaf(tt, whole, scrut, ty), false)
+    }
+}
+
+func binder_leaf(tt: *OwnTestTy, whole: OwnMode, scrut: int64, ty: int64) -> OwnMode {
+    if ty < 0 || !own_has_mode((*(*tt).env).ot, ty) { return own_mode_none() }
+    if whole.kind == om_static() { return whole }
+    return own_mode_as_borrow(whole, scrut)
 }

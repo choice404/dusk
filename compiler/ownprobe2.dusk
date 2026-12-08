@@ -1,0 +1,387 @@
+/** ownprobe2: more owner base cases: the record join's laws and its near path bound,
+ *  the key a join of two views keeps and the hit test against it, and the modes of the
+ *  lets of a named function, alone or after a leak. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import lex
+@import lexcore
+@import dump
+@import parse
+@import parseitem
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownreach
+@import ownhit
+@import ownbind
+@import owncall
+@import ownroot
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owntestty
+
+func src_of(lines: string[]) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    for i in 0..lines.len {
+        sb_push(b, lines[i])
+        sb_push_char(b, 10)
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+func parse_src(src: string) -> *Ast {
+    n: int64 = str_len(src)
+    lx: *Lexer = lex(src, n)
+    p: *Parser = parser_new(lx_tokens(lx), src, lx_raw(lx), n)
+    a: *Ast = parse_module(p)
+    print_errors(src, lx_errors(lx))
+    print_errors(src, p_errors(p))
+    return a
+}
+
+func print_errors(src: string, errs: *Vector<Located>) -> void {
+    for i in 0..vec_len(errs) {
+        e: Located = vec_get(errs, i)
+        println("ownprobe2: the module does not parse: " + e.msg + " at '" + substring(src, e.lo, e.hi) + "'")
+    }
+}
+
+func sigs_of(a: *Ast) -> *TypeSigs {
+    fe: *Map<string, int64> = alloc(map_new())
+    s: *TypeSigs = tysigs_new(a, ty_arena_new(), fe)
+    collect_sigs(s)
+    return s
+}
+
+func bool_text(b: bool) -> string {
+    if b { return "yes" }
+    return "no"
+}
+
+func mod_src() -> string {
+    lines: string[] = [
+        "@paradigm procedural",
+        "struct Named { name: string, n: int64 }",
+        "struct Other { label: string }",
+        "struct VecR { data: *raw *Named, len: int64, cap: int64 }",
+        "struct Bag { rec: *Named }",
+        "struct NameOnly { s: string }",
+        "struct Flag { on: bool }",
+        "struct Other2 { label: string, flag: *Flag }",
+        "struct Inner2 { name: string, count: int64 }",
+        "struct HoldInner { inner: Inner2 }",
+        "func consume(g: *Bag, s: string) -> (string, *Named) { return (s, (*g).rec) }",
+        "func f_tupconv(v: int64[]) -> void {",
+        "    arr: int64[3] = [1, 2, 3]",
+        "    t: (int64[], int64) = (arr, 1)",
+        "    two: int64[][2] = [arr, arr]",
+        "    z: (string, int64) = zero()",
+        "}",
+        "func f_rawmove(rp: *raw *Named) -> void {",
+        "    hv: *VecR = alloc(VecR { data: rp, len: 0, cap: 0 })",
+        "    em: *Named = move((*hv).data[0])",
+        "    ev: *Named = (*hv).data[0]",
+        "    en: string = (*(*hv).data[0]).name",
+        "}",
+        "func f_md6(p: *HoldInner, x: *Named) -> void {",
+        "    c: Inner2 = (*p).inner",
+        "    n1: string = c.name",
+        "    n2: string = (*x).name",
+        "}",
+        "func main() -> void { }"
+    ]
+    return src_of(lines)
+}
+
+func func_named(a: *Ast, name: string) -> FuncNode {
+    for i in 0..vec_len((*a).funcs) {
+        f: FuncNode = vec_get((*a).funcs, i)
+        if str_eq(ast_name(a, f.name), name) { return f }
+    }
+    return vec_get((*a).funcs, 0)
+}
+
+func type_node_of(tt: *OwnTestTy, node: int64) -> int64 {
+    gens: *Map<string, int64> = alloc(map_new())
+    s: *TypeSigs = (*tt).sigs
+    return lower((*s).ty, (*s).ast, node, gens)
+}
+
+func judge_let(tt: *OwnTestTy, st: StmtNode) -> void {
+    s: *TypeSigs = (*tt).sigs
+    a: *Ast = (*s).ast
+    t: *TyArena = (*s).ty
+    env: *OwnModeEnv = (*tt).env
+    bn: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a))
+    name: string = ast_name(a, bn.name)
+    mut ty: int64 = own_test_type(tt, st.c)
+    if bn.ty >= 0 {
+        ty = type_node_of(tt, bn.ty)
+        map_put((*env).expr_ty, st.c, ty)
+    }
+    tree: OwnModeTree = own_judge(env, st.c)
+    map_put((*tt).locals, name, ty)
+    leaves: *Vector<OwnResultRec> = own_result_leaves(t, ty)
+    if vec_len(tree.leaves) != vec_len(leaves) {
+        println("  " + name + ": TREE SHAPE " + int_to_string(vec_len(tree.leaves)) + " leaves for a type of " + int_to_string(vec_len(leaves)))
+    }
+    for k in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, k)
+        m: OwnMode = vec_get(tree.leaves, k)
+        mut label: string = name
+        if str_len(path) > 0 { label = name + "." + path }
+        println("  " + label + ": " + own_mode_text(t, m))
+        mut leaf_ty: int64 = ty
+        if str_len(path) > 0 && k < vec_len(leaves) { leaf_ty = vec_get(leaves, k).ty }
+        own_test_bind(tt, label, leaf_ty, m, (st.d & 2) != 0)
+    }
+}
+
+func section_mode(fname: string, leak_named: bool) -> void {
+    a: *Ast = parse_src(mod_src())
+    s: *TypeSigs = sigs_of(a)
+    tt: *OwnTestTy = own_test_ty_new(s)
+    t: *TyArena = (*s).ty
+    env: *OwnModeEnv = (*tt).env
+    if leak_named { own_leak_arg((*env).ot, ty_ptr(t, ty_named(t, "Named"))) }
+    f: FuncNode = func_named(a, fname)
+    println("func " + fname)
+    own_test_bind_params(tt, f)
+    blk: BlockNode = vec_get((*a).blocks, f.body)
+    for i in 0..blk.len {
+        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
+        if st.kind == sk_let() && st.b == 1 { judge_let(tt, st) }
+    }
+    if str_eq(fname, "f_md6") { print_md6(tt, f) }
+}
+
+// MD6 asked the way its doc reads: the mode of the value whose member is written
+func print_md6(tt: *OwnTestTy, f: FuncNode) -> void {
+    s: *TypeSigs = (*tt).sigs
+    a: *Ast = (*s).ast
+    t: *TyArena = (*s).ty
+    env: *OwnModeEnv = (*tt).env
+    blk: BlockNode = vec_get((*a).blocks, f.body)
+    for i in 0..blk.len {
+        st: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, blk.off + i))
+        bn: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a))
+        e: ExprNode = vec_get((*a).exprs, st.c)
+        if st.kind == sk_let() && st.b == 1 && own_expr_shape(e.kind) == xs_field() {
+            base: OwnMode = own_tree_whole(own_judge(env, e.a))
+            println("  MD6 store at " + ast_name(a, bn.name) + "'s place, base " + om_name(base.kind) + ": " + bool_text(own_view_member_store_refused((*env).ot, base, ty_str(t), false, 0)))
+        }
+    }
+}
+
+// A record over (g: *Bag, s: string) -> (string, *Named) with the facts a seed's bits name
+func rec_of_seed(ot: *OwnTypes, seed: int64, order: int64) -> *OwnRec {
+    t: *TyArena = (*ot).ty
+    bag: int64 = ty_named(t, "Bag")
+    named: int64 = ty_named(t, "Named")
+    str: int64 = ty_str(t)
+    pnames: *Vector<string> = alloc(vec_new())
+    vec_push(pnames, "g")
+    vec_push(pnames, "s")
+    tys: *Vector<int64> = alloc(vec_new())
+    vec_push(tys, ty_ptr(t, bag))
+    vec_push(tys, str)
+    rets: *Vector<int64> = alloc(vec_new())
+    vec_push(rets, str)
+    vec_push(rets, ty_ptr(t, named))
+    r: *OwnRec = own_rec_new(t, "f", pnames, tys, ty_tuple(t, rets))
+    ca: OwnRelClass = OwnRelClass { kind: bk_content(), holder: bag, anchor: own_anchor_param(0), sigma: ty_ptr(t, named) }
+    cb: OwnRelClass = OwnRelClass { kind: bk_content(), holder: named, anchor: own_anchor_field(bag, "rec"), sigma: str }
+    pa: *Vector<OwnStep> = alloc(vec_new())
+    vec_push(pa, OwnStep { kind: pe_deref(), name: "", idx: -1 })
+    vec_push(pa, OwnStep { kind: pe_field(), name: "rec", idx: -1 })
+    pb: *Vector<OwnStep> = alloc(vec_new())
+    if (seed & 1) != 0 { own_rec_set_take(r, 0) }
+    if (seed & 2) != 0 { own_rec_add_dest(r, 0, dest_released(), -1) }
+    if (seed & 4) != 0 { own_rec_add_dest(r, 0, dest_result(), -1) }
+    if (seed & 8) != 0 { own_rec_add_dest(r, 1, 0, 0) }
+    if (seed & 16) != 0 { own_rec_set_mutates(r, 0) }
+    if (seed & 32) != 0 { own_rec_set_releases_top(r, 1) }
+    if order == 0 {
+        if (seed & 64) != 0 { own_rec_add_release(r, 0, ca) }
+        if (seed & 128) != 0 { own_rec_add_release(r, 0, cb) }
+    } else {
+        if (seed & 128) != 0 { own_rec_add_release(r, 0, cb) }
+        if (seed & 64) != 0 { own_rec_add_release(r, 0, ca) }
+    }
+    if (seed & 256) != 0 { own_rec_add_releases_reach(r, 1, str) }
+    if (seed & 512) != 0 { own_rec_set_calls(r, 0) }
+    if (seed & 1024) != 0 { own_rec_set_refs(r, 1) }
+    if (seed & 2048) != 0 { own_rec_set_raw(r, 0) }
+    if (seed & 4096) != 0 { own_rec_set_pumps(r) }
+    if (seed & 8192) != 0 { own_rec_join_result_mode(r, 0, om_owned()) }
+    if (seed & 16384) != 0 { own_rec_join_result_mode(r, 0, om_static()) }
+    if order == 0 {
+        if (seed & 32768) != 0 { own_rec_add_result_view(r, 1, own_near_path(0, pa, false), true) }
+        if (seed & 65536) != 0 { own_rec_add_result_view(r, 1, own_near_path(1, pb, true), false) }
+    } else {
+        if (seed & 65536) != 0 { own_rec_add_result_view(r, 1, own_near_path(1, pb, true), false) }
+        if (seed & 32768) != 0 { own_rec_add_result_view(r, 1, own_near_path(0, pa, false), true) }
+    }
+    if (seed & 131072) != 0 { own_rec_join_result_mode(r, 1, om_static()) }
+    if (seed & 262144) != 0 { own_rec_set_shared_result(r, 1) }
+    if (seed & 524288) != 0 { own_rec_add_allocs_from(r, 0, 1) }
+    if (seed & 1048576) != 0 { own_rec_add_result_view(r, 0, own_near_path(1, pb, false), true) }
+    return r
+}
+
+func next_rand(x: int64) -> int64 {
+    return (x * 1103515245 + 12345) % 2147483648
+}
+
+func section_recs() -> void {
+    a: *Ast = parse_src(mod_src())
+    s: *TypeSigs = sigs_of(a)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    t: *TyArena = (*s).ty
+    mut x: int64 = 20261207
+    mut idem: int64 = 0
+    mut comm: int64 = 0
+    mut assoc: int64 = 0
+    mut mono: int64 = 0
+    mut order: int64 = 0
+    mut flip: int64 = 0
+    mut flips: int64 = 0
+    trials: int64 = 4000
+    for i in 0..trials {
+        x = next_rand(x)
+        sa: int64 = (x / 7) % 2097152
+        x = next_rand(x)
+        sb: int64 = (x / 7) % 2097152
+        x = next_rand(x)
+        sc: int64 = (x / 7) % 2097152
+        ra: *OwnRec = rec_of_seed(ot, sa, 0)
+        rb: *OwnRec = rec_of_seed(ot, sb, 0)
+        rc: *OwnRec = rec_of_seed(ot, sc, 0)
+        ab: *OwnRec = own_rec_join(ra, rb)
+        if !own_rec_same(t, own_rec_join(ra, ra), ra) { idem = idem + 1 }
+        if !own_rec_same(t, ab, own_rec_join(rb, ra)) { comm = comm + 1 }
+        if !own_rec_same(t, own_rec_join(ab, rc), own_rec_join(ra, own_rec_join(rb, rc))) { assoc = assoc + 1 }
+        if !own_rec_same(t, own_rec_join(ab, rb), ab) || !own_rec_same(t, own_rec_join(ra, ab), ab) { mono = mono + 1 }
+        if !own_rec_same(t, ra, rec_of_seed(ot, sa, 1)) { order = order + 1 }
+        // Every single fact changes the text
+        bit: int64 = i % 21
+        mut mask: int64 = 1
+        for k in 0..bit {
+            mask = mask * 2
+        }
+        if (sa & mask) == 0 {
+            flips = flips + 1
+            if own_rec_same(t, ra, rec_of_seed(ot, sa + mask, 0)) {
+                flip = flip + 1
+                if flip < 6 { println("a fact the text does not show: bit " + int_to_string(bit) + " over seed " + int_to_string(sa)) }
+            }
+        }
+    }
+    println("trials: " + int_to_string(trials))
+    println("not idempotent: " + int_to_string(idem))
+    println("not commutative: " + int_to_string(comm))
+    println("not associative: " + int_to_string(assoc))
+    println("not an upper bound: " + int_to_string(mono))
+    println("text depends on insertion order: " + int_to_string(order))
+    println("single fact flips the text does not show: " + int_to_string(flip) + " of " + int_to_string(flips))
+    // The stored near paths of a self join
+    r: *OwnRec = self_join(rec_of_seed(ot, 32768 + 1048576, 0), 12)
+    println("near paths of leaf 1 after 12 self joins: " + int_to_string(vec_len(own_rec_result(r, 1).near_paths)))
+    print(own_rec_text(t, r))
+    // A join of a record with a wider one keeps only the first's shape
+    println("join of the full record:")
+    print(own_rec_text(t, rec_of_seed(ot, 2097151, 0)))
+}
+
+func self_join(r: *OwnRec, n: int64) -> *OwnRec {
+    if n == 0 { return r }
+    return self_join(own_rec_join(r, r), n - 1)
+}
+
+func hit_text(h: int64) -> string {
+    if h == hit_direct() { return "direct" }
+    if h == hit_closure() { return "closure" }
+    return "none"
+}
+
+// The key of a joined leaf: each side reads a different root type
+func section_joinkey() -> void {
+    a: *Ast = parse_src(mod_src())
+    s: *TypeSigs = sigs_of(a)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    t: *TyArena = (*s).ty
+    named: int64 = ty_named(t, "Named")
+    other: int64 = ty_named(t, "Other")
+    ka: OwnViewKey = own_key(bk_content(), named, own_anchor_param(0), ty_ptr(t, named))
+    kb: OwnViewKey = own_key(bk_content(), other, own_anchor_param(1), ty_ptr(t, other))
+    la: OwnMode = own_mode_borrowed(own_dset_with(own_dset_empty(), "a"), own_roots_one(own_root_param(0, "a")), ka)
+    lb: OwnMode = own_mode_borrowed(own_dset_with(own_dset_empty(), "b"), own_roots_one(own_root_param(1, "b")), kb)
+    jab: OwnMode = own_mode_join(la, lb)
+    jba: OwnMode = own_mode_join(lb, la)
+    println("join a,b: " + own_mode_text(t, jab) + "; root type " + ty_src(t, jab.key.root_ty))
+    println("join b,a: " + own_mode_text(t, jba) + "; root type " + ty_src(t, jba.key.root_ty))
+    rel_other: OwnRelClass = OwnRelClass { kind: bk_content(), holder: other, anchor: own_anchor_param(1), sigma: ty_str(t) }
+    rel_named: OwnRelClass = OwnRelClass { kind: bk_content(), holder: named, anchor: own_anchor_param(0), sigma: ty_str(t) }
+    println("w = if c then (*a).name else (*b).label")
+    println("  a release of (*b).label hits lb alone: " + hit_text(own_hit(ot, lb.key, rel_other)))
+    println("  a release of (*b).label hits join a,b: " + hit_text(own_hit(ot, jab.key, rel_other)))
+    println("  a release of (*b).label hits join b,a: " + hit_text(own_hit(ot, jba.key, rel_other)))
+    println("  a release of (*a).name hits join a,b: " + hit_text(own_hit(ot, jab.key, rel_named)))
+    println("  a release of (*a).name hits join b,a: " + hit_text(own_hit(ot, jba.key, rel_named)))
+}
+
+// A joined view whose two sides have unrelated root types, against a release under one
+func section_joinmiss() -> void {
+    a: *Ast = parse_src(mod_src())
+    s: *TypeSigs = sigs_of(a)
+    ot: *OwnTypes = own_types_new((*s).ty, s)
+    t: *TyArena = (*s).ty
+    no: int64 = ty_named(t, "NameOnly")
+    o2: int64 = ty_named(t, "Other2")
+    fl: int64 = ty_named(t, "Flag")
+    ka: OwnViewKey = own_key(bk_content(), no, own_anchor_param(0), ty_ptr(t, no))
+    kb: OwnViewKey = own_key(bk_content(), o2, own_anchor_param(1), ty_ptr(t, o2))
+    la: OwnMode = own_mode_borrowed(own_dset_with(own_dset_empty(), "a"), own_roots_one(own_root_param(0, "a")), ka)
+    lb: OwnMode = own_mode_borrowed(own_dset_with(own_dset_empty(), "b"), own_roots_one(own_root_param(1, "b")), kb)
+    jab: OwnMode = own_mode_join(la, lb)
+    jba: OwnMode = own_mode_join(lb, la)
+    c: OwnRelClass = OwnRelClass { kind: bk_content(), holder: o2, anchor: own_anchor_param(1), sigma: ty_ptr(t, fl) }
+    println("class " + own_relclass_text(t, c) + " against w = (*a).s joined with (*b).label")
+    println("  the b side alone: " + hit_text(own_hit(ot, lb.key, c)))
+    println("  join a,b (root type " + ty_src(t, jab.key.root_ty) + "): " + hit_text(own_hit(ot, jab.key, c)))
+    println("  join b,a (root type " + ty_src(t, jba.key.root_ty) + "): " + hit_text(own_hit(ot, jba.key, c)))
+    println("  I6 release of *Other2 ends join a,b: " + bool_text(own_release_hits(ot, jab.key, ty_ptr(t, o2))))
+    println("  I6 release of *Other2 ends join b,a: " + bool_text(own_release_hits(ot, jba.key, ty_ptr(t, o2))))
+    println("  I6 release of *Flag ends join a,b: " + bool_text(own_release_hits(ot, jab.key, ty_ptr(t, fl))))
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 2 {
+        println("usage: ownprobe2 recs|joinkey|mode <func>|leakmode <func>")
+        return 2
+    }
+    what: string = argv[1]
+    if str_eq(what, "recs") { section_recs() }
+    if str_eq(what, "joinkey") { section_joinkey() }
+    if str_eq(what, "joinmiss") { section_joinmiss() }
+    if str_eq(what, "mode") { modes_of(argv, false) }
+    if str_eq(what, "leakmode") { modes_of(argv, true) }
+    return 0
+}
+
+// Judges each named function in turn
+func modes_of(argv: string[], leak_named: bool) -> void {
+    for i in 2..argv.len {
+        section_mode(argv[i], leak_named)
+    }
+}
