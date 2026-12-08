@@ -18,13 +18,19 @@
 // The backing kinds of 1.7: the content an owning slot holds, or the buffer of the holder
 export func bk_content() -> int64 { return 1 }
 export func bk_buffer() -> int64 { return 2 }
+// The kind of a key that reads no backing at all: a closure that captures no view
+export func bk_none() -> int64 { return 0 }
+
+/** One key a joined key was joined from: its kind, holder, anchor, and root type. */
+export struct OwnKeyPart { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64 }
 
 /** What a view reads, for the hit test (1.7): the backing kind, the holder type (-1
  *  unknown, when a far summary hides it), the holder's anchor, and the type of the
- *  view's root, whose reach stands in for an unknown holder. alts holds the further
- *  types that stand in beside root_ty once two keys are joined (MD7), so a joined key
- *  answers for both sides. */
-export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64, alts: *Vector<int64> }
+ *  view's root, whose reach stands in for an unknown holder. A key joined from several
+ *  (MD7) keeps each key it was joined from in parts and is hit when any of them is; its
+ *  own fields then read holder unknown, anchor ?, every root type and holder standing in
+ *  (root_ty, then alts), for text and for a reach meet. */
+export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64, alts: *Vector<int64>, parts: *Vector<OwnKeyPart> }
 
 /** A view key with no further stand in types.
  *  @params kind - bk_content or bk_buffer
@@ -34,7 +40,46 @@ export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_t
  *  @returns {OwnViewKey} - The key */
 export func own_key(kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64) -> OwnViewKey {
     alts: *Vector<int64> = alloc(vec_new())
-    return OwnViewKey { kind: kind, holder: holder, anchor: anchor, root_ty: root_ty, alts: alts }
+    parts: *Vector<OwnKeyPart> = alloc(vec_new())
+    return OwnViewKey { kind: kind, holder: holder, anchor: anchor, root_ty: root_ty, alts: alts, parts: parts }
+}
+
+/** The keys a key was joined from: its parts, or the key itself when it was not joined.
+ *  @params w - The key
+ *  @returns {*Vector<OwnKeyPart>} - The parts, a new vector */
+export func own_key_parts(w: OwnViewKey) -> *Vector<OwnKeyPart> {
+    out: *Vector<OwnKeyPart> = alloc(vec_new())
+    if vec_len(w.parts) == 0 {
+        vec_push(out, OwnKeyPart { kind: w.kind, holder: w.holder, anchor: w.anchor, root_ty: w.root_ty })
+        return out
+    }
+    for i in 0..vec_len(w.parts) {
+        vec_push(out, vec_get(w.parts, i))
+    }
+    return out
+}
+
+// A part read back as a key of its own
+func part_key(p: OwnKeyPart) -> OwnViewKey {
+    return own_key(p.kind, p.holder, p.anchor, p.root_ty)
+}
+
+func part_eq(a: OwnKeyPart, b: OwnKeyPart) -> bool {
+    return a.kind == b.kind && a.holder == b.holder && a.root_ty == b.root_ty && own_anchor_eq(a.anchor, b.anchor)
+}
+
+func has_part(ps: *Vector<OwnKeyPart>, p: OwnKeyPart) -> bool {
+    for i in 0..vec_len(ps) {
+        if part_eq(vec_get(ps, i), p) { return true }
+    }
+    return false
+}
+
+func push_parts(out: *Vector<OwnKeyPart>, w: OwnViewKey) -> void {
+    ps: *Vector<OwnKeyPart> = own_key_parts(w)
+    for i in 0..vec_len(ps) {
+        if !has_part(out, vec_get(ps, i)) { vec_push(out, vec_get(ps, i)) }
+    }
 }
 
 /** The view key of nothing known: holder unknown, anchor ?.
@@ -42,6 +87,13 @@ export func own_key(kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int6
  *  @returns {OwnViewKey} - The key */
 export func own_key_unknown(root_ty: int64) -> OwnViewKey {
     return own_key(bk_content(), -1, own_anchor_unknown(), root_ty)
+}
+
+/** The key of a value that reads no backing: no release ends it, and it is the identity
+ *  of the key join.
+ *  @returns {OwnViewKey} - The key */
+export func own_key_none() -> OwnViewKey {
+    return own_key(bk_none(), -1, own_anchor_unknown(), -1)
 }
 
 /** The types that stand in for a key's holder: its root type, then its alts.
@@ -61,9 +113,11 @@ func push_type(out: *Vector<int64>, ty: int64) -> void {
     vec_push(out, ty)
 }
 
-// Whether two keys read the same thing: kind, holder, anchor, and stand in types agree
+// Whether two keys read the same thing: kind, holder, anchor, stand in types, and the
+// keys they were joined from agree
 export func own_keys_equal(a: OwnViewKey, b: OwnViewKey) -> bool {
     if a.kind != b.kind || a.holder != b.holder || !own_anchor_eq(a.anchor, b.anchor) { return false }
+    if !same_parts(a, b) { return false }
     ta: *Vector<int64> = own_key_types(a)
     tb: *Vector<int64> = own_key_types(b)
     if vec_len(ta) != vec_len(tb) { return false }
@@ -73,15 +127,27 @@ export func own_keys_equal(a: OwnViewKey, b: OwnViewKey) -> bool {
     return true
 }
 
-/** The join of two keys (MD7 with 1.7): equal keys are themselves; otherwise the holder
- *  is unknown, the anchor ?, the kind buffer when either side reads a buffer (a buffer
- *  view is ended by more classes), and every root type and known holder of both sides
- *  stands in, so the join is commutative and ends what either side alone would.
+func same_parts(a: OwnViewKey, b: OwnViewKey) -> bool {
+    pa: *Vector<OwnKeyPart> = own_key_parts(a)
+    pb: *Vector<OwnKeyPart> = own_key_parts(b)
+    if vec_len(pa) != vec_len(pb) { return false }
+    for i in 0..vec_len(pa) {
+        if !has_part(pb, vec_get(pa, i)) { return false }
+    }
+    return true
+}
+
+/** The join of two keys (MD7 with 1.7): equal keys are themselves; otherwise a key that
+ *  keeps every key either side was joined from, so the hit test hits it when it hits any
+ *  of them, with the holder unknown, the anchor ?, the kind buffer when either side reads
+ *  a buffer, and every root type and known holder of both sides standing in. The join is
+ *  commutative and idempotent.
  *  @params a - One key
  *  @params b - The other
  *  @returns {OwnViewKey} - The join */
 export func own_key_join(a: OwnViewKey, b: OwnViewKey) -> OwnViewKey {
-    if own_keys_equal(a, b) { return a }
+    if a.kind == bk_none() { return b }
+    if b.kind == bk_none() || own_keys_equal(a, b) { return a }
     all: *Vector<int64> = own_key_types(a)
     push_type(all, a.holder)
     tb: *Vector<int64> = own_key_types(b)
@@ -96,6 +162,8 @@ export func own_key_join(a: OwnViewKey, b: OwnViewKey) -> OwnViewKey {
     for k in 1..vec_len(all) {
         vec_push(out.alts, vec_get(all, k))
     }
+    push_parts(out.parts, a)
+    push_parts(out.parts, b)
     return out
 }
 
@@ -109,22 +177,37 @@ export func hit_none() -> int64 { return 0 }
 export func hit_direct() -> int64 { return 1 }
 export func hit_closure() -> int64 { return 2 }
 
-/** The hit test of 1.7: whether a release class may end a view. Direct: the class
- *  names a holder, the holders agree (or the view's holder is unknown and the class's
- *  holder is in the reach of a type standing in for it), the anchors overlap, and either
- *  the class releases content or the view reads a buffer; a class of unknown holder, the
- *  taken parameter's (content, ?, ?, τ), never fires this arm. Closure: the class
- *  releases content of type σ and the view's holder lies in oreach(σ) at any anchor, or
- *  the holder is unknown and the reach of a type standing in for it meets oreach(σ) ∩ NG
- *  (I6). A view of unknown holder with no type standing in stops the compiler.
+/** The hit test of 1.7: whether a release class may end a view. A view joined from
+ *  several is hit when any view it was joined from is hit, the stronger verdict winning.
+ *  Direct: the class names a holder, the holders agree (or the view's holder is unknown
+ *  and the class's holder is in the reach of a type standing in for it), the anchors
+ *  overlap, and either the class releases content or the view reads a buffer; a class of
+ *  unknown holder, the taken parameter's (content, ?, ?, τ), never fires this arm.
+ *  Closure: the class releases content of type σ and the view's holder is one of the
+ *  holders of oreach(σ), at any anchor, or the holder is unknown and the reach of a type
+ *  standing in for it meets the holders of oreach(σ) ∩ NG (I6); a string or scalar in
+ *  oreach(σ) is no holder, so the closure of σ = string is empty. A view of unknown
+ *  holder with no type standing in stops the compiler.
  *  @params ot - The class tables
  *  @params w - The view
  *  @params c - The release class
  *  @returns {int64} - hit_none, hit_direct, or hit_closure */
 export func own_hit(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> int64 {
+    if w.kind == bk_none() { return hit_none() }
+    if vec_len(w.parts) > 0 { return hit_of_parts(ot, w, c) }
     if hits_direct(ot, w, c) { return hit_direct() }
     if hits_closure(ot, w, c) { return hit_closure() }
     return hit_none()
+}
+
+func hit_of_parts(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> int64 {
+    mut best: int64 = hit_none()
+    for i in 0..vec_len(w.parts) {
+        h: int64 = own_hit(ot, part_key(vec_get(w.parts, i)), c)
+        if h == hit_direct() { return h }
+        if h == hit_closure() { best = h }
+    }
+    return best
 }
 
 func hits_direct(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> bool {
@@ -141,9 +224,30 @@ func hits_direct(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> bool {
 
 func hits_closure(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> bool {
     if c.kind != bk_content() { return false }
-    sigma: OwnReach = own_oreach(ot, c.sigma)
-    if w.holder >= 0 { return own_reach_has(sigma, w.holder) }
-    return own_key_meets(ot, w, own_ng_of(ot, sigma))
+    return own_reach_ends(ot, w, own_oreach(ot, c.sigma))
+}
+
+/** Whether a release of a set of types ends a view (1.7, I3, I6): a view joined from
+ *  several when any of them is ended; a view of known holder when the holder is one of
+ *  the set's holders; a view of unknown holder when a stand in type's reach meets the
+ *  holders of the set ∩ NG.
+ *  @params ot - The class tables
+ *  @params w - The view
+ *  @params r - The set released, oreach(σ) or a summary's releases_reach
+ *  @returns {bool} - true when the view ends */
+export func own_reach_ends(ot: *OwnTypes, w: OwnViewKey, r: OwnReach) -> bool {
+    if w.kind == bk_none() { return false }
+    holders: OwnReach = own_holders_of(ot, r)
+    if vec_len(w.parts) > 0 { return parts_end(ot, w, r) }
+    if w.holder >= 0 { return own_reach_has(holders, w.holder) }
+    return own_key_meets(ot, w, own_holders_of(ot, own_ng_of(ot, r)))
+}
+
+func parts_end(ot: *OwnTypes, w: OwnViewKey, r: OwnReach) -> bool {
+    for i in 0..vec_len(w.parts) {
+        if own_reach_ends(ot, part_key(vec_get(w.parts, i)), r) { return true }
+    }
+    return false
 }
 
 // The types standing in for an unknown holder; none at all is a key the judgment never
@@ -170,8 +274,9 @@ export func own_key_meets(ot: *OwnTypes, w: OwnViewKey, r: OwnReach) -> bool {
 }
 
 /** Whether the release of a whole object of type τ ends a view (1.7, I6): the view's
- *  holder lies in oreach(τ), at any anchor, or the holder is unknown and its stand in
- *  reach meets oreach(τ) ∩ NG. The same statement as the closure arm, for an object.
+ *  holder is a holder of oreach(τ), at any anchor, or the holder is unknown and its stand
+ *  in reach meets the holders of oreach(τ) ∩ NG; a joined view when any part is ended.
+ *  The same statement as the closure arm, for an object.
  *  @params ot - The class tables
  *  @params w - The view
  *  @params tau - The released object's type
@@ -351,6 +456,7 @@ export func own_is_ref_type(ot: *OwnTypes, id: int64) -> bool {
  *  @params w - The view
  *  @returns {string} - Its text */
 export func own_viewkey_text(t: *TyArena, w: OwnViewKey) -> string {
+    if w.kind == bk_none() { return "none" }
     mut kind: string = "content"
     if w.kind == bk_buffer() { kind = "buffer" }
     mut holder: string = "?"
