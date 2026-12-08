@@ -1,0 +1,132 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownrec
+@import ownmode
+@import ownsumstate
+@import ownsumunknown
+
+/** Identifies builtin conversions whose result keeps its operand's storage
+ *  @params name - Verified builtin identity, never a user function spelling
+ *  @returns {bool} - Whether provenance survives the conversion */
+export func own_sum_is_raw_conversion(name: string) -> bool {
+    return str_contains("|void_to_raw|ptr_add|cptr|str_ptr|into_raw|from_raw|str_from_raw|", "|" + name + "|")
+}
+
+/** Retains raw stores across aliases, branches, and loop iterations
+ *  @params flow - Current function transfer
+ *  @params target - Evaluated assignment target
+ *  @params source - Completed initializer or right side
+ *  @returns {void} - Weakly joins raw memory provenance */
+export func own_sum_remember_raw_store(flow: *SumFlow, target: int64, source: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    actual: int64 = own_sum_expr_type(env, target)
+    if !own_sum_type_unknown((*env).ot, actual) && own_class((*env).ot, actual) != oc_raw() { return }
+    is_place, place := own_env_place(env, target)
+    if is_place && vec_len(place.steps) == 0 { return }
+    state: *OwnSumEffects = (*flow).effects
+    mut value: OwnSumValue = own_sum_value_at(state, source)
+    value.has_stored_raw = true
+    // RL8/R2-5: S has no heap alias partition, so all raw memory slots may alias
+    // A weak union survives branch exits; frees of such reads use top, not the slot's holder
+    (*state).raw_memory = own_sum_value_join((*state).raw_memory, value)
+}
+
+/** Records a proved local owner for releases with no parameter provenance
+ *  @params flow - Current function transfer
+ *  @params id - Completed expression
+ *  @returns {void} - Retains local ownership through subsequent value aliases */
+export func own_sum_note_local_owner(flow: *SumFlow, id: int64) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    mut value: OwnSumValue = own_sum_value_at(state, id)
+    if vec_len(value.params) > 0 || value.has_unknown { return }
+    actual: int64 = own_sum_expr_type((*flow).env, id)
+    if actual >= 0 && own_class((*(*flow).env).ot, actual) == oc_raw() && !value.has_local_owner {
+        // RL8/R2-2: a local alternative cannot hide an untracked raw origin at a join
+        value.has_untracked_owner = true
+        map_put((*state).values, id, value)
+        return
+    }
+    match map_get((*flow).modes, id) {
+        Some(tree) => {
+            mode: OwnMode = own_tree_whole(tree)
+            if mode.kind != om_owned() && mode.kind != om_static() { return }
+            value.has_local_owner = true
+            map_put((*state).values, id, value)
+        }
+        None => { fault_raise(FaultClass.Internal, "internal: a completed expression has no mode for its release provenance") }
+    }
+}
+
+/** Ensures a releasing operation cannot disappear when provenance is incomplete
+ *  @params flow - Current function transfer after applying the release
+ *  @params argument - Released argument selected by S7
+ *  @returns {void} - Repairs missing parameter effects and audits the operation */
+export func own_sum_ensure_release(flow: *SumFlow, argument: int64) -> void {
+    value: OwnSumValue = own_sum_value_at((*flow).effects, argument)
+    own_sum_cover_release(flow, value)
+    has_local: bool = value.has_local_owner && !value.has_untracked_owner && !value.has_unknown
+    has_effect: bool = has_local || vec_len(value.params) > 0 || own_rec_param_count((*flow).record) > 0
+    map_put((*(*flow).node.unknown).release_sites, argument, has_effect)
+}
+
+/** Completes a release bound for a place, argument, or captured value
+ *  @params flow - Current transfer after adding its exact classes
+ *  @params value - Full provenance, including unknown alternatives
+ *  @returns {void} - Covers unknown origins and every source with a visible effect */
+export func own_sum_cover_release(flow: *SumFlow, value: OwnSumValue) -> void {
+    own_sum_release_memory(flow)
+    record: *OwnRec = (*flow).record
+    sources: *Vector<int64> = value.params
+    has_local: bool = value.has_local_owner && !value.has_untracked_owner && !value.has_unknown
+    if value.has_unknown || value.has_untracked_owner || (vec_len(sources) == 0 && !has_local) {
+        // S3/RL5, R2-2: any unknown alternative may reach every parameter
+        for i in 0..own_rec_param_count(record) { widen_release(record, i) }
+    }
+    for j in 0..vec_len(sources) {
+        source: int64 = vec_get(sources, j)
+        if value.has_stored_raw || !has_release(own_rec_param(record, source)) { widen_release(record, source) }
+    }
+}
+
+/** Covers stored raw sources when a callee releases through a receiver alias
+ *  @params flow - Caller with weak raw memory provenance
+ *  @returns {void} - Widens every possible stored source to mutates and top */
+export func own_sum_release_memory(flow: *SumFlow) -> void {
+    // RL8/R2-5: a releasing call can read a stored pointer without a local field read
+    // S lacks a heap alias partition, so any release may reach the weak memory pool
+    memory: OwnSumValue = (*(*flow).effects).raw_memory
+    if memory.has_unknown || memory.has_untracked_owner {
+        for i in 0..own_rec_param_count((*flow).record) { widen_release((*flow).record, i) }
+        return
+    }
+    for j in 0..vec_len(memory.params) { widen_release((*flow).record, vec_get(memory.params, j)) }
+}
+
+func widen_release(record: *OwnRec, source: int64) -> void {
+    own_rec_set_mutates(record, source)
+    own_rec_set_releases_top(record, source)
+}
+
+func has_release(parameter: OwnParamRec) -> bool {
+    return parameter.mutates && (parameter.releases_top || vec_len(parameter.releases) > 0 || vec_len(parameter.releases_reach) > 0)
+}
+
+/** Counts releasing arguments lacking either a caller effect or a local owner
+ *  @params audit - Module observations from final body transfers
+ *  @returns {int64} - Number of unresolved release sites */
+export func own_sum_effectless_count(audit: *OwnSumUnknown) -> int64 {
+    mut count: int64 = 0
+    for i in 0..map_len((*audit).release_sites) {
+        if !map_val_at((*audit).release_sites, i) { count++ }
+    }
+    return count
+}
