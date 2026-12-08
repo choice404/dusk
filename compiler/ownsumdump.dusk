@@ -1,0 +1,204 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import loader
+@import dump
+@import diag
+@import desugar
+@import resolve
+@import tcrun
+@import tcstate
+@import foriter
+@import mono
+@import monoemit
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsum
+@import ownsumdata
+@import ownsumstate
+@import ownsumwalk
+@import ownsumty
+@import ownsumunknown
+
+// Review probe: load a root, rewrite mv_*/fr_*/lk_* helper calls into move/free/leak,
+// summarize, and dump every record and finding in sorted order
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 2 { printerr("usage: ownsumdump <root.dusk> [all|filter-prefix]"); return 2 }
+    mut filter: string = ""
+    if argv.len > 2 { filter = argv[2] }
+    loaded: Program = load_project(argv[1], argv[0], false)
+    for i in 0..vec_len(loaded.errors) { printerr(vec_get(loaded.errors, i).msg) }
+    if !loaded.has_module || vec_len(loaded.errors) > 0 { println("status=load_failed"); return 1 }
+    desugar(loaded.module)
+    if has_errors(resolve_check(loaded.module, loaded.files), "resolve") { return 1 }
+    checker: *TypeChecker = typeck_run_with_info(loaded.module, compute_escape_info(loaded.module), loaded.files)
+    if has_errors((*checker).errors, "surface") { println("status=surface_errors_ignored") }
+    foriter(loaded.module, (*checker).for_iters, (*checker).for_iter_asts)
+    mut root_end: int64 = 9223372036854775807
+    if vec_len(loaded.files) > 1 { root_end = vec_get(loaded.files, 1).base }
+    expanded: *Mono = mono_expand_at(loaded.module, (*checker).ty, root_end)
+    if has_errors((*expanded).diags, "mono") { return 1 }
+    return dump_ground(argv, loaded, expanded, root_end, filter)
+}
+
+func dump_ground(argv: string[], loaded: Program, expanded: *Mono, root_end: int64, filter: string) -> int32 {
+    module: *Ast = mono_ground(expanded)
+    rewrite_helpers(module)
+    signatures: *TypeSigs = own_sum_test_signatures(module, (*expanded).future_table)
+    collect_sigs(signatures)
+    types: *OwnTypes = own_types_new((*signatures).ty, signatures)
+    table: *Map<int64, int64> = own_sum_type_module(types, module)
+    if argv.len > 3 { erase_types(module, table, argv[3]) }
+    result: *OwnSumModule = own_sum_module_files(types, module, table, loaded.files, false, ignore_phase)
+    println("scc_count=" + int_to_string((*result).scc_count) + " largest=" + int_to_string((*result).largest_scc) + " max_iterations=" + int_to_string((*result).max_iterations) + " functions=" + int_to_string((*result).function_count))
+    print_records(result, types, filter, root_end)
+    for i in 0..vec_len((*result).findings) {
+        finding: OwnSumFinding = vec_get((*result).findings, i)
+        if str_len(filter) == 0 && finding.lo >= root_end { continue }
+        println("finding " + finding.function + " " + finding.rule + " " + int_to_string(finding.lo) + ":" + int_to_string(finding.hi))
+    }
+    if argv.len > 4 && str_eq(argv[4], "sites") { print_sites(result, loaded.files) }
+    println("status=ok")
+    return 0
+}
+
+func print_records(result: *OwnSumModule, types: *OwnTypes, filter: string, root_end: int64) -> void {
+    names: *Vector<string> = own_sorted_strings(map_keys((*result).recs))
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        if str_len(filter) > 0 && !str_eq(filter, "all") && !str_contains(name, filter) { continue }
+        if str_len(filter) == 0 && !map_has((*(*result).graph).indices, name) && !str_contains(name, "#") { continue }
+        if str_len(filter) == 0 && !is_root_node(result, name, root_end) { continue }
+        match map_get((*result).recs, name) {
+            Some(record) => { print(own_rec_text((*types).ty, record)) }
+            None => { fault_raise(FaultClass.Internal, "internal: record disappeared") }
+        }
+    }
+}
+
+// Prints a kind histogram and an even sample of the untyped decision sites
+func print_sites(result: *OwnSumModule, files: *Vector<FileSrc>) -> void {
+    audit: *OwnSumUnknown = (*(*result).graph).unknown
+    module: *Ast = (*(*result).env).ast
+    ids: *Vector<int64> = map_keys((*audit).sites)
+    counts: *Map<int64, int64> = alloc(map_new())
+    for i in 0..vec_len(ids) {
+        kind: int64 = vec_get((*module).exprs, vec_get(ids, i)).kind
+        map_put(counts, kind, unwrap_or(map_get(counts, kind), 0) + 1)
+    }
+    kinds: *Vector<int64> = map_keys(counts)
+    for i in 0..vec_len(kinds) { println("site_kind " + int_to_string(vec_get(kinds, i)) + " x" + int_to_string(unwrap_or(map_get(counts, vec_get(kinds, i)), 0))) }
+    mut step: int64 = 1
+    if step < 1 { step = 1 }
+    mut i: int64 = 0
+    while i < vec_len(ids) {
+        id: int64 = vec_get(ids, i)
+        expression: ExprNode = vec_get((*module).exprs, id)
+        println("site " + int_to_string(id) + " kind " + int_to_string(expression.kind) + " " + site_text(files, expression.lo, expression.hi))
+        i = i + step
+    }
+}
+
+func site_text(files: *Vector<FileSrc>, lo: int64, hi: int64) -> string {
+    for i in 0..vec_len(files) {
+        file: FileSrc = vec_get(files, i)
+        if lo < file.base || lo >= file.base + file.len { continue }
+        mut end: int64 = hi - file.base
+        if end > lo - file.base + 90 { end = lo - file.base + 90 }
+        if end > file.len { end = file.len }
+        return file.path + ": " + substring(file.src, lo - file.base, end)
+    }
+    return "?"
+}
+
+// Keeps only bodies of the root file when no filter was given
+func is_root_node(result: *OwnSumModule, name: string, root_end: int64) -> bool {
+    index: int64 = unwrap_or(map_get((*(*result).graph).indices, name), -1)
+    if index < 0 { return true }
+    node: OwnSumNode = vec_get((*(*result).graph).nodes, index)
+    module: *Ast = (*(*result).env).ast
+    if node.function_id >= 0 { return vec_get((*module).funcs, node.function_id).lo < root_end }
+    if node.lambda_id >= 0 { return vec_get((*module).exprs, node.lambda_id).lo < root_end }
+    return true
+}
+
+func has_errors(errors: *Vector<SpanDiagnostic>, phase: string) -> bool {
+    for i in 0..vec_len(errors) { printerr(phase + ": " + vec_get(errors, i).msg) }
+    return vec_len(errors) > 0
+}
+
+// Callee idents named mv_*, fr_*, lk_* become the owner intrinsics the seed cannot spell
+func rewrite_helpers(module: *Ast) -> void {
+    for i in 0..vec_len((*module).exprs) {
+        expression: ExprNode = vec_get((*module).exprs, i)
+        shape: int64 = own_expr_shape(expression.kind)
+        if shape == xs_call() { rewrite_call(module, expression); continue }
+        if shape == xs_literal() || shape == xs_str() || shape == xs_ident() { continue }
+        if shape == xs_unary() || shape == xs_binary() || shape == xs_field() || shape == xs_index() { continue }
+        if shape == xs_range() || shape == xs_tuple() || shape == xs_array() || shape == xs_struct() { continue }
+        if shape == xs_lambda() || shape == xs_match() || shape == xs_ifexpr() { continue }
+        if shape == xs_do() || shape == xs_await() || shape == xs_sizeof() { continue }
+        if shape == xs_collect() || shape == xs_fstr() || shape == xs_incdec() || shape == xs_zero() { continue }
+        if expression.kind == xk_try() { continue }
+        fault_raise(FaultClass.Internal, "internal: a dump fixture contained an unknown expression kind")
+    }
+}
+
+func rewrite_call(module: *Ast, expression: ExprNode) -> void {
+    mut callee: ExprNode = vec_get((*module).exprs, expression.a)
+    if own_expr_shape(callee.kind) != xs_ident() { return }
+    name: string = ast_name(module, callee.a)
+    if str_len(name) > 6 { return }
+    mut target: string = ""
+    if starts_with(name, "mv_") { target = "move" }
+    if starts_with(name, "fr_") { target = "free" }
+    if starts_with(name, "lk_") { target = "leak" }
+    if str_len(target) == 0 { return }
+    callee.a = ast_intern(module, target)
+    vec_set((*module).exprs, expression.a, callee)
+}
+
+// Erases the types of chosen expression kinds inside functions named u_*
+func erase_types(module: *Ast, table: *Map<int64, int64>, which: string) -> void {
+    for i in 0..vec_len((*module).funcs) {
+        function: FuncNode = vec_get((*module).funcs, i)
+        if function.body < 0 || !starts_with(ast_name(module, function.name), "u_") { continue }
+        events: *Vector<OwnSumEvent> = own_sum_events(module, function.body)
+        for k in 0..vec_len(events) {
+            event: OwnSumEvent = vec_get(events, k)
+            if event.kind != ev_enter_expr() { continue }
+            expression: ExprNode = vec_get((*module).exprs, event.id)
+            if !is_erased_kind(expression.kind, which) || !map_has(table, event.id) { continue }
+            map_put(table, event.id, -1)
+        }
+    }
+}
+
+func is_erased_kind(kind: int64, which: string) -> bool {
+    shape: int64 = own_expr_shape(kind)
+    is_all: bool = str_eq(which, "all")
+    if shape == xs_call() { return is_all || str_eq(which, "call") }
+    if shape == xs_ident() { return is_all || str_eq(which, "ident") }
+    if shape == xs_field() { return is_all || str_eq(which, "field") }
+    if shape == xs_index() { return is_all || str_eq(which, "index") }
+    if shape == xs_unary() { return is_all || str_eq(which, "deref") }
+    if shape == xs_literal() || shape == xs_str() || shape == xs_binary() { return is_all }
+    if shape == xs_range() || shape == xs_tuple() || shape == xs_array() || shape == xs_struct() { return is_all }
+    if shape == xs_lambda() || shape == xs_match() || shape == xs_ifexpr() { return is_all }
+    if shape == xs_do() || shape == xs_await() || shape == xs_sizeof() { return is_all }
+    if shape == xs_collect() || shape == xs_fstr() || shape == xs_incdec() || shape == xs_zero() { return is_all }
+    if kind == xk_try() { return is_all }
+    fault_raise(FaultClass.Internal, "internal: dump type erasure met an unknown expression kind")
+    return false
+}
+
+func ignore_phase(phase: string) -> void {}

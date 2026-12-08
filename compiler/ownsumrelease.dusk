@@ -1,0 +1,95 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import ownsumstate
+@import ownsumidentity
+
+/** Adds a release only when its holder and anchor identify hittable storage
+ *  @params types - Ground types
+ *  @params record - The writer-owned summary
+ *  @params parameter - Parameter reached by the released expression
+ *  @params release - A candidate class, already rebased at calls
+ *  @returns {void} - Adds the class or widens that parameter to releases top */
+export func own_sum_add_release(types: *OwnTypes, record: *OwnRec, parameter: int64, release: OwnRelClass) -> void {
+    // S3/1.7, review F7: unknown storage is top, never a hollow closure class
+    if own_sum_is_hollow(types, release) { own_rec_set_releases_top(record, parameter); return }
+    own_rec_add_release(record, parameter, release)
+}
+
+/** Identifies classes that cannot describe a proved release location
+ *  @params types - Ground types
+ *  @params release - Candidate release
+ *  @returns {bool} - Unknown holder/anchor or a raw pointer mistaken for its holder */
+export func own_sum_is_hollow(types: *OwnTypes, release: OwnRelClass) -> bool {
+    if release.holder < 0 || release.anchor.kind == ak_unknown() || release.anchor.kind == ak_inside() { return true }
+    if own_class(types, release.holder) == oc_unground() { return true }
+    return own_class(types, release.holder) == oc_raw()
+}
+
+/** Counts hollow release classes across all published records
+ *  @params types - Ground types
+ *  @params records - Module summaries, including builtin and foreign records
+ *  @returns {int64} - Zero for a sound completed summary set */
+export func own_sum_hollow_count(types: *OwnTypes, records: *Map<string, *OwnRec>) -> int64 {
+    mut count: int64 = 0
+    for i in 0..map_len(records) {
+        record: *OwnRec = map_val_at(records, i)
+        for j in 0..own_rec_param_count(record) {
+            releases: *Vector<OwnRelClass> = own_rec_param(record, j).releases
+            for k in 0..vec_len(releases) { if own_sum_is_hollow(types, vec_get(releases, k)) { count++ } }
+        }
+    }
+    return count
+}
+
+/** Traces an RL8 raw alias or ptr_add back to the buffer place it read
+ *  @params env - Current lexical binding facts
+ *  @params identities - Verified builtin identities
+ *  @params id - Raw expression being bound or freed
+ *  @returns {OwnViewKey} - Buffer provenance, unknown when no place is proved */
+export func own_sum_raw_key(env: *OwnModeEnv, identities: *Map<string, string>, id: int64) -> OwnViewKey {
+    mut current: int64 = id
+    while current >= 0 {
+        expression: ExprNode = vec_get((*(*env).ast).exprs, current)
+        shape: int64 = own_expr_shape(expression.kind)
+        if shape == xs_call() {
+            name: string = own_sum_builtin_name(identities, own_callee_name(env, current))
+            if !str_eq(name, "ptr_add") { return own_key_unknown(-1) }
+            current = own_arg_for_param(env, current, 0)
+            continue
+        }
+        if shape == xs_ident() || shape == xs_field() || shape == xs_index() || shape == xs_unary() { return raw_place_key(env, current) }
+        if shape == xs_literal() || shape == xs_str() || shape == xs_sizeof() || shape == xs_zero() { return own_key_unknown(-1) }
+        if shape == xs_binary() || shape == xs_range() || shape == xs_fstr() { return own_key_unknown(-1) }
+        if shape == xs_tuple() || shape == xs_array() || shape == xs_struct() || shape == xs_lambda() { return own_key_unknown(-1) }
+        if shape == xs_match() || shape == xs_ifexpr() || shape == xs_await() || shape == xs_incdec() || shape == xs_collect() { return own_key_unknown(-1) }
+        if shape == xs_do() || expression.kind == xk_try() { return own_key_unknown(-1) }
+        fault_raise(FaultClass.Internal, "internal: raw release provenance met an unknown expression kind")
+    }
+    return own_key_unknown(-1)
+}
+
+func raw_place_key(env: *OwnModeEnv, id: int64) -> OwnViewKey {
+    is_place, place := own_env_place(env, id)
+    if !is_place { return own_key_unknown(-1) }
+    binding: OwnBind = own_sum_binding_at((*env).binds, place.root, -1)
+    if vec_len(place.steps) == 0 { return binding.key }
+    source: OwnViewKey = own_bind_place_key(env, place, binding, true)
+    // RL8/F12: the raw pointer denotes this holder's buffer, not its own stack slot
+    result: OwnViewKey = own_key(bk_buffer(), source.holder, source.anchor, source.root_ty)
+    for i in 0..vec_len(source.parts) {
+        mut part: OwnKeyPart = vec_get(source.parts, i)
+        part.kind = bk_buffer()
+        vec_push(result.parts, part)
+    }
+    return result
+}

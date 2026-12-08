@@ -5,6 +5,8 @@
 @import std.map
 @import std.fault
 @import std.functional.maybe
+@import ownsumidentity
+@import ownsumrelease
 @import ast
 @import ty
 @import tysigs
@@ -35,7 +37,7 @@
  *  @params node - The ground function, method, or lambda
  *  @returns {*OwnRec} - A fresh caller-safe contract */
 export func own_sum_compute(shared: *OwnModeEnv, node: OwnSumNode) -> *OwnRec {
-    base: string = base_type_name(node.name)
+    base: string = own_sum_builtin_name(node.builtin_names, node.name)
     rule: int64 = own_builtin_rule(shared, base)
     if rule > 0 && rule != bt_unruled() && !own_sum_is_async(shared, node) {
         return compute_primitive(shared, node, base)
@@ -90,7 +92,7 @@ func compute_body(shared: *OwnModeEnv, node: OwnSumNode) -> *SumFlow {
     own_sum_path_parameters(flow)
     // S3: library primitives retain their ownership contracts while existing bodies
     // still implement transfer with raw copies rather than the future move surface
-    base: string = base_type_name(node.name)
+    base: string = own_sum_builtin_name(node.builtin_names, node.name)
     if own_builtin_rule(env, base) > 0 && own_builtin_rule(env, base) != bt_unruled() {
         fixed: *OwnRec = own_sum_builtin_record(env, node.name, base, node.types, node.result)
         (*flow).record = own_rec_join((*flow).record, fixed)
@@ -111,7 +113,7 @@ func flow_new(env: *OwnModeEnv, node: OwnSumNode) -> *SumFlow {
     states: *Map<int64, string> = alloc(map_new())
     rounds: *Map<int64, int64> = alloc(map_new())
     record: *OwnRec = own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result)
-    return alloc(SumFlow { paths: own_sum_paths_new(), env: env, mode_env: own_sum_mode_environment(env, node.events), node: node, effects: own_sum_effects_new(env, node, record), record: record,
+    return alloc(SumFlow { paths: own_sum_paths_new(), env: env, mode_env: own_sum_mode_environment(env, node.events, node.builtin_names), node: node, effects: own_sum_effects_new(env, node, record), record: record,
         modes: modes, constant_modes: constant_modes, scopes: scopes, declarations: declarations, depth: 0, lambda_depth: 0,
         loop_starts: starts, loop_states: states, loop_rounds: rounds })
 }
@@ -436,6 +438,10 @@ func assign_value(flow: *SumFlow, target: int64, value: int64) -> void {
     // MD7 and MD7a: weak updates keep every value written on any path
     binding: OwnBind = own_sum_binding_at((*env).binds, place.root, -1)
     mut merged: OwnBind = binding_of(own_mode_join(old_mode, new_mode), binding.ty, false)
+    if binding.kind == bf_raw() {
+        merged.kind = bf_raw()
+        merged.key = own_key_join(binding.key, own_sum_raw_key(env, (*flow).node.builtin_names, value))
+    }
     merged.param = binding.param
     update_visible(flow, place.root, merged)
 }
@@ -498,13 +504,22 @@ func bind_for(flow: *SumFlow, id: int64) -> void {
     own_sum_bind_value((*flow).effects, name, statement.b)
     note_declaration(flow, name)
     mode: OwnMode = own_mode_as_borrow(own_tree_whole(mode_at(flow, statement.b)), statement.b)
-    map_put((*(*flow).env).binds, name, binding_of(mode, binding_type(flow, name), false))
+    map_put((*(*flow).env).binds, name, for_binding(mode, binding_type(flow, name)))
     if statement.d != 0 {
         second: string = own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id)
         own_sum_bind_value((*flow).effects, second, statement.b)
         note_declaration(flow, second)
-        map_put((*(*flow).env).binds, second, binding_of(mode, binding_type(flow, second), false))
+        map_put((*(*flow).env).binds, second, for_binding(mode, binding_type(flow, second)))
     }
+}
+
+func for_binding(mode: OwnMode, declared: int64) -> OwnBind {
+    mut binding: OwnBind = binding_of(mode, declared, false)
+    // LP5/S3, F7: the iterand key names the container, not necessarily the element's
+    // backing slot (a slice hides it); keep its provenance and widen releases to top
+    binding.key = own_key_unknown(declared)
+    binding.anchor = own_anchor_unknown()
+    return binding
 }
 
 func bindings_text(flow: *SumFlow) -> string {
@@ -596,11 +611,7 @@ func bind_origin_place(flow: *SumFlow, name: string, id: int64, declared: int64)
     mut binding: OwnBind = own_sum_binding_at((*env).binds, name, declared)
     if own_class((*env).ot, declared) == oc_raw() {
         binding.kind = bf_raw()
-        is_place, place := own_env_place(env, id)
-        if is_place {
-            source: OwnBind = own_sum_binding_at((*env).binds, place.root, -1)
-            binding.key = own_bind_place_key(env, place, source, true)
-        }
+        binding.key = own_sum_raw_key(env, (*flow).node.builtin_names, id)
     }
     if own_is_ref_type((*env).ot, declared) {
         value: OwnSumValue = own_sum_local_at((*(*flow).effects).locals, name)
@@ -679,7 +690,7 @@ func read_as(flow: *SumFlow, id: int64, want: int64) -> OwnModeTree {
 // rules instead of reading the context-free effect record as a result judgment
 func intrinsic_tree(flow: *SumFlow, id: int64) -> (bool, OwnModeTree) {
     env: *OwnModeEnv = (*flow).env
-    name: string = base_type_name(own_callee_name(env, id))
+    name: string = own_sum_builtin_name((*flow).node.builtin_names, own_callee_name(env, id))
     rule: int64 = own_builtin_rule(env, name)
     argument: int64 = own_arg_for_param(env, id, 0)
     actual: int64 = expression_type(flow, id)
