@@ -13,6 +13,8 @@
 @import ownmode
 @import ownsumstate
 @import ownsumunknown
+@import ownsumprecision
+@import ownsumidentity
 
 /** Identifies builtin conversions whose result keeps its operand's storage
  *  @params name - Verified builtin identity, never a user function spelling
@@ -49,12 +51,20 @@ export func own_sum_note_local_owner(flow: *SumFlow, id: int64) -> void {
     mut value: OwnSumValue = own_sum_value_at(state, id)
     if vec_len(value.params) > 0 || value.has_unknown { return }
     actual: int64 = own_sum_expr_type((*flow).env, id)
+    expression: ExprNode = vec_get((*(*(*flow).env).ast).exprs, id)
+    mut is_zero: bool = own_expr_shape(expression.kind) == xs_zero()
+    if own_expr_shape(expression.kind) == xs_call() {
+        is_zero = str_eq(own_sum_builtin_name((*flow).node.builtin_names, own_callee_name((*flow).env, id)), "zero")
+    }
+    // RL5: a typed null has no allocation to release, even when its mode is none
+    if is_zero && !own_sum_type_unknown((*(*flow).env).ot, actual) { value.has_local_owner = true }
     if actual >= 0 && own_class((*(*flow).env).ot, actual) == oc_raw() && !value.has_local_owner {
         // RL8/R2-2: a local alternative cannot hide an untracked raw origin at a join
         value.has_untracked_owner = true
         map_put((*state).values, id, value)
         return
     }
+    if value.has_local_owner { map_put((*state).values, id, value); return }
     match map_get((*flow).modes, id) {
         Some(tree) => {
             mode: OwnMode = own_tree_whole(tree)
@@ -72,24 +82,31 @@ export func own_sum_note_local_owner(flow: *SumFlow, id: int64) -> void {
  *  @returns {void} - Repairs missing parameter effects and audits the operation */
 export func own_sum_ensure_release(flow: *SumFlow, argument: int64) -> void {
     value: OwnSumValue = own_sum_value_at((*flow).effects, argument)
-    own_sum_cover_release(flow, value)
+    own_sum_cover_release(flow, value, argument)
     has_local: bool = value.has_local_owner && !value.has_untracked_owner && !value.has_unknown
-    has_effect: bool = has_local || vec_len(value.params) > 0 || own_rec_param_count((*flow).record) > 0
+    has_effect: bool = has_local || has_visible_release((*flow).record) || !has_caller_storage(flow)
     map_put((*(*flow).node.unknown).release_sites, argument, has_effect)
 }
 
 /** Completes a release bound for a place, argument, or captured value
  *  @params flow - Current transfer after adding its exact classes
  *  @params value - Full provenance, including unknown alternatives
+ *  @params site - Released expression or callback site
  *  @returns {void} - Covers unknown origins and every source with a visible effect */
-export func own_sum_cover_release(flow: *SumFlow, value: OwnSumValue) -> void {
+export func own_sum_cover_release(flow: *SumFlow, value: OwnSumValue, site: int64) -> void {
+    note_release_origin(flow, site, value)
     own_sum_release_memory(flow)
+    // S3: an empty known scalar or flat aggregate cannot designate storage
+    // This also stops legacy scalar release bits from seeding a new unknown origin
+    if vec_len(value.params) == 0 && !value.has_unknown && !value.has_untracked_owner && site >= 0 {
+        if !own_sum_can_release((*(*flow).env).ot, own_sum_expr_type((*flow).env, site)) { return }
+    }
     record: *OwnRec = (*flow).record
     sources: *Vector<int64> = value.params
     has_local: bool = value.has_local_owner && !value.has_untracked_owner && !value.has_unknown
     if value.has_unknown || value.has_untracked_owner || (vec_len(sources) == 0 && !has_local) {
-        // S3/RL5, R2-2: any unknown alternative may reach every parameter
-        for i in 0..own_rec_param_count(record) { widen_release(record, i) }
+        // S3/RL5, R2-2: unknown alternatives may reach every storage-bearing parameter
+        for i in 0..own_rec_param_count(record) { widen_possible_release(flow, i) }
     }
     for j in 0..vec_len(sources) {
         source: int64 = vec_get(sources, j)
@@ -105,7 +122,7 @@ export func own_sum_release_memory(flow: *SumFlow) -> void {
     // S lacks a heap alias partition, so any release may reach the weak memory pool
     memory: OwnSumValue = (*(*flow).effects).raw_memory
     if memory.has_unknown || memory.has_untracked_owner {
-        for i in 0..own_rec_param_count((*flow).record) { widen_release((*flow).record, i) }
+        for i in 0..own_rec_param_count((*flow).record) { widen_possible_release(flow, i) }
         return
     }
     for j in 0..vec_len(memory.params) { widen_release((*flow).record, vec_get(memory.params, j)) }
@@ -120,7 +137,7 @@ func has_release(parameter: OwnParamRec) -> bool {
     return parameter.mutates && (parameter.releases_top || vec_len(parameter.releases) > 0 || vec_len(parameter.releases_reach) > 0)
 }
 
-/** Counts releasing arguments lacking either a caller effect or a local owner
+/** Counts releases lacking a bound when some parameter can carry caller storage
  *  @params audit - Module observations from final body transfers
  *  @returns {int64} - Number of unresolved release sites */
 export func own_sum_effectless_count(audit: *OwnSumUnknown) -> int64 {
@@ -129,4 +146,36 @@ export func own_sum_effectless_count(audit: *OwnSumUnknown) -> int64 {
         if !map_val_at((*audit).release_sites, i) { count++ }
     }
     return count
+}
+
+func note_release_origin(flow: *SumFlow, argument: int64, value: OwnSumValue) -> void {
+    mut category: string = "parameter"
+    if vec_len(value.params) == 0 { category = "empty" }
+    if value.has_local_owner { category = category + "/local" }
+    if value.has_unknown { category = category + "/unknown" }
+    if value.has_untracked_owner { category = category + "/untracked" }
+    if value.has_stored_raw { category = category + "/stored" }
+    map_put((*(*flow).node.unknown).release_origins, argument, (*flow).node.name + " " + category)
+}
+
+func widen_possible_release(flow: *SumFlow, source: int64) -> void {
+    actual: int64 = own_rec_param((*flow).record, source).ty
+    if !own_sum_can_release((*(*flow).env).ot, actual) { return }
+    widen_release((*flow).record, source)
+}
+
+func has_visible_release(record: *OwnRec) -> bool {
+    for i in 0..own_rec_param_count(record) {
+        if has_release(own_rec_param(record, i)) { return true }
+    }
+    return false
+}
+
+func has_caller_storage(flow: *SumFlow) -> bool {
+    // S3/S4/FFI2: foreign storage reached only through integers has no caller
+    // holder route; an empty parameter set is an upper bound, not a missing effect
+    for i in 0..own_rec_param_count((*flow).record) {
+        if own_sum_can_release((*(*flow).env).ot, own_rec_param((*flow).record, i).ty) { return true }
+    }
+    return false
 }

@@ -30,6 +30,7 @@
 @import ownsumunknown
 @import ownsumrelease
 @import ownsumanchor
+@import ownsumkeys
 
 // Review probe: load a root, rewrite mv_*/fr_*/lk_* helper calls into move/free/leak,
 // summarize, and dump every record and finding in sorted order
@@ -72,6 +73,7 @@ func dump_ground(argv: string[], loaded: Program, expanded: *Mono, root_end: int
         println("finding " + finding.function + " " + finding.rule + " " + int_to_string(finding.lo) + ":" + int_to_string(finding.hi))
     }
     if argv.len > 4 && str_eq(argv[4], "sites") { print_sites(result, loaded.files) }
+    if argv.len > 4 && str_eq(argv[4], "releases") { print_release_origins(result, loaded.files) }
     println("status=ok")
     return 0
 }
@@ -207,3 +209,80 @@ func is_erased_kind(kind: int64, which: string) -> bool {
 }
 
 func ignore_phase(phase: string) -> void {}
+
+func print_release_origins(result: *OwnSumModule, files: *Vector<FileSrc>) -> void {
+    audit: *OwnSumUnknown = (*(*result).graph).unknown
+    module: *Ast = (*(*result).env).ast
+    initializers: *Map<string, int64> = release_initializers(module)
+    for i in 0..map_len((*audit).release_origins) {
+        id: int64 = map_key_at((*audit).release_origins, i)
+        expression: ExprNode = vec_get((*module).exprs, id)
+        println("release_origin " + int_to_string(id) + " " + map_val_at((*audit).release_origins, i) + " kind=" + int_to_string(expression.kind) + " type=" + ty_src((*(*(*result).env).ot).ty, own_sum_expr_type((*result).env, id)) + " origin=" + release_shape(result, initializers, id) + " span=" + int_to_string(expression.lo) + ":" + int_to_string(expression.hi) + " " + site_text(files, expression.lo, expression.hi))
+    }
+}
+
+func release_initializers(module: *Ast) -> *Map<string, int64> {
+    result: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len((*module).stmts) {
+        statement: StmtNode = vec_get((*module).stmts, i)
+        kind: int64 = statement.kind
+        if kind == sk_let() {
+            for j in 0..statement.b {
+                id: int64 = vec_get((*module).kids, statement.a + j)
+                name: string = ast_name(module, vec_get((*module).binds, id).name)
+                map_put(result, own_sum_bind_key(module, name, 0, id), statement.c)
+            }
+            continue
+        }
+        if kind == sk_assign() || kind == sk_assign_op() || kind == sk_dassign() { continue }
+        if kind == sk_return() || kind == sk_expr() || kind == sk_defer() { continue }
+        if kind == sk_if() || kind == sk_while() || kind == sk_for() || kind == sk_match() { continue }
+        if kind == sk_break() || kind == sk_continue() { continue }
+        fault_raise(FaultClass.Internal, "internal: release observations met an unknown statement kind")
+    }
+    return result
+}
+
+func release_shape(result: *OwnSumModule, initializers: *Map<string, int64>, id: int64) -> string {
+    env: *OwnModeEnv = (*result).env
+    mut current: int64 = id
+    // Diagnostic only: following declarations describes origins, never proves them
+    for i in 0..64 {
+        expression: ExprNode = vec_get((*(*env).ast).exprs, current)
+        shape: int64 = own_expr_shape(expression.kind)
+        if shape == xs_ident() {
+            next: int64 = unwrap_or(map_get(initializers, own_ident_key(env, current)), -1)
+            if next < 0 { return "binding" }
+            current = next; continue
+        }
+        if shape == xs_call() { return release_call_shape(env, current) }
+        if shape == xs_literal() || shape == xs_str() || shape == xs_sizeof() || shape == xs_zero() { return "literal" }
+        if shape == xs_unary() { return "unary" }
+        if shape == xs_binary() || shape == xs_range() || shape == xs_fstr() { return "computed" }
+        if shape == xs_field() || shape == xs_index() { return "member" }
+        if shape == xs_struct() || shape == xs_array() || shape == xs_tuple() { return "aggregate" }
+        if shape == xs_match() || shape == xs_ifexpr() { return "branch" }
+        if shape == xs_lambda() { return "lambda" }
+        if shape == xs_await() || shape == xs_incdec() || shape == xs_collect() { return "other" }
+        if shape == xs_do() || expression.kind == xk_try() { return "deferred" }
+        fault_raise(FaultClass.Internal, "internal: release observations met an unknown expression kind")
+    }
+    return "alias_limit"
+}
+
+func release_call_shape(env: *OwnModeEnv, id: int64) -> string {
+    name: string = own_callee_name(env, id)
+    if str_eq(name, "alloc") || starts_with(name, "alloc$ground$") { return "alloc" }
+    if str_eq(name, "alloc_bytes") || starts_with(name, "alloc_bytes$ground$") { return "alloc_bytes" }
+    if str_eq(name, "move") || starts_with(name, "move$ground$") { return "move" }
+    if str_eq(name, "zero") || starts_with(name, "zero$ground$") { return "zero" }
+    match map_get((*env).recs, name) {
+        Some(record) => {
+            for i in 0..own_rec_result_count(record) {
+                if own_rec_result(record, i).mode == om_owned() { return "owned_call" }
+            }
+        }
+        None => { fault_raise(FaultClass.Internal, "internal: a release observation has no callee record") }
+    }
+    return "other_call"
+}
