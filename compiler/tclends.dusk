@@ -141,17 +141,104 @@ export func type_reaches_pointee(tc: *TypeChecker, t: int64, pointee: int64, dep
     return struct_reaches_pointee(tc, ty_name(arena, t), pointee, depth)
 }
 
-// Whether a struct's fields can hold a pointer to the pointee; an interface, an enum,
-// and a generic instance such as a Vector of pointers may hold any
+// Whether a struct's fields can hold a pointer to the pointee, read off the fields as
+// written so a generic field takes the type argument its use wrote; the bare name of a
+// generic struct leaves its type parameters open. An interface, an enum, and a type no
+// struct declares may hold any
 func struct_reaches_pointee(tc: *TypeChecker, name: string, pointee: int64, depth: int64) -> bool {
-    if !tc_has_struct(tc, name) { return true }
-    sigs: *TypeSigs = (*tc).sigtab
-    shape: StructSig = sig_struct(sigs, name)
-    for j in 0..shape.len {
-        field: FieldSig = vec_get((*sigs).fields, shape.off + j)
-        if type_reaches_pointee(tc, field.ty, pointee, depth + 1) { return true }
+    idx: int64 = ast_struct_index(tc, name)
+    if idx < 0 { return true }
+    return struct_node_reaches(tc, idx, fresh_bindings(), pointee, depth)
+}
+
+// The index of the struct declaration a name spells, or -1
+func ast_struct_index(tc: *TypeChecker, name: string) -> int64 {
+    a: *Ast = (*tc).ast
+    for i in 0..vec_len((*a).structs) {
+        st: StructNode = vec_get((*a).structs, i)
+        if str_eq(ast_name(a, st.name), name) { return i }
+    }
+    return -1
+}
+
+// Whether a declared struct's written fields can hold a pointer to the pointee, its
+// type parameters bound to the written type arguments in args, or open where absent
+func struct_node_reaches(tc: *TypeChecker, idx: int64, args: *Map<string, int64>, pointee: int64, depth: int64) -> bool {
+    if depth > 8 { return true }
+    a: *Ast = (*tc).ast
+    st: StructNode = vec_get((*a).structs, idx)
+    subst: *Map<string, int64> = fresh_bindings()
+    for g in 0..st.generics_len {
+        gname: string = ast_name(a, vec_get((*a).kids, st.generics_off + g))
+        mut bound: int64 = -1
+        if map_has(args, gname) { bound = unwrap_or(map_get(args, gname), -1) }
+        map_put(subst, gname, bound)
+    }
+    for i in 0..st.fields_len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, st.fields_off + i))
+        if type_node_reaches(tc, fld.ty, subst, pointee, depth + 1) { return true }
     }
     return false
+}
+
+// A written type with a type parameter of the enclosing struct replaced by its bound
+// argument; -1 for a parameter left open
+func bound_type_node(tc: *TypeChecker, tid: int64, subst: *Map<string, int64>) -> int64 {
+    n: TypeNode = vec_get((*(*tc).ast).types, tid)
+    if n.kind != tk_named() { return tid }
+    name: string = ast_name((*tc).ast, n.a)
+    if !map_has(subst, name) { return tid }
+    return unwrap_or(map_get(subst, name), -1)
+}
+
+// Whether a written type can hold a pointer to the pointee, its struct's type
+// parameters read through subst
+func type_node_reaches(tc: *TypeChecker, tid: int64, subst: *Map<string, int64>, pointee: int64, depth: int64) -> bool {
+    if depth > 8 { return true }
+    t: int64 = bound_type_node(tc, tid, subst)
+    if t < 0 { return true }
+    a: *Ast = (*tc).ast
+    n: TypeNode = vec_get((*a).types, t)
+    if n.kind == tk_ptr() {
+        inner: int64 = bound_type_node(tc, n.a, subst)
+        if inner < 0 || lower((*tc).ty, a, inner, fresh_bindings()) == pointee { return true }
+        return type_node_reaches(tc, inner, subst, pointee, depth + 1)
+    }
+    if n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        return type_node_reaches(tc, n.a, subst, pointee, depth + 1)
+    }
+    if n.kind == tk_tuple() {
+        for i in 0..n.b {
+            if type_node_reaches(tc, vec_get((*a).kids, n.a + i), subst, pointee, depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tk_named() { return false }
+    return named_node_reaches(tc, n, subst, pointee, depth)
+}
+
+// Whether a written named type can hold a pointer to the pointee: a primitive cannot, a
+// struct by its fields under the written type arguments, and anything else may
+func named_node_reaches(tc: *TypeChecker, n: TypeNode, subst: *Map<string, int64>, pointee: int64, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    name: string = ast_name(a, n.a)
+    if ty_get((*tc).ty, named_ty((*tc).ty, name)).kind != tyk_named() { return false }
+    idx: int64 = ast_struct_index(tc, name)
+    if idx < 0 { return true }
+    st: StructNode = vec_get((*a).structs, idx)
+    args: *Map<string, int64> = fresh_bindings()
+    for g in 0..st.generics_len {
+        if g < n.c {
+            gname: string = ast_name(a, vec_get((*a).kids, st.generics_off + g))
+            map_put(args, gname, bound_type_node(tc, vec_get((*a).kids, n.b + g), subst))
+        }
+    }
+    return struct_node_reaches(tc, idx, args, pointee, depth + 1)
+}
+
+// An empty table of type parameter bindings
+func fresh_bindings() -> *Map<string, int64> {
+    return alloc(map_new())
 }
 
 /** The function type a call goes through when its callee is a function value: a local,
