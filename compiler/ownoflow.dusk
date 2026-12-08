@@ -13,6 +13,7 @@
 @import ownsumidentity
 @import ownodiag
 @import ownostate
+@import ownoflowdata
 @import ownoevent
 @import ownoflowexpr
 
@@ -23,8 +24,7 @@
  *  @returns {void} - Reports what it refuses */
 export func owno_flow(ctx: *OwnoCtx) -> void {
     if (*ctx).node.body < 0 { return }
-    f: *OwnoFlow = alloc(OwnoFlow { ctx: ctx, state: owno_state_new(), views: alloc(map_new()), causes: alloc(map_new()),
-        origins: alloc(map_new()), loops: alloc(vec_new()) })
+    f: *OwnoFlow = owno_flow_new(ctx)
     owno_flow_block(f, (*ctx).node.body)
     free(f)
 }
@@ -53,7 +53,7 @@ func flow_statement(f: *OwnoFlow, id: int64) -> void {
     if s.kind == sk_return() { owno_flow_expr(f, s.a); (*f).state = owno_state_dead(); return }
     if s.kind == sk_expr() { owno_flow_expr(f, s.a); return }
     if s.kind == sk_if() { owno_flow_branches(f, s.a, s.b, s.c); return }
-    if s.kind == sk_while() { flow_loop(f, s.a, s.b, ""); return }
+    if s.kind == sk_while() { flow_loop(f, s.a, s.b, OwnoHead { binder: "", hidden: "", iterand: -1 }); return }
     if s.kind == sk_for() { flow_for(f, id, s); return }
     if s.kind == sk_match() { owno_flow_match(f, s.a, s.b, s.c); return }
     if s.kind == sk_break() { flow_jump(f, true); return }
@@ -141,38 +141,68 @@ func bind_arm(f: *OwnoFlow, pattern: int64) -> void {
     for i in 0..vec_len(names) { owno_bind(f, own_sum_bind_key(module, vec_get(names, i), 1, pattern), -1) }
 }
 
+// A loop over a slice, a string, or an array holds a view of what it reads, made once
+// before the first turn and read at the head of every turn
 func flow_for(f: *OwnoFlow, id: int64, s: StmtNode) -> void {
     owno_flow_expr(f, s.b)
     module: *Ast = (*(*(*f).ctx).env).ast
-    flow_loop(f, -1, s.c, own_sum_bind_key(module, ast_name(module, s.a), 2, id))
+    hidden: string = "__for@" + int_to_string(id)
+    map_put((*f).origins, hidden, s.b)
+    owno_bind_mode(f, hidden, owno_binder_view(hidden, own_tree_whole(owno_mode((*f).ctx, s.b))))
+    head: OwnoHead = OwnoHead { binder: own_sum_bind_key(module, ast_name(module, s.a), 2, id), hidden: hidden, iterand: s.b }
+    flow_loop(f, -1, s.c, head)
 }
 
 // Walks a loop's turns until the state at its head is stable: each turn starts from
 // the entry joined with the previous turn's end and its continues, so a move in one
 // turn meets a read in the next. The exit is every head, unless the condition is the
 // literal true, and every break. A for loop's binder, named by binder, is bound
-// afresh at the start of every turn
-func flow_loop(f: *OwnoFlow, condition: int64, body: int64, binder: string) -> void {
-    is_for: bool = str_len(binder) > 0
+// afresh at the start of every turn, after its hidden view of the iterand is read.
+// A loop whose head has not settled after the last turn the walk allows is walked
+// once more with every event it carries made uncertain, so each later read of what
+// it moved is refused as maybe moved; one that still has not settled is refused
+func flow_loop(f: *OwnoFlow, condition: int64, body: int64, for_head: OwnoHead) -> void {
     entry: OwnoState = owno_state_copy((*f).state)
     acc: *OwnoLoop = alloc(OwnoLoop { exits: owno_state_dead(), heads: owno_state_dead() })
     vec_push((*f).loops, acc)
     mut head: OwnoState = entry
     mut turn: int64 = 0
-    while turn < 4 {
-        (*f).state = owno_state_copy(head)
-        if is_for { owno_bind(f, binder, -1) }
-        if !is_for { owno_flow_expr(f, condition) }
-        if is_for || !is_true(f, condition) { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
-        owno_flow_block(f, body)
-        next: OwnoState = owno_state_join(entry, owno_state_join((*f).state, (*acc).heads))
-        if owno_state_same(next, head) { turn = 4 }
+    mut is_stable: bool = false
+    while turn < (*(*f).ctx).turns && !is_stable {
+        next: OwnoState = walk_turn(f, condition, body, for_head, head, entry)
+        is_stable = owno_state_same(next, head)
         head = next
         turn++
+    }
+    if !is_stable {
+        widened: OwnoState = owno_state_unsure(head)
+        last: OwnoState = owno_state_unsure(walk_turn(f, condition, body, for_head, widened, entry))
+        if !owno_state_same(last, widened) { unsettled(f, condition, for_head) }
     }
     vec_pop((*f).loops)
     (*f).state = (*acc).exits
     free(acc)
+}
+
+// One turn from a head: the head's reads, the body, and the state the next head joins
+func walk_turn(f: *OwnoFlow, condition: int64, body: int64, for_head: OwnoHead, head: OwnoState, entry: OwnoState) -> OwnoState {
+    acc: *OwnoLoop = vec_get((*f).loops, vec_len((*f).loops) - 1)
+    is_for: bool = str_len(for_head.binder) > 0
+    (*f).state = owno_state_copy(head)
+    if is_for { owno_use_key(f, for_head.iterand, for_head.hidden) }
+    if is_for { owno_bind(f, for_head.binder, -1) }
+    if !is_for { owno_flow_expr(f, condition) }
+    if is_for || !is_true(f, condition) { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
+    owno_flow_block(f, body)
+    return owno_state_join(entry, owno_state_join((*f).state, (*acc).heads))
+}
+
+func unsettled(f: *OwnoFlow, condition: int64, for_head: OwnoHead) -> void {
+    mut at: int64 = condition
+    if str_len(for_head.binder) > 0 { at = for_head.iterand }
+    if at < 0 { return }
+    turns: int64 = (*(*f).ctx).turns
+    owno_at((*f).ctx, at, f"the owner check cannot settle what this loop moves and ends within {turns} turns, so it cannot prove a later turn reads only live values; hand fewer owners and views from one binding to the next inside the loop, or split the loop")
 }
 
 func is_true(f: *OwnoFlow, condition: int64) -> bool {

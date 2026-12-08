@@ -25,6 +25,7 @@ export struct OwnoSink {
     spans: *Map<string, string>,
     details: *Map<string, string>,
     keep_std: bool,
+    turns: int64,
 }
 
 /** An empty sink
@@ -34,7 +35,7 @@ export struct OwnoSink {
  *  @returns {*OwnoSink} - Nothing collected yet */
 export func owno_sink_new(files: *Vector<FileSrc>, module: *Ast, keep_std: bool) -> *OwnoSink {
     return alloc(OwnoSink { files: files, module: module, diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()),
-        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std })
+        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std, turns: owno_loop_turns() })
 }
 
 /** Records one call: which body makes it, and which callee it reaches
@@ -81,12 +82,34 @@ export func owno_note_returns(sink: *OwnoSink, ctx: *OwnoCtx) -> void {
         if m.kind == om_borrowed() && view_at < 0 { view_at = r; view = m }
     }
     if owned_at < 0 || view_at < 0 { return }
-    exprs: *Vector<ExprNode> = (*(*sink).module).exprs
-    first: ExprNode = vec_get(exprs, view_at)
-    second: ExprNode = vec_get(exprs, owned_at)
-    detail: string = f"a view of {owno_views_text(view)} at {owno_line((*sink).files, first.lo, first.lo)} and an owned value at {owno_line((*sink).files, first.lo, second.lo)}"
-    map_put((*sink).details, (*ctx).node.name, detail)
+    for j in 0..vec_len((*ctx).returns) { note_other(sink, ctx, vec_get((*ctx).returns, j), owned_at, view_at, view) }
 }
+
+// Each return's sentence names the return of the other kind
+func note_other(sink: *OwnoSink, ctx: *OwnoCtx, r: int64, owned_at: int64, view_at: int64, view: OwnMode) -> void {
+    exprs: *Vector<ExprNode> = (*(*sink).module).exprs
+    here: ExprNode = vec_get(exprs, r)
+    m: OwnMode = own_tree_whole(owno_mode(ctx, r))
+    owned_line: string = owno_line((*sink).files, here.lo, vec_get(exprs, owned_at).lo)
+    view_line: string = owno_line((*sink).files, here.lo, vec_get(exprs, view_at).lo)
+    views: string = owno_views_text(view)
+    name: string = owno_fn_name((*ctx).node.name)
+    why: string = "so its caller cannot tell whether to release the result"
+    mut text: string = ""
+    mut other: int64 = -1
+    if m.kind == om_owned() { other = view_at; text = f"'{name}' returns an owned value here{more_mark()} and a view of {views} at {view_line}, {why}; return an owned copy at {view_line} too, as in str_dup(...), or a view here" }
+    if m.kind == om_borrowed() { other = owned_at; text = f"'{name}' returns a view of {owno_views_text(m)} here{more_mark()} and an owned value at {owned_line}, {why}; return an owned copy here, as in str_dup(...), or a view at {owned_line} too" }
+    at: string = (*ctx).node.name + "@" + span_key(here.lo, here.hi)
+    if str_len(text) > 0 {
+        map_put((*sink).details, "sentence:" + at, text)
+        // Returns of one kind that disagree with the same return of the other are one cause
+        map_put((*sink).details, "cause:" + at, f"{(*ctx).node.name}|{m.kind}|{other}")
+    }
+    if !map_has((*sink).details, (*ctx).node.name) { map_put((*sink).details, (*ctx).node.name, f"a view of {views} at {view_line} and an owned value at {owned_line}") }
+}
+
+// Where a sentence counts the other returns that share its cause
+func more_mark() -> string { return "#more#" }
 
 // What a returned value views, for the sentence of a return the summary refuses
 func note_view(sink: *OwnoSink, ctx: *OwnoCtx, r: int64) -> void {
@@ -101,15 +124,16 @@ func note_view(sink: *OwnoSink, ctx: *OwnoCtx, r: int64) -> void {
  *  @params result - The summarized module
  *  @returns {void} - Appends one diagnostic per finding */
 export func owno_findings(sink: *OwnoSink, result: *OwnSumModule) -> void {
+    counts: *Map<string, int64> = cause_counts(sink, result)
     for i in 0..vec_len((*result).findings) {
         finding: OwnSumFinding = vec_get((*result).findings, i)
         // A row's own copy failure is reported where a program calls it, by the call's finding
         if str_eq(finding.rule, "G1") && in_std(sink, finding.lo) && !map_has((*sink).spans, span_key(finding.lo, finding.hi)) { continue }
-        if str_eq(finding.rule, "S2") && has_span(sink, finding.lo, finding.hi) { continue }
-        // One sentence per function names the lines of both kinds of return
-        if str_eq(finding.rule, "S2") && map_has((*sink).seen, "S2:" + finding.function) { continue }
-        if str_eq(finding.rule, "S2") { map_put((*sink).seen, "S2:" + finding.function, 1) }
-        msg: string = finding_text(sink, finding)
+        // Every distinct cause of an undecided result is reported once, at its first return
+        cause: string = "S2#" + cause_of(sink, finding)
+        if str_eq(finding.rule, "S2") && map_has((*sink).seen, cause) { continue }
+        if str_eq(finding.rule, "S2") { map_put((*sink).seen, cause, 1) }
+        msg: string = with_count(finding_text(sink, finding), unwrap_or(map_get(counts, cause), 1))
         key: string = span_key(finding.lo, finding.hi) + ":" + msg
         if map_has((*sink).seen, key) { continue }
         map_put((*sink).seen, key, 1)
@@ -118,20 +142,35 @@ export func owno_findings(sink: *OwnoSink, result: *OwnSumModule) -> void {
     }
 }
 
+// How many returns share each cause of an undecided result
+func cause_counts(sink: *OwnoSink, result: *OwnSumModule) -> *Map<string, int64> {
+    counts: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len((*result).findings) {
+        finding: OwnSumFinding = vec_get((*result).findings, i)
+        if !str_eq(finding.rule, "S2") { continue }
+        cause: string = "S2#" + cause_of(sink, finding)
+        map_put(counts, cause, unwrap_or(map_get(counts, cause), 0) + 1)
+    }
+    return counts
+}
+
+// A return that disagrees with another names that cause; any other is its own
+func cause_of(sink: *OwnoSink, finding: OwnSumFinding) -> string {
+    at: string = finding.function + "@" + span_key(finding.lo, finding.hi)
+    return unwrap_or(map_get((*sink).details, "cause:" + at), at)
+}
+
+func with_count(msg: string, count: int64) -> string {
+    if count <= 1 { return replace_all(msg, more_mark(), "") }
+    if count == 2 { return replace_all(msg, more_mark(), " (and at one more return)") }
+    return replace_all(msg, more_mark(), f" (and at {count - 1} more returns)")
+}
+
 func frame_text(sink: *OwnoSink, finding: OwnSumFinding, name: string, text: string) -> string {
     fix: string = "return an owned copy, or move the value out of its owner with move(...)"
     views: string = unwrap_or(map_get((*sink).details, "return:" + span_key(finding.lo, finding.hi)), "")
     if str_len(views) == 0 { return f"this returns {text}, which views storage that '{name}' releases when it returns, a local or a temporary; {fix}" }
     return f"this returns a view of {views}, which '{name}' releases when it returns; {fix}"
-}
-
-// Whether a refusal already sits on this span, the one a result's join failure repeats
-func has_span(sink: *OwnoSink, lo: int64, hi: int64) -> bool {
-    for i in 0..vec_len((*sink).diags) {
-        d: SpanDiagnostic = vec_get((*sink).diags, i)
-        if d.lo == lo && d.hi == hi { return true }
-    }
-    return false
 }
 
 func finding_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
@@ -149,6 +188,10 @@ func finding_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
 }
 
 func result_text(sink: *OwnoSink, finding: OwnSumFinding, name: string) -> string {
+    match map_get((*sink).details, "sentence:" + finding.function + "@" + span_key(finding.lo, finding.hi)) {
+        Some(sentence) => { return sentence }
+        None => {}
+    }
     match map_get((*sink).details, finding.function) {
         Some(detail) => { return f"'{name}' returns {detail}, so its caller cannot tell whether to release the result; return an owned copy, as in str_dup(...), on the view's path, or a view on every path" }
         None => {}
