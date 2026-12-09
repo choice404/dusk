@@ -14,7 +14,11 @@
 @import ownostate
 @import ownoflowdata
 @import ownoevent
+@import ownocall
+@import ownowrite
 @import ownoflow
+@import ownodefer
+@import ownoexit
 
 /** Walks an expression in evaluation order: names are reads, move and free of a name
  *  are owner events after the read, the right operand of && and || runs on one path
@@ -37,15 +41,16 @@ export func owno_flow_expr(f: *OwnoFlow, id: int64) -> void {
     if s == xs_tuple() || s == xs_array() || s == xs_fstr() { flow_list(f, e.a, e.b, 1); return }
     if s == xs_struct() { flow_list(f, e.b + 1, e.c / 2, 2); return }
     if s == xs_call() { flow_call(f, id, e); return }
-    flow_blocks(f, e)
+    flow_blocks(f, id, e)
 }
 
-func flow_blocks(f: *OwnoFlow, e: ExprNode) -> void {
+func flow_blocks(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     kind: int64 = e.kind
     if kind == xk_lambda() || kind == xk_do() { return }
     if kind == xk_ifexpr() { owno_flow_branches(f, e.a, e.b, e.c); return }
     if kind == xk_match() { owno_flow_match(f, e.a, e.b, e.c); return }
-    if kind == xk_await() || kind == xk_incdec() || kind == xk_try() { owno_flow_expr(f, e.a); return }
+    if kind == xk_await() { owno_flow_expr(f, e.a); owno_end_reachable(f, id, "the await", false); return }
+    if kind == xk_incdec() || kind == xk_try() { owno_flow_expr(f, e.a); return }
     if kind == xk_collect() { owno_flow_expr(f, e.b); return }
 }
 
@@ -67,6 +72,7 @@ func flow_list(f: *OwnoFlow, offset: int64, count: int64, stride: int64) -> void
 func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     owno_flow_expr(f, e.a)
     flow_list(f, e.b, e.c, 1)
+    owno_call_events(f, id)
     ctx: *OwnoCtx = (*f).ctx
     base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, id))
     is_free: bool = str_eq(base, "free") || str_eq(base, "debug_free")
@@ -74,13 +80,22 @@ func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     argument: int64 = own_arg_for_param((*ctx).env, id, 0)
     if argument < 0 { return }
     a: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
-    if own_expr_shape(a.kind) != xs_ident() || !owno_typed(ctx, argument) { return }
-    if !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { return }
+    mut event: string = "moved"
+    if is_free { event = "freed" }
+    // A place moved or freed is a write of that place
+    if own_expr_shape(a.kind) != xs_ident() {
+        if !owno_pinned_place(f, argument, event) { owno_write_events(f, argument, e.hi - 1, owno_src(ctx, id)) }
+        return
+    }
+    if !owno_typed(ctx, argument) || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { return }
     key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
     if str_len(key) == 0 { return }
     m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
     // A static binding copies on move, and a view's move or free is refused by itself
     if m.kind == om_static() { return }
+    if owno_pinned(f, key, argument, event) { return }
+    // Freeing a value another handle may reach releases its type
+    if is_free { owno_type_events(f, argument, e.hi - 1, owno_src(ctx, id)) }
     mut how: int64 = ow_move()
     if is_free { how = ow_free() }
     // The event sits at the call's last byte, after the reads its operand makes

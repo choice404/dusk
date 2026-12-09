@@ -1,0 +1,275 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownoflowexpr
+@import ownoexit
+
+/** Opens a block's exit list
+ *  @params f - The walk
+ *  @returns {void} - Pushes an empty list */
+export func owno_frame_open(f: *OwnoFlow) -> void {
+    vec_push((*f).frames, alloc(OwnoFrame { exits: alloc(vec_new()) }))
+}
+
+/** Closes the innermost block: its exit list runs when the walk reaches the block's
+ *  end, and the pins its defers set are let go
+ *  @params f - The walk
+ *  @returns {void} - Pops the list */
+export func owno_frame_close(f: *OwnoFlow) -> void {
+    count: int64 = vec_len((*f).frames)
+    if count == 0 { return }
+    frame: *OwnoFrame = vec_get((*f).frames, count - 1)
+    if !(*f).state.is_dead { run_exits(f, frame, -1) }
+    unpin(f, frame)
+    vec_pop((*f).frames)
+}
+
+/** Joins a binding to the innermost exit list once its initializer finishes
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {void} - Appends to the list */
+export func owno_frame_bind(f: *OwnoFlow, key: string) -> void {
+    count: int64 = vec_len((*f).frames)
+    if count > 0 { vec_push((*vec_get((*f).frames, count - 1)).exits, "b:" + key) }
+}
+
+/** Runs the exit lists of every block a return or a jump leaves, innermost first
+ *  @params f - The walk
+ *  @params depth - How many blocks stay open
+ *  @params at - The exit's offset
+ *  @returns {void} - Advances the state through each exit */
+export func owno_exit_to(f: *OwnoFlow, depth: int64, at: int64) -> void {
+    mut k: int64 = vec_len((*f).frames) - 1
+    while k >= depth && !(*f).state.is_dead {
+        run_exits(f, vec_get((*f).frames, k), at)
+        unpin(f, vec_get((*f).frames, k))
+        k--
+    }
+}
+
+/** Whether a defer will free a binding, so no event on it may come first
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {bool} - true when a defer frees it */
+export func owno_pin_frees(f: *OwnoFlow, key: string) -> bool {
+    match map_get((*f).state.pins, key) {
+        Some(word) => { return owno_word_how(word) == ow_free() }
+        None => {}
+    }
+    return false
+}
+
+// An exit list runs in the reverse of the order it was joined: each binding's release
+// ends every view of it, and each defer's body runs against the state that reaches it
+func run_exits(f: *OwnoFlow, frame: *OwnoFrame, at: int64) -> void {
+    mut i: int64 = vec_len((*frame).exits) - 1
+    while i >= 0 {
+        entry: string = vec_get((*frame).exits, i)
+        rest: string = substring(entry, 2, str_len(entry))
+        if starts_with(entry, "b:") { release_binding(f, rest, at) }
+        if starts_with(entry, "d:") { run_defer(f, string_to_id(rest)) }
+        i--
+    }
+}
+
+func string_to_id(text: string) -> int64 {
+    value, e := parse_int(text)
+    if e.exists() { return -1 }
+    return value
+}
+
+// A binding's release at the end of its block ends every view of what it held: an
+// owner's value, unless every path moved it away, and the storage the frame keeps for
+// it. A view binding releases nothing, so a copy of it outlives its block.
+func release_binding(f: *OwnoFlow, key: string, at: int64) -> void {
+    is_owner: bool = owno_is_owner(f, key)
+    match map_get((*f).state.moved, key) {
+        Some(word) => { if owno_word_sure(word) == os_sure() { return } }
+        None => {}
+    }
+    views: *Map<string, OwnMode> = (*f).state.views
+    cause: string = f"the release of '{owno_name(key)}' at the end of its block"
+    for i in 0..map_len(views) {
+        view: string = map_key_at(views, i)
+        if str_eq(view, key) || !reads_binding(map_val_at(views, i), key, is_owner) { continue }
+        owno_end(f, view, key, owno_word(at, ow_scope(), os_sure()), cause)
+    }
+}
+
+func reads_binding(view: OwnMode, key: string, is_owner: bool) -> bool {
+    if is_owner && own_dset_has(view.d, key) { return true }
+    for i in 0..vec_len(view.roots) {
+        r: OwnRoot = vec_get(view.roots, i)
+        if own_root_is_frame(r) && str_eq(r.name, key) { return true }
+    }
+    return false
+}
+
+// Where a defer sits, as the offset of the expression it defers
+func deferred_at(f: *OwnoFlow, s: StmtNode) -> int64 {
+    return vec_get((*(*(*(*f).ctx).env).ast).exprs, s.a).lo
+}
+
+// A defer's body runs at the exit, its reads judged against the state there
+func run_defer(f: *OwnoFlow, id: int64) -> void {
+    if id < 0 { return }
+    s: StmtNode = vec_get((*(*(*(*f).ctx).env).ast).stmts, id)
+    earlier: int64 = (*f).exit_defer
+    (*f).exit_defer = deferred_at(f, s)
+    owno_flow_expr(f, s.a)
+    (*f).exit_defer = earlier
+}
+
+/** Judges a defer statement: a defer that frees a binding needs it live on every path,
+ *  and every binding its body reads, or frees, is pinned until the block ends
+ *  @params f - The walk
+ *  @params id - The sk_defer statement
+ *  @returns {void} - Pins its reads and joins it to the exit list */
+export func owno_defer(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    s: StmtNode = vec_get((*(*(*ctx).env).ast).stmts, id)
+    released: string = freed_binding(ctx, s.a)
+    if str_len(released) > 0 { check_live(f, s, released) }
+    reads: *Vector<string> = alloc(vec_new())
+    owno_collect_reads(ctx, s.a, reads)
+    for i in 0..vec_len(reads) {
+        key: string = vec_get(reads, i)
+        mut how: int64 = ow_move()
+        if str_eq(key, released) { how = ow_free() }
+        map_put((*f).state.pins, key, owno_word(deferred_at(f, s), how, os_sure()))
+    }
+    count: int64 = vec_len((*f).frames)
+    if count > 0 { vec_push((*vec_get((*f).frames, count - 1)).exits, "d:" + int_to_string(id)) }
+}
+
+// The binding a deferred free(x) releases, "" when the defer frees no binding
+func freed_binding(ctx: *OwnoCtx, deferred: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, deferred)
+    if own_expr_shape(e.kind) != xs_call() { return "" }
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, deferred))
+    if !str_eq(base, "free") && !str_eq(base, "debug_free") { return "" }
+    argument: int64 = own_arg_for_param((*ctx).env, deferred, 0)
+    if argument < 0 || own_expr_shape(vec_get((*module).exprs, argument).kind) != xs_ident() { return "" }
+    return unwrap_or(map_get((*(*ctx).env).idents, argument), "")
+}
+
+func check_live(f: *OwnoFlow, s: StmtNode, key: string) -> void {
+    match map_get((*f).state.moved, key) {
+        Some(word) => {
+            owno_at((*f).ctx, s.a, live_text(f, s, key, word))
+            map_remove((*f).state.moved, key)
+        }
+        None => {}
+    }
+}
+
+// A defer in a loop body that freed the binding in an earlier turn meets it released
+func live_text(f: *OwnoFlow, s: StmtNode, key: string, word: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    at: int64 = owno_word_at(word)
+    here: int64 = deferred_at(f, s)
+    line: string = owno_line((*ctx).files, here, at)
+    deferred: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, s.a)
+    if at >= deferred.lo && at < deferred.hi {
+        return f"'{name}' may have been released by the defer at {owno_line((*ctx).files, here, here)} in the previous turn of this loop; reseat {name} before the defer, or put the defer after the loop"
+    }
+    mut how: string = "may have been moved"
+    if owno_word_sure(word) == os_sure() { how = "was moved" }
+    if owno_word_how(word) == ow_free() { how = "may have been released" }
+    if owno_word_how(word) == ow_free() && owno_word_sure(word) == os_sure() { how = "was released" }
+    return f"'{name}' {how} at {line}; a defer can release only a value live on every path"
+}
+
+// The pins of a closing block's defers end with it
+func unpin(f: *OwnoFlow, frame: *OwnoFrame) -> void {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    for i in 0..vec_len((*frame).exits) {
+        entry: string = vec_get((*frame).exits, i)
+        if !starts_with(entry, "d:") { continue }
+        id: int64 = string_to_id(substring(entry, 2, str_len(entry)))
+        if id < 0 { continue }
+        reads: *Vector<string> = alloc(vec_new())
+        owno_collect_reads((*f).ctx, vec_get((*module).stmts, id).a, reads)
+        for j in 0..vec_len(reads) { map_remove((*f).state.pins, vec_get(reads, j)) }
+    }
+}
+
+/** Refuses an owner event on a binding a defer pins: one a defer reads cannot be moved,
+ *  released, or reassigned before the defer runs, and one a defer frees cannot be
+ *  moved, freed again, reassigned, or returned at all
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params id - The expression the event is reported at
+ *  @params event - "moved", "freed", "reassigned", or "returned"
+ *  @returns {bool} - true when refused */
+export func owno_pinned(f: *OwnoFlow, key: string, id: int64, event: string) -> bool {
+    if (*f).exit_defer >= 0 { return false }
+    match map_get((*f).state.pins, key) {
+        Some(word) => {
+            owno_at((*f).ctx, id, pin_text(f, key, id, word, event))
+            return true
+        }
+        None => {}
+    }
+    return false
+}
+
+func pin_text(f: *OwnoFlow, key: string, id: int64, word: int64, event: string) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    line: string = owno_line((*ctx).files, e.lo, owno_word_at(word))
+    if owno_word_how(word) != ow_free() {
+        mut verb: string = event
+        if str_eq(event, "freed") { verb = "released" }
+        return f"'{name}' is read by the defer at {line}, which runs when this block ends; it cannot be {verb} before then"
+    }
+    if str_eq(event, "returned") { return f"'{name}' is released by the defer at {line}; it cannot be returned, since the defer frees it before the caller sees it; drop the defer" }
+    if str_eq(event, "freed") { return f"'{name}' is released by the defer at {line}; it cannot be freed again" }
+    return f"'{name}' is released by the defer at {line}; it cannot be {event}"
+}
+
+/** Collects the bindings an expression reads, the way a deferred body reads them
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @params out - The keys, each once
+ *  @returns {void} - Appends to out */
+export func owno_collect_reads(ctx: *OwnoCtx, id: int64, out: *Vector<string>) -> void {
+    if id < 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { add_read(ctx, id, out); return }
+    if s == xs_unary() { owno_collect_reads(ctx, e.b, out); return }
+    if s == xs_binary() { owno_collect_reads(ctx, e.b, out); owno_collect_reads(ctx, e.c, out); return }
+    if s == xs_field() { owno_collect_reads(ctx, e.a, out); return }
+    if s == xs_index() || s == xs_range() { owno_collect_reads(ctx, e.a, out); owno_collect_reads(ctx, e.b, out); return }
+    if s == xs_tuple() || s == xs_array() || s == xs_fstr() { collect_list(ctx, e.a, e.b, 1, out); return }
+    if s == xs_struct() { collect_list(ctx, e.b + 1, e.c / 2, 2, out); return }
+    if s == xs_call() { owno_collect_reads(ctx, e.a, out); collect_list(ctx, e.b, e.c, 1, out) }
+}
+
+func collect_list(ctx: *OwnoCtx, offset: int64, count: int64, stride: int64, out: *Vector<string>) -> void {
+    kids: *Vector<int64> = (*(*(*ctx).env).ast).kids
+    for i in 0..count { owno_collect_reads(ctx, vec_get(kids, offset + i * stride), out) }
+}
+
+func add_read(ctx: *OwnoCtx, id: int64, out: *Vector<string>) -> void {
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    if str_len(key) > 0 && !vec_contains(out, key) { vec_push(out, key) }
+}

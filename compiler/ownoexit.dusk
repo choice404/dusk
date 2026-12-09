@@ -1,0 +1,108 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownbind
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumstate
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownoflowexpr
+@import ownodefer
+
+/** Walks a return: its value is computed first, an owner it names leaves with it, then
+ *  every block it leaves runs its exit list, and only then does the caller see what
+ *  the value views, so a view the exits end is refused at the return
+ *  @params f - The walk
+ *  @params id - The sk_return statement
+ *  @params value - The returned expression, -1 for none
+ *  @returns {void} - Leaves the point unreached */
+export func owno_return(f: *OwnoFlow, id: int64, value: int64) -> void {
+    owno_flow_expr(f, value)
+    if (*f).state.is_dead { return }
+    ctx: *OwnoCtx = (*f).ctx
+    hidden: string = "__return@" + int_to_string(id)
+    mut at: int64 = -1
+    if value >= 0 { at = vec_get((*(*(*ctx).env).ast).exprs, value).lo }
+    if value >= 0 { hold_result(f, hidden, value) }
+    owno_exit_to(f, 0, at)
+    if value >= 0 && !(*f).state.is_dead { owno_use_key(f, value, hidden) }
+    (*f).state = owno_state_dead()
+}
+
+// The result an exit must not end: an owner returned by name leaves its binding, which
+// its block then does not release, and a view is held until the exits have run
+func hold_result(f: *OwnoFlow, hidden: string, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
+    m: OwnMode = own_tree_whole(owno_mode(ctx, value))
+    if own_expr_shape(e.kind) == xs_ident() && m.kind != om_borrowed() {
+        key: string = unwrap_or(map_get((*(*ctx).env).idents, value), "")
+        if str_len(key) == 0 || owno_pinned(f, key, value, "returned") { return }
+        if owno_is_owner(f, key) { map_put((*f).state.moved, key, owno_word(e.lo, ow_move(), os_sure())) }
+        return
+    }
+    if m.kind != om_borrowed() { return }
+    // A view of this frame's own storage is refused where it is returned, whatever runs
+    // after; what the exits can still end is a view of the caller's storage
+    for i in 0..vec_len(m.roots) { if own_root_is_frame(vec_get(m.roots, i)) { return } }
+    map_put((*f).origins, hidden, value)
+    owno_bind_mode(f, hidden, m)
+}
+
+/** Whether a binding owns what it holds, so its reassignment or the end of its block
+ *  releases a value: a let whose initializer is owned
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {bool} - true for an owner */
+export func owno_is_owner(f: *OwnoFlow, key: string) -> bool {
+    return map_has((*f).owners, key)
+}
+
+/** Records whether a let binding owns its value
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - Its initializer, -1 for none
+ *  @returns {void} - Updates the walk */
+export func owno_note_owner(f: *OwnoFlow, key: string, value: int64) -> void {
+    map_remove((*f).owners, key)
+    if value < 0 || starts_with(key, "__") { return }
+    if own_tree_whole(owno_mode((*f).ctx, value)).kind == om_owned() { map_put((*f).owners, key, 1) }
+}
+
+/** Refuses a store into, or a move or a free of, a member of a binding a defer will
+ *  free: the defer releases the binding whole, so its members cannot change before then
+ *  @params f - The walk
+ *  @params target - The place
+ *  @params event - "reassigned", "moved", or "freed"
+ *  @returns {bool} - true when refused */
+export func owno_pinned_place(f: *OwnoFlow, target: int64, event: string) -> bool {
+    if map_len((*f).state.pins) == 0 { return false }
+    root: string = owno_root_key((*f).ctx, target)
+    if str_len(root) == 0 || !owno_pin_frees(f, root) { return false }
+    return owno_pinned(f, root, target, event)
+}
+
+/** The binding a place is rooted at, through fields, elements, and dereferences, or ""
+ *  for a place rooted at no binding of this body
+ *  @params ctx - The body under judgment
+ *  @params id - The place
+ *  @returns {string} - The binding's key */
+export func owno_root_key(ctx: *OwnoCtx, id: int64) -> string {
+    if id < 0 { return "" }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return unwrap_or(map_get((*(*ctx).env).idents, id), "") }
+    if s == xs_field() || s == xs_index() { return owno_root_key(ctx, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return owno_root_key(ctx, e.b) }
+    return ""
+}

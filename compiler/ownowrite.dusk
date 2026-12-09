@@ -1,0 +1,119 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownreach
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownocall
+@import ownoexit
+
+/** The views a write ends: a store into an owning place, or a move or a free of one,
+ *  ends each view of this frame's roots that reads through the same root, and each
+ *  other view one of the write's release classes hits, the release of a type that may
+ *  hold what it reads included. A store into a plain member releases nothing, and the
+ *  walk keeps no site for it.
+ *  @params f - The walk
+ *  @params target - The place written, moved, or freed
+ *  @params at - The event's offset
+ *  @params cause - The event as a sentence names it
+ *  @returns {void} - Ends the views the write may release */
+export func owno_write_events(f: *OwnoFlow, target: int64, at: int64, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if !map_has((*ctx).sites, target) { return }
+    site: OwnSumSite = owno_site(ctx, target)
+    root: string = owno_root_key(ctx, target)
+    views: *Map<string, OwnMode> = (*f).state.views
+    for i in 0..map_len(views) {
+        key: string = map_key_at(views, i)
+        if !is_hit(f, key, map_val_at(views, i), site, target, root) { continue }
+        owno_end(f, key, root, owno_word(at, ow_free(), os_sure()), cause)
+    }
+}
+
+// A view of frame roots ends when the write is rooted at one of them, through any
+// handle that views it, and its path meets the view's; any other view ends when a
+// class of the write hits it
+func is_hit(f: *OwnoFlow, key: string, view: OwnMode, site: OwnSumSite, target: int64, root: string) -> bool {
+    if owno_frame_only(view) && (str_len(root) == 0 || !is_rooted(f, view, root)) { return false }
+    if owno_frame_only(view) && !paths_meet(f, key, target) { return false }
+    if site.is_top { return true }
+    ot: *OwnTypes = (*(*(*f).ctx).env).ot
+    for i in 0..vec_len(site.classes) {
+        if own_hit(ot, view.key, vec_get(site.classes, i)) != hit_none() { return true }
+    }
+    return false
+}
+
+// Whether a store's path meets the path a view was read from: one is a prefix of the
+// other. Only a view bound once, by a let that names a place, has a path the walk
+// knows; any other view's path is unknown and meets every store
+func paths_meet(f: *OwnoFlow, key: string, target: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin < 0 || map_has((*f).mutables, key) || starts_with(key, "__") { return true }
+    is_view_place, read := own_env_place((*ctx).env, origin)
+    is_store_place, written := own_env_place((*ctx).env, target)
+    if !is_view_place || !is_store_place || !str_eq(read.root, written.root) { return true }
+    mut shorter: int64 = vec_len(read.steps)
+    if vec_len(written.steps) < shorter { shorter = vec_len(written.steps) }
+    for i in 0..shorter {
+        a: OwnStep = vec_get(read.steps, i)
+        b: OwnStep = vec_get(written.steps, i)
+        if a.kind != b.kind { return true }
+        if a.kind == pe_field() && !str_eq(a.name, b.name) { return false }
+    }
+    return true
+}
+
+// A write through a binding reaches what that binding names or views
+func is_rooted(f: *OwnoFlow, view: OwnMode, root: string) -> bool {
+    if own_dset_has(view.d, root) { return true }
+    for i in 0..vec_len(view.roots) {
+        r: OwnRoot = vec_get(view.roots, i)
+        if str_eq(r.name, root) { return true }
+    }
+    match map_get((*f).state.views, root) {
+        Some(handle) => {
+            for j in 0..vec_len(handle.d) { if own_dset_has(view.d, vec_get(handle.d, j)) { return true } }
+        }
+        None => {}
+    }
+    return false
+}
+
+/** A release of a value another handle may reach is a release of its type: it ends
+ *  every view not of this frame's roots alone whose holder the type owns, the type
+ *  itself and a pointer's target included. A fresh value this frame alone owns is
+ *  reached by no other handle, so its release is no type event.
+ *  @params f - The walk
+ *  @params argument - The binding freed
+ *  @params at - The event's offset
+ *  @params cause - The event as a sentence names it
+ *  @returns {void} - Ends the views the release may reach */
+export func owno_type_events(f: *OwnoFlow, argument: int64, at: int64, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    if m.kind == om_owned() && m.share == sh_fresh() { return }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    released: OwnReach = own_oreach(ot, owno_ty(ctx, argument))
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
+    views: *Map<string, OwnMode> = (*f).state.views
+    for i in 0..map_len(views) {
+        view: OwnMode = map_val_at(views, i)
+        if owno_frame_only(view) || own_dset_has(view.d, key) { continue }
+        if !own_reach_ends(ot, view.key, released) { continue }
+        owno_end(f, map_key_at(views, i), "", owno_word(at, ow_free(), os_sure()), cause)
+    }
+}

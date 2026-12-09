@@ -1,0 +1,191 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownoread
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+
+/** The views a call ends: an argument whose parameter may release what a view reads
+ *  ends it (a view of a frame root only when the argument derives from that root), a
+ *  call of a function value ends what the value may reach, and a call that lets other
+ *  code run ends every view not rooted in this frame alone
+ *  @params f - The walk, past the call's arguments
+ *  @params id - The call
+ *  @returns {void} - Ends the views the call may release */
+export func owno_call_events(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = own_callee_name((*ctx).env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "free") || str_eq(base, "move") || str_eq(base, "debug_free") { return }
+    if starts_with(name, "fnvalue#") { owno_value_call(f, id); return }
+    match map_get((*(*ctx).env).recs, name) {
+        Some(record) => { record_events(f, id, name, record) }
+        None => {}
+    }
+}
+
+func record_events(f: *OwnoFlow, id: int64, name: string, record: *OwnRec) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    cause: string = owno_fn_name(name)
+    if (*record).pumps { owno_end_reachable(f, id, cause, false); return }
+    site: OwnSumSite = owno_site(ctx, id)
+    for i in 0..own_rec_param_count(record) {
+        p: OwnParamRec = own_rec_param(record, i)
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument < 0 { continue }
+        if p.calls { called_argument(f, id, argument, cause) }
+        if !p.releases_top && vec_len(p.releases) == 0 && vec_len(p.releases_reach) == 0 { continue }
+        end_hit(f, id, record, i, argument, site, cause)
+    }
+}
+
+// A function value passed where the callee calls it: a lambda literal or a known body
+// whose record releases nothing ends nothing, and anything else may do anything
+func called_argument(f: *OwnoFlow, id: int64, argument: int64, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    mut body: string = known_body(f, argument)
+    if e.kind == xk_lambda() { body = "lambda#" + int_to_string(argument) }
+    if str_len(body) == 0 { owno_end_reachable(f, id, cause, is_local_value(ctx, argument)); return }
+    match map_get((*(*ctx).env).recs, body) {
+        Some(called) => { if releases_any(called) { owno_end_reachable(f, id, cause, true) } }
+        None => { owno_end_reachable(f, id, cause, true) }
+    }
+}
+
+// Each view a parameter's release classes hit; one of frame roots only needs the
+// argument to derive from one of them
+func end_hit(f: *OwnoFlow, id: int64, record: *OwnRec, i: int64, argument: int64, site: OwnSumSite, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    ot: *OwnTypes = (*(*ctx).env).ot
+    views: *Map<string, OwnMode> = (*f).state.views
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for j in 0..map_len(views) {
+        view: OwnMode = map_val_at(views, j)
+        if !own_rec_param_hits(ot, record, i, view.key, site.anchors, site.holders) { continue }
+        if owno_frame_only(view) && !owno_derives(ctx, argument, view) { continue }
+        owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
+    }
+}
+
+/** What the walk saw at a call or a store, or an empty site
+ *  @params ctx - The body under judgment
+ *  @params id - The call or the place
+ *  @returns {OwnSumSite} - The site */
+export func owno_site(ctx: *OwnoCtx, id: int64) -> OwnSumSite {
+    match map_get((*ctx).sites, id) {
+        Some(site) => { return site }
+        None => {}
+    }
+    anchors: *Vector<OwnAnchor> = alloc(vec_new())
+    holders: *Vector<int64> = alloc(vec_new())
+    classes: *Vector<OwnRelClass> = alloc(vec_new())
+    return OwnSumSite { anchors: anchors, holders: holders, classes: classes, is_top: false }
+}
+
+/** Whether every root of a view lies in this frame, so only an event that reaches the
+ *  frame root can end it
+ *  @params view - The view's mode
+ *  @returns {bool} - true for a view of frame roots only */
+export func owno_frame_only(view: OwnMode) -> bool {
+    if vec_len(view.roots) == 0 { return false }
+    for i in 0..vec_len(view.roots) { if !own_root_is_frame(vec_get(view.roots, i)) { return false } }
+    return true
+}
+
+/** Whether an argument derives from what a view reads: it names, views, or shares a
+ *  root with it
+ *  @params ctx - The body under judgment
+ *  @params argument - The argument
+ *  @params view - The view's mode
+ *  @returns {bool} - true when the argument reaches the view's roots */
+export func owno_derives(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    if str_len(m.named) > 0 && own_dset_has(view.d, m.named) { return true }
+    for i in 0..vec_len(m.d) { if own_dset_has(view.d, vec_get(m.d, i)) { return true } }
+    for j in 0..vec_len(m.roots) {
+        for k in 0..vec_len(view.roots) { if own_root_eq(vec_get(m.roots, j), vec_get(view.roots, k)) { return true } }
+    }
+    return false
+}
+
+/** Ends every view a call that may do anything reaches: each one not rooted in this
+ *  frame alone, and with every_root each one at all
+ *  @params f - The walk
+ *  @params id - The call or the await
+ *  @params cause - The event as a sentence names it
+ *  @params every_root - Whether views of this frame's roots end too
+ *  @returns {void} - Ends the views */
+export func owno_end_reachable(f: *OwnoFlow, id: int64, cause: string, every_root: bool) -> void {
+    views: *Map<string, OwnMode> = (*f).state.views
+    e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, id)
+    for j in 0..map_len(views) {
+        if !every_root && owno_frame_only(map_val_at(views, j)) { continue }
+        owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
+    }
+}
+
+// A call of a function value: a local bound once to a lambda or a named function is
+// called through that body's record, and anything else may do anything
+func owno_value_call(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    callee: int64 = vec_get((*module).exprs, id).a
+    cause: string = f"the call of {owno_src(ctx, callee)}"
+    body: string = known_body(f, callee)
+    if str_len(body) == 0 { owno_end_reachable(f, id, cause, is_local_value(ctx, callee)); return }
+    match map_get((*(*ctx).env).recs, body) {
+        Some(record) => { if releases_any(record) { owno_end_reachable(f, id, cause, true) } }
+        None => { owno_end_reachable(f, id, cause, true) }
+    }
+}
+
+// The record a function value names: a named function, or a binding bound once, by a let,
+// to a lambda literal or a named function; "" otherwise
+func known_body(f: *OwnoFlow, callee: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, callee)
+    if own_expr_shape(e.kind) != xs_ident() { return "" }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, callee), "")
+    // A name no binding of this body declares is a named function
+    if str_len(key) == 0 { return ast_name(module, e.a) }
+    if map_has((*f).mutables, key) { return "" }
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin < 0 { return "" }
+    o: ExprNode = vec_get((*module).exprs, origin)
+    if o.kind == xk_lambda() { return "lambda#" + int_to_string(origin) }
+    if own_expr_shape(o.kind) == xs_ident() && !map_has((*(*ctx).env).idents, origin) { return ast_name(module, o.a) }
+    return ""
+}
+
+// A function value held in a local of this body, which may capture this frame's roots
+func is_local_value(ctx: *OwnoCtx, callee: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, callee)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, callee), "")
+    return str_len(key) > 0 && !owno_is_param(ctx, callee)
+}
+
+func releases_any(record: *OwnRec) -> bool {
+    if (*record).pumps { return true }
+    for i in 0..own_rec_param_count(record) {
+        p: OwnParamRec = own_rec_param(record, i)
+        if p.releases_top || vec_len(p.releases) > 0 || vec_len(p.releases_reach) > 0 || p.take || p.calls { return true }
+    }
+    return false
+}

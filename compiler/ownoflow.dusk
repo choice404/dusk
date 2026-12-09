@@ -15,6 +15,9 @@
 @import ownostate
 @import ownoflowdata
 @import ownoevent
+@import ownowrite
+@import ownodefer
+@import ownoexit
 @import ownoflowexpr
 
 /** Walks a body's control flow in program order for its owners' leaf states: a use
@@ -29,7 +32,8 @@ export func owno_flow(ctx: *OwnoCtx) -> void {
     free(f)
 }
 
-/** Walks a block's statements until one leaves the point unreached
+/** Walks a block's statements until one leaves the point unreached, then runs its
+ *  exit list when the walk falls through its end
  *  @params f - The walk
  *  @params body - The block
  *  @returns {void} - Advances the state */
@@ -37,10 +41,11 @@ export func owno_flow_block(f: *OwnoFlow, body: int64) -> void {
     if body < 0 { return }
     module: *Ast = (*(*(*f).ctx).env).ast
     block: BlockNode = vec_get((*module).blocks, body)
+    owno_frame_open(f)
     for i in 0..block.len {
-        if (*f).state.is_dead { return }
-        flow_statement(f, vec_get((*module).kids, block.off + i))
+        if !(*f).state.is_dead { flow_statement(f, vec_get((*module).kids, block.off + i)) }
     }
+    owno_frame_close(f)
 }
 
 func flow_statement(f: *OwnoFlow, id: int64) -> void {
@@ -48,17 +53,26 @@ func flow_statement(f: *OwnoFlow, id: int64) -> void {
     s: StmtNode = vec_get((*module).stmts, id)
     if s.kind == sk_let() { flow_let(f, s); return }
     if s.kind == sk_assign() { owno_flow_expr(f, s.b); flow_target(f, s.a, s.b); return }
-    if s.kind == sk_assign_op() { owno_flow_expr(f, s.b); owno_flow_expr(f, s.c); return }
+    if s.kind == sk_assign_op() { flow_assign_op(f, s); return }
     if s.kind == sk_dassign() { owno_flow_expr(f, s.a); flow_targets(f, s); return }
-    if s.kind == sk_return() { owno_flow_expr(f, s.a); (*f).state = owno_state_dead(); return }
+    if s.kind == sk_return() { owno_return(f, id, s.a); return }
     if s.kind == sk_expr() { owno_flow_expr(f, s.a); return }
     if s.kind == sk_if() { owno_flow_branches(f, s.a, s.b, s.c); return }
     if s.kind == sk_while() { flow_loop(f, s.a, s.b, OwnoHead { binder: "", hidden: "", iterand: -1 }); return }
     if s.kind == sk_for() { flow_for(f, id, s); return }
     if s.kind == sk_match() { owno_flow_match(f, s.a, s.b, s.c); return }
-    if s.kind == sk_break() { flow_jump(f, true); return }
-    if s.kind == sk_continue() { flow_jump(f, false); return }
-    // A defer runs when the block ends; its reads are judged by the defer rules
+    if s.kind == sk_break() { flow_jump(f, true, s.a); return }
+    if s.kind == sk_continue() { flow_jump(f, false, s.a); return }
+    if s.kind == sk_defer() { owno_defer(f, id) }
+}
+
+// An update in place overwrites an owning place the way an assignment does
+func flow_assign_op(f: *OwnoFlow, s: StmtNode) -> void {
+    owno_flow_expr(f, s.b)
+    owno_flow_expr(f, s.c)
+    ctx: *OwnoCtx = (*f).ctx
+    target: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, s.b)
+    owno_write_events(f, s.b, target.lo, f"the assignment to {owno_src(ctx, s.b)}")
 }
 
 func flow_let(f: *OwnoFlow, s: StmtNode) -> void {
@@ -69,9 +83,12 @@ func flow_let(f: *OwnoFlow, s: StmtNode) -> void {
         binding: BindNode = vec_get((*module).binds, bind_id)
         if is_discard(module, binding.name) { continue }
         key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+        if (s.d & 1) != 0 { map_put((*f).mutables, key, 1) }
         mut value: int64 = -1
         if s.b == 1 { value = s.c }
         owno_bind(f, key, value)
+        owno_note_owner(f, key, value)
+        owno_frame_bind(f, key)
     }
 }
 
@@ -80,9 +97,15 @@ func flow_let(f: *OwnoFlow, s: StmtNode) -> void {
 func flow_target(f: *OwnoFlow, target: int64, value: int64) -> void {
     ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
-    if own_expr_shape(e.kind) != xs_ident() { owno_flow_expr(f, target); return }
+    if own_expr_shape(e.kind) != xs_ident() {
+        owno_flow_expr(f, target)
+        owno_pinned_place(f, target, "reassigned")
+        owno_write_events(f, target, e.lo, f"the assignment to {owno_src(ctx, target)}")
+        return
+    }
     key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
     if str_len(key) == 0 { return }
+    if (owno_is_owner(f, key) || owno_pin_frees(f, key)) && owno_pinned(f, key, target, "reassigned") { return }
     owno_event(f, key, e.lo, ow_assign(), f"the assignment to '{owno_name(key)}'")
     owno_bind(f, key, value)
 }
@@ -163,7 +186,7 @@ func flow_for(f: *OwnoFlow, id: int64, s: StmtNode) -> void {
 // it moved is refused as maybe moved; one that still has not settled is refused
 func flow_loop(f: *OwnoFlow, condition: int64, body: int64, for_head: OwnoHead) -> void {
     entry: OwnoState = owno_state_copy((*f).state)
-    acc: *OwnoLoop = alloc(OwnoLoop { exits: owno_state_dead(), heads: owno_state_dead() })
+    acc: *OwnoLoop = alloc(OwnoLoop { exits: owno_state_dead(), heads: owno_state_dead(), depth: vec_len((*f).frames) })
     vec_push((*f).loops, acc)
     mut head: OwnoState = entry
     mut turn: int64 = 0
@@ -211,10 +234,12 @@ func is_true(f: *OwnoFlow, condition: int64) -> bool {
     return e.kind == xk_bool() && e.a != 0
 }
 
-func flow_jump(f: *OwnoFlow, is_break: bool) -> void {
+// A break or a continue runs the exit lists of the loop body's blocks it leaves
+func flow_jump(f: *OwnoFlow, is_break: bool, at: int64) -> void {
     count: int64 = vec_len((*f).loops)
     if count > 0 {
         acc: *OwnoLoop = vec_get((*f).loops, count - 1)
+        owno_exit_to(f, (*acc).depth, at)
         if is_break { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
         else { (*acc).heads = owno_state_join((*acc).heads, (*f).state) }
     }
