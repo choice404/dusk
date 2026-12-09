@@ -374,8 +374,17 @@ single run line. The special's name selects its handler.
   against `llvm-nm --defined-only`). It compares that set with the names between
   the `Runtime imports begin` and `Runtime imports end` comments in
   `compiler/libcalls.dusk`, the list an `export "C"` function's name is refused
-  against, and fails naming each name the runtime imports and the list lacks and
-  each name the list holds and nothing imports. Fewer than 100 imports fails too,
+  against, and fails naming each name the runtime imports and the list lacks. A
+  name the list holds and these objects do not import is printed and passes,
+  since the list also holds what the runtime imports at `-O0` and under
+  `-D_FORTIFY_SOURCE=2`. Where a wasi sysroot is present, `WASI_SYSROOT` or
+  `/usr/share/wasi-sysroot`, it then compiles `runtime/runtime.c` and
+  `runtime/wasm_shim.c` for `wasm32-wasip1` at `-O2` and `-O0` and fails naming
+  any import, less the stack pointer, heap base, and function table wasm-ld
+  defines, that no list between two `imports begin` and `imports end` comments
+  holds; without one it prints `export_table_runtime: the wasm32 objects
+  skipped, no wasi sysroot at <path>` and passes. Fewer than 100 native imports,
+  or 20 wasm32 ones, fails too,
   since the compile then produced nothing it was meant to. The list is this
   host's, Linux with glibc, so another C library fails the record by name.
 - The `dawn_*` family drives the dawn package tool against a project, a directory

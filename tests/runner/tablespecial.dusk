@@ -1,9 +1,11 @@
 // testrun tablespecial: export_table_runtime, which holds the compiler's list of the
-// C functions the runtime calls, the list an export "C" name is refused against, to
-// the runtime's own objects. It compiles every source runtime/SOURCES names the three
+// C names the runtime uses, the list an export "C" name is refused against, to the
+// runtime's own objects. It compiles every source runtime/SOURCES names the three
 // ways a build does, plain, with heap sites, and as a library, collects what the
-// objects import and do not define, and compares that with the names between the
-// two marker comments in compiler/libcalls.dusk, both ways.
+// objects import and do not define, and fails when they import a name missing from
+// the names between the runtime's two marker comments in compiler/libcalls.dusk.
+// Then, where this machine has a wasi sysroot, it compiles the two files a wasm32
+// program links the same way and checks them against every list in that file.
 
 @paradigm procedural
 
@@ -16,62 +18,118 @@ func table_dir() -> string {
     return "target/testrun/export_table"
 }
 
-// The commands that compile the runtime's objects three ways, plain, with heap sites,
-// and as a library, each one the way the driver compiles it
-func compile_runtime_script(d: string) -> string {
-    mut s: string = "rm -rf target/testrun/export_table && mkdir -p " + d + "/plain " + d + "/sites " + d + "/lib"
+// The commands that compile the runtime's objects into o three ways, plain, with heap
+// sites, and as a library, each one the way the driver compiles it
+func compile_runtime_script(o: string) -> string {
+    mut s: string = "mkdir -p " + o + "/plain " + o + "/sites " + o + "/lib"
     s += " && for src in $(grep -v '^#' runtime/SOURCES); do stem=${src%.c};"
-    s += " clang -c -pthread -O2 runtime/$src -o " + d + "/plain/$stem.o"
-    s += " && clang -c -pthread -O2 -DCOOL_HEAP_SITES runtime/$src -o " + d + "/sites/$stem.o"
-    s += " && clang -c -pthread -O2 -DCOOL_LIB_BUILD runtime/$src -o " + d + "/lib/$stem.o"
+    s += " clang -c -pthread -O2 runtime/$src -o " + o + "/plain/$stem.o"
+    s += " && clang -c -pthread -O2 -DCOOL_HEAP_SITES runtime/$src -o " + o + "/sites/$stem.o"
+    s += " && clang -c -pthread -O2 -DCOOL_LIB_BUILD runtime/$src -o " + o + "/lib/$stem.o"
     s += " || exit 1; done"
     return s
 }
 
-// The commands that write imports.txt, every name the objects use and none defines,
-// table.txt, the names libcalls.dusk lists, and the two differences
-func compare_script(d: string) -> string {
-    mut s: string = "llvm-nm -u " + d + "/*/*.o | awk 'NF == 2 { print $2 } NF == 1 && $1 !~ /:$/ { print $1 }' | LC_ALL=C sort -u > " + d + "/undefined.txt"
-    s += " && llvm-nm --defined-only " + d + "/*/*.o | awk 'NF == 3 { print $3 }' | LC_ALL=C sort -u > " + d + "/defined.txt"
-    s += " && LC_ALL=C comm -23 " + d + "/undefined.txt " + d + "/defined.txt > " + d + "/imports.txt"
-    s += " && sed -n '/Runtime imports begin/,/Runtime imports end/p' compiler/libcalls.dusk | grep -o '\"[^\"]*\"' | tr -d '\"' | LC_ALL=C sort -u > " + d + "/table.txt"
-    s += " && LC_ALL=C comm -23 " + d + "/imports.txt " + d + "/table.txt > " + d + "/missing.txt"
-    s += " && LC_ALL=C comm -13 " + d + "/imports.txt " + d + "/table.txt > " + d + "/extra.txt"
-    s += " && wc -l < " + d + "/imports.txt > " + d + "/count.txt"
+// The commands that write sub/imports.txt, every name the objects under sub use and
+// none of them defines, sub/table.txt, the names between the marker comments that
+// begin with begin, and sub/missing.txt and sub/extra.txt, the two differences
+func compare_script(d: string, sub: string, begin: string) -> string {
+    o: string = d + "/" + sub
+    mut s: string = "llvm-nm -u " + o + "/*/*.o | awk 'NF == 2 { print $2 } NF == 1 && $1 !~ /:$/ { print $1 }' | LC_ALL=C sort -u > " + o + "/undefined.txt"
+    s += " && llvm-nm --defined-only " + o + "/*/*.o | awk 'NF >= 3 { print $3 }' | LC_ALL=C sort -u > " + o + "/defined.txt"
+    s += " && LC_ALL=C comm -23 " + o + "/undefined.txt " + o + "/defined.txt | { grep -vxE '" + linker_names() + "' || true; } > " + o + "/imports.txt"
+    s += " && sed -n '/" + begin + " imports begin/,/imports end/p' compiler/libcalls.dusk | grep -o '\"[^\"]*\"' | tr -d '\"' | LC_ALL=C sort -u > " + o + "/table.txt"
+    s += " && LC_ALL=C comm -23 " + o + "/imports.txt " + o + "/table.txt > " + o + "/missing.txt"
+    s += " && LC_ALL=C comm -13 " + o + "/imports.txt " + o + "/table.txt > " + o + "/extra.txt"
+    s += " && wc -l < " + o + "/imports.txt > " + o + "/count.txt"
     return s
 }
 
-/** The runtime's objects import exactly the names compiler/libcalls.dusk lists as
- *  the runtime's, so an export "C" function can never take the name of a C function
- *  the runtime calls and the checker not know it. The objects must import at least
- *  100 names, so a compile that produced nothing is seen. The list is this host's,
+// The names wasm-ld defines for a module, its stack pointer, heap base, and function
+// table, which no C library holds and no export can take, as a grep pattern
+func linker_names() -> string {
+    return "__heap_base|__indirect_function_table|__stack_pointer|__memory_base|__table_base|__data_end"
+}
+
+// Reads one comparison: the empty string when the objects import nothing the table
+// lacks, else the reason. With is_shown the names the table holds and the objects do
+// not import are printed, since another optimization level imports them
+func table_verdict(o: string, label: string, least: int64, is_shown: bool) -> string {
+    count: int64 = slurp_int(o + "/count.txt")
+    if count < least {
+        return f"the {label} objects import {count} names, fewer than {least}, so the scan read nothing it was meant to"
+    }
+    missing: string = trim(slurp(o + "/missing.txt"))
+    if str_len(missing) > 0 {
+        return "the " + label + " objects import names compiler/libcalls.dusk does not list: " + replace_all(missing, "\n", ", ")
+    }
+    extra: string = trim(slurp(o + "/extra.txt"))
+    if is_shown && str_len(extra) > 0 {
+        println("export_table_runtime: listed, and not imported by the " + label + " objects: " + replace_all(extra, "\n", ", "))
+    }
+    return ""
+}
+
+// The native comparison: this host's objects against the runtime's list
+func export_table_native(d: string, err: string) -> string {
+    script: string = compile_runtime_script(d + "/native") + " && " + compare_script(d, "native", "Runtime")
+    rc: int64 = run("mkdir -p target/testrun && (" + script + ") 2> " + err)
+    if rc != 0 {
+        return "could not compile the runtime or read its objects: " + slurp(err)
+    }
+    return table_verdict(d + "/native", "runtime's", 100, true)
+}
+
+// The commands that compile the two files a wasm32 program links, at -O2 and -O0
+func compile_wasm_script(o: string, sysroot: string) -> string {
+    w: string = "--target=wasm32-wasip1 --sysroot=" + quote(sysroot)
+    mut s: string = "mkdir -p " + o + "/o2 " + o + "/o0"
+    s += " && clang " + w + " -O2 -c runtime/runtime.c -o " + o + "/o2/runtime.o"
+    s += " && clang " + w + " -O2 -c runtime/wasm_shim.c -o " + o + "/o2/wasm_shim.o"
+    s += " && clang " + w + " -O0 -c runtime/runtime.c -o " + o + "/o0/runtime.o"
+    s += " && clang " + w + " -O0 -c runtime/wasm_shim.c -o " + o + "/o0/wasm_shim.o"
+    return s
+}
+
+// The wasm32 comparison: the wasm32 objects against every list, skipped by name on
+// a machine with no wasi sysroot
+func export_table_wasm(d: string, err: string) -> string {
+    mut sysroot: string = env("WASI_SYSROOT")
+    if str_len(sysroot) == 0 {
+        sysroot = "/usr/share/wasi-sysroot"
+    }
+    if run("test -d " + quote(sysroot)) != 0 {
+        println(f"export_table_runtime: the wasm32 objects skipped, no wasi sysroot at {sysroot}")
+        return ""
+    }
+    o: string = d + "/wasm"
+    script: string = compile_wasm_script(o, sysroot) + " && " + compare_script(d, "wasm", "")
+    rc: int64 = run("(" + script + ") 2> " + err)
+    if rc != 0 {
+        return "could not compile the wasm32 runtime or read its objects: " + slurp(err)
+    }
+    return table_verdict(o, "wasm32", 20, false)
+}
+
+/** The runtime's objects import no name compiler/libcalls.dusk leaves out of the
+ *  runtime's list, so an export "C" function can never take the name of a C function
+ *  the runtime calls and the checker not know it. A name the list holds that these
+ *  objects do not import is printed and passes, since an -O0 or fortified build of
+ *  the runtime imports it. The native objects must import at least 100 names, and
+ *  the wasm32 ones, checked against every list where a wasi sysroot is present, at
+ *  least 20, so a compile that produced nothing is seen. The list is this host's,
  *  and on a host whose C library or compiler imports other names the record fails
  *  and names them.
  *  @return the empty string on success, else the reason */
 func export_table_runtime() -> string {
     d: string = table_dir()
     err: string = "target/testrun/export_table_err.txt"
-    rc: int64 = run("mkdir -p target/testrun && (" + compile_runtime_script(d) + " && " + compare_script(d) + ") 2> " + err)
-    if rc != 0 {
-        return "could not compile the runtime or read its objects: " + slurp(err)
+    run("rm -rf " + d)
+    native: string = export_table_native(d, err)
+    if str_len(native) > 0 {
+        return native
     }
-    count: int64 = slurp_int(d + "/count.txt")
-    if count < 100 {
-        return f"the runtime's objects import {count} names, fewer than 100, so the scan read nothing it was meant to"
-    }
-    missing: string = trim(slurp(d + "/missing.txt"))
-    extra: string = trim(slurp(d + "/extra.txt"))
-    mut why: string = ""
-    if str_len(missing) > 0 {
-        why = "the runtime imports names compiler/libcalls.dusk does not list: " + replace_all(missing, "\n", ", ")
-    }
-    if str_len(extra) > 0 {
-        if str_len(why) > 0 {
-            why = why + "; "
-        }
-        why = why + "compiler/libcalls.dusk lists names the runtime does not import: " + replace_all(extra, "\n", ", ")
-    }
-    return why
+    return export_table_wasm(d, err)
 }
 
 /** Whether a special name belongs to this family.
