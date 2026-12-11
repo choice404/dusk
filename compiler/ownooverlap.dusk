@@ -1,0 +1,103 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownoread
+@import ownocall
+@import ownoexit
+
+/** The call site overlap check: an argument that is a view is refused when another
+ *  argument's parameter may release what it views, or takes an owner it views, so a
+ *  callee may read its parameter views as stable against its other parameters
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @returns {void} - Reports each overlap it refuses */
+export func owno_call_overlap(ctx: *OwnoCtx, id: int64) -> void {
+    name: string = own_callee_name((*ctx).env, id)
+    if str_len(name) == 0 { return }
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "free") || str_eq(base, "debug_free") || str_eq(base, "move") || str_eq(base, "alloc") { return }
+    match map_get((*(*ctx).env).recs, name) {
+        Some(record) => { overlap(ctx, id, record) }
+        None => {}
+    }
+}
+
+func overlap(ctx: *OwnoCtx, id: int64, record: *OwnRec) -> void {
+    count: int64 = own_rec_param_count(record)
+    for j in 0..count {
+        view_arg: int64 = own_arg_for_param((*ctx).env, id, j)
+        if view_arg < 0 { continue }
+        view: OwnMode = own_tree_whole(owno_mode(ctx, view_arg))
+        if view.kind != om_borrowed() { continue }
+        for i in 0..count {
+            if i == j { continue }
+            if overlaps(ctx, id, record, i, view, j) { break }
+        }
+    }
+}
+
+// Whether parameter i may end the view argument j passes, reported when it may
+func overlaps(ctx: *OwnoCtx, id: int64, record: *OwnRec, i: int64, view: OwnMode, j: int64) -> bool {
+    other: int64 = own_arg_for_param((*ctx).env, id, i)
+    if other < 0 { return false }
+    view_arg: int64 = own_arg_for_param((*ctx).env, id, j)
+    callee: string = owno_src(ctx, vec_get((*(*(*ctx).env).ast).exprs, id).a)
+    taken: string = taken_owner(ctx, record, i, other)
+    if str_len(taken) > 0 && own_dset_has(view.d, taken) {
+        owno_at(ctx, view_arg, f"{owno_subject(ctx, view_arg)} is a view passed as {position(ctx, id, j)}, and {position(ctx, id, i)} hands '{owno_name(taken)}' to {callee}, which may release it while the view is in use; pass {owno_copy_fix(ctx, view_arg)} instead")
+        return true
+    }
+    if !releases(record, i) { return false }
+    site: OwnSumSite = owno_site(ctx, id)
+    if !own_rec_param_hits((*(*ctx).env).ot, record, i, view.key, site.anchors, site.holders) { return false }
+    // A view of this frame's roots alone is reached only through an argument that derives from them
+    if is_frame_view(view) && !owno_derives(ctx, other, view) { return false }
+    owno_at(ctx, view_arg, f"{owno_subject(ctx, view_arg)} is a view passed as {position(ctx, id, j)}, and {callee} may release what it views through {position(ctx, id, i)}; pass {owno_copy_fix(ctx, view_arg)} instead")
+    return true
+}
+
+// The owner a taking parameter receives by name, through move(x) or a bare name
+func taken_owner(ctx: *OwnoCtx, record: *OwnRec, i: int64, argument: int64) -> string {
+    if !own_rec_param(record, i).take { return "" }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) == xs_call() && str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, argument)), "move") {
+        return owno_root_key(ctx, own_arg_for_param((*ctx).env, argument, 0))
+    }
+    return owno_named_owner(ctx, argument)
+}
+
+func releases(record: *OwnRec, i: int64) -> bool {
+    p: OwnParamRec = own_rec_param(record, i)
+    return p.releases_top || vec_len(p.releases) > 0 || vec_len(p.releases_reach) > 0
+}
+
+// Whether every root of a view lies in this frame
+func is_frame_view(view: OwnMode) -> bool {
+    if vec_len(view.roots) == 0 { return false }
+    for i in 0..vec_len(view.roots) { if !own_root_is_frame(vec_get(view.roots, i)) { return false } }
+    return true
+}
+
+// The parameter as the call writes it: a method call's receiver is index 0 and its
+// written arguments count from 1, any other call's from index 0
+func position(ctx: *OwnoCtx, id: int64, index: int64) -> string {
+    callee: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, vec_get((*(*(*ctx).env).ast).exprs, id).a)
+    is_method: bool = own_expr_shape(callee.kind) == xs_field() && own_arg_for_param((*ctx).env, id, 0) == callee.a
+    if is_method && index == 0 { return "the receiver" }
+    if is_method { return "argument " + int_to_string(index) }
+    return "argument " + int_to_string(index + 1)
+}

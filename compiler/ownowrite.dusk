@@ -11,6 +11,7 @@
 @import ownreach
 @import ownleaf
 @import ownmode
+@import owncall
 @import ownsumdata
 @import ownodiag
 @import ownostate
@@ -34,20 +35,57 @@ export func owno_write_events(f: *OwnoFlow, target: int64, at: int64, cause: str
     if !map_has((*ctx).sites, target) { return }
     site: OwnSumSite = owno_site(ctx, target)
     root: string = owno_root_key(ctx, target)
+    is_inline: bool = is_inline_member(ctx, target)
     views: *Map<string, OwnMode> = (*f).state.views
     for i in 0..map_len(views) {
         key: string = map_key_at(views, i)
-        if !is_hit(f, key, map_val_at(views, i), site, target, root) { continue }
+        // A write into a member a binding holds inline releases what the member held,
+        // never the binding; through a pointer it reaches what the binding points at
+        if (is_inline && str_eq(key, root)) || !is_hit(f, key, map_val_at(views, i), site, target, root) { continue }
         owno_end(f, key, root, owno_word(at, ow_free(), os_sure()), cause)
     }
+}
+
+// A place reached through a call's result is rooted at what that result views, so a
+// write there reaches a view of this frame when the call derives from it
+func is_through_call(f: *OwnoFlow, target: int64, view: OwnMode) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    mut at: int64 = target
+    while at >= 0 {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, at)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_call() { return owno_derives(ctx, at, view) || argument_reaches(f, at, view) }
+        if s == xs_field() || s == xs_index() { at = e.a }
+        else if s == xs_unary() && e.a == uop_deref() { at = e.b }
+        else { return false }
+    }
+    return false
+}
+
+// Whether any argument of a call derives from what a view reads
+func argument_reaches(f: *OwnoFlow, id: int64, view: OwnMode) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument >= 0 && owno_derives(ctx, argument, view) { return true }
+    }
+    return false
+}
+
+// Whether a place is a member of its binding at no pointer hop
+func is_inline_member(ctx: *OwnoCtx, target: int64) -> bool {
+    ok, place := own_env_place((*ctx).env, target)
+    return ok && vec_len(place.steps) > 0 && own_place_hops(place) == 0
 }
 
 // A view of frame roots ends when the write is rooted at one of them, through any
 // handle that views it, and its path meets the view's; any other view ends when a
 // class of the write hits it
 func is_hit(f: *OwnoFlow, key: string, view: OwnMode, site: OwnSumSite, target: int64, root: string) -> bool {
-    if owno_frame_only(view) && (str_len(root) == 0 || !is_rooted(f, view, root)) { return false }
-    if owno_frame_only(view) && !paths_meet(f, key, target) { return false }
+    if owno_frame_only(f, view) && str_len(root) == 0 && !is_through_call(f, target, view) { return false }
+    if owno_frame_only(f, view) && str_len(root) > 0 && !is_rooted(f, view, root) { return false }
+    if owno_frame_only(f, view) && !paths_meet(f, key, target) { return false }
     if site.is_top { return true }
     ot: *OwnTypes = (*(*(*f).ctx).env).ot
     for i in 0..vec_len(site.classes) {
@@ -112,7 +150,7 @@ export func owno_type_events(f: *OwnoFlow, argument: int64, at: int64, cause: st
     views: *Map<string, OwnMode> = (*f).state.views
     for i in 0..map_len(views) {
         view: OwnMode = map_val_at(views, i)
-        if owno_frame_only(view) || own_dset_has(view.d, key) { continue }
+        if owno_frame_only(f, view) || own_dset_has(view.d, key) { continue }
         if !own_reach_ends(ot, view.key, released) { continue }
         owno_end(f, map_key_at(views, i), "", owno_word(at, ow_free(), os_sure()), cause)
     }

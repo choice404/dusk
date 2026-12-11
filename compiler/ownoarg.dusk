@@ -30,10 +30,25 @@ export func owno_call(ctx: *OwnoCtx, id: int64) -> void {
     if str_eq(base, "move") { owno_move(ctx, own_arg_for_param(env, id, 0)); return }
     if str_eq(base, "alloc") { owno_alloc(ctx, own_arg_for_param(env, id, 0)); return }
     if str_len(name) == 0 { return }
+    if thread_lambda(ctx, id, base) { return }
     match map_get((*env).recs, name) {
         Some(record) => { takes(ctx, id, record) }
         None => {}
     }
+}
+
+// A lambda another thread runs captures by the thread rules, which this check does not
+// apply yet; it refuses the crossing by name rather than judge it as a local closure
+func thread_lambda(ctx: *OwnoCtx, id: int64, base: string) -> bool {
+    if !str_eq(base, "spawn") && !str_eq(base, "submit") { return false }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument < 0 || vec_get((*(*(*ctx).env).ast).exprs, argument).kind != xk_lambda() { continue }
+        owno_at(ctx, argument, f"the owner check does not judge what a {base} lambda captures yet: another thread runs it, and --own does not apply the thread rules, so it refuses the program rather than pass the thread unjudged; check this file without --own until threads are judged")
+        return true
+    }
+    return false
 }
 
 func takes(ctx: *OwnoCtx, id: int64, record: *OwnRec) -> void {
@@ -53,7 +68,7 @@ func take_argument(ctx: *OwnoCtx, record: *OwnRec, index: int64, argument: int64
     is_view, leaf := owno_borrowed_leaf(ctx, argument)
     if is_view && owno_is_param(ctx, argument) {
         name: string = owno_src(ctx, argument)
-        owno_at(ctx, argument, f"{callee} takes {position}, and '{name}' is borrowed from the caller; pass {owno_copy_fix(ctx, argument)}, or take '{name}' with move({name})")
+        owno_at(ctx, argument, f"{callee} takes {position}, and '{name}' is borrowed from {owno_lender(ctx, argument)}; pass {owno_copy_fix(ctx, argument)}, or take '{name}' with move({name})")
         return
     }
     if is_view {
@@ -92,8 +107,32 @@ export func owno_free(ctx: *OwnoCtx, argument: int64) -> void {
     if m.kind == om_static() { owno_at(ctx, argument, f"cannot free {owno_src(ctx, argument)}: it holds a static value, a literal or a leaked value, which is never released; remove the free"); return }
     ok, place := own_env_place(env, argument)
     if ok && vec_len(place.steps) > 0 { member_release(ctx, argument, place, "freeing", "release"); return }
+    // A member of what a call's handle points at is freed where it lives, as it is
+    // through a binding of that handle
+    if !ok && is_handle_member(ctx, argument) { return }
     if m.kind != om_borrowed() { return }
     free_view(ctx, argument, m, ok)
+}
+
+// Whether a place reads a member through the pointer a call returns, (*f(x)).a
+func is_handle_member(ctx: *OwnoCtx, id: int64) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    mut at: int64 = id
+    mut has_step: bool = false
+    while at >= 0 {
+        e: ExprNode = vec_get((*module).exprs, at)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_field() || s == xs_index() { at = e.a; has_step = true }
+        else if s == xs_unary() && e.a == uop_deref() { return has_step && is_pointer_call(ctx, e.b) }
+        else { return false }
+    }
+    return false
+}
+
+func is_pointer_call(ctx: *OwnoCtx, id: int64) -> bool {
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, id).kind) != xs_call() { return false }
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_ptr()
 }
 
 func free_view(ctx: *OwnoCtx, argument: int64, m: OwnMode, is_place: bool) -> void {

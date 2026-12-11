@@ -16,6 +16,7 @@
 @import ownoevent
 @import ownoflowexpr
 @import ownoexit
+@import ownodeferplace
 
 /** Opens a block's exit list
  *  @params f - The walk
@@ -143,16 +144,36 @@ export func owno_defer(f: *OwnoFlow, id: int64) -> void {
     s: StmtNode = vec_get((*(*(*ctx).env).ast).stmts, id)
     released: string = freed_binding(ctx, s.a)
     if str_len(released) > 0 { check_live(f, s, released) }
+    released_place(f, s.a)
     reads: *Vector<string> = alloc(vec_new())
     owno_collect_reads(ctx, s.a, reads)
     for i in 0..vec_len(reads) {
         key: string = vec_get(reads, i)
         mut how: int64 = ow_move()
         if str_eq(key, released) { how = ow_free() }
+        // Of two defers on one binding the one that frees it decides what may happen first
+        if owno_pin_frees(f, key) { continue }
         map_put((*f).state.pins, key, owno_word(deferred_at(f, s), how, os_sure()))
     }
     count: int64 = vec_len((*f).frames)
     if count > 0 { vec_push((*vec_get((*f).frames, count - 1)).exits, "d:" + int_to_string(id)) }
+}
+
+// A deferred move or free of a member runs before every defer written ahead of it, so
+// one of those that reads the member would read it released
+func released_place(f: *OwnoFlow, deferred: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, deferred)
+    if own_expr_shape(e.kind) != xs_call() { return }
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, deferred))
+    is_free: bool = str_eq(base, "free") || str_eq(base, "debug_free")
+    if !is_free && !str_eq(base, "move") { return }
+    argument: int64 = own_arg_for_param((*ctx).env, deferred, 0)
+    if argument < 0 || own_expr_shape(vec_get((*module).exprs, argument).kind) == xs_ident() { return }
+    mut event: string = "moved"
+    if is_free { event = "freed" }
+    owno_read_pinned_place(f, argument, event)
 }
 
 // The binding a deferred free(x) releases, "" when the defer frees no binding
@@ -240,8 +261,22 @@ func pin_text(f: *OwnoFlow, key: string, id: int64, word: int64, event: string) 
         return f"'{name}' is read by the defer at {line}, which runs when this block ends; it cannot be {verb} before then"
     }
     if str_eq(event, "returned") { return f"'{name}' is released by the defer at {line}; it cannot be returned, since the defer frees it before the caller sees it; drop the defer" }
+    if !is_binding(ctx, id) { return member_pin_text(ctx, id, name, line, event) }
     if str_eq(event, "freed") { return f"'{name}' is released by the defer at {line}; it cannot be freed again" }
     return f"'{name}' is released by the defer at {line}; it cannot be {event}"
+}
+
+// A member of a binding a defer releases: the defer runs after the change and reads
+// the binding whole
+func member_pin_text(ctx: *OwnoCtx, id: int64, name: string, line: string, event: string) -> string {
+    mut verb: string = event
+    if str_eq(event, "moved") { verb = "moved out" }
+    if str_eq(event, "freed") { verb = "released" }
+    return f"{owno_src(ctx, id)} is part of '{name}', which the defer at {line} releases when this block ends; it cannot be {verb} before then; drop the defer and release '{name}' after the change"
+}
+
+func is_binding(ctx: *OwnoCtx, id: int64) -> bool {
+    return own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, id).kind) == xs_ident()
 }
 
 /** Collects the bindings an expression reads, the way a deferred body reads them

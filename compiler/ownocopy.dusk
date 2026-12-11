@@ -1,0 +1,144 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownhit
+@import ownsumdata
+@import ownodiag
+@import ownoread
+
+/** Judges the value positions one expression owns: each member of a struct literal,
+ *  an array literal, a tuple, and a variant's payload, and each branch tail of an if
+ *  or a match used as a value, holds what it is given, so a named owner there is
+ *  copied, which only move hands over. Every expression is judged once, so a value
+ *  position nested in another is judged where it stands
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {void} - Reports what it refuses */
+export func owno_copies(ctx: *OwnoCtx, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_struct() { struct_members(ctx, id, e); return }
+    if s == xs_array() { list_members(ctx, id, e, element_want(ctx, id)); return }
+    if s == xs_tuple() { tuple_members(ctx, id, e); return }
+    if s == xs_call() { payload_members(ctx, id, e); return }
+    if s == xs_ifexpr() { branch_tail(ctx, id, e.b); branch_tail(ctx, id, e.c); return }
+    if s == xs_match() { arm_tails(ctx, id, e); return }
+    if is_no_holder(s) { return }
+    fault_raise(FaultClass.Internal, "internal: the owner copy judgment met an expression shape it does not list")
+}
+
+// The shapes that hold no value of their own: a read, an operator, a place, a call's
+// own result, a lambda (its captures are borrowed), and the forms the passes remove
+func is_no_holder(s: int64) -> bool {
+    if s == xs_literal() || s == xs_str() || s == xs_ident() || s == xs_unary() || s == xs_binary() { return true }
+    if s == xs_field() || s == xs_index() || s == xs_range() || s == xs_lambda() || s == xs_do() { return true }
+    if s == xs_await() || s == xs_sizeof() || s == xs_collect() || s == xs_fstr() || s == xs_incdec() { return true }
+    return s == xs_zero() || s == xs_try()
+}
+
+func struct_members(ctx: *OwnoCtx, id: int64, e: ExprNode) -> void {
+    a: *Ast = (*(*ctx).env).ast
+    sname: string = base_type_name(ast_name(a, e.a))
+    mut i: int64 = 0
+    while i < e.c {
+        want: int64 = own_field_type((*(*ctx).env).ot, sname, ast_name(a, vec_get((*a).kids, e.b + i)))
+        member(ctx, id, vec_get((*a).kids, e.b + i + 1), want)
+        i = i + 2
+    }
+}
+
+func list_members(ctx: *OwnoCtx, id: int64, e: ExprNode, want: int64) -> void {
+    kids: *Vector<int64> = (*(*(*ctx).env).ast).kids
+    for i in 0..e.b { member(ctx, id, vec_get(kids, e.a + i), want) }
+}
+
+func tuple_members(ctx: *OwnoCtx, id: int64, e: ExprNode) -> void {
+    kids: *Vector<int64> = (*(*(*ctx).env).ast).kids
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    t: int64 = owno_ty(ctx, id)
+    for i in 0..e.b {
+        mut want: int64 = -1
+        if t >= 0 && ty_get(arena, t).kind == tyk_tuple() && i < ty_get(arena, t).len { want = vec_get((*arena).kids, ty_get(arena, t).off + i) }
+        member(ctx, id, vec_get(kids, e.a + i), want)
+    }
+}
+
+// A variant's payloads; any other call's arguments are judged by its record
+func payload_members(ctx: *OwnoCtx, id: int64, e: ExprNode) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, id)
+    if str_len(name) == 0 || map_has((*env).recs, name) { return }
+    if str_len(variant_owner((*(*env).ot).sigs, name)) == 0 { return }
+    wants: *Vector<int64> = own_payload_wants(env, name, e.c)
+    for i in 0..e.c { member(ctx, id, vec_get((*(*env).ast).kids, e.b + i), vec_get(wants, i)) }
+}
+
+func element_want(ctx: *OwnoCtx, id: int64) -> int64 {
+    t: int64 = owno_ty(ctx, id)
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    if t < 0 || ty_get(arena, t).kind != tyk_array() { return -1 }
+    return ty_get(arena, t).a
+}
+
+func arm_tails(ctx: *OwnoCtx, id: int64, e: ExprNode) -> void {
+    a: *Ast = (*(*ctx).env).ast
+    for i in 0..e.c { branch_tail(ctx, id, vec_get((*a).arms, vec_get((*a).kids, e.b + i)).body) }
+}
+
+// One member: a named owner stored as itself is copied; one converted to a view, a
+// fixed array to a slice or a value to an interface, is viewed, not copied
+func member(ctx: *OwnoCtx, holder: int64, value: int64, want: int64) -> void {
+    named: string = owno_named_owner(ctx, value)
+    if str_len(named) == 0 || starts_with(named, "__") { return }
+    if owno_converts_types(ctx, want, owno_ty(ctx, value)) { return }
+    owno_at(ctx, value, f"cannot copy the owning {owno_ty_text(ctx, value)} '{named}' into {holder_text(ctx, holder)}; store move({named}) there to hand it over, or {owno_keep_fix(ctx, value, named)}")
+}
+
+func branch_tail(ctx: *OwnoCtx, holder: int64, block: int64) -> void {
+    value: int64 = own_block_tail((*(*ctx).env).ast, block)
+    if value < 0 { return }
+    named: string = owno_named_owner(ctx, value)
+    if str_len(named) == 0 || starts_with(named, "__") { return }
+    word: string = holder_text(ctx, holder)
+    owno_at(ctx, value, f"{word} yields the owning {owno_ty_text(ctx, value)} '{named}' by name, which copies it; yield move({named}) to hand it over, or {owno_keep_fix(ctx, value, named)}")
+}
+
+/** Judges a destructuring of a named tuple, `a, b := t` or `a, b = t`: each name takes
+ *  a member, so a member that owns is copied unless the tuple is moved
+ *  @params ctx - The body under judgment
+ *  @params value - The destructured value
+ *  @returns {void} - Reports what it refuses */
+export func owno_tuple_copy(ctx: *OwnoCtx, value: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
+    if own_expr_shape(e.kind) != xs_ident() { return }
+    tree: OwnModeTree = owno_mode(ctx, value)
+    for i in 0..vec_len(tree.leaves) {
+        m: OwnMode = vec_get(tree.leaves, i)
+        if m.kind == om_owned() && str_len(m.named) > 0 && !starts_with(m.named, "__") {
+            name: string = owno_src(ctx, value)
+            owno_at(ctx, value, f"destructuring '{name}' copies its owning member {vec_get(tree.paths, i)}; destructure move({name}) to hand its members over, or copy that member first")
+            return
+        }
+    }
+}
+
+func holder_text(ctx: *OwnoCtx, holder: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, holder)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_struct() { return f"this {owno_ty_text(ctx, holder)} literal" }
+    if s == xs_array() { return "this array literal" }
+    if s == xs_tuple() { return "this tuple" }
+    if s == xs_call() { return f"the payload of {owno_src(ctx, e.a)}" }
+    if s == xs_match() { return "this match" }
+    return "this if"
+}

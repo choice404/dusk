@@ -5,6 +5,7 @@
 @import std.map
 @import std.functional.maybe
 @import ast
+@import tysigs
 @import ownclass
 @import ownroot
 @import ownhit
@@ -32,9 +33,29 @@ export func owno_call_events(f: *OwnoFlow, id: int64) -> void {
     base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
     if str_eq(base, "free") || str_eq(base, "move") || str_eq(base, "debug_free") { return }
     if starts_with(name, "fnvalue#") { owno_value_call(f, id); return }
+    hand_arguments(f, id, name)
     match map_get((*(*ctx).env).recs, name) {
         Some(record) => { record_events(f, id, name, record) }
         None => {}
+    }
+}
+
+// A call of an async function hands its arguments to a future whose body runs at a
+// later await, so what they reach is shared from the call on, and a view of it is no
+// longer one only this frame can end
+func hand_arguments(f: *OwnoFlow, id: int64, name: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    sigs: *TypeSigs = (*(*(*ctx).env).ot).sigs
+    if !sig_has_fn(sigs, name) || !sig_fn(sigs, name).is_async { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument < 0 { continue }
+        root: string = owno_root_key(ctx, argument)
+        if str_len(root) > 0 { map_put((*f).handed, root, id) }
+        m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+        if str_len(m.named) > 0 { map_put((*f).handed, m.named, id) }
+        for k in 0..vec_len(m.d) { map_put((*f).handed, vec_get(m.d, k), id) }
     }
 }
 
@@ -77,7 +98,7 @@ func end_hit(f: *OwnoFlow, id: int64, record: *OwnRec, i: int64, argument: int64
     for j in 0..map_len(views) {
         view: OwnMode = map_val_at(views, j)
         if !own_rec_param_hits(ot, record, i, view.key, site.anchors, site.holders) { continue }
-        if owno_frame_only(view) && !owno_derives(ctx, argument, view) { continue }
+        if owno_frame_only(f, view) && !owno_derives(ctx, argument, view) { continue }
         owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
     }
 }
@@ -97,13 +118,20 @@ export func owno_site(ctx: *OwnoCtx, id: int64) -> OwnSumSite {
     return OwnSumSite { anchors: anchors, holders: holders, classes: classes, is_top: false }
 }
 
-/** Whether every root of a view lies in this frame, so only an event that reaches the
- *  frame root can end it
+/** Whether every root of a view lies in this frame and no other code holds it, so only
+ *  an event that reaches the frame root can end it. A binding handed to an async call
+ *  is held by that call's future too
+ *  @params f - The walk
  *  @params view - The view's mode
- *  @returns {bool} - true for a view of frame roots only */
-export func owno_frame_only(view: OwnMode) -> bool {
+ *  @returns {bool} - true for a view of fresh, unshared frame roots only */
+export func owno_frame_only(f: *OwnoFlow, view: OwnMode) -> bool {
     if vec_len(view.roots) == 0 { return false }
-    for i in 0..vec_len(view.roots) { if !own_root_is_frame(vec_get(view.roots, i)) { return false } }
+    for i in 0..vec_len(view.roots) {
+        root: OwnRoot = vec_get(view.roots, i)
+        if !own_root_is_frame(root) { return false }
+        if root.kind == rk_local() && map_has((*f).handed, root.name) { return false }
+    }
+    for i in 0..vec_len(view.d) { if map_has((*f).handed, vec_get(view.d, i)) { return false } }
     return true
 }
 
@@ -135,7 +163,7 @@ export func owno_end_reachable(f: *OwnoFlow, id: int64, cause: string, every_roo
     e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, id)
     for j in 0..map_len(views) {
         view: OwnMode = map_val_at(views, j)
-        if !every_root && owno_frame_only(view) && !argument_derives(f, id, view) { continue }
+        if !every_root && owno_frame_only(f, view) && !argument_derives(f, id, view) { continue }
         owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
     }
 }
@@ -182,7 +210,8 @@ func known_body(f: *OwnoFlow, callee: int64) -> string {
     if origin < 0 { return "" }
     o: ExprNode = vec_get((*module).exprs, origin)
     if o.kind == xk_lambda() { return "lambda#" + int_to_string(origin) }
-    if own_expr_shape(o.kind) == xs_ident() && !map_has((*(*ctx).env).idents, origin) { return ast_name(module, o.a) }
+    // The name table keeps an empty key for a name no binding declares
+    if own_expr_shape(o.kind) == xs_ident() && str_len(unwrap_or(map_get((*(*ctx).env).idents, origin), "")) == 0 { return ast_name(module, o.a) }
     return ""
 }
 

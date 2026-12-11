@@ -8,7 +8,9 @@
 @import ast
 @import ty
 @import tysigs
+@import tcown
 @import ownclass
+@import ownhit
 @import ownmode
 @import ownsumdata
 @import ownsumwalk
@@ -31,6 +33,18 @@ export func own_sum_ground_complete(types: *OwnTypes, module: *Ast, table: *Map<
         for j in 0..vec_len(events) { complete_event(env, vec_get(events, j)) }
         own_sum_drop_events(node)
     }
+    complete_lambdas(env, graph)
+}
+
+// A lambda the ground pass never visits, one spawn or a thread call takes, has the
+// function type its written parameters and result spell
+func complete_lambdas(env: *OwnModeEnv, graph: *OwnSumGraph) -> void {
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 || map_has((*env).expr_ty, node.lambda_id) || node.result < 0 { continue }
+        if vec_contains(node.types, -1) { continue }
+        map_put((*env).expr_ty, node.lambda_id, ty_func((*(*env).ot).ty, node.types, node.result))
+    }
 }
 
 func complete_event(env: *OwnModeEnv, event: OwnSumEvent) -> void {
@@ -48,7 +62,8 @@ func complete_expression(env: *OwnModeEnv, id: int64) -> void {
     shape: int64 = own_expr_shape(expression.kind)
     if shape == xs_call() {
         // G1: an unvisited async operand can hide a local with a declaration's name
-        if map_has((*env).expr_ty, id) { complete_callee(env, expression.a) }
+        if is_open(env, id) { complete_async_call(env, id, expression) }
+        else { complete_callee(env, expression.a) }
         return
     }
     if shape == xs_struct() { complete_fields(env, expression); return }
@@ -57,12 +72,26 @@ func complete_expression(env: *OwnModeEnv, id: int64) -> void {
         return
     }
     if shape == xs_literal() || shape == xs_ident() || shape == xs_unary() || shape == xs_binary() { return }
-    if shape == xs_field() || shape == xs_index() || shape == xs_range() || shape == xs_tuple() { return }
+    if shape == xs_field() { complete_future_field(env, id, expression); return }
+    if shape == xs_index() || shape == xs_range() || shape == xs_tuple() { return }
     if shape == xs_array() || shape == xs_lambda() || shape == xs_match() { return }
     if shape == xs_ifexpr() || shape == xs_do() || shape == xs_await() || shape == xs_sizeof() { return }
     if shape == xs_collect() || shape == xs_fstr() || shape == xs_incdec() || shape == xs_zero() { return }
     if expression.kind == xk_try() { return }
     fault_raise(FaultClass.Internal, "internal: ground memo completion met an unknown expression kind")
+}
+
+// The two words of a future handle, h and gen, read as the library's Future declares
+// them in each instance mono made; the ground pass leaves a future's fields open
+func complete_future_field(env: *OwnModeEnv, id: int64, expression: ExprNode) -> void {
+    if !is_open(env, id) { return }
+    base: int64 = own_expr_ty(env, expression.a)
+    if base < 0 || ty_get((*(*env).ot).ty, base).kind != tyk_future() { return }
+    // Every instance of Future declares h and gen alike, whatever its element
+    instances: *Map<string, int64> = (*(*(*env).ot).sigs).future_elems
+    if map_len(instances) == 0 { return }
+    declared: int64 = own_field_type((*env).ot, map_key_at(instances, 0), ast_name((*env).ast, expression.b))
+    if declared >= 0 { map_put((*env).expr_ty, id, declared) }
 }
 
 func complete_callee(env: *OwnModeEnv, id: int64) -> void {
@@ -81,16 +110,79 @@ func complete_callee(env: *OwnModeEnv, id: int64) -> void {
     map_put((*env).expr_ty, id, ty_func((*(*env).ot).ty, parameters, result))
 }
 
+// The ground pass leaves the operand of async_run and of an await unvisited. A call
+// there of an async function names its declaration, since a local is never async, and
+// makes the future of the declared result
+func complete_async_call(env: *OwnModeEnv, id: int64, expression: ExprNode) -> void {
+    callee: ExprNode = vec_get((*(*env).ast).exprs, expression.a)
+    if callee.kind != xk_ident() { complete_value_call(env, id, expression.a); return }
+    signatures: *TypeSigs = (*(*env).ot).sigs
+    name: string = ast_name((*env).ast, callee.a)
+    if !sig_has_fn(signatures, name) || !sig_fn(signatures, name).is_async { return }
+    map_put((*env).expr_ty, id, ty_future((*(*env).ot).ty, sig_fn(signatures, name).raw_ret))
+    complete_callee(env, expression.a)
+}
+
+// The declared type of a struct field a field expression reads, -1 for another form
+func field_type(env: *OwnModeEnv, id: int64) -> int64 {
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_field() { return -1 }
+    t: *TyArena = (*(*env).ot).ty
+    mut base: int64 = own_expr_ty(env, e.a)
+    if base >= 0 && ty_get(t, base).kind == tyk_ptr() { base = ty_get(t, base).a }
+    if base < 0 || ty_get(t, base).kind != tyk_named() { return -1 }
+    return own_field_type((*env).ot, ty_name(t, base), ast_name((*env).ast, e.b))
+}
+
+// Whether the ground pass left an expression untyped or typed it unknown
+func is_open(env: *OwnModeEnv, id: int64) -> bool {
+    known: int64 = own_expr_ty(env, id)
+    return known < 0 || ty_get((*(*env).ot).ty, known).kind == tyk_unknown()
+}
+
+// A call through a function value a field holds, (h.run)(), whose result the value's
+// own type states, behind a collector or not
+func complete_value_call(env: *OwnModeEnv, id: int64, callee: int64) -> void {
+    t: *TyArena = (*(*env).ot).ty
+    mut held: int64 = own_expr_ty(env, callee)
+    if is_open(env, callee) { held = field_type(env, callee) }
+    if held >= 0 && ty_get(t, held).kind == tyk_collector() { held = ty_get(t, held).a }
+    if held < 0 || ty_get(t, held).kind != tyk_func() || ty_get(t, held).a < 0 { return }
+    map_put((*env).expr_ty, id, ty_get(t, held).a)
+}
+
 func complete_statement(env: *OwnModeEnv, id: int64) -> void {
     statement: StmtNode = vec_get((*(*env).ast).stmts, id)
     kind: int64 = statement.kind
-    if kind == sk_let() { complete_allocation(env, statement); return }
+    if kind == sk_let() { complete_await(env, statement); complete_allocation(env, statement); return }
     if kind == sk_assign() { complete_context(env, statement.b, own_expr_ty(env, statement.a)); return }
     if kind == sk_assign_op() || kind == sk_dassign() { return }
     if kind == sk_return() || kind == sk_expr() || kind == sk_defer() { return }
     if kind == sk_if() || kind == sk_while() || kind == sk_for() || kind == sk_match() { return }
     if kind == sk_break() || kind == sk_continue() { return }
     fault_raise(FaultClass.Internal, "internal: ground memo completion met an unknown statement kind")
+}
+
+// A let of an await, whose value the ground pass binds name by name and never keeps:
+// a tuple result spreads over as many names, two names take the result and its error,
+// and one name the result
+func complete_await(env: *OwnModeEnv, statement: StmtNode) -> void {
+    module: *Ast = (*env).ast
+    value: ExprNode = vec_get((*module).exprs, statement.c)
+    if value.kind != xk_await() || map_has((*env).expr_ty, statement.c) { return }
+    operand: ExprNode = vec_get((*module).exprs, value.a)
+    if operand.kind == xk_call() && !map_has((*env).expr_ty, value.a) { complete_async_call(env, value.a, operand) }
+    t: *TyArena = (*(*env).ot).ty
+    future: int64 = own_expr_ty(env, value.a)
+    if future < 0 || ty_get(t, future).kind != tyk_future() { return }
+    element: int64 = ty_get(t, future).a
+    if statement.b == 2 && ty_get(t, element).kind != tyk_tuple() {
+        pair: *Vector<int64> = alloc(vec_new())
+        vec_push(pair, element); vec_push(pair, ty_error(t))
+        map_put((*env).expr_ty, statement.c, ty_tuple(t, pair))
+        return
+    }
+    map_put((*env).expr_ty, statement.c, element)
 }
 
 func complete_allocation(env: *OwnModeEnv, statement: StmtNode) -> void {
@@ -122,6 +214,7 @@ func complete_context(env: *OwnModeEnv, id: int64, declared: int64) -> void {
         map_put((*env).expr_ty, id, declared)
         return
     }
+    if value.kind == xk_ifexpr() || value.kind == xk_match() { complete_branches(env, id, value, declared); return }
     if value.kind != xk_call() { return }
     callee: ExprNode = vec_get((*module).exprs, value.a)
     if callee.kind != xk_ident() { return }
@@ -131,6 +224,18 @@ func complete_context(env: *OwnModeEnv, id: int64, declared: int64) -> void {
     if (str_eq(name, "alloc") && value.c == 0) || str_eq(name, "alloc_bytes") {
         map_put((*env).expr_ty, id, declared)
     }
+}
+
+// A branch value written where a type is declared: each tail takes the declared type
+// as a direct value there would, and the branch value takes it when the ground pass
+// left it open, as it does when a branch leaves by return or when a tail is an
+// allocation the context types
+func complete_branches(env: *OwnModeEnv, id: int64, value: ExprNode, declared: int64) -> void {
+    module: *Ast = (*env).ast
+    for i in 0..branch_count(module, value) { complete_context(env, branch_tail_at(module, value, i), declared) }
+    known: int64 = own_expr_ty(env, id)
+    if known >= 0 && ty_get((*(*env).ot).ty, known).kind != tyk_unknown() { return }
+    map_put((*env).expr_ty, id, declared)
 }
 
 func is_literal_context(value: ExprNode, kind: int64) -> bool {

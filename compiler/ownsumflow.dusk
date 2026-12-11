@@ -32,6 +32,7 @@
 @import ownsumunknown
 @import ownsumclean
 @import ownsumloop
+@import ownsumenter
 
 /** Computes a ground body's S1 to S8 contract against current callee records
  *  @params shared - Captures, callees, types, and the current fixed point
@@ -73,6 +74,7 @@ func keep_modes(node: OwnSumNode, flow: *SumFlow) -> void {
     }
     map_put(node.sites, node.name, (*flow).sites)
     (*flow).sites = alloc(map_new())
+    own_sum_keep_bound(node, flow)
 }
 
 /** The expression modes of a body's last transfer, when the fixed point computed one
@@ -153,7 +155,7 @@ func flow_new(env: *OwnModeEnv, node: OwnSumNode) -> *SumFlow {
     record: *OwnRec = own_rec_new((*(*env).ot).ty, node.name, node.names, node.types, node.result)
     return alloc(SumFlow { paths: own_sum_paths_new(), env: env, mode_env: own_sum_mode_environment(env, node.events, node.builtin_names), node: node, effects: own_sum_effects_new(env, node, record), record: record,
         modes: modes, constant_modes: constant_modes, scopes: scopes, depth: 0, lambda_depth: 0,
-        loop_starts: starts, loop_states: states, loop_rounds: rounds, sites: alloc(map_new()), is_observed: true })
+        loop_starts: starts, loop_states: states, loop_rounds: rounds, sites: alloc(map_new()), bound: alloc(map_new()), is_observed: true })
 }
 
 func bind_parameters(flow: *SumFlow) -> void {
@@ -408,11 +410,14 @@ func bind_let(flow: *SumFlow, statement: StmtNode) -> void {
             note_declaration(flow, key)
             mut converted: OwnModeTree = tree
             if statement.b == 1 { converted = read_as(flow, statement.c, declared) }
+            // A ref views the place it names, whatever that place owns
+            if (statement.d & 2) != 0 { converted = own_sum_ref_tree(converted, statement.c) }
             bind_tree(flow, key, declared, converted, i, statement.b, (statement.d & 2) != 0)
             mut prefix: string = ""
             if statement.b > 1 { prefix = int_to_string(i) }
             own_sum_path_bind(flow, key, statement.c, prefix, declared)
             if statement.b == 1 { bind_origin_place(flow, key, statement.c, declared) }
+            own_sum_note_bound(flow, key)
         }
     }
 }
@@ -458,12 +463,17 @@ func assign_value(flow: *SumFlow, target: int64, value: int64) -> void {
     is_place, place := own_env_place(env, target)
     if !is_place || !map_has((*env).binds, place.root) { return }
     own_sum_assign_origin(flow, place.root, own_sum_stored_value(flow, value))
-    if vec_len(place.steps) > 0 { return }
+    if vec_len(place.steps) > 0 {
+        if own_place_hops(place) == 0 { join_member(flow, place.root, value) }
+        return
+    }
     binding: OwnBind = own_sum_binding_at((*env).binds, place.root, -1)
     mut old_mode: OwnMode = own_tree_whole(mode_at(flow, target))
     // An owner's earlier value is its own, so it joins as owned, not as a view of itself
     if binding.kind == bf_owner() { old_mode = own_mode_of(om_owned(), binding.share) }
-    new_mode: OwnMode = own_tree_whole(mode_at(flow, value))
+    // The value is read as the binding's type, so a fixed array assigned to a slice views it
+    new_mode: OwnMode = own_tree_whole(read_as(flow, value, binding.ty))
+    own_sum_note_assigned(flow, target, new_mode)
     // MD7 and MD7a: weak updates keep every value written on any path
     mut merged: OwnBind = binding_of(own_mode_join(old_mode, new_mode), binding.ty, false)
     if binding.kind == bf_raw() {
@@ -472,6 +482,23 @@ func assign_value(flow: *SumFlow, target: int64, value: int64) -> void {
     }
     merged.param = binding.param
     update_visible(flow, place.root, merged)
+}
+
+// A store into a member of a local aggregate joins the aggregate: it holds everything
+// it held and everything stored into it on any path, so a static aggregate that took
+// an owned member is owned, and one that took a view is a view
+func join_member(flow: *SumFlow, root: string, value: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    binding: OwnBind = own_sum_binding_at((*env).binds, root, -1)
+    if binding.kind != bf_static() && binding.kind != bf_view() && binding.kind != bf_owner() { return }
+    if binding.param >= 0 { return }
+    stored: OwnMode = own_tree_whole(mode_at(flow, value))
+    if stored.kind != om_owned() && stored.kind != om_borrowed() { return }
+    mut old_mode: OwnMode = own_read_binding(env, root, binding)
+    if binding.kind == bf_owner() { old_mode = own_mode_of(om_owned(), binding.share) }
+    mut merged: OwnBind = binding_of(own_mode_join(old_mode, stored), binding.ty, false)
+    merged.param = binding.param
+    update_visible(flow, root, merged)
 }
 
 func update_visible(flow: *SumFlow, name: string, binding: OwnBind) -> void {
@@ -510,6 +537,7 @@ func bind_pattern(flow: *SumFlow, id: int64, subject: int64) -> void {
             mut binding: OwnBind = binding_of(mode, binding_type(flow, name), false)
             binding.param = payload_parameter(flow, subject)
             map_put((*(*flow).env).binds, name, binding)
+            own_sum_note_bound(flow, name)
         }
     }
 }
@@ -522,11 +550,13 @@ func bind_for(flow: *SumFlow, id: int64) -> void {
     note_declaration(flow, name)
     mode: OwnMode = own_mode_as_borrow(own_tree_whole(mode_at(flow, statement.b)), statement.b)
     map_put((*(*flow).env).binds, name, for_binding(mode, binding_type(flow, name)))
+    own_sum_note_bound(flow, name)
     if statement.d != 0 {
         second: string = own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id)
         own_sum_bind_value((*flow).effects, second, statement.b)
         note_declaration(flow, second)
         map_put((*(*flow).env).binds, second, for_binding(mode, binding_type(flow, second)))
+        own_sum_note_bound(flow, second)
     }
 }
 

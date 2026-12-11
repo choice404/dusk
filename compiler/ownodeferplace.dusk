@@ -1,0 +1,99 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoexit
+
+/** Refuses a move or a free of a place a defer still to run reads: the defer reads the
+ *  place when its block ends, so what the place holds must last until then. A store is
+ *  not refused, since the defer then reads the value stored.
+ *  @params f - The walk
+ *  @params target - The place moved or freed
+ *  @params event - "moved" or "freed"
+ *  @returns {bool} - true when refused */
+export func owno_read_pinned_place(f: *OwnoFlow, target: int64, event: string) -> bool {
+    if (*f).exit_defer >= 0 { return false }
+    ctx: *OwnoCtx = (*f).ctx
+    root: string = owno_root_key(ctx, target)
+    if str_len(root) == 0 || !map_has((*f).state.pins, root) { return false }
+    for k in 0..vec_len((*f).frames) {
+        exits: *Vector<string> = (*vec_get((*f).frames, k)).exits
+        for i in 0..vec_len(exits) {
+            read: int64 = defer_read_meeting(f, vec_get(exits, i), root, target)
+            if read >= 0 { refuse(f, target, read, event); return true }
+        }
+    }
+    return false
+}
+
+// The place a defer's body reads that meets a target, -1 for none or for no defer
+func defer_read_meeting(f: *OwnoFlow, entry: string, root: string, target: int64) -> int64 {
+    if !starts_with(entry, "d:") { return -1 }
+    id, e := parse_int(substring(entry, 2, str_len(entry)))
+    if e.exists() { return -1 }
+    ctx: *OwnoCtx = (*f).ctx
+    places: *Vector<int64> = alloc(vec_new())
+    collect_places(ctx, vec_get((*(*(*ctx).env).ast).stmts, id).a, root, places)
+    for i in 0..vec_len(places) {
+        if places_meet(ctx, vec_get(places, i), target) { return vec_get(places, i) }
+    }
+    return -1
+}
+
+func refuse(f: *OwnoFlow, target: int64, read: int64, event: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    exprs: *Vector<ExprNode> = (*(*(*ctx).env).ast).exprs
+    line: string = owno_line((*ctx).files, vec_get(exprs, target).lo, vec_get(exprs, read).lo)
+    mut verb: string = "moved out"
+    if str_eq(event, "freed") { verb = "released" }
+    owno_at(ctx, target, f"{owno_src(ctx, read)} is read by the defer at {line}, which runs when this block ends; {owno_src(ctx, target)} cannot be {verb} before then; make the change after this block ends, or have the defer read a copy taken before it")
+}
+
+// The places rooted at one binding an expression reads, each outermost place once
+func collect_places(ctx: *OwnoCtx, id: int64, root: string, out: *Vector<int64>) -> void {
+    if id < 0 { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    is_place: bool = s == xs_ident() || s == xs_field() || s == xs_index() || (s == xs_unary() && e.a == uop_deref())
+    if is_place && str_eq(owno_root_key(ctx, id), root) { vec_push(out, id); return }
+    if s == xs_unary() { collect_places(ctx, e.b, root, out); return }
+    if s == xs_binary() { collect_places(ctx, e.b, root, out); collect_places(ctx, e.c, root, out); return }
+    if s == xs_field() { collect_places(ctx, e.a, root, out); return }
+    if s == xs_index() || s == xs_range() { collect_places(ctx, e.a, root, out); collect_places(ctx, e.b, root, out); return }
+    if s == xs_tuple() || s == xs_array() || s == xs_fstr() { collect_list(ctx, e.a, e.b, 1, root, out); return }
+    if s == xs_struct() { collect_list(ctx, e.b + 1, e.c / 2, 2, root, out); return }
+    if s == xs_call() { collect_places(ctx, e.a, root, out); collect_list(ctx, e.b, e.c, 1, root, out) }
+}
+
+func collect_list(ctx: *OwnoCtx, offset: int64, count: int64, stride: int64, root: string, out: *Vector<int64>) -> void {
+    kids: *Vector<int64> = (*(*(*ctx).env).ast).kids
+    for i in 0..count { collect_places(ctx, vec_get(kids, offset + i * stride), root, out) }
+}
+
+// Whether two places of one binding overlap: one path is a prefix of the other, two
+// different fields at one depth part them, and an element meets every element
+func places_meet(ctx: *OwnoCtx, a: int64, b: int64) -> bool {
+    is_a, pa := own_env_place((*ctx).env, a)
+    is_b, pb := own_env_place((*ctx).env, b)
+    if !is_a || !is_b || !str_eq(pa.root, pb.root) { return true }
+    mut shorter: int64 = vec_len(pa.steps)
+    if vec_len(pb.steps) < shorter { shorter = vec_len(pb.steps) }
+    for i in 0..shorter {
+        x: OwnStep = vec_get(pa.steps, i)
+        y: OwnStep = vec_get(pb.steps, i)
+        if x.kind != y.kind { return true }
+        if x.kind == pe_field() && !str_eq(x.name, y.name) { return false }
+    }
+    return true
+}

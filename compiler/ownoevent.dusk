@@ -6,9 +6,11 @@
 @import std.functional.maybe
 @import ast
 @import ownroot
+@import ownhit
 @import ownleaf
 @import ownmode
 @import ownsumdata
+@import ownsumenter
 @import ownodiag
 @import ownostate
 @import ownoflowdata
@@ -93,21 +95,91 @@ export func owno_event_key(view: string, word: int64) -> string {
     return view + "@" + int_to_string(owno_word_at(word))
 }
 
-/** Starts a binding fresh: it holds a value, and a borrowed one records what it views
+/** Introduces a binding, every form alike: a let's name, a pattern's binder, and a
+ *  loop's binder enter the state by the mode the binding itself has, by its declared
+ *  type, its ref, and the member it takes, which the summary recorded where it bound
+ *  the name. A view's initializer, the place a binder reads, is kept as its origin. A
+ *  binding the summary never bound cannot be judged, and is refused as an internal error
  *  @params f - The walk
  *  @params key - The binding
- *  @params value - Its initializer, or -1
+ *  @params origin - The expression it is bound from, -1 for none
+ *  @params at - The expression a refusal names
+ *  @returns {void} - Updates the state */
+export func owno_enter(f: *OwnoFlow, key: string, origin: int64, at: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    // A binding the compiler makes for a loop holds the collection's own handle
+    if starts_with(key, "__") && origin >= 0 { owno_bind(f, key, origin); return }
+    match map_get((*ctx).bound, key) {
+        Some(m) => { enter_mode(f, key, origin, m) }
+        None => {
+            owno_at(ctx, at, f"internal error: the owner check has no mode for the binding '{owno_name(key)}', so it cannot judge it and refuses it; this is a compiler bug, please report it with this program")
+            owno_bind_mode(f, key, own_mode_none())
+        }
+    }
+}
+
+// A set without one name, a new vector when the name was in it
+func without(d: *Vector<string>, x: string) -> *Vector<string> {
+    if !own_dset_has(d, x) { return d }
+    out: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(d) { if !str_eq(vec_get(d, i), x) { vec_push(out, vec_get(d, i)) } }
+    return out
+}
+
+func enter_mode(f: *OwnoFlow, key: string, origin: int64, bound: OwnMode) -> void {
+    map_remove((*f).owners, key)
+    if bound.kind == om_owned() { map_put((*f).owners, key, 1) }
+    // Reading a ref names the ref itself, which is no source of its own view
+    mut m: OwnMode = bound
+    if m.kind == om_borrowed() { m.d = without(m.d, key) }
+    if origin < 0 { owno_bind_mode(f, key, m); return }
+    // A view of what its origin reads reads its backing too, a loop's binder the
+    // backing of each element the loop reads
+    o: OwnMode = own_tree_whole(owno_mode((*f).ctx, origin))
+    if m.kind == om_borrowed() && o.kind == om_borrowed() { m.key = own_key_join(m.key, o.key) }
+    map_put((*f).origins, key, origin)
+    owno_bind_mode(f, key, owno_copied_view(f, origin, closure_view(f, origin, m)))
+}
+
+/** Reseats a whole name from a value assigned to it: the binding holds the value as its
+ *  own type reads it, which the summary recorded at the assignment, a fixed array
+ *  assigned to a slice a view of it
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - The value
+ *  @params target - The assignment's target
+ *  @returns {void} - Updates the state */
+export func owno_rebind(f: *OwnoFlow, key: string, value: int64, target: int64) -> void {
+    if starts_with(key, "__") { owno_bind(f, key, value); return }
+    match map_get((*(*f).ctx).bound, own_sum_assigned_key(target)) {
+        Some(m) => {
+            map_put((*f).origins, key, value)
+            owno_bind_mode(f, key, owno_copied_view(f, value, closure_view(f, value, m)))
+        }
+        None => { owno_bind(f, key, value) }
+    }
+}
+
+/** Starts a binding afresh from a value: a whole name reassigned holds that value, and
+ *  a borrowed one records what it views
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - The value, or -1
  *  @returns {void} - Updates the state */
 export func owno_bind(f: *OwnoFlow, key: string, value: int64) -> void {
     if value < 0 { owno_bind_mode(f, key, own_mode_none()); return }
     map_put((*f).origins, key, value)
     m: OwnMode = closure_view(f, value, owno_binder_view(key, own_tree_whole(owno_mode((*f).ctx, value))))
-    owno_bind_mode(f, key, copied_view(f, value, m))
+    owno_bind_mode(f, key, owno_copied_view(f, value, m))
 }
 
-// A copy of a view binding views what the walk knows that binding views, a closure's
-// environment among them, without viewing the binding itself
-func copied_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode {
+/** A copy of a view binding views what the walk knows that binding views, a closure's
+ *  environment among them, without viewing the binding itself
+ *  @params f - The walk
+ *  @params value - The value copied
+ *  @params m - The mode the copy takes from its value
+ *  @returns {OwnMode} - The mode, widened by what the walk tracks of the value */
+export func owno_copied_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode {
     ctx: *OwnoCtx = (*f).ctx
     if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, value).kind) != xs_ident() { return m }
     source_key: string = unwrap_or(map_get((*(*ctx).env).idents, value), "")
@@ -146,6 +218,11 @@ export func owno_bind_mode(f: *OwnoFlow, key: string, m: OwnMode) -> void {
     map_remove((*f).state.moved, key)
     map_remove((*f).state.ended, key)
     if m.kind != om_borrowed() || vec_len(m.d) == 0 { map_remove((*f).state.views, key); return }
+    map_put((*f).state.views, key, closed_view(f, m))
+}
+
+// A view with what each view it derives from views added
+func closed_view(f: *OwnoFlow, m: OwnMode) -> OwnMode {
     mut view: OwnMode = own_mode_borrowed(m.d, m.roots, m.key)
     for i in 0..vec_len(m.d) {
         match map_get((*f).state.views, vec_get(m.d, i)) {
@@ -153,7 +230,29 @@ export func owno_bind_mode(f: *OwnoFlow, key: string, m: OwnMode) -> void {
             None => {}
         }
     }
-    map_put((*f).state.views, key, view)
+    return view
+}
+
+/** Joins a view a member store puts into a local aggregate into the aggregate's own
+ *  view: the binding then views everything it held and everything stored into it, a
+ *  weak update that removes nothing, so an event on what was stored ends the binding
+ *  @params f - The walk
+ *  @params target - The member written, at no pointer hop from its binding
+ *  @params value - The value stored
+ *  @returns {void} - Updates the state */
+export func owno_join_member(f: *OwnoFlow, target: int64, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    ok, place := own_env_place((*ctx).env, target)
+    if !ok || vec_len(place.steps) == 0 || own_place_hops(place) > 0 || str_len(place.root) == 0 { return }
+    if vec_contains((*ctx).node.keys, place.root) { return }
+    m: OwnMode = owno_copied_view(f, value, closure_view(f, value, own_tree_whole(owno_mode(ctx, value))))
+    if m.kind != om_borrowed() || vec_len(m.d) == 0 { return }
+    mut joined: OwnMode = m
+    match map_get((*f).state.views, place.root) {
+        Some(old) => { joined = own_mode_borrowed(own_dset_union(old.d, m.d), own_roots_union(old.roots, m.roots), own_key_join(old.key, m.key)) }
+        None => {}
+    }
+    map_put((*f).state.views, place.root, closed_view(f, joined))
 }
 
 /** The mode a binding the compiler makes takes: one that holds a loop's collection or

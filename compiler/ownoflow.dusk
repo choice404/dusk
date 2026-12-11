@@ -3,9 +3,11 @@
 @import std.string
 @import std.vector
 @import std.map
+@import std.fault
 @import std.functional.maybe
 @import ast
 @import ownclass
+@import ownleaf
 @import ownmode
 @import owncall
 @import ownsumdata
@@ -58,12 +60,13 @@ func flow_statement(f: *OwnoFlow, id: int64) -> void {
     if s.kind == sk_return() { owno_return(f, id, s.a); return }
     if s.kind == sk_expr() { owno_flow_expr(f, s.a); return }
     if s.kind == sk_if() { owno_flow_branches(f, s.a, s.b, s.c); return }
-    if s.kind == sk_while() { flow_loop(f, s.a, s.b, OwnoHead { binder: "", hidden: "", iterand: -1 }); return }
+    if s.kind == sk_while() { flow_loop(f, s.a, s.b, OwnoHead { binder: "", second: "", hidden: "", iterand: -1 }); return }
     if s.kind == sk_for() { flow_for(f, id, s); return }
     if s.kind == sk_match() { owno_flow_match(f, s.a, s.b, s.c); return }
     if s.kind == sk_break() { flow_jump(f, true, s.a); return }
     if s.kind == sk_continue() { flow_jump(f, false, s.a); return }
-    if s.kind == sk_defer() { owno_defer(f, id) }
+    if s.kind == sk_defer() { owno_defer(f, id); return }
+    fault_raise(FaultClass.Internal, "internal: the owner walk met a statement kind it does not list")
 }
 
 // An update in place overwrites an owning place the way an assignment does
@@ -84,10 +87,7 @@ func flow_let(f: *OwnoFlow, s: StmtNode) -> void {
         if is_discard(module, binding.name) { continue }
         key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
         if (s.d & 1) != 0 { map_put((*f).mutables, key, 1) }
-        mut value: int64 = -1
-        if s.b == 1 { value = s.c }
-        owno_bind(f, key, value)
-        owno_note_owner(f, key, value)
+        owno_enter(f, key, s.c, s.c)
         owno_frame_bind(f, key)
     }
 }
@@ -101,22 +101,42 @@ func flow_target(f: *OwnoFlow, target: int64, value: int64) -> void {
         owno_flow_expr(f, target)
         owno_pinned_place(f, target, "reassigned")
         owno_write_events(f, target, e.lo, f"the assignment to {owno_src(ctx, target)}")
+        owno_join_member(f, target, value)
         return
     }
     key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
     if str_len(key) == 0 { return }
     if (owno_is_owner(f, key) || owno_pin_frees(f, key)) && owno_pinned(f, key, target, "reassigned") { return }
     owno_event(f, key, e.lo, ow_assign(), f"the assignment to '{owno_name(key)}'")
-    owno_bind(f, key, value)
+    owno_rebind(f, key, value, target)
 }
 
+// Each name a destructuring assignment writes is reseated whole, and holds the member
+// of the value it takes
 func flow_targets(f: *OwnoFlow, s: StmtNode) -> void {
-    module: *Ast = (*(*(*f).ctx).env).ast
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    tree: OwnModeTree = owno_mode(ctx, s.a)
     for i in 0..s.c {
         target: int64 = vec_get((*module).kids, s.b + i)
         if is_discard(module, vec_get((*module).exprs, target).a) { continue }
-        flow_target(f, target, -1)
+        key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+        if str_len(key) == 0 { continue }
+        if (owno_is_owner(f, key) || owno_pin_frees(f, key)) && owno_pinned(f, key, target, "reassigned") { continue }
+        owno_event(f, key, vec_get((*module).exprs, target).lo, ow_assign(), f"the assignment to '{owno_name(key)}'")
+        map_put((*f).origins, key, s.a)
+        owno_bind_mode(f, key, owno_copied_view(f, s.a, member_mode(tree, int_to_string(i))))
     }
+}
+
+// The join of a tree's leaves under one member, the member a destructured name takes
+func member_mode(tree: OwnModeTree, prefix: string) -> OwnMode {
+    mut out: OwnMode = own_mode_none()
+    for i in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, i)
+        if str_eq(path, prefix) || starts_with(path, prefix + ".") { out = own_mode_join(out, vec_get(tree.leaves, i)) }
+    }
+    return out
 }
 
 /** Walks a two way branch: both arms start from the condition's state and meet after
@@ -149,19 +169,26 @@ export func owno_flow_match(f: *OwnoFlow, scrutinee: int64, offset: int64, count
     for i in 0..count {
         arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, offset + i))
         (*f).state = owno_state_copy(start)
-        bind_arm(f, arm.pat)
+        owno_frame_open(f)
+        bind_arm(f, arm.pat, scrutinee)
         owno_flow_block(f, arm.body)
+        owno_frame_close(f)
         joined = owno_state_join(joined, (*f).state)
     }
     (*f).state = joined
 }
 
-// An arm's pattern binds its names afresh each time the arm is taken
-func bind_arm(f: *OwnoFlow, pattern: int64) -> void {
+// An arm's pattern binds its names afresh each time the arm is taken, each a view of
+// the subject or, of an owned temporary, the owner of its payload; they end with the arm
+func bind_arm(f: *OwnoFlow, pattern: int64, subject: int64) -> void {
     if pattern < 0 { return }
     module: *Ast = (*(*(*f).ctx).env).ast
     names: *Vector<string> = own_sum_pattern_names(module, pattern)
-    for i in 0..vec_len(names) { owno_bind(f, own_sum_bind_key(module, vec_get(names, i), 1, pattern), -1) }
+    for i in 0..vec_len(names) {
+        key: string = own_sum_bind_key(module, vec_get(names, i), 1, pattern)
+        owno_enter(f, key, subject, subject)
+        owno_frame_bind(f, key)
+    }
 }
 
 // A loop over a slice, a string, or an array holds a view of what it reads, made once
@@ -172,7 +199,9 @@ func flow_for(f: *OwnoFlow, id: int64, s: StmtNode) -> void {
     hidden: string = "__for@" + int_to_string(id)
     map_put((*f).origins, hidden, s.b)
     owno_bind_mode(f, hidden, owno_binder_view(hidden, own_tree_whole(owno_mode((*f).ctx, s.b))))
-    head: OwnoHead = OwnoHead { binder: own_sum_bind_key(module, ast_name(module, s.a), 2, id), hidden: hidden, iterand: s.b }
+    mut second: string = ""
+    if s.d != 0 { second = own_sum_bind_key(module, ast_name(module, s.d - 1), 2, id) }
+    head: OwnoHead = OwnoHead { binder: own_sum_bind_key(module, ast_name(module, s.a), 2, id), second: second, hidden: hidden, iterand: s.b }
     flow_loop(f, -1, s.c, head)
 }
 
@@ -213,11 +242,22 @@ func walk_turn(f: *OwnoFlow, condition: int64, body: int64, for_head: OwnoHead, 
     is_for: bool = str_len(for_head.binder) > 0
     (*f).state = owno_state_copy(head)
     if is_for { owno_use_key(f, for_head.iterand, for_head.hidden) }
-    if is_for { owno_bind(f, for_head.binder, -1) }
     if !is_for { owno_flow_expr(f, condition) }
     if is_for || !is_true(f, condition) { (*acc).exits = owno_state_join((*acc).exits, (*f).state) }
+    owno_frame_open(f)
+    if is_for { enter_binders(f, for_head) }
     owno_flow_block(f, body)
+    owno_frame_close(f)
     return owno_state_join(entry, owno_state_join((*f).state, (*acc).heads))
+}
+
+// A for loop's binders, fresh each turn, view what the loop reads and end with the turn
+func enter_binders(f: *OwnoFlow, head: OwnoHead) -> void {
+    owno_enter(f, head.binder, head.iterand, head.iterand)
+    owno_frame_bind(f, head.binder)
+    if str_len(head.second) == 0 { return }
+    owno_enter(f, head.second, head.iterand, head.iterand)
+    owno_frame_bind(f, head.second)
 }
 
 func unsettled(f: *OwnoFlow, condition: int64, for_head: OwnoHead) -> void {
