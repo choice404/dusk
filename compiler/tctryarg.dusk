@@ -13,6 +13,8 @@
 @import ty
 @import tcstate
 @import tctry
+@import tcesc4
+@import tryyield
 
 /** Whether a call holds a try among its arguments, or among the members of a literal
  *  argument, whose yield the checker cannot read yet, so the call's escape waits for the
@@ -60,8 +62,10 @@ func unread_try_at(tc: *TypeChecker, id: int64) -> int64 {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, id)
     if e.kind == xk_try() {
-        if ty_get((*tc).ty, try_yield_type(tc, id)).kind == tyk_unknown() { return id }
-        return -1
+        if ty_get((*tc).ty, try_yield_type(tc, id)).kind != tyk_unknown() { return -1 }
+        // A yield its call's arguments bind to plain values holds no array to copy
+        if is_plain_bound_yield(tc, e.a) { return -1 }
+        return id
     }
     if e.kind != xk_tuple() && e.kind != xk_array() { return -1 }
     for i in 0..e.b {
@@ -69,4 +73,88 @@ func unread_try_at(tc: *TypeChecker, id: int64) -> int64 {
         if found >= 0 { return found }
     }
     return -1
+}
+
+/** Whether a try over a call to a generic function yields a value its arguments bind to
+ *  types that are ground and hold no array, read off the types the pass gives the
+ *  arguments where they carry no written type: a literal and an operator expression are
+ *  plain by what they are, any other argument by its type. Such a yield cannot be an
+ *  array copied into the frame, so the call's escape reads it as the operand's
+ *  @params tc - The surface checker
+ *  @params operand_id - The try's operand
+ *  @returns {bool} - True when every type parameter the yield names is bound plain */
+func is_plain_bound_yield(tc: *TypeChecker, operand_id: int64) -> bool {
+    index: int64 = try_generic_callee(tc, operand_id)
+    if index < 0 { return false }
+    a: *Ast = (*tc).ast
+    function: FuncNode = vec_get((*a).funcs, index)
+    written: int64 = try_written_yield(a, function.ret, (*tc).std_results)
+    return is_plain_written(tc, written, function, vec_get((*a).exprs, operand_id))
+}
+
+// Whether a type the callee wrote is plain at the call: an array never is, a type
+// parameter is when an argument at a parameter of exactly that type is, and every other
+// type is when its parts are
+func is_plain_written(tc: *TypeChecker, type_id: int64, function: FuncNode, call: ExprNode) -> bool {
+    if type_id < 0 { return false }
+    a: *Ast = (*tc).ast
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_array() { return false }
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() {
+        return is_plain_written(tc, node.a, function, call)
+    }
+    if node.kind == tk_tuple() { return are_plain_written(tc, node.a, node.b, function, call) }
+    if node.kind != tk_named() { return true }
+    if node.c > 0 { return are_plain_written(tc, node.b, node.c, function, call) }
+    for i in 0..function.generics_len {
+        if vec_get((*a).kids, function.generics_off + i) == node.a { return is_parameter_bound_plain(tc, node.a, function, call) }
+    }
+    return true
+}
+
+// Whether every one of a run of written types is plain at the call
+func are_plain_written(tc: *TypeChecker, offset: int64, count: int64, function: FuncNode, call: ExprNode) -> bool {
+    for i in 0..count {
+        if !is_plain_written(tc, vec_get((*(*tc).ast).kids, offset + i), function, call) { return false }
+    }
+    return true
+}
+
+// Whether the first argument at a parameter written as exactly the type parameter is
+// plain, false when no parameter is written so
+func is_parameter_bound_plain(tc: *TypeChecker, name: int64, function: FuncNode, call: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    for i in 0..function.params_len {
+        if i >= call.c { return false }
+        parameter: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        written: TypeNode = vec_get((*a).types, parameter.ty)
+        if written.kind == tk_named() && written.c == 0 && written.a == name {
+            return is_plain_argument(tc, vec_get((*a).kids, call.b + i))
+        }
+    }
+    return false
+}
+
+// Whether an argument is plain: a literal or an operator expression by what it is, a
+// dereference and anything else by a type that is ground and holds no array
+func is_plain_argument(tc: *TypeChecker, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    if e.kind == xk_int() || e.kind == xk_float() || e.kind == xk_str() || e.kind == xk_char() || e.kind == xk_rune() || e.kind == xk_bool() {
+        return true
+    }
+    if e.kind == xk_binary() || e.kind == xk_fstr() { return true }
+    if e.kind == xk_unary() && e.a != uop_deref() { return true }
+    return is_plain_ty(tc, receiver_value_ty(tc, id))
+}
+
+// Whether a type is ground and holds no array, through its pointers, slices, and members
+func is_plain_ty(tc: *TypeChecker, type_id: int64) -> bool {
+    node: TyNode = ty_get((*tc).ty, type_id)
+    if node.kind == tyk_unknown() || node.kind == tyk_array() { return false }
+    if node.kind == tyk_ptr() || node.kind == tyk_rawptr() || node.kind == tyk_slice() { return is_plain_ty(tc, node.a) }
+    if node.kind != tyk_tuple() { return true }
+    for i in 0..node.len {
+        if !is_plain_ty(tc, vec_get((*(*tc).ty).kids, node.off + i)) { return false }
+    }
+    return true
 }
