@@ -1,0 +1,77 @@
+// tcesctail: the record a branch tail leaves of its escape while its branch's names are
+// in scope, and of how it and the members of a literal it is land where a slice is
+// expected, read back once the branch closed by the if or match that holds it.
+
+@paradigm procedural
+
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+@import tcesc
+@import tcarrview
+
+// A branch tail's record holds its slice escape in bit 1 and its closure escape in bit
+// 2, then in the next two bits how it lands where a slice is expected, a view kind; the
+// bits above those are free for what a later record needs. A member of a literal tail
+// records its view kind the same way, its escape bits left as they were
+func tail_kind_unit() -> int64 { return 4 }
+
+/** Records a branch tail's escape, and how it and the members of a literal it is land
+ *  where a slice is expected, while the names its branch declares are in scope
+ *  @params tc - The surface checker, inside the branch
+ *  @params tail_id - The branch's tail expression */
+export func note_tail_escape(tc: *TypeChecker, tail_id: int64) -> void {
+    if (*tc).types_only || tail_id < 0 { return }
+    esc: EscPair = value_escape(tc, tail_id)
+    mut bits: int64 = landing_in_branch(tc, tail_id) * tail_kind_unit()
+    if esc.slice { bits = bits + 1 }
+    if esc.closure { bits = bits + 2 }
+    map_put((*tc).tail_escapes, tail_id, bits)
+    note_member_landings(tc, tail_id)
+}
+
+// Records how each member of a literal lands where a slice is expected, nested literals
+// and a struct literal's field values included
+func note_member_landings(tc: *TypeChecker, literal_id: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, literal_id)
+    mut off: int64 = e.a
+    mut len: int64 = e.b
+    mut step: int64 = 1
+    if e.kind == xk_struct_lit() {
+        off = e.b + 1
+        len = e.c
+        step = 2
+    } else if e.kind != xk_tuple() && e.kind != xk_array() {
+        return
+    }
+    mut i: int64 = 0
+    while i < len {
+        member: int64 = vec_get((*a).kids, off + i)
+        prior: int64 = unwrap_or(map_get((*tc).tail_escapes, member), 0)
+        kind: int64 = landing_in_branch(tc, member)
+        mut bits: int64 = prior % tail_kind_unit()
+        // A tuple member's own escape is read while the branch's names are live, so a
+        // destructure of the branch can judge each member alone
+        if e.kind == xk_tuple() {
+            esc: EscPair = value_escape(tc, member)
+            if esc.slice { bits = bits | 1 }
+            if esc.closure { bits = bits | 2 }
+        }
+        map_put((*tc).tail_escapes, member, bits + kind * tail_kind_unit() + prior / 16 * 16)
+        note_member_landings(tc, member)
+        i += step
+    }
+}
+
+/** How a branch tail landed where a slice is expected, as its branch recorded it
+ *  @params tc - The surface checker
+ *  @params tail_id - The branch's tail expression
+ *  @returns {int64} - The view kind, view_none when nothing was recorded */
+export func tail_view_kind(tc: *TypeChecker, tail_id: int64) -> int64 {
+    if !map_has((*tc).tail_escapes, tail_id) { return view_none() }
+    bits: int64 = unwrap_or(map_get((*tc).tail_escapes, tail_id), 0)
+    return (bits / tail_kind_unit()) % 4
+}
