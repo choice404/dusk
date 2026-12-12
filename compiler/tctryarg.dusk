@@ -12,8 +12,11 @@
 @import ast
 @import ty
 @import tcstate
+@import tcscope
 @import tctry
 @import tcesc4
+@import tcesctype
+@import tctemp
 @import tryyield
 
 /** Whether a call holds a try among its arguments, or among the members of a literal
@@ -56,7 +59,8 @@ export func unread_try_msg() -> string {
 }
 
 // The first try at an argument, or among the members of a tuple or an array literal
-// argument at any depth, whose yield reads as the open type, or -1
+// argument at any depth, or under the fields and elements read off one, whose yield
+// reads as the open type, or -1
 func unread_try_at(tc: *TypeChecker, id: int64) -> int64 {
     if id < 0 { return -1 }
     a: *Ast = (*tc).ast
@@ -67,12 +71,38 @@ func unread_try_at(tc: *TypeChecker, id: int64) -> int64 {
         if is_plain_bound_yield(tc, e.a) { return -1 }
         return id
     }
+    if is_projection(a, e) { return unread_projection_at(tc, id) }
     if e.kind != xk_tuple() && e.kind != xk_array() { return -1 }
     for i in 0..e.b {
         found: int64 = unread_try_at(tc, vec_get((*a).kids, e.a + i))
         if found >= 0 { return found }
     }
     return -1
+}
+
+// Whether an expression reads a field or one element off its base, a range excluded,
+// since a slice of a value nothing types is refused where the slice is made
+func is_projection(a: *Ast, e: ExprNode) -> bool {
+    if e.kind == xk_field() { return true }
+    return e.kind == xk_index() && vec_get((*a).exprs, e.b).kind != xk_range()
+}
+
+// A field or an element read off a try that reads as the open type holds part of what
+// the yield holds, which may be an array however the yield itself reads, so the try is
+// unread at it unless its call's arguments bind the yield to plain values
+func unread_projection_at(tc: *TypeChecker, id: int64) -> int64 {
+    found: int64 = projected_try((*tc).ast, id)
+    if found < 0 || ty_get((*tc).ty, temp_base_ty(tc, id)).kind != tyk_unknown() { return -1 }
+    if is_plain_bound_yield(tc, vec_get((*(*tc).ast).exprs, found).a) { return -1 }
+    return found
+}
+
+// The try a chain of field and element reads starts from, or -1
+func projected_try(a: *Ast, id: int64) -> int64 {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_try() { return id }
+    if !is_projection(a, e) { return -1 }
+    return projected_try(a, e.a)
 }
 
 /** Whether a try over a call to a generic function yields a value its arguments bind to
@@ -136,7 +166,9 @@ func is_parameter_bound_plain(tc: *TypeChecker, name: int64, function: FuncNode,
 }
 
 // Whether an argument is plain: a literal or an operator expression by what it is, a
-// dereference and anything else by a type that is ground and holds no array
+// dereference and anything else by a type that is ground and holds no array. A type
+// recovered from a written type that keeps another generic function's type parameter
+// names nothing in the caller's terms, so such an argument is not plain
 func is_plain_argument(tc: *TypeChecker, id: int64) -> bool {
     e: ExprNode = vec_get((*(*tc).ast).exprs, id)
     if e.kind == xk_int() || e.kind == xk_float() || e.kind == xk_str() || e.kind == xk_char() || e.kind == xk_rune() || e.kind == xk_bool() {
@@ -144,7 +176,22 @@ func is_plain_argument(tc: *TypeChecker, id: int64) -> bool {
     }
     if e.kind == xk_binary() || e.kind == xk_fstr() { return true }
     if e.kind == xk_unary() && e.a != uop_deref() { return true }
+    if is_plain_bound_call(tc, id) { return true }
+    if is_tainted_read(tc, id) { return false }
     return is_plain_ty(tc, receiver_value_ty(tc, id))
+}
+
+// Whether an argument calls a generic module function whose declared result its own
+// arguments bind to plain values, judged as a try's yield is, so a generic call nested
+// in a try's operand over a literal is plain however its result reads to the caller
+func is_plain_bound_call(tc: *TypeChecker, id: int64) -> bool {
+    index: int64 = try_generic_callee(tc, id)
+    if index < 0 { return false }
+    a: *Ast = (*tc).ast
+    call: ExprNode = vec_get((*a).exprs, id)
+    if is_local(tc, ast_name(a, vec_get((*a).exprs, call.a).a)) { return false }
+    function: FuncNode = vec_get((*a).funcs, index)
+    return is_plain_written(tc, function.ret, function, call)
 }
 
 // Whether a type is ground and holds no array, through its pointers, slices, and members

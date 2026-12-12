@@ -17,6 +17,7 @@
 @import summary
 @import sumtype
 @import tctry
+@import tryyield
 
 /** Recovers an expression's written receiver type with its generic arguments intact
  *  @params tc - The checker holding lexical declarations
@@ -25,6 +26,37 @@
 export func escape_receiver_ast(tc: *TypeChecker, expression_id: int64) -> int64 {
     bindings: *Map<string, int64> = alloc(map_new())
     return expression_ast(tc, expression_id, bindings)
+}
+
+/** The written type a try reads of an expression: escape_receiver_ast's, unknown when it
+ *  would keep a type parameter of a generic function other than the one being checked,
+ *  one a call left unbound at any depth of the expression
+ *  @params tc - The checker holding lexical declarations
+ *  @params expression_id - The expression a try reads
+ *  @returns {int64} - An AST type in the caller's terms, or -1 */
+export func try_read_ast(tc: *TypeChecker, expression_id: int64) -> int64 {
+    return expression_ast(tc, expression_id, try_bindings(alloc(map_new())))
+}
+
+/** Whether the written type an expression reads keeps a type parameter of another
+ *  generic function, so a try cannot read it in the caller's terms
+ *  @params tc - The checker holding lexical declarations
+ *  @params expression_id - The expression
+ *  @returns {bool} - True when only the try's reading loses the type */
+export func is_tainted_read(tc: *TypeChecker, expression_id: int64) -> bool {
+    if escape_receiver_ast(tc, expression_id) < 0 { return false }
+    return try_read_ast(tc, expression_id) < 0
+}
+
+// The binding table a try's reading carries, marked so every call read under it refuses
+// a result that still names its callee's own type parameter. The mark is no identifier,
+// so no binder name meets it
+func try_read_mark() -> string { return "try read" }
+
+func try_bindings(bindings: *Map<string, int64>) -> *Map<string, int64> {
+    marked: *Map<string, int64> = clone_bindings(bindings)
+    map_put(marked, try_read_mark(), 1)
+    return marked
 }
 
 /** Saves a call result before its argument scopes leave the checker
@@ -66,19 +98,11 @@ func expression_ast(tc: *TypeChecker, expression_id: int64, bindings: *Map<strin
     a: *Ast = (*tc).ast
     // A try's written type is its operand's with the error taken out
     try_node: ExprNode = vec_get((*a).exprs, expression_id)
-    if try_node.kind == xk_try() { return try_yield_ast(tc, expression_id, expression_ast(tc, try_node.a, bindings)) }
+    if try_node.kind == xk_try() { return try_read_yield(tc, expression_id, expression_ast(tc, try_node.a, try_bindings(bindings))) }
     try_unrouted(try_node.kind, "expression_ast")
     expression: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, expression_id))
     if expression.kind == xk_ident() { return name_ast(tc, ast_name(a, expression.a), bindings) }
-    if expression.kind == xk_call() {
-        stack: *Vector<*Map<string, int64>> = (*tc).binding_ast_ty
-        if vec_len(stack) > 0 {
-            key: string = sig_pair_key("escape-call-ast", span_key(expression.lo, expression.hi))
-            cached: *Map<string, int64> = vec_get(stack, 0)
-            if map_has(cached, key) { return unwrap_or(map_get(cached, key), -1) }
-        }
-        return call_ast(tc, expression, bindings)
-    }
+    if expression.kind == xk_call() { return call_read_ast(tc, expression, bindings) }
     if expression.kind == xk_ifexpr() || expression.kind == xk_match() { return branches_ast(tc, expression, bindings) }
     if expression.kind == xk_struct_lit() { return ast_type(a, tk_named(), expression.a, 0, 0) }
     if expression.kind == xk_field() { return field_ast(tc, expression_ast(tc, expression.a, bindings), expression.b) }
@@ -118,6 +142,42 @@ func tuple_ast(tc: *TypeChecker, expression: ExprNode, bindings: *Map<string, in
     }
     offset, count := ast_kids(a, members)
     return ast_type(a, tk_tuple(), offset, count, 0)
+}
+
+// A call's written result, the one saved before its argument scopes left if any
+func call_read_ast(tc: *TypeChecker, call: ExprNode, bindings: *Map<string, int64>) -> int64 {
+    if map_has(bindings, try_read_mark()) { return try_call_ast(tc, call, bindings) }
+    stack: *Vector<*Map<string, int64>> = (*tc).binding_ast_ty
+    if vec_len(stack) > 0 {
+        key: string = sig_pair_key("escape-call-ast", span_key(call.lo, call.hi))
+        cached: *Map<string, int64> = vec_get(stack, 0)
+        if map_has(cached, key) { return unwrap_or(map_get(cached, key), -1) }
+    }
+    return call_ast(tc, call, bindings)
+}
+
+// A call's written result under a try's reading, read afresh rather than saved, so every
+// call nested in its arguments is read under the mark too. A result that still names one
+// of its generic callee's own type parameters, one no argument's written type bound,
+// reads nothing in the caller's terms and is unknown, so no call around it binds a
+// parameter from it
+func try_call_ast(tc: *TypeChecker, call: ExprNode, bindings: *Map<string, int64>) -> int64 {
+    result: int64 = call_ast(tc, call, bindings)
+    if result < 0 || names_own_parameter(tc, call, result) { return -1 }
+    return result
+}
+
+// Whether a call's written result names a type parameter of the generic module function
+// it calls by name, as that function's declaration wrote it
+func names_own_parameter(tc: *TypeChecker, call: ExprNode, result: int64) -> bool {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, call.a)
+    if callee.kind != xk_ident() || is_local(tc, ast_name(a, callee.a)) { return false }
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).module_fns, ast_name(a, callee.a)), -1)
+    if index < 0 { return false }
+    function: FuncNode = vec_get((*a).funcs, index)
+    if function.generics_len == 0 { return false }
+    return names_callee_parameter(a, result, function)
 }
 
 func call_ast(tc: *TypeChecker, call: ExprNode, bindings: *Map<string, int64>) -> int64 {
