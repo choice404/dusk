@@ -1339,9 +1339,9 @@ For a tree that would rather not track ownership at all, the collected heap stil
 - A container used after `vec_free`, `vec_free(v); vec_push(v, 2)`.
 - A future anywhere but a name bound to its async call. `fut := reader(r)` is judged; a future moved, `f2 := move(f1)`, stored in a struct, a field, a vector, or an array, returned by a helper, or read through a `ref` is not, and a release of what its call was handed before the await passes.
 - A view one operand of a call or an operator hands over and a later operand of the same expression ends, `show((*r).name, kill(r))` or `(*r).name + int_to_string(kill(r))`, a temporary's release at the end of its statement past the forms below, and a block's tail value.
-- A `defer` in a block other than the function's own, which the rules above refuse today.
+- A `defer` inside a nested block, which the rules above refuse today.
 - What crosses a thread: a `spawn` or `submit` lambda's captures, refused by name as not judged, a channel send, and a lock's guard.
-- The rest of the async rules: an await is judged as a call that may release what any pending future reaches, and nothing more about a task's lifetime is.
+- The rest of the async rules: past what a future bound to a name was handed and what an await may release, nothing about a task's lifetime is judged.
 
 The check runs after the type pass over the monomorphized program, and only on a program every earlier check accepts, so a program the rules above refuse reports their sentences and not its own. It reads the ownership summary of every function, what each parameter gives up, keeps, or lends to the result, and judges every body against the summaries of what it calls, one ground instance of a generic at a time.
 
