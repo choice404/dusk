@@ -76,7 +76,7 @@ func known_run(f: *OwnoFlow, id: int64, value: int64, index: int64, record: *Own
     lambda_id, e := parse_int(substring(body, 7, str_len(body)))
     if e.exists() { unknown_run(f, id, value, index); return }
     written: int64 = vec_get((*(*(*ctx).env).ast).exprs, lambda_id).b
-    r: OwnoRun = OwnoRun { call: id, value: value, index: index, written: written }
+    r: OwnoRun = OwnoRun { call: id, value: value, index: index, written: written, body_lambda: lambda_id }
     for k in written..own_rec_param_count(record) {
         capture: OwnParamRec = own_rec_param(record, k)
         if capture.calls { unknown_run(f, id, value, index); return }
@@ -88,7 +88,7 @@ func known_run(f: *OwnoFlow, id: int64, value: int64, index: int64, record: *Own
 // The call, the closure it runs, the parameter that closure is passed as, -1 for the
 // closure the call itself calls, and how many parameters the closure declares before
 // its captures
-struct OwnoRun { call: int64, value: int64, index: int64, written: int64 }
+struct OwnoRun { call: int64, value: int64, index: int64, written: int64, body_lambda: int64 }
 
 // Refuses each argument one releasing capture reaches: a view whose key the capture's
 // classes hit, and any value, a view, a handle, or an owner, through which the callee
@@ -101,7 +101,7 @@ func judge_capture(f: *OwnoFlow, r: OwnoRun, record: *OwnRec, k: int64) -> void 
         argument: int64 = own_arg_for_param((*ctx).env, r.call, j)
         if j == r.index || argument < 0 || is_runner(ctx, r, j, argument) { continue }
         m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
-        if m.kind == om_borrowed() && capture_hits(f, record, k, m) {
+        if m.kind == om_borrowed() && capture_hits(f, r, record, k, m) {
             owno_at(ctx, argument, capture_view_text(ctx, r, j, argument, capture))
             continue
         }
@@ -120,14 +120,14 @@ func is_runner(ctx: *OwnoCtx, r: OwnoRun, j: int64, argument: int64) -> bool {
 
 // Whether a capture's release classes hit a view argument; a view of this frame's roots
 // alone only when the capture derives from them
-func capture_hits(f: *OwnoFlow, record: *OwnRec, k: int64, view: OwnMode) -> bool {
+func capture_hits(f: *OwnoFlow, r: OwnoRun, record: *OwnRec, k: int64, view: OwnMode) -> bool {
     ctx: *OwnoCtx = (*f).ctx
     empty: *Vector<OwnAnchor> = alloc(vec_new())
     holders: *Vector<int64> = alloc(vec_new())
     capture: string = own_rec_param(record, k).name
-    if own_rec_param_hits((*(*ctx).env).ot, record, k, view.key, empty, holders) { return !owno_frame_only(f, view) || capture_derives(ctx, capture, view) }
+    if own_rec_param_hits((*(*ctx).env).ot, record, k, view.key, empty, holders) { return !owno_frame_only(f, view) || capture_derives(f, r.body_lambda, capture, view) }
     // A view whose key leaves its holder unnamed is reached through anything it derives from
-    return owno_key_vague(view.key) && capture_derives(ctx, capture, view)
+    return owno_key_vague(view.key) && capture_derives(f, r.body_lambda, capture, view)
 }
 
 // Whether a capture's release may reach what a value passed beside the closure holds:
@@ -141,8 +141,8 @@ func capture_reaches(f: *OwnoFlow, r: OwnoRun, record: *OwnRec, k: int64, argume
     ty: int64 = owno_ty(ctx, argument)
     if ty >= 0 && own_is_plainish(ot, ty) { return false }
     if m.kind == om_static() { return false }
-    if is_fresh_owner(m) && !captures_reach_owner(ctx, r, record, m.named) { return false }
-    if m.kind == om_borrowed() && owno_frame_only(f, m) && !capture_derives(ctx, own_rec_param(record, k).name, m) { return false }
+    if is_fresh_owner(m) && !captures_reach_owner(f, r, record, m.named) { return false }
+    if m.kind == om_borrowed() && owno_frame_only(f, m) && !capture_derives(f, r.body_lambda, own_rec_param(record, k).name, m) { return false }
     if ty < 0 { return true }
     empty: *Vector<OwnAnchor> = alloc(vec_new())
     holders: *Vector<int64> = alloc(vec_new())
@@ -166,27 +166,36 @@ func is_fresh_owner(m: OwnMode) -> bool {
 }
 
 // Whether any capture of the closure is the owner, or derives from it through the
-// bindings it reads; a capture the walk has no mode for may
-func captures_reach_owner(ctx: *OwnoCtx, r: OwnoRun, record: *OwnRec, owner: string) -> bool {
+// bindings it reads where the closure was written; a capture the walk has no mode for may
+func captures_reach_owner(f: *OwnoFlow, r: OwnoRun, record: *OwnRec, owner: string) -> bool {
     for k in r.written..own_rec_param_count(record) {
-        if owno_reaches_name(ctx, own_rec_param(record, k).name, owner) { return true }
+        if owno_capture_reaches_name(f, r.body_lambda, own_rec_param(record, k).name, owner) { return true }
     }
     return false
 }
 
-// Whether a captured binding derives from what a view reads: the view names it, or the
-// binding's own mode names or roots where the view does
-func capture_derives(ctx: *OwnoCtx, capture: string, view: OwnMode) -> bool {
+// Whether a captured binding derives from what a view reads: the view names it, or what
+// the capture viewed where the closure was written, else the mode its let gave it, names
+// or roots where the view does. A capture the walk cannot name may
+func capture_derives(f: *OwnoFlow, lambda_id: int64, capture: string, view: OwnMode) -> bool {
     if own_dset_has(view.d, capture) { return true }
     for i in 0..vec_len(view.roots) { if str_eq(vec_get(view.roots, i).name, capture) { return true } }
-    match map_get((*ctx).bound, capture) {
-        Some(m) => {
-            for i in 0..vec_len(m.d) { if own_dset_has(view.d, vec_get(m.d, i)) { return true } }
-            for j in 0..vec_len(m.roots) {
-                for k in 0..vec_len(view.roots) { if own_root_eq(vec_get(m.roots, j), vec_get(view.roots, k)) { return true } }
-            }
-        }
+    // What the walk held where the closure was written reads at least what the let gave
+    match owno_captured_mode(f, lambda_id, capture) {
+        Some(seen) => { return seen.kind != om_borrowed() || modes_meet(seen, view) }
+        None => { if owno_reseated_unseen(f, capture) { return true } }
+    }
+    match map_get((*(*f).ctx).bound, capture) {
+        Some(m) => { return modes_meet(m, view) }
         None => { return true }
+    }
+}
+
+// Whether two modes read a binding or a root in common
+func modes_meet(m: OwnMode, view: OwnMode) -> bool {
+    for i in 0..vec_len(m.d) { if own_dset_has(view.d, vec_get(m.d, i)) { return true } }
+    for j in 0..vec_len(m.roots) {
+        for k in 0..vec_len(view.roots) { if own_root_eq(vec_get(m.roots, j), vec_get(view.roots, k)) { return true } }
     }
     return false
 }
@@ -199,16 +208,16 @@ func unknown_run(f: *OwnoFlow, id: int64, value: int64, index: int64) -> void {
     ctx: *OwnoCtx = (*f).ctx
     is_handed: bool = is_declared_param(ctx, owno_root_ident(ctx, value))
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
-    r: OwnoRun = OwnoRun { call: id, value: value, index: index, written: 0 }
+    r: OwnoRun = OwnoRun { call: id, value: value, index: index, written: 0, body_lambda: -1 }
     for j in 0..e.c + 1 {
         argument: int64 = own_arg_for_param((*ctx).env, id, j)
         if j == index || argument < 0 || is_runner(ctx, r, j, argument) { continue }
         m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
         if m.kind == om_borrowed() {
-            if !is_handed || !reads_params(ctx, m) { owno_at(ctx, argument, unknown_view_text(ctx, r, j, argument)) }
+            if !is_handed || !reads_params(f, m) { owno_at(ctx, argument, unknown_view_text(ctx, r, j, argument)) }
             continue
         }
-        if index >= 0 && !is_handed && holds_storage(ctx, value, argument, m) { owno_at(ctx, argument, unknown_reach_text(ctx, r, j, argument)) }
+        if index >= 0 && !is_handed && holds_storage(f, value, argument, m) { owno_at(ctx, argument, unknown_reach_text(ctx, r, j, argument)) }
     }
 }
 
@@ -232,36 +241,61 @@ func declared_index(ctx: *OwnoCtx, key: string) -> int64 {
     return -1
 }
 
-// Whether a view reads only through the body's declared parameters
-func reads_params(ctx: *OwnoCtx, view: OwnMode) -> bool {
+// Whether a view reads only through the body's declared parameters, directly or
+// through a binding that is never reassigned and reads only them, a loop's binder over
+// a parameter among them
+func reads_params(f: *OwnoFlow, view: OwnMode) -> bool {
     if vec_len(view.d) == 0 { return false }
     for i in 0..vec_len(view.d) {
-        if declared_index(ctx, vec_get(view.d, i)) < 0 { return false }
+        if !is_param_read(f, vec_get(view.d, i), 0) { return false }
     }
     return true
+}
+
+func is_param_read(f: *OwnoFlow, key: string, depth: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    if declared_index(ctx, key) >= 0 { return true }
+    if depth >= 8 || map_has((*f).mutables, key) || map_has((*f).reseated, key) { return false }
+    // The mode a binding's read takes names the binding itself, which adds nothing
+    match map_get((*ctx).bound, key) {
+        Some(m) => {
+            if m.kind != om_borrowed() { return false }
+            mut count: int64 = 0
+            for i in 0..vec_len(m.d) {
+                source: string = vec_get(m.d, i)
+                if str_eq(source, key) { continue }
+                if !is_param_read(f, source, depth + 1) { return false }
+                count++
+            }
+            return count > 0
+        }
+        None => { return false }
+    }
 }
 
 // Whether a value passed beside a closure holds storage the closure might release: no
 // plain value or static value does, nor a fresh owner of this frame the function value
 // cannot reach, one it reads nothing derived from
-func holds_storage(ctx: *OwnoCtx, value: int64, argument: int64, m: OwnMode) -> bool {
+func holds_storage(f: *OwnoFlow, value: int64, argument: int64, m: OwnMode) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
     ty: int64 = owno_ty(ctx, argument)
     if ty >= 0 && own_is_plainish((*(*ctx).env).ot, ty) { return false }
     if m.kind == om_static() { return false }
     if !is_fresh_owner(m) { return true }
-    return value_reaches_owner(ctx, value, m.named)
+    return value_reaches_owner(f, value, m.named)
 }
 
 // Whether a function value of unknown body may reach an owner: a static one captures
 // nothing, a view one reaches what it reads, and any other may reach anything
-func value_reaches_owner(ctx: *OwnoCtx, value: int64, owner: string) -> bool {
+func value_reaches_owner(f: *OwnoFlow, value: int64, owner: string) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
     v: OwnMode = own_tree_whole(owno_mode(ctx, value))
     if v.kind == om_static() { return false }
     if v.kind != om_borrowed() { return true }
-    if owno_mode_reaches_name(ctx, v, owner) { return true }
+    if owno_mode_reaches_name(f, v, owner) { return true }
     root: int64 = owno_root_ident(ctx, value)
     if root < 0 { return false }
-    return owno_reaches_name(ctx, unwrap_or(map_get((*(*ctx).env).idents, root), ""), owner)
+    return owno_reaches_name(f, unwrap_or(map_get((*(*ctx).env).idents, root), ""), owner)
 }
 
 // The callee a sentence names, and how it runs the closure

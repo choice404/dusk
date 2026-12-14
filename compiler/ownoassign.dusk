@@ -17,6 +17,7 @@
 @import ownodefer
 @import ownoexit
 @import ownoflowexpr
+@import ownoderive
 
 /** Walks an assignment in the order the program runs it. A whole name takes its value.
  *  A place is found first, each index and the handle behind it run and its root read,
@@ -58,6 +59,7 @@ export func owno_flow_assign_op(f: *OwnoFlow, target: int64, value: int64) -> vo
     if (*f).state.is_dead { return }
     at_store(f, target, guard, old)
     target_node: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
+    if own_expr_shape(target_node.kind) == xs_ident() { owno_note_reseated(f, unwrap_or(map_get((*(*ctx).env).idents, target), "")) }
     owno_store_events(f, target, target_node.lo, f"the assignment to {owno_src(ctx, target)}")
 }
 
@@ -120,21 +122,31 @@ func lies_behind(f: *OwnoFlow, base: int64) -> bool {
     return kind == tyk_slice() || kind == tyk_rawptr()
 }
 
-// A hidden view of the handle a place lies behind, as a name bound to that handle holds,
-// so whatever would end that name ends it. A handle an owner binding holds needs none:
-// only an event on that owner releases its block, and the root's read at the store sees it
+// A hidden view of the handle a place lies behind, or of the old value an update reads,
+// as a name bound to it holds, so whatever would end that name ends it. An owner's own
+// value is held the same way, since a value that releases or moves the owner and then
+// reseats it leaves no event on the owner at the store
 func hold(f: *OwnoFlow, prefix: string, at: int64, handle: int64) -> string {
     if handle < 0 || (*f).state.is_dead { return "" }
     ctx: *OwnoCtx = (*f).ctx
     if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, handle).kind) == xs_ident() {
         name: string = unwrap_or(map_get((*(*ctx).env).idents, handle), "")
-        if str_len(name) == 0 || owno_is_owner(f, name) { return "" }
+        if str_len(name) == 0 || is_fixed_owner(f, handle, name) { return "" }
     }
     key: string = prefix + int_to_string(at)
     owno_bind(f, key, handle)
     if map_has((*f).state.views, key) { return key }
     map_remove((*f).origins, key)
     return ""
+}
+
+// An owner that holds a managed pointer needs no hidden view: it can never be reseated,
+// only an event on it releases its block, and that event is still on it at the store
+func is_fixed_owner(f: *OwnoFlow, id: int64, name: string) -> bool {
+    if !owno_is_owner(f, name) { return false }
+    t: int64 = owno_ty((*f).ctx, id)
+    if t < 0 { return false }
+    return ty_get((*(*(*(*f).ctx).env).ot).ty, t).kind == tyk_ptr()
 }
 
 // At the store: a root moved, released, or ended is refused as a read of it is, and
@@ -147,21 +159,33 @@ func at_store(f: *OwnoFlow, target: int64, guard: string, old: string) -> void {
         drop(f, old)
         return
     }
-    if close(f, target, guard) {
+    if owno_close_held(f, target, guard) {
         drop(f, old)
         return
     }
-    close(f, target, old)
+    owno_close_held(f, target, old)
 }
 
-// Reads a hidden view where the place is used, refusing it when what ran since ended
-// it, then drops it; true when it was refused
-func close(f: *OwnoFlow, at: int64, key: string) -> bool {
+/** Reads a hidden view where what it holds is used, refusing it when what ran since
+ *  ended it, then drops it
+ *  @params f - The walk
+ *  @params at - The expression a refusal names
+ *  @params key - The hidden view, "" for none
+ *  @returns {bool} - true when it was refused */
+export func owno_close_held(f: *OwnoFlow, at: int64, key: string) -> bool {
     if str_len(key) == 0 { return false }
     is_ended: bool = !(*f).state.is_dead && (map_has((*f).state.ended, key) || map_has((*f).state.moved, key))
     if is_ended { owno_use_key(f, at, key) }
     drop(f, key)
     return is_ended
+}
+
+/** Drops a hidden view unread
+ *  @params f - The walk
+ *  @params key - The hidden view, "" for none
+ *  @returns {void} - Updates the state */
+export func owno_drop_held(f: *OwnoFlow, key: string) -> void {
+    drop(f, key)
 }
 
 func drop(f: *OwnoFlow, key: string) -> void {
@@ -198,5 +222,6 @@ func assign_name(f: *OwnoFlow, target: int64, value: int64) -> void {
     if (owno_is_owner(f, key) || owno_pin_frees(f, key)) && owno_pinned(f, key, target, "reassigned") { return }
     at: int64 = vec_get((*(*(*ctx).env).ast).exprs, target).lo
     owno_event(f, key, at, ow_assign(), f"the assignment to '{owno_name(key)}'")
+    owno_note_reseated(f, key)
     owno_rebind(f, key, value, target)
 }

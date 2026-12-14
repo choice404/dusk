@@ -7,30 +7,123 @@
 @import ownroot
 @import ownleaf
 @import ownodiag
+@import ownoflowdata
 
 /** Whether a binding is a name or derives from it through the bindings it reads: it is
- *  the name, or the name sits in the closure of its D under the modes the walk bound,
- *  or among the roots met on the way. A binding the walk keeps no mode for may derive
- *  from anything
- *  @params ctx - The body under judgment
+ *  the name, or the name sits in the closure of its D under the mode its let gave it or
+ *  the view the walk holds for it now, or among the roots met on the way. A binding the
+ *  walk keeps no mode for may derive from anything, and so may one reassigned to a
+ *  value the walk holds no view of
+ *  @params f - The walk
  *  @params binding - The binding's key
- *  @params name - The binding it may derive from
+ *  @params name - A binding this body makes, which it may derive from
  *  @returns {bool} - true when it may */
-export func owno_reaches_name(ctx: *OwnoCtx, binding: string, name: string) -> bool {
+export func owno_reaches_name(f: *OwnoFlow, binding: string, name: string) -> bool {
     if str_len(binding) == 0 || str_eq(binding, name) { return true }
-    match map_get((*ctx).bound, binding) {
-        Some(m) => { return owno_mode_reaches_name(ctx, m, name) }
+    match map_get((*f).state.views, binding) {
+        Some(now) => { if owno_mode_reaches_name(f, now, name) { return true } }
+        None => { if owno_reseated_unseen(f, binding) { return true } }
+    }
+    match map_get((*(*f).ctx).bound, binding) {
+        Some(m) => { return owno_mode_reaches_name(f, m, name) }
         None => { return true }
     }
 }
 
+/** Whether a capture of a lambda derives from a binding: what the capture viewed where
+ *  the lambda was written, a closure keeping the value it captured, or the mode its let
+ *  gave it when the walk held no view of it there. A capture reassigned to a value the
+ *  walk held no view of may derive from anything
+ *  @params f - The walk
+ *  @params lambda_id - The lambda's expression, -1 when the walk cannot name it
+ *  @params capture - The capture's key
+ *  @params name - The binding it may derive from
+ *  @returns {bool} - true when it may */
+export func owno_capture_reaches_name(f: *OwnoFlow, lambda_id: int64, capture: string, name: string) -> bool {
+    if str_len(capture) == 0 || str_eq(capture, name) { return true }
+    if lambda_id < 0 { return owno_reaches_name(f, capture, name) }
+    // What the walk held there reads at least what the let gave it, and what every
+    // assignment on the way there put in its place
+    match map_get((*f).captured, capture_key(lambda_id, capture)) {
+        Some(m) => { return m.kind != om_borrowed() || owno_mode_reaches_name(f, m, name) }
+        None => { if owno_reseated_unseen(f, capture) { return true } }
+    }
+    match map_get((*(*f).ctx).bound, capture) {
+        Some(m) => { return owno_mode_reaches_name(f, m, name) }
+        None => { return true }
+    }
+}
+
+/** What a capture of a lambda viewed where the lambda was written, joined over every
+ *  time the walk met it; a mode that is no view stands for one the walk cannot name
+ *  @params f - The walk
+ *  @params lambda_id - The lambda's expression
+ *  @params capture - The capture's key
+ *  @returns {Maybe<OwnMode>} - The view, None when the capture viewed nothing there */
+export func owno_captured_mode(f: *OwnoFlow, lambda_id: int64, capture: string) -> Maybe<OwnMode> {
+    if lambda_id < 0 { return Maybe.None }
+    return map_get((*f).captured, capture_key(lambda_id, capture))
+}
+
+/** Keeps what each capture of a lambda views where the lambda is written, since a
+ *  closure keeps the value it captured whatever its name is reassigned to after
+ *  @params f - The walk
+ *  @params lambda_id - The lambda's expression
+ *  @params captures - Its captures' keys
+ *  @returns {void} - Updates the walk */
+export func owno_note_captures(f: *OwnoFlow, lambda_id: int64, captures: *Vector<string>) -> void {
+    for i in 0..vec_len(captures) {
+        capture: string = vec_get(captures, i)
+        key: string = capture_key(lambda_id, capture)
+        match map_get((*f).state.views, capture) {
+            Some(now) => { note_view(f, key, now) }
+            None => { if owno_reseated_unseen(f, capture) { map_put((*f).captured, key, own_mode_none()) } }
+        }
+    }
+}
+
+/** Records that a whole name was reassigned, so a question the mode its let gave it
+ *  cannot answer is answered from what the walk holds for it
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {void} - Updates the walk */
+export func owno_note_reseated(f: *OwnoFlow, key: string) -> void {
+    if str_len(key) == 0 { return }
+    map_put((*f).reseated, key, 1)
+}
+
+// A view joined into what a capture viewed before; one the walk could not name stays so
+func note_view(f: *OwnoFlow, key: string, now: OwnMode) -> void {
+    match map_get((*f).captured, key) {
+        Some(earlier) => {
+            if earlier.kind != om_borrowed() { return }
+            map_put((*f).captured, key, own_mode_borrowed(own_dset_union(earlier.d, now.d), own_roots_union(earlier.roots, now.roots), earlier.key))
+        }
+        None => { map_put((*f).captured, key, now) }
+    }
+}
+
+func capture_key(lambda_id: int64, capture: string) -> string {
+    return int_to_string(lambda_id) + ":" + capture
+}
+
+/** Whether a name was reassigned and the walk holds no view of it and it owns no value
+ *  of its own: what it was reassigned to is not a view the walk can follow
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {bool} - true when no mode can say what it derives from */
+export func owno_reseated_unseen(f: *OwnoFlow, key: string) -> bool {
+    if !map_has((*f).reseated, key) || map_has((*f).owners, key) { return false }
+    return !map_has((*f).state.views, key)
+}
+
 /** Whether a mode derives from a binding: it names it, its roots or D do, or a binding
- *  in its D derives from it under the modes the walk bound
- *  @params ctx - The body under judgment
+ *  in its D derives from it under the modes the walk bound and holds
+ *  @params f - The walk
  *  @params m - The mode
  *  @params name - The binding it may derive from
  *  @returns {bool} - true when it does */
-export func owno_mode_reaches_name(ctx: *OwnoCtx, m: OwnMode, name: string) -> bool {
+export func owno_mode_reaches_name(f: *OwnoFlow, m: OwnMode, name: string) -> bool {
     if str_eq(m.named, name) || roots_name(m.roots, name) { return true }
     work: *Vector<string> = alloc(vec_new())
     add_new(work, m.d)
@@ -40,23 +133,41 @@ export func owno_mode_reaches_name(ctx: *OwnoCtx, m: OwnMode, name: string) -> b
         next: string = vec_get(work, i)
         i++
         if str_eq(next, name) { found = true }
-        else { found = follow(ctx, work, next, name) }
+        else { found = follow(f, work, next, name) }
     }
     vec_free(work)
     free(work)
     return found
 }
 
-// Adds the D of a binding the walk bound to the work list, and says whether its roots
-// name the binding sought
-func follow(ctx: *OwnoCtx, work: *Vector<string>, binding: string, name: string) -> bool {
-    match map_get((*ctx).bound, binding) {
+// Adds the D of a binding the walk bound or holds a view of to the work list, and says
+// whether its roots name the binding sought. A binding with neither may derive from
+// anything, except a parameter of the body, whose value came in before the body made
+// the binding sought
+func follow(f: *OwnoFlow, work: *Vector<string>, binding: string, name: string) -> bool {
+    mut is_known: bool = is_parameter(f, binding)
+    match map_get((*f).state.views, binding) {
+        Some(now) => {
+            if roots_name(now.roots, name) { return true }
+            add_new(work, now.d)
+            is_known = true
+        }
+        None => { if owno_reseated_unseen(f, binding) { return true } }
+    }
+    match map_get((*(*f).ctx).bound, binding) {
         Some(m) => {
             if roots_name(m.roots, name) { return true }
             add_new(work, m.d)
+            is_known = true
         }
         None => {}
     }
+    return !is_known
+}
+
+func is_parameter(f: *OwnoFlow, binding: string) -> bool {
+    keys: *Vector<string> = (*(*f).ctx).node.keys
+    for i in 0..vec_len(keys) { if str_eq(vec_get(keys, i), binding) { return true } }
     return false
 }
 
