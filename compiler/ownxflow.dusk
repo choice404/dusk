@@ -1,0 +1,158 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownxcall
+@import ownxheld
+
+/** The owner events a thread makes in the frame that starts it: every owned capture,
+ *  and every parameter the function hands over by capturing it, moves into the thread
+ *  at the lambda (T1), and the other thread then holds what the lambda reads; join and
+ *  await use up the handle they wait for (T5), so a second wait is refused. */
+
+/** The state word's mark for a move into another thread
+ *  @returns {int64} - The how code */
+export func ownx_how_thread() -> int64 { return 5 }
+
+/** The state word's mark for a join or an await, which uses up its handle
+ *  @returns {int64} - The how code */
+export func ownx_how_join() -> int64 { return 6 }
+
+/** The events of a call that starts a thread or waits for one, after its arguments
+ *  were read
+ *  @params f - The walk
+ *  @params id - The call
+ *  @params base - The callee's builtin name
+ *  @returns {void} - Moves what crosses and what is waited on */
+export func ownx_call_events(f: *OwnoFlow, id: int64, base: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    ownx_hold_call(f, id)
+    if str_eq(owno_bare_name(own_callee_name((*ctx).env, id)), "pool_shutdown") { ownx_hold_shutdown(f) }
+    if ownx_is_thread_start(base) { thread_events(f, id, base); return }
+    if !ownx_is_consumer(base) { return }
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    consume(f, own_arg_for_param((*ctx).env, id, 0), at, base)
+}
+
+/** The events of an await written as the keyword: a view of a future is refused, and a
+ *  named future is used up
+ *  @params f - The walk
+ *  @params id - The await expression
+ *  @params operand - The future it waits on
+ *  @returns {void} - Moves the future */
+export func ownx_await_operand(f: *OwnoFlow, id: int64, operand: int64) -> void {
+    if operand < 0 { return }
+    ctx: *OwnoCtx = (*f).ctx
+    ownx_judge_consumed(ctx, operand, "await")
+    consume(f, operand, vec_get((*(*(*ctx).env).ast).exprs, id).lo, "await")
+}
+
+// Each capture the other thread now holds, and each owner it takes away from this frame
+func thread_events(f: *OwnoFlow, id: int64, base: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    body_lambda: int64 = ownx_thread_lambda(env, id)
+    if body_lambda < 0 { return }
+    captured: *Vector<string> = unwrap_or(map_get((*env).captures, body_lambda), own_dset_empty())
+    at: int64 = vec_get((*(*env).ast).exprs, body_lambda).lo
+    held: OwnMode = own_tree_whole(owno_mode(ctx, body_lambda))
+    for k in 0..vec_len(held.d) { map_put((*f).handed, vec_get(held.d, k), id) }
+    for j in 0..vec_len(captured) {
+        key: string = vec_get(captured, j)
+        map_put((*f).handed, key, id)
+        kind: int64 = ownx_capture_kind(ctx, key, ownx_capture_type(env, body_lambda, j, vec_len(captured)))
+        if kind != cx_owned() && kind != cx_param() { continue }
+        if is_pinned(f, key, body_lambda, "moved into the thread") { continue }
+        owno_event(f, key, at, ownx_how_thread(), f"the {base}")
+    }
+    ownx_hold_start(f, id, base, body_lambda)
+}
+
+// A named owner waited on is used up; a temporary has no binding to leave
+func consume(f: *OwnoFlow, argument: int64, at: int64, verb: string) -> void {
+    if argument < 0 { return }
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) != xs_ident() || !owno_typed(ctx, argument) { return }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
+    if str_len(key) == 0 { return }
+    if own_tree_whole(owno_mode(ctx, argument)).kind != om_owned() { return }
+    mut event: string = "joined"
+    if str_eq(verb, "await") { event = "awaited" }
+    if is_pinned(f, key, argument, event) { return }
+    if str_eq(verb, "join") { ownx_hold_join(f, key) }
+    owno_event(f, key, at, ownx_how_join(), f"the {verb}")
+}
+
+// A binding a defer reads or frees stays in this frame until the defer runs
+func is_pinned(f: *OwnoFlow, key: string, id: int64, event: string) -> bool {
+    if (*f).exit_defer >= 0 { return false }
+    word: int64 = unwrap_or(map_get((*f).state.pins, key), -1)
+    if word < 0 { return false }
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    line: string = owno_line((*ctx).files, vec_get((*(*(*ctx).env).ast).exprs, id).lo, owno_word_at(word))
+    if owno_word_how(word) == ow_free() {
+        owno_at(ctx, id, f"'{name}' is released by the defer at {line}; it cannot be {event}, since the defer frees it while the other side may still use it; drop the defer")
+        return true
+    }
+    owno_at(ctx, id, f"'{name}' is read by the defer at {line}, which runs when this block ends; it cannot be {event} before then")
+    return true
+}
+
+/** The sentence for a read of a binding a thread took or a wait used up
+ *  @params f - The walk
+ *  @params id - The read
+ *  @params key - The binding
+ *  @params word - Its state word
+ *  @returns {string} - The sentence */
+export func ownx_moved_text(f: *OwnoFlow, id: int64, key: string, word: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = owno_name(key)
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    at: int64 = owno_word_at(word)
+    line: string = owno_line((*ctx).files, e.lo, at)
+    done: string = done_text(ctx, id, word)
+    if at >= e.lo && vec_len((*f).loops) > 0 {
+        return f"'{name}' was {done} at {line} in the previous turn of this loop; {loop_fix(word)}"
+    }
+    if owno_word_sure(word) == os_maybe() {
+        return f"'{name}' may have been {done}: on one path it was {done} at {line}; do that on the other paths only, or reseat it after"
+    }
+    if owno_word_how(word) == ownx_how_thread() {
+        return f"'{name}' was moved into the thread at {line}, which releases it; use it inside the thread, or capture an owned copy and keep '{name}' here"
+    }
+    return f"'{name}' was {done} at {line}; {once_text(done)}"
+}
+
+// The event as a past participle: moved into the thread, joined, or awaited
+func done_text(ctx: *OwnoCtx, id: int64, word: int64) -> string {
+    if owno_word_how(word) == ownx_how_thread() { return "moved into the thread" }
+    t: int64 = own_expr_ty((*ctx).env, id)
+    if t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_thread() { return "joined" }
+    return "awaited"
+}
+
+func once_text(done: string) -> string {
+    if str_eq(done, "joined") { return "a thread is joined once" }
+    return "a future is awaited once"
+}
+
+func loop_fix(word: int64) -> string {
+    if owno_word_how(word) == ownx_how_thread() { return "make a new owner inside the loop for each thread" }
+    return "wait on it once, after the loop or on the turn that made it"
+}

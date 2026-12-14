@@ -1,0 +1,292 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownleaf
+@import ownrec
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumunknown
+@import ownodiag
+@import ownoread
+@import ownxsend
+@import ownxheld
+
+/** What a spawn or a submit lambda captures, judged at the call: every capture crosses
+ *  to another thread, so it must be a value that thread may hold (X1 to X6), copied when
+ *  it is plain or static and moved when it is owned (T1); a view never crosses (V3), and
+ *  neither does a borrowed handle, whose object this frame still owns (X5, T2). A
+ *  channel send crosses the same way, and join and await take what they wait for (T5). */
+
+// How a capture is held in the frame that spawns: copied whole, static, owned, a
+// parameter the function hands over, borrowed by an enclosing lambda, a borrowed handle,
+// a view, or held in a way the check cannot read
+export func cx_copy() -> int64 { return 1 }
+export func cx_static() -> int64 { return 2 }
+export func cx_owned() -> int64 { return 3 }
+export func cx_param() -> int64 { return 4 }
+export func cx_lent() -> int64 { return 5 }
+export func cx_handle() -> int64 { return 6 }
+export func cx_view() -> int64 { return 7 }
+export func cx_unknown() -> int64 { return 8 }
+
+/** Whether a builtin starts another thread that runs a lambda
+ *  @params base - The callee's builtin name
+ *  @returns {bool} - true for spawn and submit */
+export func ownx_is_thread_start(base: string) -> bool {
+    return str_eq(base, "spawn") || str_eq(base, "submit")
+}
+
+/** Whether a call takes the handle it waits for and leaves the binding without it
+ *  @params base - The callee's builtin name
+ *  @returns {bool} - true for join and await */
+export func ownx_is_consumer(base: string) -> bool {
+    return str_eq(base, "join") || str_eq(base, "await")
+}
+
+/** The lambda literal a spawn or a submit runs, -1 when the call holds none
+ *  @params env - The module environment
+ *  @params id - The call
+ *  @returns {int64} - The lambda's expression id */
+export func ownx_thread_lambda(env: *OwnModeEnv, id: int64) -> int64 {
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument >= 0 && vec_get((*(*env).ast).exprs, argument).kind == xk_lambda() { return argument }
+    }
+    return -1
+}
+
+/** The ground type of a lambda's capture, read from its summary record, whose last
+ *  parameters are the captures in order
+ *  @params env - The module environment
+ *  @params body_lambda - The lambda's expression id
+ *  @params index - The capture's position in the lambda's capture list
+ *  @params count - How many names the lambda captures
+ *  @returns {int64} - The type, -1 when no record holds it */
+export func ownx_capture_type(env: *OwnModeEnv, body_lambda: int64, index: int64, count: int64) -> int64 {
+    match map_get((*env).recs, own_sum_lambda_key(body_lambda)) {
+        Some(record) => {
+            at: int64 = own_rec_param_count(record) - count + index
+            if at < 0 || at >= own_rec_param_count(record) { return -1 }
+            return own_rec_param(record, at).ty
+        }
+        None => {}
+    }
+    return -1
+}
+
+/** How the spawning frame holds a capture, by the mode the binding took where it was
+ *  introduced, or by its place among the body's parameters
+ *  @params ctx - The body that spawns
+ *  @params key - The captured binding
+ *  @params ty - Its ground type
+ *  @returns {int64} - One of the cx_ kinds */
+export func ownx_capture_kind(ctx: *OwnoCtx, key: string, ty: int64) -> int64 {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if ty < 0 || own_sum_type_unknown(ot, ty) { return cx_unknown() }
+    if !own_has_mode(ot, ty) { return cx_copy() }
+    match map_get((*ctx).bound, key) {
+        Some(m) => { return bound_kind(ctx, m, ty) }
+        None => {}
+    }
+    for i in 0..vec_len((*ctx).node.keys) {
+        if !str_eq(vec_get((*ctx).node.keys, i), key) { continue }
+        if i >= (*ctx).node.written_count { return cx_lent() }
+        // The summary reads a parameter a thread captures as one the function takes
+        if own_class(ot, ty) == oc_owned() { return cx_param() }
+        return cx_view()
+    }
+    return cx_unknown()
+}
+
+func bound_kind(ctx: *OwnoCtx, m: OwnMode, ty: int64) -> int64 {
+    if m.kind == om_owned() { return cx_owned() }
+    if m.kind == om_static() { return cx_static() }
+    if m.kind != om_borrowed() { return cx_unknown() }
+    if ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_ptr() { return cx_handle() }
+    return cx_view()
+}
+
+/** Judges a spawn or a submit at the call, each capture by how it is held and by what
+ *  its type holds
+ *  @params ctx - The body that spawns
+ *  @params id - The call
+ *  @params base - The callee's builtin name
+ *  @returns {bool} - true when the call starts a thread, judged here */
+export func ownx_thread_call(ctx: *OwnoCtx, id: int64, base: string) -> bool {
+    if !ownx_is_thread_start(base) { return false }
+    env: *OwnModeEnv = (*ctx).env
+    body_lambda: int64 = ownx_thread_lambda(env, id)
+    if body_lambda < 0 { return true }
+    captured: *Vector<string> = unwrap_or(map_get((*env).captures, body_lambda), own_dset_empty())
+    for j in 0..vec_len(captured) {
+        key: string = vec_get(captured, j)
+        ty: int64 = ownx_capture_type(env, body_lambda, j, vec_len(captured))
+        judge_capture(ctx, base, body_lambda, key, ty)
+    }
+    ownx_thread_releases(ctx, base, body_lambda, captured)
+    return true
+}
+
+/** Refuses a thread that releases a shared handle it captured: the frame that started it
+ *  still uses its own copy, so a std free of a channel, a mutex, a condvar, or an atomic,
+ *  or a call outside std given a captured value that holds one, is refused in its body
+ *  @params ctx - The body that spawns
+ *  @params base - spawn or submit
+ *  @params body_lambda - The lambda the thread runs
+ *  @params captured - What it captures
+ *  @returns {void} - Reports what it refuses */
+export func ownx_thread_releases(ctx: *OwnoCtx, base: string, body_lambda: int64, captured: *Vector<string>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    span: ExprNode = vec_get((*(*env).ast).exprs, body_lambda)
+    for i in 0..map_len((*env).callees) {
+        call: int64 = map_key_at((*env).callees, i)
+        at: int64 = vec_get((*(*env).ast).exprs, call).lo
+        if at < span.lo || at >= span.hi { continue }
+        argument: int64 = ownx_handle_argument(ctx, call, map_val_at((*env).callees, i))
+        if argument < 0 { continue }
+        root: int64 = owno_root_ident(ctx, argument)
+        if root < 0 { continue }
+        key: string = unwrap_or(map_get((*env).idents, root), "")
+        if !own_dset_has(captured, key) { continue }
+        mut who: string = "thread"
+        mut after: string = "the join"
+        if str_eq(base, "submit") { who = "pool task"; after = "pool_shutdown()" }
+        owno_at(ctx, argument, f"this {who} may release the handle in {owno_subject(ctx, argument)}, a copy of one the frame that started it still uses; release it in that frame after {after}")
+    }
+}
+
+func judge_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string, ty: int64) -> void {
+    name: string = owno_name(key)
+    kind: int64 = ownx_capture_kind(ctx, key, ty)
+    if kind == cx_unknown() {
+        owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': the check reads no type or mode for it, so it cannot tell what the other thread would hold; bind '{name}' with a declared type before the {base}")
+        return
+    }
+    if kind == cx_lent() { lent_capture(ctx, base, body_lambda, name, ty); return }
+    if kind == cx_handle() { shared_handle(ctx, base, body_lambda, key, ty); return }
+    if kind == cx_view() { view_capture(ctx, base, body_lambda, key, ty); return }
+    mut how: int64 = xc_moved()
+    if kind == cx_copy() || kind == cx_static() { how = xc_copied() }
+    reason: string = ownx_unsendable(ctx, ty, name, how)
+    if str_len(reason) == 0 { return }
+    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': {reason}; send what the thread needs through a channel, or capture an owned value that holds none of it")
+}
+
+// A capture of the enclosing lambda is that lambda's borrow, which ends when the frame
+// that made it releases the value, however long the new thread runs
+func lent_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, name: string, ty: int64) -> void {
+    mut copy: string = f"an owned copy of '{name}' made before this lambda"
+    if ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_str() { copy = f"str_dup({name}) bound to a new name" }
+    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': the enclosing lambda borrows it from the function that made that lambda, which may release it while the new thread still runs; capture {copy}, or send it through a channel")
+}
+
+// A borrowed handle would let two threads reach one object while this frame still owns
+// it; the plain data case waits on atomic accesses, and a pool task has no handle to join
+func shared_handle(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string, ty: int64) -> void {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    name: string = owno_name(key)
+    shape: string = owno_fn_name(ty_src((*ot).ty, ty))
+    pointee: int64 = ty_get((*ot).ty, ty).a
+    reason: string = ownx_not_flat(ctx, pointee)
+    if str_len(reason) > 0 {
+        owno_at(ctx, body_lambda, f"{base} cannot share '{name}', a borrowed {shape}: {reason}; move the owner into the thread, or send the value through a channel")
+        return
+    }
+    target: string = owno_fn_name(ty_src((*ot).ty, pointee))
+    owno_at(ctx, body_lambda, f"{base} cannot share '{name}', a borrowed {shape}: this frame and the thread would both reach the {target} while this frame still owns it, and two threads may not share plain data the code reads and writes without atomic accesses; move the owner into the thread, send the value through a channel, or keep a shared count in an AtomicInt")
+}
+
+func view_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string, ty: int64) -> void {
+    name: string = owno_name(key)
+    m: OwnMode = unwrap_or(map_get((*ctx).bound, key), own_mode_none())
+    mut what: string = "storage the caller owns"
+    if m.kind == om_borrowed() && vec_len(m.d) + vec_len(m.roots) > 0 { what = owno_views_text(m) }
+    mut fix: string = "capture an owned copy of what it views"
+    if ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_str() { fix = f"capture str_dup({name}) bound to a new name" }
+    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': it is a view of {what}, and the thread could read it after that is released; {fix}")
+}
+
+/** Judges what a channel send hands to the receiving thread: an owned or static value
+ *  whose type another thread may hold (T4, X rules); the take rule refuses a view
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params base - The callee's builtin name
+ *  @returns {void} - Reports what it refuses */
+export func ownx_send_call(ctx: *OwnoCtx, id: int64, base: string) -> void {
+    if !str_eq(base, "chan_send") && !str_eq(base, "chan_try_send") { return }
+    argument: int64 = own_arg_for_param((*ctx).env, id, 1)
+    if argument < 0 || !owno_typed(ctx, argument) { return }
+    ty: int64 = owno_ty(ctx, argument)
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    if m.kind == om_borrowed() { return }
+    mut how: int64 = xc_copied()
+    if m.kind == om_owned() { how = xc_moved() }
+    text: string = owno_src(ctx, argument)
+    reason: string = ownx_unsendable(ctx, ty, text, how)
+    if str_len(reason) > 0 {
+        owno_at(ctx, argument, f"{base} cannot send {owno_subject(ctx, argument)}: {reason}; send an owned value that holds none of it")
+        return
+    }
+    // A handle sent on reaches a thread no join of this frame bounds
+    handle: string = ownx_handle_in(ctx, ty)
+    if str_len(handle) == 0 { return }
+    owno_at(ctx, argument, f"{base} cannot send {owno_subject(ctx, argument)}: it holds a {handle}, which the receiving thread could use after this frame releases it; give the {handle} to the thread when it starts, where its join bounds the use")
+}
+
+/** Judges join and await at the call: each takes the handle it waits for, so a named
+ *  owner is given up without a move, and a view of a handle something else owns is
+ *  refused (T5)
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params base - The callee's builtin name
+ *  @returns {bool} - true when the call is a join or an await, judged here */
+export func ownx_consume_call(ctx: *OwnoCtx, id: int64, base: string) -> bool {
+    if !ownx_is_consumer(base) { return false }
+    argument: int64 = own_arg_for_param((*ctx).env, id, 0)
+    if argument >= 0 { ownx_judge_consumed(ctx, argument, base) }
+    return true
+}
+
+/** Refuses a join or an await of a view: the handle belongs to its owner, which would
+ *  still hold it once it is used up
+ *  @params ctx - The body under judgment
+ *  @params argument - The thread or future waited on
+ *  @params verb - join or await
+ *  @returns {void} - Reports what it refuses */
+export func ownx_judge_consumed(ctx: *OwnoCtx, argument: int64, verb: string) -> void {
+    if !owno_typed(ctx, argument) { return }
+    is_view, leaf := owno_borrowed_leaf(ctx, argument)
+    if !is_view { return }
+    what: string = handle_word(ctx, argument)
+    subject: string = owno_subject(ctx, argument)
+    if owno_is_param(ctx, argument) {
+        owno_at(ctx, argument, f"{verb} takes the {what} it waits for, and {subject} is borrowed from {owno_lender(ctx, argument)}; take it with move({owno_src(ctx, argument)})")
+        return
+    }
+    owno_at(ctx, argument, f"{verb} takes the {what} it waits for, and {subject} is borrowed (it views {owno_views_text(leaf)}); {take_fix(ctx, argument, what)}")
+}
+
+// A thread or a future, as the sentence names the handle
+func handle_word(ctx: *OwnoCtx, argument: int64) -> string {
+    t: int64 = owno_ty(ctx, argument)
+    if t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_thread() { return "thread" }
+    return "future"
+}
+
+func take_fix(ctx: *OwnoCtx, argument: int64, what: string) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) == xs_call() {
+        callee: string = owno_bare_name(own_callee_name((*ctx).env, argument))
+        if str_eq(callee, "vec_get") { return f"take the {what} out with vec_take, which removes it as its owner" }
+        if str_eq(callee, "map_get") { return f"take the {what} out with map_take, which removes it as its owner" }
+    }
+    return f"wait on the binding that owns the {what}"
+}

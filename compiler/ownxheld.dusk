@@ -1,0 +1,218 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownleaf
+@import ownodiag
+@import ownoread
+@import ownostate
+@import ownoflowdata
+@import ownxsend
+@import ownxcall
+
+/** A channel, a mutex, a condvar, or an atomic a thread captures is a shared handle: each
+ *  copy names one runtime object, so the thread uses the frame's object (X4), and the
+ *  thread is scoped to the frame that starts it (T2). From the spawn to the join of the
+ *  handle the spawn bound, the frame may not release such an object or pass it to code
+ *  that may, and no exit of the function may leave the thread running; a pool task holds
+ *  its handles until pool_shutdown(). The no thread path of a spawn, where its own error
+ *  exists, starts nothing. The walk keeps each such thread as a hidden entry of the
+ *  moved map, so branches and loops join it like any event. */
+
+/** The state word's mark for a thread that holds a shared handle
+ *  @returns {int64} - The how code */
+export func ownx_how_held() -> int64 { return 7 }
+
+func held_key(base: string, call: int64) -> string { return "__thread@" + base + "@" + int_to_string(call) }
+
+/** Marks a thread start that captures a shared handle as live, after refusing one a
+ *  previous turn of a loop left running
+ *  @params f - The walk
+ *  @params id - The spawn or submit
+ *  @params base - spawn or submit
+ *  @params body_lambda - The lambda it runs
+ *  @returns {void} - Updates the state */
+export func ownx_hold_start(f: *OwnoFlow, id: int64, base: string, body_lambda: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = held_name(ctx, body_lambda)
+    if str_len(name) == 0 { return }
+    key: string = held_key(base, id)
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, body_lambda).lo
+    // Every pool task is waited for at pool_shutdown(), however many a loop submits
+    if map_has((*f).state.moved, key) && str_eq(base, "spawn") {
+        owno_at(ctx, body_lambda, f"the {starter(base)} this {base} started in the previous turn of this loop may still hold '{name}'; {finish_fix(base)} in the turn that starts it")
+    }
+    map_put((*f).state.moved, key, owno_word(at, ownx_how_held(), os_sure()))
+}
+
+// The first capture whose type holds a shared handle, "" when none does
+func held_name(ctx: *OwnoCtx, body_lambda: int64) -> string {
+    env: *OwnModeEnv = (*ctx).env
+    captured: *Vector<string> = unwrap_or(map_get((*env).captures, body_lambda), own_dset_empty())
+    for j in 0..vec_len(captured) {
+        ty: int64 = ownx_capture_type(env, body_lambda, j, vec_len(captured))
+        if str_len(ownx_handle_in(ctx, ty)) > 0 { return owno_name(vec_get(captured, j)) }
+    }
+    return ""
+}
+
+func starter(base: string) -> string {
+    if str_eq(base, "submit") { return "pool task" }
+    return "thread"
+}
+
+func finish_fix(base: string) -> string {
+    if str_eq(base, "submit") { return "call pool_shutdown()" }
+    return "join it"
+}
+
+/** Ends the thread a join waits for, when the joined binding names the spawn that bound it
+ *  @params f - The walk
+ *  @params key - The joined binding
+ *  @returns {void} - Updates the state */
+export func ownx_hold_join(f: *OwnoFlow, key: string) -> void {
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin >= 0 { map_remove((*f).state.moved, held_key("spawn", origin)) }
+}
+
+/** Ends every pool task at pool_shutdown(), which waits for each one
+ *  @params f - The walk
+ *  @returns {void} - Updates the state */
+export func ownx_hold_shutdown(f: *OwnoFlow) -> void {
+    live: *Vector<string> = live_keys(f)
+    for i in 0..vec_len(live) {
+        if starts_with(vec_get(live, i), "__thread@submit@") { map_remove((*f).state.moved, vec_get(live, i)) }
+    }
+}
+
+/** On the true branch of e.exists(), for the error a spawn bound to e, that spawn started
+ *  no thread
+ *  @params f - The walk at the start of the branch
+ *  @params condition - The branch condition
+ *  @returns {void} - Updates the state */
+export func ownx_hold_branch(f: *OwnoFlow, condition: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    if condition < 0 || own_expr_shape(vec_get((*module).exprs, condition).kind) != xs_call() { return }
+    callee: ExprNode = vec_get((*module).exprs, vec_get((*module).exprs, condition).a)
+    if own_expr_shape(callee.kind) != xs_field() || !str_eq(ast_name(module, callee.b), "exists") { return }
+    if own_expr_shape(vec_get((*module).exprs, callee.a).kind) != xs_ident() { return }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, callee.a), "")
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin >= 0 { map_remove((*f).state.moved, held_key("spawn", origin)) }
+}
+
+func live_keys(f: *OwnoFlow) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    for i in 0..map_len((*f).state.moved) {
+        key: string = map_key_at((*f).state.moved, i)
+        if starts_with(key, "__thread@") { vec_push(out, key) }
+    }
+    return out
+}
+
+// The base and the line of the first live thread, as a sentence names it
+func live_text(f: *OwnoFlow, anchor: int64) -> string {
+    live: *Vector<string> = live_keys(f)
+    if vec_len(live) == 0 { return "" }
+    key: string = vec_get(live, 0)
+    ctx: *OwnoCtx = (*f).ctx
+    word: int64 = unwrap_or(map_get((*f).state.moved, key), 0)
+    line: string = owno_line((*ctx).files, anchor, owno_word_at(word))
+    mut base: string = "spawn"
+    if starts_with(key, "__thread@submit@") { base = "submit" }
+    mut uses: string = "still uses"
+    if owno_word_sure(word) == os_maybe() { uses = "may still use" }
+    return f"the {starter(base)} started at {line} {uses} its copy until {until_text(base)}; {finish_fix(base)}"
+}
+
+func until_text(base: string) -> string {
+    if str_eq(base, "submit") { return "pool_shutdown()" }
+    return "its join"
+}
+
+/** Refuses an exit of the function while a thread that holds a shared handle may run,
+ *  at the lambda that thread runs
+ *  @params f - The walk at the exit
+ *  @params at - Where the exit is, -1 for the end of the body
+ *  @params what - return, try, or "" for the end of the body
+ *  @returns {void} - Reports what it refuses */
+export func ownx_hold_exit(f: *OwnoFlow, at: int64, what: string) -> void {
+    if (*f).state.is_dead || (*f).exit_defer >= 0 { return }
+    live: *Vector<string> = live_keys(f)
+    if vec_len(live) == 0 { return }
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = vec_get(live, 0)
+    call, bad := parse_int(substring(key, str_rfind(key, "@") + 1, str_len(key)))
+    if bad.exists() { return }
+    body_lambda: int64 = ownx_thread_lambda((*ctx).env, call)
+    if body_lambda < 0 { return }
+    mut base: string = "spawn"
+    if starts_with(key, "__thread@submit@") { base = "submit" }
+    mut holds: string = "still holds"
+    if owno_word_sure(unwrap_or(map_get((*f).state.moved, key), 0)) == os_maybe() { holds = "may still hold" }
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, body_lambda).lo
+    mut exit: string = "the function ends"
+    if at >= 0 { exit = f"the {what} at {owno_line((*ctx).files, lo, at)} leaves the function" }
+    owno_at(ctx, body_lambda, f"the {starter(base)} started here {holds} '{held_name(ctx, body_lambda)}' when {exit}, and the caller may release it while the {starter(base)} runs; {finish_fix(base)} before the function ends")
+}
+
+/** Refuses a call that may release a shared handle while a thread that holds one runs:
+ *  a std free of a channel, a mutex, a condvar, or an atomic, or a function outside std
+ *  given a value that holds one
+ *  @params f - The walk
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func ownx_hold_call(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if map_len((*f).state.moved) == 0 { return }
+    name: string = own_callee_name((*ctx).env, id)
+    argument: int64 = ownx_handle_argument(ctx, id, name)
+    if argument < 0 { return }
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    text: string = live_text(f, at)
+    if str_len(text) == 0 { return }
+    owno_at(ctx, argument, f"{owno_bare_name(name)} may release the handle in {owno_subject(ctx, argument)}, and {text} before this call")
+}
+
+/** The argument of a call that may release a shared handle it holds, -1 for none: any
+ *  argument of a std handle free, or one that holds a handle given to a function outside
+ *  std
+ *  @params ctx - The body
+ *  @params id - The call
+ *  @params name - The callee's record name
+ *  @returns {int64} - The argument */
+export func ownx_handle_argument(ctx: *OwnoCtx, id: int64, name: string) -> int64 {
+    if str_len(name) == 0 || starts_with(name, "fnvalue#") { return -1 }
+    bare: string = owno_bare_name(name)
+    is_free: bool = str_eq(bare, "chan_free") || str_eq(bare, "mutex_free") || str_eq(bare, "cond_free") || str_eq(bare, "atomic_free")
+    is_std: bool = is_std_function(ctx, name)
+    if is_std && !is_free { return -1 }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument < 0 || !owno_typed(ctx, argument) { continue }
+        if is_free || str_len(ownx_handle_in(ctx, owno_ty(ctx, argument))) > 0 { return argument }
+    }
+    return -1
+}
+
+// A function a std file declares; a name no declaration carries is a builtin
+func is_std_function(ctx: *OwnoCtx, name: string) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len((*module).funcs) {
+        node: FuncNode = vec_get((*module).funcs, i)
+        if !str_eq(ast_name(module, node.name), name) { continue }
+        at: int64 = file_for_span((*ctx).files, node.lo)
+        return at >= 0 && vec_get((*ctx).files, at).is_std
+    }
+    return true
+}
