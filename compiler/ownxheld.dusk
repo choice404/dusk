@@ -206,15 +206,60 @@ export func ownx_handle_argument(ctx: *OwnoCtx, id: int64, name: string) -> int6
     bare: string = owno_bare_name(name)
     if str_eq(bare, "free") || str_eq(bare, "debug_free") { return freed_handle(ctx, id) }
     is_free: bool = str_eq(bare, "chan_free") || str_eq(bare, "mutex_free") || str_eq(bare, "cond_free") || str_eq(bare, "atomic_free")
-    is_std: bool = is_std_function(ctx, name)
-    if is_std && !is_free { return -1 }
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     for i in 0..e.c + 1 {
         argument: int64 = own_arg_for_param((*ctx).env, id, i)
         if argument < 0 || !owno_typed(ctx, argument) { continue }
-        if is_free || str_len(ownx_handle_in(ctx, owno_ty(ctx, argument))) > 0 { return argument }
+        if is_free { return argument }
+        if str_len(ownx_handle_in(ctx, owno_ty(ctx, argument))) == 0 { continue }
+        // The standard library releases a handle only through its frees
+        if is_std_function(ctx, name) { return -1 }
+        return argument
     }
     return -1
+}
+
+/** Refuses, inside a lambda a spawn or a submit runs, a release of a shared handle the
+ *  thread did not make itself: a copy of a captured handle bound to a local names the
+ *  object the frame that started the thread still uses. A handle bound straight from
+ *  chan_new, mutex_new, cond_new, or atomic_new is the thread's own; a capture itself is
+ *  judged at the spawn
+ *  @params f - The lambda's walk
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func ownx_thread_body_release(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if (*ctx).node.lambda_id < 0 { return }
+    argument: int64 = ownx_handle_argument(ctx, id, own_callee_name((*ctx).env, id))
+    if argument < 0 { return }
+    root: int64 = owno_root_ident(ctx, argument)
+    if root >= 0 && owno_is_capture(ctx, root) { return }
+    starter_call: int64 = thread_start_of(ctx, (*ctx).node.lambda_id)
+    if starter_call < 0 || made_here(f, root) { return }
+    owno_at(ctx, argument, f"this thread may release the handle in {owno_subject(ctx, argument)}, which may be a copy of one the frame that started it still uses; release only a channel, a mutex, a condvar, or an atomic this thread made, and the rest in that frame after the join")
+}
+
+// The spawn or submit whose lambda this is, -1 when no thread runs it
+func thread_start_of(ctx: *OwnoCtx, body_lambda: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    for i in 0..map_len((*env).callees) {
+        call: int64 = map_key_at((*env).callees, i)
+        base: string = own_sum_builtin_name((*ctx).node.builtin_names, map_val_at((*env).callees, i))
+        if ownx_is_thread_start(base) && ownx_thread_lambda(env, call) == body_lambda { return call }
+    }
+    return -1
+}
+
+// Whether a binding was bound straight from a std constructor of a shared handle
+func made_here(f: *OwnoFlow, root: int64) -> bool {
+    if root < 0 { return false }
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, root), "")
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin < 0 || map_has((*f).mutables, key) { return false }
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, origin).kind) != xs_call() { return false }
+    made: string = owno_bare_name(own_callee_name((*ctx).env, origin))
+    return str_eq(made, "chan_new") || str_eq(made, "mutex_new") || str_eq(made, "cond_new") || str_eq(made, "atomic_new")
 }
 
 // A free of a member of a value that holds a shared handle, x.p of an AtomicInt among
