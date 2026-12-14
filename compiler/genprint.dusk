@@ -395,11 +395,104 @@ func gp_emit_fmt_lit(s: *GenFuncState, fmt: string, lo: int64, hi: int64, errout
     free(piece)
 }
 
+func gp_block_has_try(a: *Ast, id: int64) -> bool {
+    if id < 0 { return false }
+    block: BlockNode = vec_get((*a).blocks, id)
+    for i in 0..block.len {
+        stmt: StmtNode = vec_get((*a).stmts, vec_get((*a).kids, block.off + i))
+        if gp_stmt_has_try(a, stmt) { return true }
+    }
+    return false
+}
+
+func gp_match_has_try(a: *Ast, scrutinee: int64, off: int64, count: int64) -> bool {
+    if gp_expr_has_try(a, scrutinee) { return true }
+    for i in 0..count {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
+        if gp_block_has_try(a, arm.body) { return true }
+    }
+    return false
+}
+
+func gp_stmt_has_try(a: *Ast, stmt: StmtNode) -> bool {
+    kind: int64 = stmt.kind
+    if kind == sk_let() { return gp_expr_has_try(a, stmt.c) }
+    if kind == sk_assign() { return gp_expr_has_try(a, stmt.a) || gp_expr_has_try(a, stmt.b) }
+    if kind == sk_assign_op() { return gp_expr_has_try(a, stmt.b) || gp_expr_has_try(a, stmt.c) }
+    if kind == sk_dassign() || kind == sk_return() || kind == sk_expr() || kind == sk_defer() {
+        return gp_expr_has_try(a, stmt.a)
+    }
+    if kind == sk_if() {
+        return gp_expr_has_try(a, stmt.a) || gp_block_has_try(a, stmt.b) || gp_block_has_try(a, stmt.c)
+    }
+    if kind == sk_for() { return gp_expr_has_try(a, stmt.b) || gp_block_has_try(a, stmt.c) }
+    if kind == sk_while() { return gp_expr_has_try(a, stmt.a) || gp_block_has_try(a, stmt.b) }
+    if kind == sk_match() { return gp_match_has_try(a, stmt.a, stmt.b, stmt.c) }
+    return false
+}
+
+func gp_list_has_try(a: *Ast, off: int64, count: int64, stride: int64) -> bool {
+    for i in 0..count {
+        if gp_expr_has_try(a, vec_get((*a).kids, off + i * stride)) { return true }
+    }
+    return false
+}
+
+// A lambda returns through its own function state, so its body cannot stop this print
+func gp_expr_has_try(a: *Ast, id: int64) -> bool {
+    if id < 0 { return false }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_try() { return true }
+    if e.kind == xk_lambda() { return false }
+    if e.kind == xk_unary() || e.kind == xk_collect() { return gp_expr_has_try(a, e.b) }
+    if e.kind == xk_field() || e.kind == xk_incdec() || e.kind == xk_await() { return gp_expr_has_try(a, e.a) }
+    if e.kind == xk_binary() { return gp_expr_has_try(a, e.b) || gp_expr_has_try(a, e.c) }
+    if e.kind == xk_index() || e.kind == xk_range() { return gp_expr_has_try(a, e.a) || gp_expr_has_try(a, e.b) }
+    if e.kind == xk_call() { return gp_expr_has_try(a, e.a) || gp_list_has_try(a, e.b, e.c, 1) }
+    if e.kind == xk_tuple() || e.kind == xk_array() || e.kind == xk_fstr() { return gp_list_has_try(a, e.a, e.b, 1) }
+    if e.kind == xk_struct_lit() { return gp_list_has_try(a, e.b + 1, e.c / 2, 2) }
+    if e.kind == xk_match() { return gp_match_has_try(a, e.a, e.b, e.c) }
+    if e.kind == xk_ifexpr() {
+        return gp_expr_has_try(a, e.a) || gp_block_has_try(a, e.b) || gp_block_has_try(a, e.c)
+    }
+    if e.kind == xk_do() {
+        for i in 0..e.c {
+            binding: DoBindNode = vec_get((*a).do_binds, vec_get((*a).kids, e.b + i))
+            if gp_expr_has_try(a, binding.expr) { return true }
+        }
+    }
+    return false
+}
+
+// Keep the original interleaved evaluation and writes unless an argument can return
+func gp_hold_print_args(s: *GenFuncState, off: int64, count: int64) -> *Vector<LocalVal> {
+    a: *Ast = (*(*s).ctx).ast
+    held: *Vector<LocalVal> = alloc(vec_new())
+    if !gp_list_has_try(a, off, count, 1) { return held }
+    for i in 0..count {
+        value: Val = gen_expr(s, vec_get((*a).kids, off + i))
+        slot: string = gen_alloca(s, value.ty)
+        gen_store_slot(s, value.ty, value.op, slot)
+        vec_push(held, LocalVal { ty: value.ty, op: slot })
+    }
+    return held
+}
+
+func gp_print_arg(s: *GenFuncState, off: int64, index: int64, held: *Vector<LocalVal>) -> Val {
+    if vec_len(held) == 0 {
+        a: *Ast = (*(*s).ctx).ast
+        return gen_expr(s, vec_get((*a).kids, off + index))
+    }
+    slot: LocalVal = vec_get(held, index)
+    return Val { ty: slot.ty, op: gen_load_slot(s, slot.ty, slot.op) }
+}
+
 func gp_format_print(s: *GenFuncState, args_off: int64, args_len: int64, newline: bool, errout: bool) -> Val {
     a: *Ast = (*(*s).ctx).ast
     first_id: int64 = vec_get((*a).kids, args_off)
     first: ExprNode = vec_get((*a).exprs, first_id)
     fmt: string = ast_name(a, first.a)
+    held: *Vector<LocalVal> = gp_hold_print_args(s, args_off + 1, args_len - 1)
     mut ai: int64 = 1
     mut seg_start: int64 = 0
     mut i: int64 = 0
@@ -411,7 +504,7 @@ func gp_format_print(s: *GenFuncState, args_off: int64, args_len: int64, newline
                 } else if fmt[i + 1] == 125 {
                     gp_emit_fmt_lit(s, fmt, seg_start, i, errout)
                     if ai < args_len {
-                        v: Val = gen_expr(s, vec_get((*a).kids, args_off + ai))
+                        v: Val = gp_print_arg(s, args_off + 1, ai - 1, held)
                         gp_print_value(s, v, false, errout)
                     }
                     ai++
@@ -431,6 +524,8 @@ func gp_format_print(s: *GenFuncState, args_off: int64, args_len: int64, newline
         } else { i = i + 1 }
     }
     gp_emit_fmt_lit(s, fmt, seg_start, str_len(fmt), errout)
+    vec_free(held)
+    free(held)
     if newline { gp_newline(s, errout) }
     return Val { ty: cty_void(genctx_ctys((*s).ctx)), op: gs_copy("") }
 }
@@ -645,21 +740,30 @@ export func gen_fstr(s: *GenFuncState, e: ExprNode) -> Val {
     return Val { ty: cty_string(c), op: str_make(s, rt, len) }
 }
 
-// Lowers the print family; the first string literal selects format expansion.
+/** Lowers the print family, expanding a leading format literal into pieces
+ *  @params s - The function state
+ *  @params args_off - The first argument in the kids vector
+ *  @params args_len - The number of arguments
+ *  @params newline - Whether to append a newline
+ *  @params errout - Whether to write to stderr
+ *  @returns {Val} - Unit */
 export func gen_print(s: *GenFuncState, args_off: int64, args_len: int64, newline: bool, errout: bool) -> Val {
     a: *Ast = (*(*s).ctx).ast
     if args_len > 0 {
         first_id: int64 = vec_get((*a).kids, args_off)
         first: ExprNode = vec_get((*a).exprs, first_id)
         if first.kind == xk_str() { return gp_format_print(s, args_off, args_len, newline, errout) }
+        held: *Vector<LocalVal> = gp_hold_print_args(s, args_off, args_len)
         for i in 0..args_len {
-            v: Val = gen_expr(s, vec_get((*a).kids, args_off + i))
+            v: Val = gp_print_arg(s, args_off, i, held)
             mut value_newline: bool = false
             if newline {
                 if i == args_len - 1 { value_newline = true }
             }
             gp_print_value(s, v, value_newline, errout)
         }
+        vec_free(held)
+        free(held)
     } else if newline {
         empty: string = emit_cstring((*s).module, "")
         if errout {

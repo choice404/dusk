@@ -1,0 +1,202 @@
+// gentry: the lowering of `try e`. The operand is evaluated once into a slot and its
+// error tested, or its tag read for a Result; the failing path builds the function's own
+// result, the error in its error member and every other member zero, or the failure
+// rebuilt as the function's own Result, and leaves through gen_return_value, the path a
+// return takes, so the defers, the async completion, and a lambda's own return are
+// shared. The passing path yields the operand without its error.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genstate
+@import genstr
+@import genexpr
+@import genplace
+@import genenum
+@import genstmt
+
+// A tuple drops one error member and a Result reads one variant
+export struct TryYield { ty: int64, err_index: int64, ok_variant: int64 }
+
+func try_err_index_cty(c: *CTyArena, ty: int64) -> int64 {
+    node: CTyNode = vec_get(cty_nodes(c), ty)
+    if node.kind != ctyk_tuple() { return -1 }
+    mut found: int64 = -1
+    for i in 0..node.b {
+        if !cty_is_error(c, cty_tuple_elem(c, ty, i)) { continue }
+        if found >= 0 { return -1 }
+        found = i
+    }
+    return found
+}
+
+func try_tuple_cty(c: *CTyArena, ty: int64, err_index: int64) -> int64 {
+    count: int64 = vec_get(cty_nodes(c), ty).b - 1
+    if count == 0 { return cty_void(c) }
+    if count == 1 { return cty_tuple_elem(c, ty, try_operand_index(err_index, 0)) }
+    members: *Vector<int64> = alloc(vec_new())
+    for i in 0..count {
+        vec_push(members, cty_tuple_elem(c, ty, try_operand_index(err_index, i)))
+    }
+    result: int64 = cty_tuple_make(c, members)
+    vec_free(members)
+    free(members)
+    return result
+}
+
+/** Finds the success type and the member or variant needed to read it
+ *  @params c - The cty arena
+ *  @params ty - The operand cty
+ *  @returns {TryYield} - The projection, with a negative type for an invalid operand */
+export func try_yield_cty(c: *CTyArena, ty: int64) -> TryYield {
+    if cty_is_error(c, ty) {
+        return TryYield { ty: cty_void(c), err_index: -1, ok_variant: -1 }
+    }
+    if vec_get(cty_nodes(c), ty).kind == ctyk_enum() {
+        vid, tag, payload := gen_enum_single_field(c, ty, "Ok")
+        if tag >= 0 { return TryYield { ty: payload, err_index: -1, ok_variant: vid } }
+    }
+    index: int64 = try_err_index_cty(c, ty)
+    if index < 0 { return TryYield { ty: -1, err_index: -1, ok_variant: -1 } }
+    return TryYield { ty: try_tuple_cty(c, ty, index), err_index: index, ok_variant: -1 }
+}
+
+func try_invalid(s: *GenFuncState, id: int64, reason: string) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    loc: string = genctx_loc_text((*s).ctx, vec_get((*a).exprs, id).lo)
+    message: string = "internal: " + reason + " at " + loc
+    emit_error((*s).module, message)
+    free(message)
+    free(loc)
+    return Val { ty: cty_void(genctx_ctys((*s).ctx)), op: "" }
+}
+
+func try_extract(s: *GenFuncState, operand: Val, index: int64) -> Val {
+    if index < 0 { return operand }
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ll: string = cty_ll(c, operand.ty)
+    dest: string = next_tmp((*s).fb)
+    fb_extractvalue((*s).fb, dest, ll, operand.op, index)
+    free(ll)
+    return Val { ty: cty_tuple_elem(c, operand.ty, index), op: dest }
+}
+
+func try_insert(s: *GenFuncState, ll: string, base: string, value: Val, index: int64) -> string {
+    field_ll: string = cty_ll(genctx_ctys((*s).ctx), value.ty)
+    dest: string = next_tmp((*s).fb)
+    fb_insertvalue((*s).fb, dest, ll, base, field_ll, value.op, index)
+    free(field_ll)
+    return dest
+}
+
+// The failure block always returns, so only the success block continues
+func try_branch(s: *GenFuncState, bad: string) -> int64 {
+    fail: int64 = fresh_label((*s).fb)
+    success: int64 = fresh_label((*s).fb)
+    br_cond((*s).fb, bad, branch_label(fail), branch_label(success))
+    place_label((*s).fb, fail)
+    return success
+}
+
+func try_return(s: *GenFuncState, value: Val, success: int64) -> void {
+    gen_return_value(s, value)
+    place_label((*s).fb, success)
+    (*s).terminated = false
+}
+
+func try_error_return(s: *GenFuncState, failure: Val, index: int64) -> Val {
+    if index < 0 { return failure }
+    ll: string = cty_ll(genctx_ctys((*s).ctx), (*s).ret)
+    result: string = try_insert(s, ll, gen_zero_text(ll), failure, index)
+    free(ll)
+    return Val { ty: (*s).ret, op: result }
+}
+
+func try_tuple_value(s: *GenFuncState, operand: Val, projection: TryYield) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    count: int64 = vec_get(cty_nodes(c), operand.ty).b - 1
+    if count == 1 { return try_extract(s, operand, try_operand_index(projection.err_index, 0)) }
+    ll: string = cty_ll(c, projection.ty)
+    mut result: string = "undef"
+    for i in 0..count {
+        member: Val = try_extract(s, operand, try_operand_index(projection.err_index, i))
+        result = try_insert(s, ll, result, member, i)
+    }
+    free(ll)
+    return Val { ty: projection.ty, op: result }
+}
+
+func try_error(s: *GenFuncState, operand: Val, slot: string, projection: TryYield, ret_index: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    failure: Val = try_extract(s, operand, projection.err_index)
+    data: string = err_data(s, failure)
+    bad: string = next_tmp((*s).fb)
+    op2((*s).fb, bad, "icmp ne", "ptr", data, "null")
+    free(data)
+    success: int64 = try_branch(s, bad)
+    failed: Val = Val { ty: operand.ty, op: gen_load_slot(s, operand.ty, slot) }
+    error_value: Val = try_extract(s, failed, projection.err_index)
+    try_return(s, try_error_return(s, error_value, ret_index), success)
+    if projection.ty == cty_void(c) { return Val { ty: cty_void(c), op: "" } }
+    passed: Val = Val { ty: operand.ty, op: gen_load_slot(s, operand.ty, slot) }
+    return try_tuple_value(s, passed, projection)
+}
+
+func try_result_bad(s: *GenFuncState, ty: int64, slot: string, err_tag: int64) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    bits: int64 = cty_enum_tag_bits(c, vec_get(cty_nodes(c), ty).text)
+    tag_ty: int64 = cty_int(c, bits)
+    ptr: string = field_ptr(s, ty, slot, 0)
+    tag: string = gen_load_slot(s, tag_ty, ptr)
+    ll: string = cty_ll(c, tag_ty)
+    expected: string = int_to_string(err_tag)
+    bad: string = next_tmp((*s).fb)
+    op2((*s).fb, bad, "icmp eq", ll, tag, expected)
+    free(ll)
+    free(expected)
+    return bad
+}
+
+func try_result(s: *GenFuncState, id: int64, ty: int64, slot: string, projection: TryYield) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    vid, tag, payload := gen_enum_single_field(c, ty, "Err")
+    if vid < 0 { return try_invalid(s, id, "try operand has no single-field Err variant") }
+    result: CTyNode = vec_get(cty_nodes(c), (*s).ret)
+    if result.kind != ctyk_enum() { return try_invalid(s, id, "try on Result needs a Result return type") }
+    success: int64 = try_branch(s, try_result_bad(s, ty, slot, tag))
+    // The destination can have a different Ok type and payload layout
+    values: *Vector<Val> = alloc(vec_new())
+    vec_push(values, gen_enum_load_field(s, ty, slot, vid, payload))
+    failure: Val = gen_enum_ctor_vals(s, result.text, "Err", values)
+    vec_free(values)
+    free(values)
+    try_return(s, failure, success)
+    return gen_enum_load_field(s, ty, slot, projection.ok_variant, projection.ty)
+}
+
+/** Evaluates the operand once and returns from the enclosing function on failure
+ *  @params s - The current function or lambda state
+ *  @params id - The try expression id
+ *  @params e - The try expression
+ *  @returns {Val} - The success value, or unit for a bare error or an error alone in a tuple */
+export func gen_try(s: *GenFuncState, id: int64, e: ExprNode) -> Val {
+    operand: Val = gen_expr(s, e.a)
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    projection: TryYield = try_yield_cty(c, operand.ty)
+    if projection.ty < 0 { return try_invalid(s, id, "invalid try operand, expected error, tuple or Result") }
+    // Both successors read the original operand from an entry slot or async frame
+    slot: string = gen_alloca(s, operand.ty)
+    gen_store_slot(s, operand.ty, operand.op, slot)
+    if projection.ok_variant >= 0 { return try_result(s, id, operand.ty, slot, projection) }
+    ret_index: int64 = try_err_index_cty(c, (*s).ret)
+    if ret_index < 0 && !cty_is_error(c, (*s).ret) {
+        return try_invalid(s, id, "try needs a return type with exactly one error")
+    }
+    return try_error(s, operand, slot, projection, ret_index)
+}

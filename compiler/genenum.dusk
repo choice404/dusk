@@ -30,6 +30,23 @@ func ge_variant(a: *Ast, enum_id: int64, name: string) -> (int64, int64) {
     return (-1, -1)
 }
 
+/** Looks up a variant with a single payload field
+ *  @params c - The cty arena
+ *  @params ty - The enum instance
+ *  @params variant - The variant name
+ *  @returns {(int64, int64, int64)} - The variant id, tag and field cty, or three -1s */
+export func gen_enum_single_field(c: *CTyArena, ty: int64, variant: string) -> (int64, int64, int64) {
+    a: *Ast = cty_ast(c)
+    node: CTyNode = vec_get(cty_nodes(c), ty)
+    if node.kind != ctyk_enum() { return (-1, -1, -1) }
+    vid, tag := ge_variant(a, cty_enum_id(c, node.text), variant)
+    if vid < 0 { return (-1, -1, -1) }
+    selected: VariantNode = vec_get((*a).variants, vid)
+    if selected.fields_len != 1 { return (-1, -1, -1) }
+    field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, selected.fields_off))
+    return (vid, tag, cty_lower_ast(c, a, field.ty))
+}
+
 func ge_field_offsets(c: *CTyArena, v: VariantNode) -> *Vector<int64> {
     a: *Ast = (*c).ast
     out: *Vector<int64> = alloc(vec_new())
@@ -132,6 +149,26 @@ func ge_payload_ptr(s: *GenFuncState, ll: string, slot: string) -> string {
     return pp
 }
 
+/** Loads the single field of a variant from an enum slot
+ *  @params s - The function state
+ *  @params ty - The enum cty
+ *  @params slot - The slot holding the enum
+ *  @params vid - The selected variant id
+ *  @params field_ty - The field's cty
+ *  @returns {Val} - The payload value */
+export func gen_enum_load_field(s: *GenFuncState, ty: int64, slot: string, vid: int64, field_ty: int64) -> Val {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    variant: VariantNode = vec_get((*cty_ast(c)).variants, vid)
+    offsets: *Vector<int64> = ge_field_offsets(c, variant)
+    ll: string = cty_ll(c, ty)
+    payload: string = ge_payload_ptr(s, ll, slot)
+    ptr: string = ge_field_ptr(s, payload, vec_get(offsets, 0))
+    free(ll)
+    vec_free(offsets)
+    free(offsets)
+    return Val { ty: field_ty, op: gen_load_slot(s, field_ty, ptr) }
+}
+
 /** Stores one already lowered constructor argument into its payload field. An argument
  *  past the variant's declared fields stores nothing, as the constructor always has.
  *  @params s the function state, v the variant, offsets its field offsets, pp the
@@ -175,6 +212,38 @@ export func gen_enum_ctor(s: *GenFuncState, name: string, variant: string, args_
     out: string = gen_load_slot(s, ety, slot)
     free(ll)
     return Val { ty: ety, op: out }
+}
+
+/** Constructs an enum from values the caller has already lowered
+ *  @params s - The function state
+ *  @params name - The destination enum instance
+ *  @params variant - The variant name
+ *  @params vals - The field values in declaration order
+ *  @returns {Val} - The completed enum value */
+export func gen_enum_ctor_vals(s: *GenFuncState, name: string, variant: string, vals: *Vector<Val>) -> Val {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    ty: int64 = cty_intern(c, ctyk_enum(), 0, 0, name)
+    vid, tag := ge_variant(a, cty_enum_id(c, name), variant)
+    if vid < 0 || vec_get((*a).variants, vid).fields_len != vec_len(vals) {
+        emit_error((*s).module, "internal: invalid enum variant or payload in gen_enum_ctor_vals")
+        return Val { ty: ty, op: gs_copy("undef") }
+    }
+    selected: VariantNode = vec_get((*a).variants, vid)
+    slot: string = gen_alloca(s, ty)
+    ll: string = cty_ll(c, ty)
+    ge_store_tag(s, name, ll, slot, tag)
+    if vec_len(vals) > 0 {
+        offsets: *Vector<int64> = ge_field_offsets(c, selected)
+        payload: string = ge_payload_ptr(s, ll, slot)
+        for i in 0..vec_len(vals) {
+            ge_store_field(s, selected, offsets, payload, i, vec_get(vals, i))
+        }
+        vec_free(offsets)
+        free(offsets)
+    }
+    free(ll)
+    return Val { ty: ty, op: gen_load_slot(s, ty, slot) }
 }
 
 func ge_bind_payload(s: *GenFuncState, ename: string, pat: PatternNode, addr: string, ety: int64) -> void {
