@@ -1,0 +1,173 @@
+/** genexit: scope exits for codegen. Each name frame has a matching exit
+ *  entry. Returns and loop branches replay actions without popping frames,
+ *  so lowering can continue along the other paths through the same scopes */
+
+@paradigm procedural
+
+@import std.vector
+@import ast
+@import emitfb
+@import genctx
+@import genstate
+@import genscope
+@import genexpr
+
+/** Identifies the function frame
+ *  @returns {int64} - The function entry kind */
+export func xe_function() -> int64 { return 0 }
+
+/** Identifies a block or match arm
+ *  @returns {int64} - The block entry kind */
+export func xe_block() -> int64 { return 1 }
+
+/** Identifies the scope left by a break or continue
+ *  @returns {int64} - The loop body entry kind */
+export func xe_loop_body() -> int64 { return 2 }
+
+/** Identifies the scope of a whole construct
+ *  @returns {int64} - The construct entry kind */
+export func xe_construct() -> int64 { return 3 }
+
+/** Identifies an action that replays a deferred expression
+ *  @returns {int64} - The defer action kind */
+export func xa_defer() -> int64 { return 1 }
+
+/** Starts the exit stack alongside scope zero
+ *  @returns {*Vector<ExitEntry>} - A stack with one empty function entry */
+export func gx_new_exits() -> *Vector<ExitEntry> {
+    exits: *Vector<ExitEntry> = alloc(vec_new())
+    vec_push(exits, ExitEntry { kind: xe_function(), actions: alloc(vec_new()) })
+    return exits
+}
+
+/** Opens a scope and its matching exit entry
+ *  @params s - The function state
+ *  @params kind - The kind of scope being entered
+ *  @returns {void} - Pushes both frames at the same depth */
+export func gx_enter(s: *GenFuncState, kind: int64) -> void {
+    gs_scope_push(s)
+    vec_push((*s).exits, ExitEntry { kind: kind, actions: alloc(vec_new()) })
+}
+
+/** Runs the innermost scope's actions on fallthrough and closes the scope
+ *  @params s - The function state
+ *  @returns {void} - Pops the exit entry and its name frame */
+export func gx_leave(s: *GenFuncState) -> void {
+    depth: int64 = vec_len((*s).exits) - 1
+    entry: ExitEntry = vec_get((*s).exits, depth)
+    if !(*s).terminated && vec_len(entry.actions) > 0 {
+        gx_exit_to(s, depth)
+    }
+    vec_pop((*s).exits)
+    vec_free(entry.actions)
+    free(entry.actions)
+    gs_scope_pop(s)
+}
+
+/** Records a defer at its registration depth for replay on function exit
+ *  @params s - The function state
+ *  @params expr - The deferred expression id
+ *  @returns {void} - Appends one action to the function entry */
+export func gx_defer(s: *GenFuncState, expr: int64) -> void {
+    depth: int64 = vec_len((*s).scopes) - 1
+    // TODO: Register a block-scoped defer on the innermost entry once per-block lists land
+    entry: ExitEntry = vec_get((*s).exits, 0)
+    vec_push(entry.actions, ExitAction { kind: xa_defer(), expr: expr, depth: depth })
+}
+
+func gx_has_actions(exits: *Vector<ExitEntry>, top: int64, depth: int64) -> bool {
+    mut i: int64 = top
+    while i >= depth {
+        entry: ExitEntry = vec_get(exits, i)
+        if vec_len(entry.actions) > 0 { return true }
+        i--
+    }
+    return false
+}
+
+func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>) -> void {
+    ast: *Ast = (*(*s).ctx).ast
+    mut i: int64 = vec_len(actions) - 1
+    while i >= 0 {
+        action: ExitAction = vec_get(actions, i)
+        if action.kind == xa_defer() {
+            deferred: ExprNode = vec_get((*ast).exprs, action.expr)
+            gs_set_lo(s, deferred.lo)
+            gen_expr(s, action.expr)
+        }
+        i--
+    }
+}
+
+/** Replays actions in reverse order from the innermost scope through depth
+ *  @params s - The function state
+ *  @params depth - The outermost exit entry to include
+ *  @returns {void} - Emits the actions and leaves both stacks intact */
+export func gx_exit_to(s: *GenFuncState, depth: int64) -> void {
+    exits: *Vector<ExitEntry> = (*s).exits
+    top: int64 = vec_len(exits) - 1
+    // With --heap-sites even restoring the same location has a side effect
+    // Always bracket function exits, but skip empty walks for break and continue
+    if depth != 0 && !gx_has_actions(exits, top, depth) { return }
+    // A fault inside a deferred expression names the defer's own line, not the exit
+    // that replayed it, so the exit's own line is put back after the walk
+    saved: int64 = (*s).cur_lo
+    saved_replay: bool = (*s).defer_replay
+    saved_base: int64 = (*s).replay_base
+    // A defer registers at the top level of the function frame, so a name it reads
+    // resolves in that frame or in a scope the deferred expression opens itself,
+    // never a shadowing inner scope live at the exit. The checker's top level only
+    // defer rule licenses this lookup mode
+    (*s).defer_replay = true
+    (*s).replay_base = vec_len((*s).scopes)
+    mut i: int64 = top
+    while i >= depth {
+        entry: ExitEntry = vec_get(exits, i)
+        gx_replay(s, entry.actions)
+        i--
+    }
+    (*s).defer_replay = saved_replay
+    (*s).replay_base = saved_base
+    gs_set_lo(s, saved)
+}
+
+/** Records the targets and body scope of the innermost loop
+ *  @params s - The function state
+ *  @params cont - The continue label
+ *  @params brk - The break label
+ *  @params body_depth - The exit stack index of the loop body
+ *  @returns {void} - Pushes one loop record */
+export func gx_loop_push(s: *GenFuncState, cont: string, brk: string, body_depth: int64) -> void {
+    vec_push((*s).loops, LoopRecord { cont: cont, brk: brk, body_depth: body_depth })
+}
+
+/** Ends lowering of the innermost loop
+ *  @params s - The function state
+ *  @returns {void} - Pops one loop record */
+export func gx_loop_pop(s: *GenFuncState) -> void {
+    vec_pop((*s).loops)
+}
+
+/** Exits the innermost loop if one is active
+ *  @params s - The function state
+ *  @returns {void} - Branches to the loop's break label after its body actions */
+export func gx_break(s: *GenFuncState) -> void {
+    count: int64 = vec_len((*s).loops)
+    if count == 0 { return }
+    rec: LoopRecord = vec_get((*s).loops, count - 1)
+    gx_exit_to(s, rec.body_depth)
+    br((*s).fb, rec.brk)
+    (*s).terminated = true
+}
+
+/** Ends the current iteration if a loop is active
+ *  @params s - The function state
+ *  @returns {void} - Branches to the loop's continue label after its body actions */
+export func gx_continue(s: *GenFuncState) -> void {
+    count: int64 = vec_len((*s).loops)
+    if count == 0 { return }
+    rec: LoopRecord = vec_get((*s).loops, count - 1)
+    gx_exit_to(s, rec.body_depth)
+    br((*s).fb, rec.cont)
+    (*s).terminated = true
+}
