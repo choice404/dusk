@@ -1,0 +1,126 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumidentity
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoread
+@import ownxstd
+
+/** Which call a binding's current value came from, for the calls the thread rules name a
+ *  binding by: a spawn or a submit, whose thread and error the binding holds, and the
+ *  std constructor of a channel, a mutex, a condvar, or an atomic. The walk keeps it as a
+ *  hidden entry of the moved map, keyed by the binding and the call, so it travels with
+ *  the binding's value: a let or a destructuring assignment from such a call sets it,
+ *  any other assignment, a move out, a free, a wait, and the end of the binding's block
+ *  drop it, and where two paths meet with different calls, or with the call on one path
+ *  only, the entry is only maybe there, which names no call. */
+
+func origin_prefix(key: string) -> string { return "__origin@" + key + "#" }
+
+/** Forgets which call a binding's value came from: its value changed or ended
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {void} - Updates the state */
+export func ownx_origin_drop(f: *OwnoFlow, key: string) -> void {
+    if starts_with(key, "__") { return }
+    prefix: string = origin_prefix(key)
+    moved: *Map<string, int64> = (*f).state.moved
+    stale: *Vector<string> = alloc(vec_new())
+    for i in 0..map_len(moved) {
+        if starts_with(map_key_at(moved, i), prefix) { vec_push(stale, map_key_at(moved, i)) }
+    }
+    for j in 0..vec_len(stale) { map_remove(moved, vec_get(stale, j)) }
+    vec_free(stale)
+    free(stale)
+}
+
+/** Forgets which call the binding at a written place's root came from: a store into a
+ *  member, an element, or through a dereference changes what the binding holds
+ *  @params f - The walk
+ *  @params target - The place written
+ *  @returns {void} - Updates the state */
+export func ownx_origin_drop_root(f: *OwnoFlow, target: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    root: int64 = owno_root_ident(ctx, target)
+    if root < 0 { return }
+    ownx_origin_drop(f, unwrap_or(map_get((*(*ctx).env).idents, root), ""))
+}
+
+/** Records the call a binding's new value came from, when it is one the thread rules
+ *  name; any other value leaves the binding with no call
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - The expression it was bound or assigned from, -1 for none
+ *  @returns {void} - Updates the state */
+export func ownx_origin_set(f: *OwnoFlow, key: string, value: int64) -> void {
+    ownx_origin_drop(f, key)
+    if value < 0 || starts_with(key, "__") || !is_named_call(f, value) { return }
+    at: int64 = vec_get((*(*(*(*f).ctx).env).ast).exprs, value).lo
+    map_put((*f).state.moved, origin_prefix(key) + int_to_string(value), owno_word(at, ow_move(), os_sure()))
+}
+
+// A spawn, a submit, or a std handle constructor
+func is_named_call(f: *OwnoFlow, value: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, value).kind) != xs_call() { return false }
+    name: string = own_callee_name((*ctx).env, value)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "spawn") || str_eq(base, "submit") { return true }
+    return ownx_is_constructor(ctx, value)
+}
+
+/** The call a binding's value came from on every path that reaches here, -1 when no
+ *  one call is known
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {int64} - The call */
+export func ownx_origin_of(f: *OwnoFlow, key: string) -> int64 {
+    if str_len(key) == 0 { return -1 }
+    prefix: string = origin_prefix(key)
+    moved: *Map<string, int64> = (*f).state.moved
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, prefix) || owno_word_sure(map_val_at(moved, i)) != os_sure() { continue }
+        call, bad := parse_int(substring(entry, str_len(prefix), str_len(entry)))
+        if bad.exists() { return -1 }
+        return call
+    }
+    return -1
+}
+
+/** A call a binding's value came from on some path that reaches here but not on every
+ *  one, -1 when there is none
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {int64} - The call */
+export func ownx_origin_maybe(f: *OwnoFlow, key: string) -> int64 {
+    if str_len(key) == 0 { return -1 }
+    prefix: string = origin_prefix(key)
+    moved: *Map<string, int64> = (*f).state.moved
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, prefix) || owno_word_sure(map_val_at(moved, i)) == os_sure() { continue }
+        call, bad := parse_int(substring(entry, str_len(prefix), str_len(entry)))
+        if !bad.exists() { return call }
+    }
+    return -1
+}
+
+/** Whether a call is the std constructor of a channel, a mutex, a condvar, or an atomic
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @returns {bool} - true for chan_new, mutex_new, cond_new, or atomic_new */
+export func ownx_is_constructor(ctx: *OwnoCtx, call: int64) -> bool {
+    made: OwnxStdCall = ownx_std_call(ctx, own_callee_name((*ctx).env, call))
+    if str_len(made.name) == 0 { return false }
+    return str_eq(made.name, "chan_new") || str_eq(made.name, "mutex_new") || str_eq(made.name, "cond_new") || str_eq(made.name, "atomic_new")
+}
