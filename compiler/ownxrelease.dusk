@@ -1,0 +1,125 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownoread
+@import ownoflowdata
+@import ownocall
+@import ownxstd
+@import ownxreach
+@import ownxcall
+@import ownxheld
+
+/** Who may release a handle a thread shares (T2, X4). While a thread that captured a
+ *  shared handle may run, the frame that started it keeps every such handle alive: a
+ *  call that reaches a value that may hold one is refused unless the table of library
+ *  calls says the callee neither releases nor stores a handle. Inside a thread, at any
+ *  depth of lambdas, the same call is refused unless what it reaches is a handle the
+ *  thread made itself, since anything else may be a copy the starting frame still uses. */
+
+/** Judges a call in a frame while a thread that holds a shared handle may run
+ *  @params f - The walk
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func ownx_hold_call(f: *OwnoFlow, id: int64) -> void {
+    if !ownx_has_live(f) { return }
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = own_callee_name((*ctx).env, id)
+    if str_eq(owno_bare_name(name), "pool_shutdown") && str_eq(ownx_std_call(ctx, name).module, "std.concurrent.pool") {
+        ownx_hold_shutdown(f)
+        return
+    }
+    if pumps(f, id, name) { ownx_hold_across(f, id, "call, which runs other tasks") }
+    r: OwnxReach = ownx_call_reach(f, id, false)
+    if r.how == rx_none() || ownx_std_keeps(ownx_std_call(ctx, name)) { return }
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    text: string = ownx_live_text(f, at)
+    if str_len(text) == 0 || !is_first_at(ctx, r.operand) { return }
+    owno_at(ctx, r.operand, f"{ownx_reach_text(ctx, id, r)}, and {text} before this call")
+}
+
+// One refusal of a release per place in the source, where a call nested in another's
+// argument would otherwise be named twice where both begin
+func is_first_at(ctx: *OwnoCtx, operand: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    mark: string = "release@" + int_to_string(e.lo)
+    if map_has((*ctx).seen, mark) { return false }
+    map_put((*ctx).seen, mark, 1)
+    return true
+}
+
+// A callee whose summary runs the event loop, which lets other tasks run; a function
+// value by the body it names, since one the walk cannot name is judged by what it reaches
+func pumps(f: *OwnoFlow, id: int64, name: string) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    mut body: string = name
+    if starts_with(name, "fnvalue#") { body = owno_known_body(f, vec_get((*(*(*ctx).env).ast).exprs, id).a) }
+    if str_len(body) == 0 { return false }
+    match map_get((*(*ctx).env).recs, body) {
+        Some(record) => { return (*record).pumps }
+        None => {}
+    }
+    return false
+}
+
+/** Judges a call inside a lambda a thread runs, directly or nested: what the call may
+ *  release must be a handle this body made
+ *  @params f - The lambda's walk
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func ownx_thread_body_release(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if (*ctx).node.lambda_id < 0 { return }
+    r: OwnxReach = ownx_call_reach(f, id, true)
+    if r.how == rx_none() { return }
+    name: string = own_callee_name((*ctx).env, id)
+    if ownx_std_keeps(ownx_std_call(ctx, name)) { return }
+    start: int64 = thread_start_around(ctx)
+    if start < 0 { return }
+    mut who: string = "thread"
+    mut after: string = "the join"
+    if str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, start)), "submit") { who = "pool task"; after = "pool_shutdown()" }
+    clause: string = ownx_reach_text(ctx, id, r)
+    if !is_first_at(ctx, r.operand) { return }
+    if r.how == rx_unknown() {
+        owno_at(ctx, r.operand, f"in this {who}, {clause}, among them one the frame that started the {who} still uses; call a named function or a lambda written in the {who}")
+        return
+    }
+    if is_own_capture(ctx, start, r.operand) {
+        owno_at(ctx, r.operand, f"in this {who}, {clause}; it is a copy of one the frame that started the {who} still uses, so release it in that frame after {after}")
+        return
+    }
+    owno_at(ctx, r.operand, f"in this {who}, {clause}; it may be a copy of one the frame that started the {who} still uses, so release only a channel, a mutex, a condvar, or an atomic this {who} made, and the rest in that frame after {after}")
+}
+
+// The spawn or submit whose lambda holds this body, at any depth, -1 when no thread runs it
+func thread_start_around(ctx: *OwnoCtx) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    here: int64 = vec_get((*(*env).ast).exprs, (*ctx).node.lambda_id).lo
+    for i in 0..map_len((*env).callees) {
+        call: int64 = map_key_at((*env).callees, i)
+        base: string = own_sum_builtin_name((*ctx).node.builtin_names, map_val_at((*env).callees, i))
+        if !ownx_is_thread_start(base) { continue }
+        body_lambda: int64 = ownx_thread_lambda(env, call)
+        if body_lambda < 0 { continue }
+        span: ExprNode = vec_get((*(*env).ast).exprs, body_lambda)
+        if here >= span.lo && here < span.hi { return call }
+    }
+    return -1
+}
+
+// Whether the operand is a capture of the very lambda the thread runs, which the frame
+// handed it at the start
+func is_own_capture(ctx: *OwnoCtx, start: int64, operand: int64) -> bool {
+    if ownx_thread_lambda((*ctx).env, start) != (*ctx).node.lambda_id { return false }
+    root: int64 = owno_root_ident(ctx, operand)
+    return root >= 0 && owno_is_capture(ctx, root)
+}

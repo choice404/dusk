@@ -16,7 +16,8 @@
 @import ownodiag
 @import ownoread
 @import ownxsend
-@import ownxheld
+@import ownxhandle
+@import ownxstatic
 
 /** What a spawn or a submit lambda captures, judged at the call: every capture crosses
  *  to another thread, so it must be a value that thread may hold (X1 to X6), copied when
@@ -83,7 +84,10 @@ export func ownx_capture_type(env: *OwnModeEnv, body_lambda: int64, index: int64
 }
 
 /** How the spawning frame holds a capture, by the mode the binding took where it was
- *  introduced, or by its place among the body's parameters
+ *  introduced, or by its place among the body's parameters. A binding introduced static
+ *  stays static only when it is not mut and nothing stores into a member of it; any
+ *  other may own what it holds at the spawn, so it is judged as an owner, and the walk
+ *  refuses it there when it holds a view
  *  @params ctx - The body that spawns
  *  @params key - The captured binding
  *  @params ty - Its ground type
@@ -93,7 +97,11 @@ export func ownx_capture_kind(ctx: *OwnoCtx, key: string, ty: int64) -> int64 {
     if ty < 0 || own_sum_type_unknown(ot, ty) { return cx_unknown() }
     if !own_has_mode(ot, ty) { return cx_copy() }
     match map_get((*ctx).bound, key) {
-        Some(m) => { return bound_kind(ctx, m, ty) }
+        Some(m) => {
+            kind: int64 = bound_kind(ctx, m, ty)
+            if kind == cx_static() && !ownx_fixed_static(ctx, key) { return cx_owned() }
+            return kind
+        }
         None => {}
     }
     for i in 0..vec_len((*ctx).node.keys) {
@@ -131,36 +139,7 @@ export func ownx_thread_call(ctx: *OwnoCtx, id: int64, base: string) -> bool {
         ty: int64 = ownx_capture_type(env, body_lambda, j, vec_len(captured))
         judge_capture(ctx, base, body_lambda, key, ty)
     }
-    ownx_thread_releases(ctx, base, body_lambda, captured)
     return true
-}
-
-/** Refuses a thread that releases a shared handle it captured: the frame that started it
- *  still uses its own copy, so a std free of a channel, a mutex, a condvar, or an atomic,
- *  or a call outside std given a captured value that holds one, is refused in its body
- *  @params ctx - The body that spawns
- *  @params base - spawn or submit
- *  @params body_lambda - The lambda the thread runs
- *  @params captured - What it captures
- *  @returns {void} - Reports what it refuses */
-export func ownx_thread_releases(ctx: *OwnoCtx, base: string, body_lambda: int64, captured: *Vector<string>) -> void {
-    env: *OwnModeEnv = (*ctx).env
-    span: ExprNode = vec_get((*(*env).ast).exprs, body_lambda)
-    for i in 0..map_len((*env).callees) {
-        call: int64 = map_key_at((*env).callees, i)
-        at: int64 = vec_get((*(*env).ast).exprs, call).lo
-        if at < span.lo || at >= span.hi { continue }
-        argument: int64 = ownx_handle_argument(ctx, call, map_val_at((*env).callees, i))
-        if argument < 0 { continue }
-        root: int64 = owno_root_ident(ctx, argument)
-        if root < 0 { continue }
-        key: string = unwrap_or(map_get((*env).idents, root), "")
-        if !own_dset_has(captured, key) { continue }
-        mut who: string = "thread"
-        mut after: string = "the join"
-        if str_eq(base, "submit") { who = "pool task"; after = "pool_shutdown()" }
-        owno_at(ctx, argument, f"this {who} may release the handle in {owno_subject(ctx, argument)}, a copy of one the frame that started it still uses; release it in that frame after {after}")
-    }
 }
 
 func judge_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string, ty: int64) -> void {
@@ -265,8 +244,8 @@ export func ownx_consume_call(ctx: *OwnoCtx, id: int64, base: string) -> bool {
     return true
 }
 
-/** Refuses a join or an await of a view: the handle belongs to its owner, which would
- *  still hold it once it is used up
+/** Refuses a join or an await of a view, or of a member or an element of an owner: the
+ *  handle belongs to its owner, which would still hold it once it is used up
  *  @params ctx - The body under judgment
  *  @params argument - The thread or future waited on
  *  @params verb - join or await
@@ -274,9 +253,14 @@ export func ownx_consume_call(ctx: *OwnoCtx, id: int64, base: string) -> bool {
 export func ownx_judge_consumed(ctx: *OwnoCtx, argument: int64, verb: string) -> void {
     if !owno_typed(ctx, argument) { return }
     is_view, leaf := owno_borrowed_leaf(ctx, argument)
-    if !is_view { return }
     what: string = handle_word(ctx, argument)
     subject: string = owno_subject(ctx, argument)
+    root: int64 = owno_root_ident(ctx, argument)
+    if !is_view && root >= 0 && root != argument {
+        owno_at(ctx, argument, f"{verb} takes the {what} it waits for, and {subject} is a part of '{owno_src(ctx, root)}', which would still hold it after the {verb}; keep the {what} in a binding of its own and {verb} that")
+        return
+    }
+    if !is_view { return }
     if owno_is_param(ctx, argument) {
         owno_at(ctx, argument, f"{verb} takes the {what} it waits for, and {subject} is borrowed from {owno_lender(ctx, argument)}; take it with move({owno_src(ctx, argument)})")
         return

@@ -1,0 +1,144 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumwalk
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownxstd
+
+/** Proves the table of standard library calls against the library a program loaded.
+ *  An entry that keeps its handles may call only other entries that keep theirs, the
+ *  compiler builtins the table lists, and the private helpers of the library, which are
+ *  held to the same test; it may free only storage of its own, never what a parameter
+ *  reaches, and it may call no function value. A table that disagrees with the library
+ *  is a fault of the compiler, so the check stops rather than judge by it. Only a
+ *  program that starts a thread consults the table, and only such a program pays for
+ *  the proof.
+ *  @params env - The module environment
+ *  @params graph - The summary graph
+ *  @params files - The loader's file table
+ *  @returns {void} - Faults when the table and the library disagree */
+export func ownx_std_verify(env: *OwnModeEnv, graph: *OwnSumGraph, files: *Vector<FileSrc>) -> void {
+    if !starts_thread(env, graph) { return }
+    v: *OwnxVerify = alloc(OwnxVerify { env: env, graph: graph, files: files, table: ownx_std_calls(), walked: alloc(map_new()), entry: "" })
+    nodes: *Vector<OwnSumNode> = (*graph).nodes
+    for j in 0..vec_len(nodes) {
+        node: OwnSumNode = vec_get(nodes, j)
+        if node.function_id < 0 || str_len(node.receiver) > 0 { continue }
+        module: string = node_module(v, j)
+        if str_len(module) == 0 || str_eq(module, "-") { continue }
+        entry: OwnxStdCall = ownx_std_find((*v).table, owno_bare_name(node.name), module)
+        if !ownx_std_keeps(entry) { continue }
+        (*v).entry = entry.name
+        walk(v, j)
+    }
+}
+
+// The proof's state: the entry under proof, and each body already walked
+struct OwnxVerify {
+    env: *OwnModeEnv,
+    graph: *OwnSumGraph,
+    files: *Vector<FileSrc>,
+    table: *Vector<OwnxStdCall>,
+    walked: *Map<int64, int64>,
+    entry: string,
+}
+
+func starts_thread(env: *OwnModeEnv, graph: *OwnSumGraph) -> bool {
+    for i in 0..map_len((*env).callees) {
+        base: string = own_sum_builtin_name((*graph).builtin_names, map_val_at((*env).callees, i))
+        if str_eq(base, "spawn") || str_eq(base, "submit") { return true }
+    }
+    return false
+}
+
+func node_module(v: *OwnxVerify, index: int64) -> string {
+    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
+    module: *Ast = (*(*v).env).ast
+    return ownx_declared_module(module, (*v).files, ast_name(module, vec_get((*module).funcs, node.function_id).name))
+}
+
+// Every call in one body, nested lambdas included
+func walk(v: *OwnxVerify, index: int64) -> void {
+    if map_has((*v).walked, index) { return }
+    map_put((*v).walked, index, 1)
+    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
+    module: *Ast = (*(*v).env).ast
+    was_cached: bool = vec_len(node.events) > 0
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_leave_expr() { continue }
+        if own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() { call(v, node, event.id) }
+    }
+    if !was_cached { own_sum_drop_events(node) }
+}
+
+func call(v: *OwnxVerify, node: OwnSumNode, id: int64) -> void {
+    env: *OwnModeEnv = (*v).env
+    name: string = unwrap_or(map_get((*env).callees, id), "")
+    if str_len(name) == 0 { return }
+    if starts_with(name, "fnvalue#") || str_contains(name, "#dispatch") { fail(v, "calls a function value, whose body no entry names") }
+    module: string = ownx_declared_module((*env).ast, (*v).files, name)
+    if str_len(module) == 0 { builtin(v, node, id, name); return }
+    if str_eq(module, "-") { fail(v, f"calls {owno_bare_name(name)}, which no library file declares") }
+    entry: OwnxStdCall = ownx_std_find((*v).table, owno_bare_name(name), module)
+    if str_len(entry.name) > 0 {
+        if !ownx_std_keeps(entry) { fail(v, f"calls {entry.name}, which the table says releases or keeps a handle") }
+        return
+    }
+    target: int64 = unwrap_or(map_get((*(*v).graph).indices, name), -1)
+    if target < 0 || is_exported(v, target) { fail(v, f"calls {owno_bare_name(name)}, which the table does not list") }
+    walk(v, target)
+}
+
+// A builtin the table lists; a free only of storage the body made itself
+func builtin(v: *OwnxVerify, node: OwnSumNode, id: int64, name: string) -> void {
+    base: string = own_sum_builtin_name((*(*v).graph).builtin_names, name)
+    if str_eq(base, "free") || str_eq(base, "debug_free") {
+        if frees_parameter(v, node, id) { fail(v, "frees what a parameter reaches") }
+        return
+    }
+    entry: OwnxStdCall = ownx_std_find((*v).table, base, "")
+    if !ownx_std_keeps(entry) { fail(v, f"calls the builtin {owno_bare_name(name)}, which the table does not list") }
+}
+
+func is_exported(v: *OwnxVerify, index: int64) -> bool {
+    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
+    if node.function_id < 0 { return true }
+    return vec_get((*(*(*v).env).ast).funcs, node.function_id).exported
+}
+
+func frees_parameter(v: *OwnxVerify, node: OwnSumNode, id: int64) -> bool {
+    root: int64 = root_ident(v, own_arg_for_param((*v).env, id, 0))
+    if root < 0 { return true }
+    key: string = unwrap_or(map_get((*(*v).env).idents, root), "")
+    for i in 0..node.written_count {
+        if str_eq(vec_get(node.keys, i), key) { return true }
+    }
+    return false
+}
+
+func root_ident(v: *OwnxVerify, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    e: ExprNode = vec_get((*(*(*v).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return id }
+    if s == xs_field() || s == xs_index() { return root_ident(v, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return root_ident(v, e.b) }
+    return -1
+}
+
+func fail(v: *OwnxVerify, detail: string) -> void {
+    fault_raise(FaultClass.Internal, f"internal: the owner check's table of standard library calls says {(*v).entry} releases and keeps no handle it is given, but it {detail}; correct the table or the library")
+}

@@ -1,0 +1,163 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownoread
+@import ownoflowdata
+@import ownocall
+@import ownxhandle
+@import ownxstd
+@import ownxcall
+
+/** What a call reaches that may hold a shared handle: an argument or a receiver whose
+ *  type holds one or a part it cannot read, a place inside a handle, a closure that
+ *  captures such a value, and a function value whose body the walk cannot name, which
+ *  may reach anything. A call the table does not exempt may release whatever it reaches.
+ *  @params operand - The expression that reaches it, the callee for a function value called
+ *  @params how - One of the rx_ kinds
+ *  @params word - What the value holds, as ownx_handle_in names it
+ *  @params capture - The captured name for rx_captures */
+export struct OwnxReach { operand: int64, how: int64, word: string, capture: string }
+
+/** Reaches nothing
+ *  @returns {int64} - The kind */
+export func rx_none() -> int64 { return 0 }
+
+/** Its type holds a handle or a part the check cannot read
+ *  @returns {int64} - The kind */
+export func rx_type() -> int64 { return 1 }
+
+/** It is a part of a handle
+ *  @returns {int64} - The kind */
+export func rx_part() -> int64 { return 2 }
+
+/** It is a closure that captures a value that holds one
+ *  @returns {int64} - The kind */
+export func rx_captures() -> int64 { return 3 }
+
+/** It is a function value whose body the walk cannot name
+ *  @returns {int64} - The kind */
+export func rx_unknown() -> int64 { return 4 }
+
+func no_reach() -> OwnxReach { return OwnxReach { operand: -1, how: rx_none(), word: "", capture: "" } }
+
+/** The first operand of a call that may reach a shared handle: the function value it
+ *  calls, then its receiver and its arguments in order
+ *  @params f - The walk
+ *  @params id - The call
+ *  @params skip_made - Whether a handle bound in this body straight from its std
+ *    constructor is passed over, as the thread that made it may release it
+ *  @returns {OwnxReach} - The operand, how rx_none when none reaches one */
+export func ownx_call_reach(f: *OwnoFlow, id: int64, skip_made: bool) -> OwnxReach {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if starts_with(own_callee_name((*ctx).env, id), "fnvalue#") {
+        called: OwnxReach = value_reach(f, e.a)
+        if called.how != rx_none() { return called }
+    }
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument < 0 { continue }
+        r: OwnxReach = operand_reach(f, argument)
+        if r.how == rx_none() || (skip_made && ownx_made_here(f, argument)) { continue }
+        return r
+    }
+    return no_reach()
+}
+
+func operand_reach(f: *OwnoFlow, argument: int64) -> OwnxReach {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if e.kind == xk_lambda() { return captures_reach(f, argument, argument) }
+    ty: int64 = owno_ty(ctx, argument)
+    if ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_func() { return value_reach(f, argument) }
+    word: string = ownx_handle_in(ctx, ty)
+    if str_len(word) > 0 { return OwnxReach { operand: argument, how: rx_type(), word: word, capture: "" } }
+    if ownx_part_of_handle(ctx, argument) { return OwnxReach { operand: argument, how: rx_part(), word: "handle", capture: "" } }
+    return no_reach()
+}
+
+// A function value reaches what its body's captures hold: a lambda literal's or a known
+// binding's, none for a named function, and anything for a body the walk cannot name
+func value_reach(f: *OwnoFlow, value: int64) -> OwnxReach {
+    ctx: *OwnoCtx = (*f).ctx
+    if vec_get((*(*(*ctx).env).ast).exprs, value).kind == xk_lambda() { return captures_reach(f, value, value) }
+    body: string = owno_known_body(f, value)
+    if str_len(body) == 0 { return OwnxReach { operand: value, how: rx_unknown(), word: "", capture: "" } }
+    if !starts_with(body, "lambda#") { return no_reach() }
+    lambda_id, e := parse_int(substring(body, 7, str_len(body)))
+    if e.exists() { return OwnxReach { operand: value, how: rx_unknown(), word: "", capture: "" } }
+    return captures_reach(f, value, lambda_id)
+}
+
+func captures_reach(f: *OwnoFlow, operand: int64, body_lambda: int64) -> OwnxReach {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    captured: *Vector<string> = unwrap_or(map_get((*env).captures, body_lambda), own_dset_empty())
+    for j in 0..vec_len(captured) {
+        word: string = ownx_handle_in(ctx, ownx_capture_type(env, body_lambda, j, vec_len(captured)))
+        if str_len(word) > 0 { return OwnxReach { operand: operand, how: rx_captures(), word: word, capture: owno_name(vec_get(captured, j)) } }
+    }
+    return no_reach()
+}
+
+/** Whether an operand's root is a binding this body bound once, straight from the std
+ *  constructor of a channel, a mutex, a condvar, or an atomic
+ *  @params f - The walk
+ *  @params argument - The operand
+ *  @returns {bool} - true for a handle this body made */
+export func ownx_made_here(f: *OwnoFlow, argument: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    root: int64 = owno_root_ident(ctx, argument)
+    if root < 0 { return false }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, root), "")
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin < 0 || map_has((*f).mutables, key) { return false }
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, origin).kind) != xs_call() { return false }
+    made: OwnxStdCall = ownx_std_call(ctx, own_callee_name((*ctx).env, origin))
+    if str_len(made.name) == 0 { return false }
+    return str_eq(made.name, "chan_new") || str_eq(made.name, "mutex_new") || str_eq(made.name, "cond_new") || str_eq(made.name, "atomic_new")
+}
+
+/** The clause a sentence uses for what a call may release through what it reaches
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params r - What it reaches
+ *  @returns {string} - The clause */
+export func ownx_reach_text(ctx: *OwnoCtx, id: int64, r: OwnxReach) -> string {
+    callee_id: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).a
+    callee: string = owno_src(ctx, callee_id)
+    subject: string = owno_subject(ctx, r.operand)
+    is_called: bool = r.operand == callee_id
+    if r.how == rx_unknown() && is_called { return f"{callee} is a function value whose body the owner check cannot name, so it may release any handle" }
+    if r.how == rx_unknown() { return f"{callee} may run {subject}, a function value whose body the owner check cannot name, which may release any handle" }
+    if r.how == rx_captures() && is_called { return f"{callee} captures '{r.capture}', {holds_text(r.word)}" }
+    if r.how == rx_captures() { return f"{callee} may run {ownx_short(ctx, r.operand)}, and it captures '{r.capture}', {holds_text(r.word)}" }
+    if r.how == rx_part() { return f"{callee} may release the handle {subject} is a part of" }
+    if ownx_is_handle_word(r.word) { return f"{callee} may release the {r.word} in {subject}" }
+    return f"{callee} may release a handle {subject} reaches, since it holds {r.word}"
+}
+
+// What a capture holds, and that the closure may release it
+func holds_text(word: string) -> string {
+    if ownx_is_handle_word(word) { return f"which holds a {word} it may release" }
+    return f"which holds {word}, so it may release a handle"
+}
+
+/** A lambda literal named briefly, any other operand as written
+ *  @params ctx - The body under judgment
+ *  @params id - The operand
+ *  @returns {string} - The text */
+export func ownx_short(ctx: *OwnoCtx, id: int64) -> string {
+    if vec_get((*(*(*ctx).env).ast).exprs, id).kind == xk_lambda() { return "the lambda written here" }
+    return owno_subject(ctx, id)
+}

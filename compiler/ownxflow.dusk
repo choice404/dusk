@@ -18,6 +18,7 @@
 @import ownoevent
 @import ownxcall
 @import ownxheld
+@import ownxrelease
 
 /** The owner events a thread makes in the frame that starts it: every owned capture,
  *  and every parameter the function hands over by capturing it, moves into the thread
@@ -37,24 +38,28 @@ export func ownx_how_join() -> int64 { return 6 }
  *  @params f - The walk
  *  @params id - The call
  *  @params base - The callee's builtin name
- *  @returns {void} - Moves what crosses and what is waited on */
-export func ownx_call_events(f: *OwnoFlow, id: int64, base: string) -> void {
+ *  @returns {bool} - true for a spawn or a submit, whose lambda's captures are its only
+ *    events, so the call ends no other view */
+export func ownx_call_events(f: *OwnoFlow, id: int64, base: string) -> bool {
     ctx: *OwnoCtx = (*f).ctx
+    if str_eq(base, "await") || str_eq(base, "await_timeout") { ownx_hold_across(f, id, "await") }
     ownx_hold_call(f, id)
     ownx_thread_body_release(f, id)
-    if ownx_is_thread_start(base) { thread_events(f, id, base); return }
-    if !ownx_is_consumer(base) { return }
+    if ownx_is_thread_start(base) { thread_events(f, id, base); return true }
+    if !ownx_is_consumer(base) { return false }
     at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
     consume(f, own_arg_for_param((*ctx).env, id, 0), at, base)
+    return false
 }
 
-/** The events of an await written as the keyword: a view of a future is refused, and a
- *  named future is used up
+/** The events of an await written as the keyword: a thread that holds a shared handle
+ *  may not run across it, a view of a future is refused, and a named future is used up
  *  @params f - The walk
  *  @params id - The await expression
  *  @params operand - The future it waits on
  *  @returns {void} - Moves the future */
 export func ownx_await_operand(f: *OwnoFlow, id: int64, operand: int64) -> void {
+    ownx_hold_across(f, id, "await")
     if operand < 0 { return }
     ctx: *OwnoCtx = (*f).ctx
     ownx_judge_consumed(ctx, operand, "await")
@@ -76,10 +81,25 @@ func thread_events(f: *OwnoFlow, id: int64, base: string) -> void {
         map_put((*f).handed, key, id)
         kind: int64 = ownx_capture_kind(ctx, key, ownx_capture_type(env, body_lambda, j, vec_len(captured)))
         if kind != cx_owned() && kind != cx_param() { continue }
+        if holds_view(f, key, body_lambda, base) { continue }
         if is_pinned(f, key, body_lambda, "moved into the thread") { continue }
         owno_event(f, key, at, ownx_how_thread(), f"the {base}")
     }
     ownx_hold_start(f, id, base, body_lambda)
+}
+
+// A binding judged as an owner that holds a view at the spawn, as a mut binding
+// introduced static and then given a view, crosses as that view would
+func holds_view(f: *OwnoFlow, key: string, body_lambda: int64, base: string) -> bool {
+    match map_get((*f).state.views, key) {
+        Some(view) => {
+            name: string = owno_name(key)
+            owno_at((*f).ctx, body_lambda, f"{base} cannot capture '{name}': it holds a view of {owno_views_text(view)} here, and the thread could read it after that is released; capture an owned copy bound to a new name")
+            return true
+        }
+        None => {}
+    }
+    return false
 }
 
 // A named owner waited on is used up; a temporary has no binding to leave
@@ -134,7 +154,7 @@ export func ownx_moved_text(f: *OwnoFlow, id: int64, key: string, word: int64) -
         return f"'{name}' may have been {done}: on one path it was {done} at {line}; do that on the other paths only, or reseat it after"
     }
     if owno_word_how(word) == ownx_how_thread() {
-        return f"'{name}' was moved into the thread at {line}, which releases it; use it inside the thread, or capture an owned copy and keep '{name}' here"
+        return f"'{name}' was moved into the thread at {line}, which holds it from then on; use it inside the thread, or capture an owned copy and keep '{name}' here"
     }
     return f"'{name}' was {done} at {line}; {once_text(done)}"
 }

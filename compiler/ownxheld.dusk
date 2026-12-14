@@ -16,6 +16,7 @@
 @import ownostate
 @import ownoflowdata
 @import ownxsend
+@import ownxhandle
 @import ownxcall
 
 /** A channel, a mutex, a condvar, or an atomic a thread captures is a shared handle: each
@@ -32,6 +33,10 @@
 export func ownx_how_held() -> int64 { return 7 }
 
 func held_key(base: string, call: int64) -> string { return "__thread@" + base + "@" + int_to_string(call) }
+
+// A pool task an earlier turn of a loop queued at the same submit, which the error of a
+// later turn's submit does not cancel
+func prior_key(base: string, call: int64) -> string { return "__thread@" + base + "@prior@" + int_to_string(call) }
 
 /** Marks a thread start that captures a shared handle as live, after refusing one a
  *  previous turn of a loop left running
@@ -50,6 +55,7 @@ export func ownx_hold_start(f: *OwnoFlow, id: int64, base: string, body_lambda: 
     if map_has((*f).state.moved, key) && str_eq(base, "spawn") {
         owno_at(ctx, body_lambda, f"the {starter(base)} this {base} started in the previous turn of this loop may still hold '{name}'; {finish_fix(base)} in the turn that starts it")
     }
+    if map_has((*f).state.moved, key) { map_put((*f).state.moved, prior_key(base, id), unwrap_or(map_get((*f).state.moved, key), 0)) }
     map_put((*f).state.moved, key, owno_word(at, ownx_how_held(), os_sure()))
 }
 
@@ -94,7 +100,8 @@ export func ownx_hold_shutdown(f: *OwnoFlow) -> void {
 }
 
 /** On the true branch of e.exists(), for the error a spawn or a submit bound to e, that
- *  call started no thread and queued no task
+ *  call started no thread and queued no task; a task an earlier turn of a loop queued at
+ *  the same submit still runs
  *  @params f - The walk at the start of the branch
  *  @params condition - The branch condition
  *  @returns {void} - Updates the state */
@@ -112,8 +119,10 @@ export func ownx_hold_branch(f: *OwnoFlow, condition: int64) -> void {
     map_remove((*f).state.moved, held_key("submit", origin))
 }
 
-// Whether a thread that holds a shared handle may still run, without building a list
-func has_live(f: *OwnoFlow) -> bool {
+/** Whether a thread that holds a shared handle may still run, without building a list
+ *  @params f - The walk
+ *  @returns {bool} - true while one may run */
+export func ownx_has_live(f: *OwnoFlow) -> bool {
     for i in 0..map_len((*f).state.moved) {
         if starts_with(map_key_at((*f).state.moved, i), "__thread@") { return true }
     }
@@ -129,8 +138,11 @@ func live_keys(f: *OwnoFlow) -> *Vector<string> {
     return out
 }
 
-// The base and the line of the first live thread, as a sentence names it
-func live_text(f: *OwnoFlow, anchor: int64) -> string {
+/** The first live thread, its line, and the fix, as a sentence names them
+ *  @params f - The walk
+ *  @params anchor - Where the sentence is reported
+ *  @returns {string} - The clause, "" when no thread is live */
+export func ownx_live_text(f: *OwnoFlow, anchor: int64) -> string {
     live: *Vector<string> = live_keys(f)
     if vec_len(live) == 0 { return "" }
     key: string = vec_get(live, 0)
@@ -156,7 +168,7 @@ func until_text(base: string) -> string {
  *  @params what - return, try, or "" for the end of the body
  *  @returns {void} - Reports what it refuses */
 export func ownx_hold_exit(f: *OwnoFlow, at: int64, what: string) -> void {
-    if (*f).state.is_dead || (*f).exit_defer >= 0 || !has_live(f) { return }
+    if (*f).state.is_dead || (*f).exit_defer >= 0 || !ownx_has_live(f) { return }
     live: *Vector<string> = live_keys(f)
     if vec_len(live) == 0 { return }
     ctx: *OwnoCtx = (*f).ctx
@@ -175,111 +187,34 @@ export func ownx_hold_exit(f: *OwnoFlow, at: int64, what: string) -> void {
     owno_at(ctx, body_lambda, f"the {starter(base)} started here {holds} '{held_name(ctx, body_lambda)}' when {exit}, and the caller may release it while the {starter(base)} runs; {finish_fix(base)} before the function ends")
 }
 
-/** Refuses a call that may release a shared handle while a thread that holds one runs:
- *  a std free of a channel, a mutex, a condvar, or an atomic, or a function outside std
- *  given a value that holds one
- *  @params f - The walk
- *  @params id - The call
+/** Refuses an await, or a call that runs other tasks, while a thread that holds a shared
+ *  handle may run: another task may release the handle there
+ *  @params f - The walk at the await
+ *  @params id - The await or the call
+ *  @params what - "await" or "call, which runs other tasks"
  *  @returns {void} - Reports what it refuses */
-export func ownx_hold_call(f: *OwnoFlow, id: int64) -> void {
+export func ownx_hold_across(f: *OwnoFlow, id: int64, what: string) -> void {
+    if (*f).state.is_dead || !ownx_has_live(f) { return }
+    live: *Vector<string> = live_keys(f)
     ctx: *OwnoCtx = (*f).ctx
-    if !has_live(f) { return }
-    name: string = own_callee_name((*ctx).env, id)
-    if str_eq(owno_bare_name(name), "pool_shutdown") { ownx_hold_shutdown(f); return }
-    argument: int64 = ownx_handle_argument(ctx, id, name)
-    if argument < 0 { return }
-    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
-    text: string = live_text(f, at)
-    if str_len(text) == 0 { return }
-    owno_at(ctx, argument, f"{owno_bare_name(name)} may release the handle in {owno_subject(ctx, argument)}, and {text} before this call")
-}
-
-/** The argument of a call that may release a shared handle it holds, -1 for none: any
- *  argument of a std handle free, or one that holds a handle given to a function outside
- *  std
- *  @params ctx - The body
- *  @params id - The call
- *  @params name - The callee's record name
- *  @returns {int64} - The argument */
-export func ownx_handle_argument(ctx: *OwnoCtx, id: int64, name: string) -> int64 {
-    if str_len(name) == 0 || starts_with(name, "fnvalue#") { return -1 }
-    bare: string = owno_bare_name(name)
-    if str_eq(bare, "free") || str_eq(bare, "debug_free") { return freed_handle(ctx, id) }
-    is_free: bool = str_eq(bare, "chan_free") || str_eq(bare, "mutex_free") || str_eq(bare, "cond_free") || str_eq(bare, "atomic_free")
+    key: string = vec_get(live, 0)
+    call, bad := parse_int(substring(key, str_rfind(key, "@") + 1, str_len(key)))
+    if bad.exists() { return }
+    body_lambda: int64 = ownx_thread_lambda((*ctx).env, call)
+    if body_lambda < 0 { return }
+    mut base: string = "spawn"
+    if starts_with(key, "__thread@submit@") { base = "submit" }
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
-    for i in 0..e.c + 1 {
-        argument: int64 = own_arg_for_param((*ctx).env, id, i)
-        if argument < 0 || !owno_typed(ctx, argument) { continue }
-        if is_free { return argument }
-        if str_len(ownx_handle_in(ctx, owno_ty(ctx, argument))) == 0 { continue }
-        // The standard library releases a handle only through its frees
-        if is_std_function(ctx, name) { return -1 }
-        return argument
-    }
-    return -1
+    // An await written as a call is both an await and a call that runs other tasks
+    mark: string = "across@" + int_to_string(e.lo)
+    if map_has((*ctx).seen, mark) { return }
+    map_put((*ctx).seen, mark, 1)
+    line: string = owno_line((*ctx).files, e.lo, vec_get((*(*(*ctx).env).ast).exprs, body_lambda).lo)
+    owno_at(ctx, id, f"the {starter(base)} started at {line} still holds '{held_name(ctx, body_lambda)}' across this {what}, and another task may release it while the {starter(base)} runs; {finish_fix(base)} before the {first_word(what)}")
 }
 
-/** Refuses, inside a lambda a spawn or a submit runs, a release of a shared handle the
- *  thread did not make itself: a copy of a captured handle bound to a local names the
- *  object the frame that started the thread still uses. A handle bound straight from
- *  chan_new, mutex_new, cond_new, or atomic_new is the thread's own; a capture itself is
- *  judged at the spawn
- *  @params f - The lambda's walk
- *  @params id - The call
- *  @returns {void} - Reports what it refuses */
-export func ownx_thread_body_release(f: *OwnoFlow, id: int64) -> void {
-    ctx: *OwnoCtx = (*f).ctx
-    if (*ctx).node.lambda_id < 0 { return }
-    argument: int64 = ownx_handle_argument(ctx, id, own_callee_name((*ctx).env, id))
-    if argument < 0 { return }
-    root: int64 = owno_root_ident(ctx, argument)
-    if root >= 0 && owno_is_capture(ctx, root) { return }
-    starter_call: int64 = thread_start_of(ctx, (*ctx).node.lambda_id)
-    if starter_call < 0 || made_here(f, root) { return }
-    owno_at(ctx, argument, f"this thread may release the handle in {owno_subject(ctx, argument)}, which may be a copy of one the frame that started it still uses; release only a channel, a mutex, a condvar, or an atomic this thread made, and the rest in that frame after the join")
-}
-
-// The spawn or submit whose lambda this is, -1 when no thread runs it
-func thread_start_of(ctx: *OwnoCtx, body_lambda: int64) -> int64 {
-    env: *OwnModeEnv = (*ctx).env
-    for i in 0..map_len((*env).callees) {
-        call: int64 = map_key_at((*env).callees, i)
-        base: string = own_sum_builtin_name((*ctx).node.builtin_names, map_val_at((*env).callees, i))
-        if ownx_is_thread_start(base) && ownx_thread_lambda(env, call) == body_lambda { return call }
-    }
-    return -1
-}
-
-// Whether a binding was bound straight from a std constructor of a shared handle
-func made_here(f: *OwnoFlow, root: int64) -> bool {
-    if root < 0 { return false }
-    ctx: *OwnoCtx = (*f).ctx
-    key: string = unwrap_or(map_get((*(*ctx).env).idents, root), "")
-    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
-    if origin < 0 || map_has((*f).mutables, key) { return false }
-    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, origin).kind) != xs_call() { return false }
-    made: string = owno_bare_name(own_callee_name((*ctx).env, origin))
-    return str_eq(made, "chan_new") || str_eq(made, "mutex_new") || str_eq(made, "cond_new") || str_eq(made, "atomic_new")
-}
-
-// A free of a member of a value that holds a shared handle, x.p of an AtomicInt among
-// them, may release the object the handle names
-func freed_handle(ctx: *OwnoCtx, id: int64) -> int64 {
-    argument: int64 = own_arg_for_param((*ctx).env, id, 0)
-    root: int64 = owno_root_ident(ctx, argument)
-    if root < 0 || root == argument || !owno_typed(ctx, root) { return -1 }
-    if str_len(ownx_handle_in(ctx, owno_ty(ctx, root))) == 0 { return -1 }
-    return argument
-}
-
-// A function a std file declares; a name no declaration carries is a builtin
-func is_std_function(ctx: *OwnoCtx, name: string) -> bool {
-    module: *Ast = (*(*ctx).env).ast
-    for i in 0..vec_len((*module).funcs) {
-        node: FuncNode = vec_get((*module).funcs, i)
-        if !str_eq(ast_name(module, node.name), name) { continue }
-        at: int64 = file_for_span((*ctx).files, node.lo)
-        return at >= 0 && vec_get((*ctx).files, at).is_std
-    }
-    return true
+func first_word(what: string) -> string {
+    cut: int64 = str_find(what, ",")
+    if cut < 0 { return what }
+    return substring(what, 0, cut)
 }

@@ -15,8 +15,8 @@
 /** What may cross to another thread (X1 to X6), judged over a ground type. A value
  *  crosses either copied, bit for bit, so whatever a pointer inside it reaches is then
  *  reached from both threads, or moved, so a buffer its owner releases goes with it.
- *  Scalars, strings, errors, and function values cross; a thread handle, a future, a
- *  collected value, a slice, an interface value, a raw pointer, and a *void do not,
+ *  Scalars, strings, and errors cross; a thread handle, a future, a collected value, a
+ *  slice, an interface value, a function value, a raw pointer, and a *void do not,
  *  except the std handles built to be shared (a Mutex, a Condvar, an AtomicInt, a
  *  Channel), and the raw buffer of a std container or of a type with a drop when its
  *  owner moves across. A channel's elements are judged at each send. */
@@ -55,6 +55,7 @@ func unsendable(ctx: *OwnoCtx, ty: int64, path: string, how: int64, seen: *Map<i
     if k == tyk_collector() { return f"{said(path)} is a collected value, which stays on the thread that made it" }
     if k == tyk_slice() { return f"{said(path)} is a slice, a view of storage the other thread would not own" }
     if k == tyk_rawptr() { return f"{said(path)} is a raw pointer, so both threads would reach what it points at with no owner the check follows" }
+    if k == tyk_func() { return f"{said(path)} is a function value, whose captures the check cannot see, so both threads could reach what it captures" }
     if k == tyk_ptr() { return pointer_unsendable(ctx, n, path, how, seen) }
     if k == tyk_array() { return unsendable(ctx, n.a, f"{path}[i]", how, seen) }
     if k == tyk_tuple() { return tuple_unsendable(ctx, n, path, how, seen) }
@@ -62,11 +63,11 @@ func unsendable(ctx: *OwnoCtx, ty: int64, path: string, how: int64, seen: *Map<i
     return f"{said(path)} has no type the check can read"
 }
 
-// Scalars, strings, errors, and function values cross by their own rules: a number is
-// copied, a string or an error by its mode, a function value by its mode
+// Scalars, strings, and errors cross by their own rules: a number is copied, a string
+// or an error by its mode
 func is_plain_kind(k: int64) -> bool {
     if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() || k == tyk_rune() { return true }
-    return k == tyk_unit() || k == tyk_str() || k == tyk_error() || k == tyk_func()
+    return k == tyk_unit() || k == tyk_str() || k == tyk_error()
 }
 
 // A managed pointer crosses with its pointee, whose owner moves along; a *void names no
@@ -116,6 +117,18 @@ func named_unsendable(ctx: *OwnoCtx, ty: int64, path: string, how: int64, seen: 
     owns_buffers: bool = how == xc_moved() && (is_std || own_has_drop(ot, ty))
     if map_has((*(*ot).sigs).structs, name) { return fields_unsendable(ctx, name, path, how, owns_buffers, seen) }
     return payloads_unsendable(ctx, name, path, how, seen)
+}
+
+/** Whether a type is one of the std handles every copy of which names one runtime object
+ *  made to be shared: a Channel, a Mutex, a Condvar, or an AtomicInt
+ *  @params ctx - The body under judgment
+ *  @params ty - The type
+ *  @returns {bool} - true for a std shared handle */
+export func ownx_is_shared_handle(ctx: *OwnoCtx, ty: int64) -> bool {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if ty < 0 || own_sum_type_unknown(ot, ty) || ty_get((*ot).ty, ty).kind != tyk_named() { return false }
+    name: string = ty_name((*ot).ty, ty)
+    return is_shared_handle(source_spelling(name)) && ownx_is_std_type(ctx, name)
 }
 
 // The std handles every copy of which names one runtime object made to be shared
@@ -252,63 +265,6 @@ func enum_not_flat(ctx: *OwnoCtx, name: string, spelled: string, seen: *Map<int6
     es: EnumSig = unwrap_or(map_get((*s).enums, name), EnumSig { off: 0, len: 0 })
     for i in 0..es.len {
         if sig_variant_at(s, es.off + i).len > 0 { return f"it holds {spelled}, an enum with a payload, which another thread could read with one variant's tag and another's payload" }
-    }
-    return ""
-}
-
-/** The std shared handle a value of this type holds, through its members, elements,
- *  payloads, and managed pointers, as its type is spelled, or "" when it holds none
- *  @params ctx - The body under judgment
- *  @params ty - The type
- *  @returns {string} - Channel, Mutex, Condvar, AtomicInt, or "" */
-export func ownx_handle_in(ctx: *OwnoCtx, ty: int64) -> string {
-    seen: *Map<int64, int64> = alloc(map_new())
-    out: string = handle_in(ctx, ty, seen)
-    map_free(seen)
-    free(seen)
-    return out
-}
-
-func handle_in(ctx: *OwnoCtx, ty: int64, seen: *Map<int64, int64>) -> string {
-    ot: *OwnTypes = (*(*ctx).env).ot
-    if ty < 0 || own_sum_type_unknown(ot, ty) || map_has(seen, ty) { return "" }
-    map_put(seen, ty, 1)
-    n: TyNode = ty_get((*ot).ty, ty)
-    if n.kind == tyk_ptr() || n.kind == tyk_array() { return handle_in(ctx, n.a, seen) }
-    if n.kind == tyk_tuple() {
-        for i in 0..n.len {
-            found: string = handle_in(ctx, vec_get((*(*ot).ty).kids, n.off + i), seen)
-            if str_len(found) > 0 { return found }
-        }
-        return ""
-    }
-    if n.kind != tyk_named() { return "" }
-    name: string = ty_name((*ot).ty, ty)
-    spelled: string = source_spelling(name)
-    if is_shared_handle(spelled) && ownx_is_std_type(ctx, name) { return spelled }
-    return members_handle(ctx, name, seen)
-}
-
-func members_handle(ctx: *OwnoCtx, name: string, seen: *Map<int64, int64>) -> string {
-    ot: *OwnTypes = (*(*ctx).env).ot
-    s: *TypeSigs = (*ot).sigs
-    if map_has((*s).structs, name) {
-        st: StructSig = sig_struct(s, name)
-        for i in 0..st.len {
-            field: FieldSig = vec_get((*s).fields, st.off + i)
-            found: string = handle_in(ctx, unmangle((*ot).ty, field.raw, (*s).future_elems), seen)
-            if str_len(found) > 0 { return found }
-        }
-        return ""
-    }
-    es: EnumSig = unwrap_or(map_get((*s).enums, name), EnumSig { off: 0, len: 0 })
-    for i in 0..es.len {
-        vs: VariantSig = sig_variant_at(s, es.off + i)
-        for j in 0..vs.len {
-            raw: int64 = sig_ty_at(s, TyList { off: vs.off, len: vs.len }, j)
-            found: string = handle_in(ctx, unmangle((*ot).ty, raw, (*s).future_elems), seen)
-            if str_len(found) > 0 { return found }
-        }
     }
     return ""
 }

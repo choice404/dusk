@@ -1,0 +1,140 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownsumunknown
+@import ownodiag
+@import ownxsend
+
+/** Whether a value may reach a std shared handle, judged over its ground type with no
+ *  part left out: the members of a struct, the payloads of an enum, the elements of an
+ *  array, a slice, or a raw buffer (the storage of every std container), the members
+ *  of a tuple, and what a managed pointer points at. A part the type cannot show may
+ *  hold one: a function value's captures, an interface value's box, a *void, a future's
+ *  eventual value, and a type the check cannot read. */
+
+/** The shared handle a value of this type may hold, as a sentence names it: Channel,
+ *  Mutex, Condvar, AtomicInt, or the part whose contents the type cannot show; "" when
+ *  the value holds none
+ *  @params ctx - The body under judgment
+ *  @params ty - The type
+ *  @returns {string} - The handle, or "" */
+export func ownx_handle_in(ctx: *OwnoCtx, ty: int64) -> string {
+    seen: *Map<int64, int64> = alloc(map_new())
+    out: string = handle_in(ctx, ty, seen)
+    map_free(seen)
+    free(seen)
+    return out
+}
+
+/** Whether ownx_handle_in named a std shared handle itself, not a part it cannot read
+ *  @params word - What ownx_handle_in returned
+ *  @returns {bool} - true for Channel, Mutex, Condvar, or AtomicInt */
+export func ownx_is_handle_word(word: string) -> bool {
+    return str_eq(word, "Channel") || str_eq(word, "Mutex") || str_eq(word, "Condvar") || str_eq(word, "AtomicInt")
+}
+
+/** The phrase a sentence uses for what ownx_handle_in found, with its article
+ *  @params word - What ownx_handle_in returned
+ *  @returns {string} - a Channel, or a part that may hold a handle */
+export func ownx_handle_phrase(word: string) -> string {
+    if ownx_is_handle_word(word) { return "a " + word }
+    return word + ", which may hold a handle"
+}
+
+func handle_in(ctx: *OwnoCtx, ty: int64, seen: *Map<int64, int64>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if ty < 0 || own_sum_type_unknown(ot, ty) { return "a value whose type the check cannot read" }
+    if map_has(seen, ty) { return "" }
+    map_put(seen, ty, 1)
+    n: TyNode = ty_get((*ot).ty, ty)
+    k: int64 = n.kind
+    if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() || k == tyk_rune() { return "" }
+    if k == tyk_str() || k == tyk_unit() || k == tyk_error() || k == tyk_thread() { return "" }
+    if k == tyk_ptr() { return pointee_handle(ctx, n, seen) }
+    if k == tyk_rawptr() || k == tyk_array() || k == tyk_slice() { return handle_in(ctx, n.a, seen) }
+    if k == tyk_tuple() { return tuple_handle(ctx, n, seen) }
+    if k == tyk_func() { return "a function value, whose captures the check cannot see" }
+    if k == tyk_future() { return "a future, whose value the check cannot see" }
+    if k == tyk_collector() { return "a collected value, whose contents the check cannot see" }
+    if k == tyk_named() { return named_handle(ctx, ty, seen) }
+    return "a value whose type the check cannot read"
+}
+
+// A *void names no type, so it may point at anything
+func pointee_handle(ctx: *OwnoCtx, n: TyNode, seen: *Map<int64, int64>) -> string {
+    if ty_get((*(*(*ctx).env).ot).ty, n.a).kind == tyk_unit() { return "a *void, whose target the check cannot see" }
+    return handle_in(ctx, n.a, seen)
+}
+
+func tuple_handle(ctx: *OwnoCtx, n: TyNode, seen: *Map<int64, int64>) -> string {
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    for i in 0..n.len {
+        found: string = handle_in(ctx, vec_get((*arena).kids, n.off + i), seen)
+        if str_len(found) > 0 { return found }
+    }
+    return ""
+}
+
+// A declared type by its members: a std shared handle is one, an interface value's box
+// is hidden, and a struct or an enum holds what its members hold
+func named_handle(ctx: *OwnoCtx, ty: int64, seen: *Map<int64, int64>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    s: *TypeSigs = (*ot).sigs
+    name: string = ty_name((*ot).ty, ty)
+    if ownx_is_shared_handle(ctx, ty) { return source_spelling(name) }
+    if map_has((*s).ifaces, name) { return "an interface value, whose box the check cannot see" }
+    if map_has((*s).structs, name) { return fields_handle(ctx, name, seen) }
+    if map_has((*s).enums, name) { return payloads_handle(ctx, name, seen) }
+    return "a value whose type the check cannot read"
+}
+
+func fields_handle(ctx: *OwnoCtx, name: string, seen: *Map<int64, int64>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    s: *TypeSigs = (*ot).sigs
+    st: StructSig = sig_struct(s, name)
+    for i in 0..st.len {
+        field: FieldSig = vec_get((*s).fields, st.off + i)
+        found: string = handle_in(ctx, unmangle((*ot).ty, field.raw, (*s).future_elems), seen)
+        if str_len(found) > 0 { return found }
+    }
+    return ""
+}
+
+func payloads_handle(ctx: *OwnoCtx, name: string, seen: *Map<int64, int64>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    s: *TypeSigs = (*ot).sigs
+    es: EnumSig = unwrap_or(map_get((*s).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..es.len {
+        vs: VariantSig = sig_variant_at(s, es.off + i)
+        for j in 0..vs.len {
+            raw: int64 = sig_ty_at(s, TyList { off: vs.off, len: vs.len }, j)
+            found: string = handle_in(ctx, unmangle((*ot).ty, raw, (*s).future_elems), seen)
+            if str_len(found) > 0 { return found }
+        }
+    }
+    return ""
+}
+
+/** Whether a place is a part of a std shared handle, as c.p of an AtomicInt or r.c.h of
+ *  a Channel member: whatever its own type, it names the handle's runtime object
+ *  @params ctx - The body under judgment
+ *  @params id - The place
+ *  @returns {bool} - true when some base of the place is a shared handle */
+export func ownx_part_of_handle(ctx: *OwnoCtx, id: int64) -> bool {
+    if id < 0 { return false }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    mut base: int64 = -1
+    if s == xs_field() || s == xs_index() { base = e.a }
+    if s == xs_unary() && e.a == uop_deref() { base = e.b }
+    if base < 0 { return false }
+    if ownx_is_shared_handle(ctx, owno_ty(ctx, base)) { return true }
+    return ownx_part_of_handle(ctx, base)
+}
