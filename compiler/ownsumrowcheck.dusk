@@ -1,0 +1,295 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.os
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import loader
+@import diag
+@import desugar
+@import resolve
+@import tcrun
+@import tcstate
+@import foriter
+@import mono
+@import monoemit
+@import ty
+@import ownclass
+@import ownreach
+@import ownroot
+@import ownhit
+@import ownrec
+@import ownsum
+@import ownsumdata
+@import ownsumground
+@import ownsumidentity
+@import ownsummaprow
+
+/** Checks that each fixed container row covers what its std body does (S9). A project
+ *  instantiates every Vector, Map, and StringBuilder row at several ground types; the
+ *  summaries run once with the rows and once more for each container module with that
+ *  module's rows off, so its bodies are summarized as written, and every release fact
+ *  an instance's body has must be one its row has. A gap stops the compiler, naming the
+ *  instance and the fact. "rows-layout" checks a Map of another shape against the Map
+ *  row's layout, and "rows-weak" a Map row emptied of its facts, which must both stop
+ *  the compiler.
+ *  @params section - rows, rows-weak, or rows-layout
+ *  @params program - The test executable path, for the loader
+ *  @returns {void} - Prints one line per instance checked */
+export func own_sum_check_rows(section: string, program: string) -> void {
+    if str_eq(section, "rows-layout") { check_layout(program); return }
+    if !str_eq(section, "rows") && !str_eq(section, "rows-weak") { fault_raise(FaultClass.Internal, "internal: unknown row section " + section) }
+    loaded: Program = load_fixture("rows", rows_main(), program)
+    expanded: *Mono = ground_fixture(loaded)
+    module: *Ast = mono_ground(expanded)
+    typed: OwnSumGround = own_sum_ground(module, (*expanded).future_table, loaded.files)
+    fail_on(typed.errors, "ground")
+    fixed: *OwnSumModule = own_sum_module(typed.types, module, typed.table, loaded.files, false, ignore_phase)
+    modules: string[] = ["std.vector", "std.map", "std.string"]
+    for i in 0..modules.len {
+        body: *OwnSumModule = own_sum_module(typed.types, module, typed.table, without_std(loaded.files, modules[i]), false, ignore_phase)
+        compare_module(typed.types, fixed, body, modules[i], str_eq(section, "rows-weak"))
+    }
+}
+
+// The loader's table with one std module read as a user module, so no row binds to it
+func without_std(files: *Vector<FileSrc>, name: string) -> *Vector<FileSrc> {
+    out: *Vector<FileSrc> = alloc(vec_new())
+    for i in 0..vec_len(files) {
+        mut file: FileSrc = vec_get(files, i)
+        if str_eq(file.module, name) { file.is_std = false }
+        vec_push(out, file)
+    }
+    return out
+}
+
+// Every instance the fixed run bound to a row of this module, in name order
+func compare_module(ot: *OwnTypes, fixed: *OwnSumModule, body: *OwnSumModule, module: string, is_weak: bool) -> void {
+    names: *Vector<string> = own_sorted_strings(map_keys((*(*fixed).graph).builtin_names))
+    mut count: int64 = 0
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        base: string = own_sum_builtin_name((*(*fixed).graph).builtin_names, name)
+        // An intrinsic, and a functional row specialized at one call site, have no body
+        if !is_body((*fixed).graph, name) || !in_module(base, module) { continue }
+        if str_len(own_sum_builtin_name((*(*body).graph).builtin_names, name)) > 0 { fault_raise(FaultClass.Internal, "internal: the row of " + name + " stayed bound with its module off") }
+        compare_record(ot, row_of(ot, fixed, name, is_weak), record_of(body, name))
+        println("row " + name + " checked")
+        count++
+    }
+    if count == 0 { fault_raise(FaultClass.Internal, "internal: the row check bound no instance of " + module) }
+}
+
+// The row of an instance; rows-weak proves the check stops on a Map row that lost its
+// release classes, by handing map_put its row with every class taken out
+func row_of(ot: *OwnTypes, fixed: *OwnSumModule, name: string, is_weak: bool) -> *OwnRec {
+    row: *OwnRec = record_of(fixed, name)
+    if !is_weak || !starts_with(name, "map_put") { return row }
+    names: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    for i in 0..own_rec_param_count(row) {
+        vec_push(names, own_rec_param(row, i).name)
+        vec_push(types, own_rec_param(row, i).ty)
+    }
+    weak: *OwnRec = own_rec_new((*ot).ty, name, names, types, -1)
+    for j in 0..own_rec_param_count(row) {
+        p: OwnParamRec = own_rec_param(row, j)
+        if p.mutates { own_rec_set_mutates(weak, j) }
+        if p.take { own_rec_set_take(weak, j); own_rec_add_dest(weak, j, dest_unknown(), -1) }
+    }
+    return weak
+}
+
+func is_body(graph: *OwnSumGraph, name: string) -> bool {
+    match map_get((*graph).indices, name) {
+        Some(index) => { return vec_get((*graph).nodes, index).function_id >= 0 }
+        None => { return false }
+    }
+    return false
+}
+
+func in_module(base: string, module: string) -> bool {
+    file: string = own_sum_builtin_module(base)
+    return str_len(file) > 0 && str_eq("std." + replace_all(file, ".dusk", ""), module)
+}
+
+func record_of(result: *OwnSumModule, name: string) -> *OwnRec {
+    match map_get((*result).recs, name) {
+        Some(record) => { return record }
+        None => { fault_raise(FaultClass.Internal, "internal: the row check has no record of " + name) }
+    }
+    return own_rec_new((*(*(*result).env).ot).ty, name, alloc(vec_new()), alloc(vec_new()), -1)
+}
+
+// The body's release facts on each parameter the row does not take must be the row's;
+// a parameter the row takes is the caller's owned value (S1), whose release the take
+// stands for, so only its destinations are compared
+func compare_record(ot: *OwnTypes, row: *OwnRec, body: *OwnRec) -> void {
+    for i in 0..own_rec_param_count(body) {
+        b: OwnParamRec = own_rec_param(body, i)
+        f: OwnParamRec = own_rec_param(row, i)
+        where: string = (*row).name + " parameter " + int_to_string(i)
+        if b.take { compare_take(f, b, where) }
+        if f.take { continue }
+        // A by value parameter that holds no pointer is the callee's own copy
+        if b.mutates && !f.mutates && !own_is_plain_sigma(ot, b.ty) { gap(where, "mutates") }
+        if f.releases_top { continue }
+        if b.releases_top {
+            gap(where, "its body releases top")
+            continue
+        }
+        for k in 0..vec_len(b.releases) {
+            c: OwnRelClass = vec_get(b.releases, k)
+            if !direct_covered(f, c) { gap(where, "the direct arm of " + own_relclass_text((*ot).ty, c)) }
+            if !closure_covered(ot, f, c) { gap(where, "the closure arm of " + own_relclass_text((*ot).ty, c)) }
+        }
+        for j in 0..vec_len(b.releases_reach) {
+            if !reach_covered(ot, f, vec_get(b.releases_reach, j)) { gap(where, "the reach of " + ty_src((*ot).ty, vec_get(b.releases_reach, j))) }
+        }
+    }
+}
+
+func compare_take(f: OwnParamRec, b: OwnParamRec, where: string) -> void {
+    if !f.take { gap(where, "a take") }
+    if f.dest_unknown { return }
+    if b.dest_unknown || (b.dest_released && !f.dest_released) || (b.dest_result && !f.dest_result) { gap(where, "a take's destination") }
+    for i in 0..vec_len(b.dest_params) {
+        if !vec_contains(f.dest_params, vec_get(b.dest_params, i)) { gap(where, "a take into parameter " + int_to_string(vec_get(b.dest_params, i))) }
+    }
+}
+
+// A row class hits every view the body's class hits by the direct arm: the same holder,
+// an anchor that overlaps at least where the body's does, and a kind at least as wide
+func direct_covered(f: OwnParamRec, c: OwnRelClass) -> bool {
+    for i in 0..vec_len(f.releases) {
+        r: OwnRelClass = vec_get(f.releases, i)
+        if r.holder != c.holder { continue }
+        if !(own_anchor_eq(r.anchor, c.anchor) || r.anchor.kind == ak_unknown()) { continue }
+        if r.kind == bk_content() || c.kind == bk_buffer() { return true }
+    }
+    return false
+}
+
+// A content class's closure arm ends what oreach(σ) holds; some content class of the
+// row must hold at least those holders
+func closure_covered(ot: *OwnTypes, f: OwnParamRec, c: OwnRelClass) -> bool {
+    if c.kind != bk_content() { return true }
+    need: OwnReach = own_holders_of(ot, own_oreach(ot, c.sigma))
+    if map_len(need.ids) == 0 && !need.all { return true }
+    for i in 0..vec_len(f.releases) {
+        r: OwnRelClass = vec_get(f.releases, i)
+        if r.kind != bk_content() { continue }
+        if reach_within(need, own_holders_of(ot, own_oreach(ot, r.sigma))) { return true }
+    }
+    return false
+}
+
+func reach_covered(ot: *OwnTypes, f: OwnParamRec, ty: int64) -> bool {
+    need: OwnReach = own_reach(ot, ty)
+    for i in 0..vec_len(f.releases_reach) {
+        if reach_within(need, own_reach(ot, vec_get(f.releases_reach, i))) { return true }
+    }
+    return false
+}
+
+func reach_within(need: OwnReach, have: OwnReach) -> bool {
+    if have.all { return true }
+    if need.all { return false }
+    for i in 0..map_len(need.ids) {
+        if !map_has(have.ids, map_key_at(need.ids, i)) { return false }
+    }
+    return true
+}
+
+// A Map row that misses a fact of its body stops the compiler. An older row that does
+// stands on the trust boundary (5.4) and is printed, so a new gap changes this output
+func gap(where: string, fact: string) -> void {
+    if starts_with(where, "map_") { fault_raise(FaultClass.Internal, "internal: the fixed row of " + where + " does not cover its body: " + fact) }
+    println("row " + where + " unproved: " + fact)
+}
+
+// A Map of another shape, read against the Map row's layout
+func check_layout(program: string) -> void {
+    loaded: Program = load_fixture("layout", layout_main(), program)
+    expanded: *Mono = ground_fixture(loaded)
+    module: *Ast = mono_ground(expanded)
+    typed: OwnSumGround = own_sum_ground(module, (*expanded).future_table, loaded.files)
+    fail_on(typed.errors, "ground")
+    result: *OwnSumModule = own_sum_module(typed.types, module, typed.table, loaded.files, false, ignore_phase)
+    handle: int64 = own_rec_param(record_of(result, "touch"), 0).ty
+    holder: int64 = ty_get((*typed.types).ty, handle).a
+    println("layout of " + ty_src((*typed.types).ty, holder))
+    own_sum_map_layout(typed.types, holder)
+    println("the layout check let a Map of another shape through")
+}
+
+func load_fixture(name: string, source: string, program: string) -> Program {
+    directory: string = "target/scratch/tmp/own-summary-rows-" + name
+    if run("mkdir -p " + quote(directory)) != 0 { fault_raise(FaultClass.Internal, "internal: could not create a row fixture directory") }
+    write_error: error = write_file(directory + "/main.dusk", source)
+    if write_error.exists() { fault_raise(FaultClass.Internal, "internal: could not write a row fixture: " + write_error.message) }
+    loaded: Program = load_project(directory + "/main.dusk", program, false)
+    for i in 0..vec_len(loaded.errors) { printerr(vec_get(loaded.errors, i).msg) }
+    if !loaded.has_module || vec_len(loaded.errors) > 0 { fault_raise(FaultClass.Internal, "internal: the row fixture failed to load") }
+    return loaded
+}
+
+func ground_fixture(loaded: Program) -> *Mono {
+    desugar(loaded.module)
+    fail_on(resolve_check(loaded.module, loaded.files), "resolve")
+    checker: *TypeChecker = typeck_run_with_info(loaded.module, compute_escape_info(loaded.module), loaded.files)
+    fail_on((*checker).errors, "surface")
+    foriter(loaded.module, (*checker).for_iters, (*checker).for_iter_asts)
+    mut root_end: int64 = 9223372036854775807
+    if vec_len(loaded.files) > 1 { root_end = vec_get(loaded.files, 1).base }
+    expanded: *Mono = mono_expand_at(loaded.module, (*checker).ty, root_end)
+    fail_on((*expanded).diags, "mono")
+    return expanded
+}
+
+func fail_on(errors: *Vector<SpanDiagnostic>, phase: string) -> void {
+    for i in 0..vec_len(errors) { printerr(phase + ": " + vec_get(errors, i).msg) }
+    if vec_len(errors) > 0 { fault_raise(FaultClass.Internal, "internal: the row fixture failed " + phase) }
+}
+
+func ignore_phase(phase: string) -> void {}
+
+// Every container row at plain, text, pointer, and aggregate element types
+func rows_main() -> string {
+    return "@paradigm procedural\n@import std.vector\n@import std.map\n@import std.string\n@import std.set\n@import std.functional.maybe\n" +
+        "struct Node { name: string, kids: *Vector<string> }\n" +
+        "struct Pair { a: int64, b: int64 }\n" +
+        "func keep<T>(x: T) -> void {}\n" +
+        "func cmp_i(a: int64, b: int64) -> int32 { return 0 }\n" +
+        "func keep_i(a: int64) -> bool { return true }\n" +
+        "func twice(a: int64) -> int64 { return a * 2 }\n" +
+        "func add_i(s: int64, a: int64) -> int64 { return s + a }\n" +
+        vec_body("int64", "1") + vec_body("string", "\"x\"") + vec_body("*Node", "alloc(Node { name: \"n\", kids: alloc(vec_new()) })") + vec_body("Pair", "Pair { a: 1, b: 2 }") +
+        "func vec_calls(v: *Vector<int64>) -> void { vec_sort(v, cmp_i); f: *Vector<int64> = vec_filter(v, keep_i); keep(f); u: *Vector<int64> = vec_map(v, twice); keep(u); s: int64 = vec_fold(v, 0, add_i); keep(s); keep(vec_contains(v, 1)); keep(vec_index_of(v, 1)) }\n" +
+        map_body("str_int", "string", "int64", "\"k\"", "1") + map_body("int_int", "int64", "int64", "3", "4") +
+        map_body("str_str", "string", "string", "\"k\"", "\"v\"") + map_body("int_node", "int64", "*Node", "5", "alloc(Node { name: \"n\", kids: alloc(vec_new()) })") +
+        map_body("str_pair", "string", "Pair", "\"k\"", "Pair { a: 1, b: 2 }") + map_body("char_vec", "char", "*Vector<string>", "'c'", "alloc(vec_new())") +
+        "func sets(s: *Set<string>) -> void { keep(set_add(s, \"x\")); keep(set_has(s, \"x\")); keep(set_remove(s, \"x\")); keep(set_len(s)); it: *Vector<string> = set_items(s); keep(it); set_free(s) }\n" +
+        "func builder(b: *StringBuilder) -> string { sb_push(b, \"x\"); sb_push_char(b, 'c'); sb_push_int(b, 1); keep(sb_size(b)); keep(sb_cstr(b)); t := sb_take(b); sb_free(b); return t }\n" +
+        "func main() -> int32 { return 0 }\n"
+}
+
+func vec_body(ty: string, value: string) -> string {
+    name: string = replace_all(replace_all(ty, "*", "p_"), "64", "")
+    return "func vec_" + name + "(v: *Vector<" + ty + ">, w: *Vector<" + ty + ">) -> void { vec_push(v, " + value + "); x: " + ty + " = vec_get(v, 0); keep(x); vec_set(v, 0, " + value + "); vec_pop(v); z: " + ty + " = vec_take(v, 0); keep(z); keep(vec_len(v)); vec_append(v, w); vec_free(v) }\n"
+}
+
+func map_body(name: string, key: string, val: string, k: string, v: string) -> string {
+    return "func map_" + name + "(m: *Map<" + key + ", " + val + ">) -> void { map_put(m, " + k + ", " + v + "); g: Maybe<" + val + "> = map_get(m, " + k + "); keep(g); keep(map_has(m, " + k + ")); ka: " + key + " = map_key_at(m, 0); keep(ka); va: " + val + " = map_val_at(m, 0); keep(va); ks: *Vector<" + key + "> = map_keys(m); keep(ks); keep(map_len(m)); t: " + val + " = map_take(m, " + k + "); keep(t); keep(map_remove(m, " + k + ")); map_free(m) }\n"
+}
+
+// A user Map of two fields
+func layout_main() -> string {
+    return "@paradigm procedural\n" +
+        "struct Map<K, V> { keys: *raw K, vals: *raw V }\n" +
+        "func touch(m: *Map<string, int64>) -> int64 { return 0 }\n" +
+        "func main() -> int32 { return 0 }\n"
+}

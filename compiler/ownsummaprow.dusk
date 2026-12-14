@@ -1,0 +1,100 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.fault
+@import ty
+@import tysigs
+@import ownclass
+@import ownhit
+@import ownroot
+@import ownrec
+@import ownsumrelease
+@import ownsumunknown
+
+/** The owning slots of a Map<K, V> instance the fixed Map row names (S9): its key and
+ *  value types, the Vector<K> its order record is, and the *Vector<K> type of the order
+ *  field itself. key is -1 when the key or value type is not ground. */
+export struct OwnMapLayout { key: int64, val: int64, order: int64, order_ptr: int64 }
+
+/** Reads a Map instance's layout and checks it against the layout the fixed row was
+ *  written for: exactly the fields used (*raw bool), keys (*raw K), vals (*raw V), len
+ *  and cap (int64), and order (*Vector<K>, whose data is *raw K). Any other shape stops
+ *  the compiler, since a row that missed a buffer would end too few views.
+ *  @params ot - The class tables
+ *  @params holder - The ground Map instance
+ *  @returns {OwnMapLayout} - Its slots, key -1 when K or V is not ground */
+export func own_sum_map_layout(ot: *OwnTypes, holder: int64) -> OwnMapLayout {
+    arena: *TyArena = (*ot).ty
+    name: string = ty_name(arena, holder)
+    if ty_get(arena, holder).kind != tyk_named() || !str_eq(base_type_name(name), "Map") { layout_fault(ot, holder, "it is not a Map instance") }
+    st: StructSig = sig_struct((*ot).sigs, name)
+    if st.len != 6 { layout_fault(ot, holder, "it declares " + int_to_string(st.len) + " fields, the row knows six") }
+    used: int64 = field_of(ot, holder, "used")
+    keys: int64 = field_of(ot, holder, "keys")
+    vals: int64 = field_of(ot, holder, "vals")
+    order_ptr: int64 = field_of(ot, holder, "order")
+    if !is_int64(arena, field_of(ot, holder, "len")) || !is_int64(arena, field_of(ot, holder, "cap")) { layout_fault(ot, holder, "len or cap is not an int64") }
+    if ty_get(arena, used).kind != tyk_rawptr() || ty_get(arena, ty_get(arena, used).a).kind != tyk_bool() { layout_fault(ot, holder, "used is not a *raw bool") }
+    if ty_get(arena, keys).kind != tyk_rawptr() || ty_get(arena, vals).kind != tyk_rawptr() { layout_fault(ot, holder, "keys or vals is not a raw buffer") }
+    key: int64 = ty_get(arena, keys).a
+    val: int64 = ty_get(arena, vals).a
+    if own_sum_type_unknown(ot, key) || own_sum_type_unknown(ot, val) { return OwnMapLayout { key: -1, val: -1, order: -1, order_ptr: -1 } }
+    if ty_get(arena, order_ptr).kind != tyk_ptr() { layout_fault(ot, holder, "order is not a managed pointer") }
+    order: int64 = ty_get(arena, order_ptr).a
+    check_order(ot, holder, order, key)
+    return OwnMapLayout { key: key, val: val, order: order, order_ptr: order_ptr }
+}
+
+// The order record must be a Vector<K> whose one owning slot is its *raw K buffer
+func check_order(ot: *OwnTypes, holder: int64, order: int64, key: int64) -> void {
+    arena: *TyArena = (*ot).ty
+    if ty_get(arena, order).kind != tyk_named() || !str_eq(base_type_name(ty_name(arena, order)), "Vector") { layout_fault(ot, holder, "order is not a *Vector") }
+    st: StructSig = sig_struct((*ot).sigs, ty_name(arena, order))
+    data: int64 = own_field_type(ot, ty_name(arena, order), "data")
+    if st.len != 3 || data < 0 || ty_get(arena, data).kind != tyk_rawptr() { layout_fault(ot, holder, "its order Vector is not data, len, and cap") }
+    if ty_get(arena, data).a != key { layout_fault(ot, holder, "its order Vector does not hold the key type") }
+}
+
+func field_of(ot: *OwnTypes, holder: int64, field: string) -> int64 {
+    ty: int64 = own_field_type(ot, ty_name((*ot).ty, holder), field)
+    if ty < 0 { layout_fault(ot, holder, "it has no field " + field) }
+    return ty
+}
+
+func is_int64(arena: *TyArena, id: int64) -> bool {
+    return id >= 0 && ty_get(arena, id).kind == tyk_int() && ty_get(arena, id).w == 64 && ty_get(arena, id).a == 0
+}
+
+func layout_fault(ot: *OwnTypes, holder: int64, why: string) -> void {
+    fault_raise(FaultClass.Internal, "internal: the fixed Map row does not match " + ty_src((*ot).ty, holder) + ": " + why)
+}
+
+/** The fixed Map row's release classes for one kind (S9, 1.7) through parameter index:
+ *  the keys and vals buffers of the Map, held by the Map at the parameter's object, and
+ *  the order record's buffer, held by its Vector<K> at Map.order. map_free also frees
+ *  the order record itself, the content of the Map's order slot. A key or value type
+ *  that is not ground leaves releases ⊤.
+ *  @params ot - The class tables
+ *  @params record - The row's record
+ *  @params index - The Map parameter
+ *  @params kind - bk_content or bk_buffer
+ *  @params holder - The ground Map instance
+ *  @params name - The row's spelling
+ *  @returns {void} - Adds the classes */
+export func own_sum_map_release(ot: *OwnTypes, record: *OwnRec, index: int64, kind: int64, holder: int64, name: string) -> void {
+    layout: OwnMapLayout = own_sum_map_layout(ot, holder)
+    if layout.key < 0 {
+        own_rec_set_releases_top_why(record, index, "the Map row of " + (*record).name + ", its key or value not ground")
+        return
+    }
+    anchor: OwnAnchor = own_anchor_for_holder(ot, holder, own_anchor_param(index))
+    own_sum_add_release(ot, record, index, OwnRelClass { kind: kind, holder: holder, anchor: anchor, sigma: layout.key }, true)
+    own_sum_add_release(ot, record, index, OwnRelClass { kind: kind, holder: holder, anchor: anchor, sigma: layout.val }, true)
+    order_anchor: OwnAnchor = own_anchor_for_holder(ot, layout.order, own_anchor_field(holder, "order"))
+    own_sum_add_release(ot, record, index, OwnRelClass { kind: kind, holder: layout.order, anchor: order_anchor, sigma: layout.key }, true)
+    // map_free frees the order Vector itself, the content of the Map's order slot
+    if kind == bk_content() && str_eq(name, "map_free") {
+        own_sum_add_release(ot, record, index, OwnRelClass { kind: kind, holder: holder, anchor: anchor, sigma: layout.order_ptr }, true)
+    }
+}
