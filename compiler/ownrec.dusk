@@ -26,7 +26,9 @@
  *  releases_reach holds the types whose every holder is released (a foreign *raw T
  *  parameter, S4). calls: a function typed parameter is invoked or passed on to a
  *  calls parameter. refs: a Ref of it or of anything it reaches is stored, returned,
- *  or passed on to a refs parameter. raw: the body converts it to *raw or *void. */
+ *  or passed on to a refs parameter. raw: the body converts it to *raw or *void.
+ *  top_why names where releases ⊤ was first written, for the cause text only; no
+ *  judgment reads it. */
 export struct OwnParamRec {
     name: string,
     ty: int64,
@@ -42,6 +44,7 @@ export struct OwnParamRec {
     calls: bool,
     refs: bool,
     raw: bool,
+    top_why: string,
 }
 
 /** The near path of a view result (S5a): the path from parameter param to the result
@@ -105,7 +108,7 @@ export func own_param_rec(name: string, ty: int64) -> OwnParamRec {
         name: name, ty: ty, take: false,
         dest_released: false, dest_result: false, dest_unknown: false, dest_params: ints_new(),
         mutates: false, releases_top: false, releases: classes, releases_reach: ints_new(),
-        calls: false, refs: false, raw: false,
+        calls: false, refs: false, raw: false, top_why: "",
     }
 }
 
@@ -187,7 +190,7 @@ export func own_rec_bodyless(ot: *OwnTypes, name: string, tys: *Vector<int64>, r
     for i in 0..vec_len(tys) {
         if own_holds_handle(ot, vec_get(tys, i)) {
             own_rec_set_mutates(r, i)
-            own_rec_set_releases_top(r, i)
+            own_rec_set_releases_top_why(r, i, "the bodyless callee " + name)
         }
     }
     for k in 0..vec_len((*r).results) {
@@ -230,7 +233,7 @@ export func own_rec_foreign(ot: *OwnTypes, name: string, tys: *Vector<int64>, re
         }
         if n.kind == tyk_ptr() && own_class(ot, vec_get(tys, i)) == oc_raw() {
             own_rec_set_mutates(r, i)
-            own_rec_set_releases_top(r, i)
+            own_rec_set_releases_top_why(r, i, "the foreign callee " + name)
         }
     }
     return r
@@ -336,8 +339,18 @@ export func own_rec_set_mutates(r: *OwnRec, i: int64) -> void {
  *  @params r - The record
  *  @params i - The parameter index */
 export func own_rec_set_releases_top(r: *OwnRec, i: int64) -> void {
+    own_rec_set_releases_top_why(r, i, "an unnamed source in " + (*r).name)
+}
+
+/** Sets releases ⊤ on parameter i (S4) and names its source for the cause text. The
+ *  first source written is kept, so a ⊤ copied from a callee keeps the callee's own.
+ *  @params r - The record
+ *  @params i - The parameter index
+ *  @params why - The source of ⊤, as the cause text prints it */
+export func own_rec_set_releases_top_why(r: *OwnRec, i: int64, why: string) -> void {
     mut p: OwnParamRec = param_at(r, i)
     p.releases_top = true
+    if str_len(p.top_why) == 0 { p.top_why = why }
     put_param(r, i, p)
 }
 
@@ -504,7 +517,16 @@ export func own_rec_result(r: *OwnRec, k: int64) -> OwnResultRec {
  *    own_relclass_at_call reads it
  *  @returns {bool} - true when the call may end the view */
 export func own_rec_param_hits(ot: *OwnTypes, r: *OwnRec, i: int64, w: OwnViewKey, args: *Vector<OwnAnchor>, holders: *Vector<int64>) -> bool {
-    p: OwnParamRec = param_at(r, i)
+    is_hit: bool = param_hits(ot, param_at(r, i), w, args, holders)
+    // The cause text's side channel: the last hit and the key it hit, read by the event
+    if (*ot).is_cause_on {
+        (*ot).cause = own_rec_param_hit_why(ot, r, i, w, args, holders)
+        (*ot).cause_key = own_viewkey_text((*ot).ty, w)
+    }
+    return is_hit
+}
+
+func param_hits(ot: *OwnTypes, p: OwnParamRec, w: OwnViewKey, args: *Vector<OwnAnchor>, holders: *Vector<int64>) -> bool {
     if p.releases_top { return true }
     for k in 0..vec_len(p.releases) {
         c: OwnRelClass = own_relclass_at_call(vec_get(p.releases, k), args, holders)
@@ -514,6 +536,39 @@ export func own_rec_param_hits(ot: *OwnTypes, r: *OwnRec, i: int64, w: OwnViewKe
         if own_reach_ends(ot, w, own_reach(ot, vec_get(p.releases_reach, j))) { return true }
     }
     return false
+}
+
+/** What makes parameter i end a view, as the cause text prints it: the source of
+ *  releases ⊤, the class the hit test hit, or the releases_reach type whose reach ends
+ *  the view, with the view's key; empty when nothing does (own_rec_param_hits).
+ *  @params ot - The class tables
+ *  @params r - The callee's record
+ *  @params i - The parameter
+ *  @params w - The view
+ *  @params args - The anchor of each argument
+ *  @params holders - The holder each argument's object lies inline in, or -1
+ *  @returns {string} - The cause, empty for no hit */
+export func own_rec_param_hit_why(ot: *OwnTypes, r: *OwnRec, i: int64, w: OwnViewKey, args: *Vector<OwnAnchor>, holders: *Vector<int64>) -> string {
+    p: OwnParamRec = param_at(r, i)
+    key: string = " on the key " + own_viewkey_text((*ot).ty, w)
+    if p.releases_top { return "top from " + p.top_why + key }
+    for k in 0..vec_len(p.releases) {
+        c: OwnRelClass = own_relclass_at_call(vec_get(p.releases, k), args, holders)
+        verdict: int64 = own_hit(ot, w, c)
+        if verdict != hit_none() { return "class " + own_relclass_text((*ot).ty, c) + arm_text(ot, c, verdict) + key }
+    }
+    for j in 0..vec_len(p.releases_reach) {
+        if own_reach_ends(ot, w, own_reach(ot, vec_get(p.releases_reach, j))) { return "reach of " + ty_src((*ot).ty, vec_get(p.releases_reach, j)) + key }
+    }
+    return ""
+}
+
+// How a class hit, for the cause text: its arm, and whether its content is plain
+func arm_text(ot: *OwnTypes, c: OwnRelClass, verdict: int64) -> string {
+    mut arm: string = " direct"
+    if verdict == hit_closure() { arm = " closure" }
+    if c.kind == bk_content() && own_is_plain_sigma(ot, c.sigma) { return arm + " over plain content" }
+    return arm
 }
 
 /** The join of two records of one function, a new record: every fact of either (S3's
@@ -577,7 +632,15 @@ func param_join(a: OwnParamRec, b: OwnParamRec) -> OwnParamRec {
         releases: classes_union(a.releases, b.releases),
         releases_reach: ints_union(a.releases_reach, b.releases_reach),
         calls: a.calls || b.calls, refs: a.refs || b.refs, raw: a.raw || b.raw,
+        top_why: joined_why(a, b),
     }
+}
+
+// The source of ⊤ a join keeps: the first side's when it has ⊤, else the other's
+func joined_why(a: OwnParamRec, b: OwnParamRec) -> string {
+    if a.releases_top && str_len(a.top_why) > 0 { return a.top_why }
+    if b.releases_top { return b.top_why }
+    return a.top_why
 }
 
 func result_join(a: OwnResultRec, b: OwnResultRec) -> OwnResultRec {
