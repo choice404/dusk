@@ -7,6 +7,7 @@
 @import std.functional.maybe
 @import ast
 @import diag
+@import ty
 @import ownclass
 @import ownmode
 @import owncall
@@ -15,32 +16,35 @@
 @import ownsumidentity
 @import ownodiag
 @import ownxstd
+@import ownxhandle
 
 /** Proves the table of standard library calls against the library a program loaded.
  *  An entry that keeps its handles may call only other entries that keep theirs, the
  *  compiler builtins the table lists, and the private helpers of the library, which are
- *  held to the same test; it may free only storage of its own, never what a parameter
- *  reaches, and it may call no function value. A table that disagrees with the library
- *  is a fault of the compiler, so the check stops rather than judge by it. Only a
- *  program that starts a thread consults the table, and only such a program pays for
- *  the proof.
+ *  held to the same test. It may free only a block it allocated itself, store a value
+ *  that may hold a handle only into such a block, and call a function value only when it
+ *  is one of its own parameters and the entry is marked as running what it is given; a
+ *  call the check cannot name fails the proof. A table that disagrees with the library is
+ *  a fault of the compiler, so the check stops rather than judge by it. Only a program
+ *  that starts a thread consults the table, and only such a program pays for the proof.
  *  @params env - The module environment
  *  @params graph - The summary graph
  *  @params files - The loader's file table
  *  @returns {void} - Faults when the table and the library disagree */
 export func ownx_std_verify(env: *OwnModeEnv, graph: *OwnSumGraph, files: *Vector<FileSrc>) -> void {
     if !starts_thread(env, graph) { return }
-    v: *OwnxVerify = alloc(OwnxVerify { env: env, graph: graph, files: files, table: ownx_std_calls(), walked: alloc(map_new()), entry: "" })
     nodes: *Vector<OwnSumNode> = (*graph).nodes
+    table: *Vector<OwnxStdCall> = ownx_std_calls()
     for j in 0..vec_len(nodes) {
         node: OwnSumNode = vec_get(nodes, j)
         if node.function_id < 0 || str_len(node.receiver) > 0 { continue }
-        module: string = node_module(v, j)
+        module: string = ownx_declared_module((*env).ast, files, ast_name((*env).ast, vec_get((*(*env).ast).funcs, node.function_id).name))
         if str_len(module) == 0 || str_eq(module, "-") { continue }
-        entry: OwnxStdCall = ownx_std_find((*v).table, owno_bare_name(node.name), module)
-        if !ownx_std_keeps(entry) { continue }
-        (*v).entry = entry.name
-        walk(v, j)
+        entry: OwnxStdCall = ownx_std_find(table, owno_bare_name(node.name), module)
+        if ownx_std_keeps(entry) {
+            v: *OwnxVerify = alloc(OwnxVerify { env: env, graph: graph, files: files, table: table, walked: alloc(map_new()), entry: entry, ctx: probe_ctx(env, files, node) })
+            walk(v, j)
+        }
     }
 }
 
@@ -51,7 +55,13 @@ struct OwnxVerify {
     files: *Vector<FileSrc>,
     table: *Vector<OwnxStdCall>,
     walked: *Map<int64, int64>,
-    entry: string,
+    entry: OwnxStdCall,
+    ctx: *OwnoCtx,
+}
+
+// A context the type walks read the module's types through; it reports nothing
+func probe_ctx(env: *OwnModeEnv, files: *Vector<FileSrc>, node: OwnSumNode) -> *OwnoCtx {
+    return alloc(OwnoCtx { files: files, env: env, node: node, modes: alloc(map_new()), diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()), returns: alloc(vec_new()), origins: alloc(map_new()), sites: alloc(map_new()), bound: alloc(map_new()), turns: 0 })
 }
 
 func starts_thread(env: *OwnModeEnv, graph: *OwnSumGraph) -> bool {
@@ -62,13 +72,7 @@ func starts_thread(env: *OwnModeEnv, graph: *OwnSumGraph) -> bool {
     return false
 }
 
-func node_module(v: *OwnxVerify, index: int64) -> string {
-    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
-    module: *Ast = (*(*v).env).ast
-    return ownx_declared_module(module, (*v).files, ast_name(module, vec_get((*module).funcs, node.function_id).name))
-}
-
-// Every call in one body, nested lambdas included
+// Every call and store in one body, nested lambdas included
 func walk(v: *OwnxVerify, index: int64) -> void {
     if map_has((*v).walked, index) { return }
     map_put((*v).walked, index, 1)
@@ -76,25 +80,54 @@ func walk(v: *OwnxVerify, index: int64) -> void {
     module: *Ast = (*(*v).env).ast
     was_cached: bool = vec_len(node.events) > 0
     events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    blocks: *Map<string, int64> = own_blocks(v, events)
     for i in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_stmt() { store(v, node, blocks, event.id) }
         if event.kind != ev_leave_expr() { continue }
-        if own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() { call(v, node, event.id) }
+        if own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() { call(v, node, blocks, event.id) }
     }
     if !was_cached { own_sum_drop_events(node) }
 }
 
-func call(v: *OwnxVerify, node: OwnSumNode, id: int64) -> void {
+// The bindings a body binds, with no mut, straight from alloc_bytes or alloc: blocks of
+// its own, which it may free and write
+func own_blocks(v: *OwnxVerify, events: *Vector<OwnSumEvent>) -> *Map<string, int64> {
+    module: *Ast = (*(*v).env).ast
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_stmt() { continue }
+        s: StmtNode = vec_get((*module).stmts, event.id)
+        if s.kind != sk_let() || s.b != 1 || (s.d & 1) != 0 || !allocates(v, s.c) { continue }
+        bind_id: int64 = vec_get((*module).kids, s.a)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if (binding.flags & bind_mut()) != 0 { continue }
+        map_put(out, own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id), 1)
+    }
+    return out
+}
+
+func allocates(v: *OwnxVerify, value: int64) -> bool {
+    if value < 0 || own_expr_shape(vec_get((*(*(*v).env).ast).exprs, value).kind) != xs_call() { return false }
+    base: string = own_sum_builtin_name((*(*v).graph).builtin_names, unwrap_or(map_get((*(*v).env).callees, value), ""))
+    return str_eq(base, "alloc_bytes") || str_eq(base, "alloc")
+}
+
+func call(v: *OwnxVerify, node: OwnSumNode, blocks: *Map<string, int64>, id: int64) -> void {
     env: *OwnModeEnv = (*v).env
     name: string = unwrap_or(map_get((*env).callees, id), "")
-    if str_len(name) == 0 { return }
-    if starts_with(name, "fnvalue#") || str_contains(name, "#dispatch") { fail(v, "calls a function value, whose body no entry names") }
+    if str_len(name) == 0 && is_variant(v, id) { return }
+    if str_len(name) == 0 { fail(v, "makes a call whose callee the check cannot name") }
+    if starts_with(name, "fnvalue#") { value_call(v, node, id); return }
+    if str_contains(name, "#dispatch") { fail(v, "calls a method through an interface, whose body no entry names") }
     module: string = ownx_declared_module((*env).ast, (*v).files, name)
-    if str_len(module) == 0 { builtin(v, node, id, name); return }
+    if str_len(module) == 0 { builtin(v, blocks, id, name); return }
     if str_eq(module, "-") { fail(v, f"calls {owno_bare_name(name)}, which no library file declares") }
     entry: OwnxStdCall = ownx_std_find((*v).table, owno_bare_name(name), module)
     if str_len(entry.name) > 0 {
         if !ownx_std_keeps(entry) { fail(v, f"calls {entry.name}, which the table says releases or keeps a handle") }
+        if entry.runs_argument && !(*v).entry.runs_argument { fail(v, f"calls {entry.name}, which runs what it is given, and the entry is not marked as running its argument") }
         return
     }
     target: int64 = unwrap_or(map_get((*(*v).graph).indices, name), -1)
@@ -102,31 +135,75 @@ func call(v: *OwnxVerify, node: OwnSumNode, id: int64) -> void {
     walk(v, target)
 }
 
-// A builtin the table lists; a free only of storage the body made itself
-func builtin(v: *OwnxVerify, node: OwnSumNode, id: int64, name: string) -> void {
+// An enum's variant, Enum.Variant(x), which builds a value and calls nothing
+func is_variant(v: *OwnxVerify, id: int64) -> bool {
+    module: *Ast = (*(*v).env).ast
+    callee: ExprNode = vec_get((*module).exprs, vec_get((*module).exprs, id).a)
+    if callee.kind != xk_field() { return false }
+    base: ExprNode = vec_get((*module).exprs, callee.a)
+    return base.kind == xk_ident() && map_has((*(*(*(*v).env).ot).sigs).enums, ast_name(module, base.a))
+}
+
+// A call of a function value: only a function parameter of the body, and only for an
+// entry the table marks as running what it is given
+func value_call(v: *OwnxVerify, node: OwnSumNode, id: int64) -> void {
+    module: *Ast = (*(*v).env).ast
+    callee: int64 = vec_get((*module).exprs, id).a
+    if own_expr_shape(vec_get((*module).exprs, callee).kind) != xs_ident() || !is_parameter(v, node, callee) {
+        fail(v, "calls a function value, whose body no entry names")
+    }
+    if !(*v).entry.runs_argument { fail(v, f"calls its function argument {ast_name(module, vec_get((*module).exprs, callee).a)}, and the table does not mark it as running what it is given") }
+}
+
+// A builtin the table lists; a free only of a block the body allocated itself
+func builtin(v: *OwnxVerify, blocks: *Map<string, int64>, id: int64, name: string) -> void {
     base: string = own_sum_builtin_name((*(*v).graph).builtin_names, name)
     if str_eq(base, "free") || str_eq(base, "debug_free") {
-        if frees_parameter(v, node, id) { fail(v, "frees what a parameter reaches") }
+        if !is_own_block(v, blocks, own_arg_for_param((*v).env, id, 0)) { fail(v, "frees a block it did not allocate itself") }
         return
     }
     entry: OwnxStdCall = ownx_std_find((*v).table, base, "")
     if !ownx_std_keeps(entry) { fail(v, f"calls the builtin {owno_bare_name(name)}, which the table does not list") }
 }
 
-func is_exported(v: *OwnxVerify, index: int64) -> bool {
-    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
-    if node.function_id < 0 { return true }
-    return vec_get((*(*(*v).env).ast).funcs, node.function_id).exported
+// A store of a value that may hold a handle, into anything but a block of the body's own
+func store(v: *OwnxVerify, node: OwnSumNode, blocks: *Map<string, int64>, id: int64) -> void {
+    module: *Ast = (*(*v).env).ast
+    s: StmtNode = vec_get((*module).stmts, id)
+    if s.kind == sk_assign() { judge_store(v, node, blocks, s.a, s.b) }
+    if s.kind == sk_assign_op() { judge_store(v, node, blocks, s.b, s.c) }
+    if s.kind == sk_dassign() {
+        for i in 0..s.c { judge_store(v, node, blocks, vec_get((*module).kids, s.b + i), s.a) }
+    }
 }
 
-func frees_parameter(v: *OwnxVerify, node: OwnSumNode, id: int64) -> bool {
-    root: int64 = root_ident(v, own_arg_for_param((*v).env, id, 0))
-    if root < 0 { return true }
-    key: string = unwrap_or(map_get((*(*v).env).idents, root), "")
+func judge_store(v: *OwnxVerify, node: OwnSumNode, blocks: *Map<string, int64>, target: int64, value: int64) -> void {
+    module: *Ast = (*(*v).env).ast
+    if str_len(ownx_handle_in((*v).ctx, unwrap_or(map_get((*(*v).env).expr_ty, value), -1))) == 0 { return }
+    // A whole binding reassigned is a copy of the body's own, gone when the call returns
+    if own_expr_shape(vec_get((*module).exprs, target).kind) == xs_ident() || is_own_block(v, blocks, target) { return }
+    fail(v, "stores a value that may hold a handle where it outlives the call")
+}
+
+// Whether a place's root is a block the body allocated itself
+func is_own_block(v: *OwnxVerify, blocks: *Map<string, int64>, place: int64) -> bool {
+    root: int64 = root_ident(v, place)
+    if root < 0 { return false }
+    return map_has(blocks, unwrap_or(map_get((*(*v).env).idents, root), ""))
+}
+
+func is_parameter(v: *OwnxVerify, node: OwnSumNode, ident: int64) -> bool {
+    key: string = unwrap_or(map_get((*(*v).env).idents, ident), "")
     for i in 0..node.written_count {
         if str_eq(vec_get(node.keys, i), key) { return true }
     }
     return false
+}
+
+func is_exported(v: *OwnxVerify, index: int64) -> bool {
+    node: OwnSumNode = vec_get((*(*v).graph).nodes, index)
+    if node.function_id < 0 { return true }
+    return vec_get((*(*(*v).env).ast).funcs, node.function_id).exported
 }
 
 func root_ident(v: *OwnxVerify, id: int64) -> int64 {
@@ -140,5 +217,5 @@ func root_ident(v: *OwnxVerify, id: int64) -> int64 {
 }
 
 func fail(v: *OwnxVerify, detail: string) -> void {
-    fault_raise(FaultClass.Internal, f"internal: the owner check's table of standard library calls says {(*v).entry} releases and keeps no handle it is given, but it {detail}; correct the table or the library")
+    fault_raise(FaultClass.Internal, f"internal: the owner check's table of standard library calls says {(*v).entry.name} releases and keeps no handle it is given, but it {detail}; correct the table or the library")
 }
