@@ -327,12 +327,6 @@ single run line. The special's name selects its handler.
   by single spaces, with the record's `out`. A program whose output holds a NUL is
   checked this way, since a manifest value holds no raw NUL and an exact match of
   a capture holding one never passes.
-- `ir_links_runtime` links the record's `file`, a `.ll` an earlier compiler
-  emitted, against every source `runtime/SOURCES` lists with `clang` alone, runs it
-  with no arguments and no stdin, and compares its stdout with the record's `out`.
-  No record uses it now: the two that proved the runtime still defined the entries
-  a one word string and a one word error used went with those entries, which the
-  runtime no longer defines.
 - `release_fault` builds the record's `file` with `build --release`, runs the
   binary with the record's `args` and no stdin, and requires a non zero exit, the
   record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name

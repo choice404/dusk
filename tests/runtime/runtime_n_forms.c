@@ -457,7 +457,9 @@ static int64_t hash_family(void) {
     check(agreed == 10000, "hash_bytes against the reference over random strings");
     check(cool_hash_bytes(NULL, 0) == reference_hash(""), "the zero string hashes as the empty one");
     check(cool_hash_bytes("abc", 0) == 0, "a zero length hashes as the empty string");
-    check(cool_hash_bytes("a\0b", 3) != reference_hash("a"), "a NUL is a byte the hash reads");
+    check(cool_hash_bytes("a\0b", 3) == 93315, "a NUL inside is a byte the hash reads");
+    check(cool_hash_bytes("ab\0", 3) == 96255, "a trailing NUL is a byte the hash reads");
+    check(cool_hash_bytes("\0ab", 3) == 3105, "a leading NUL hashes as the zero it is");
     printf("hash: %lld random strings agree\n", (long long)agreed);
     return family_end("hash");
 }
@@ -557,11 +559,15 @@ static int64_t file_family(void) {
     check(got == NULL && st == -1 && reference_read_file("") == NULL, "the zero path reads nothing");
     check(cool_write_file_n(NULL, 0, "x", 1) == -1 && reference_write_file("", "x") == -1, "the zero path writes nothing");
 
-    // An empty file reads as a real block holding a NUL
+    // The zero string written over a file truncates it, and an empty file reads as a
+    // real block holding a NUL
     char empty[512];
     tpath(empty, sizeof empty, "empty");
+    check(reference_write_file(empty, "abc") == 3, "the reference fills the file first");
     check(cool_write_file_n(empty, (int64_t)strlen(empty), NULL, 0) == 0, "write_file_n of the zero string");
-    check(reference_write_file(empty, "") == 0, "the reference writes the empty string");
+    want = reference_read_file(empty);
+    check(want != NULL && want[0] == 0, "write_file_n of the zero string empties the file");
+    free(want);
     st = 99;
     got = cool_read_file_n(empty, (int64_t)strlen(empty), &st);
     check(got != NULL && st == 0 && got[0] == 0, "an empty file reads as a block holding a NUL");
