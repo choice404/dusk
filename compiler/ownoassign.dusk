@@ -1,0 +1,202 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownowrite
+@import ownodefer
+@import ownoexit
+@import ownoflowexpr
+
+/** Walks an assignment in the order the program runs it. A whole name takes its value.
+ *  A place is found first, each index and the handle behind it run and its root read,
+ *  then the value runs, and only then is the place written, so the value must leave
+ *  alive the binding at the place's root and what the place lies in
+ *  @params f - The walk
+ *  @params target - The place or the name assigned
+ *  @params value - The value
+ *  @returns {void} - Advances the state */
+export func owno_flow_assign(f: *OwnoFlow, target: int64, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
+    if own_expr_shape(e.kind) == xs_ident() {
+        owno_flow_expr(f, value)
+        assign_name(f, target, value)
+        return
+    }
+    guard: string = hold(f, "__place@", target, owno_place_walk(f, target))
+    owno_flow_expr(f, value)
+    if (*f).state.is_dead { return }
+    at_store(f, target, guard, "")
+    owno_pinned_place(f, target, "reassigned")
+    owno_store_events(f, target, e.lo, f"the assignment to {owno_src(ctx, target)}")
+    owno_join_member(f, target, value)
+}
+
+/** Walks an update in place, `+=` and the rest: the place is found and its old value
+ *  read before the value runs, and the result is stored after it, so the value must
+ *  leave alive what the place lies in and the old value it combines with
+ *  @params f - The walk
+ *  @params target - The place or the name updated
+ *  @params value - The value
+ *  @returns {void} - Advances the state */
+export func owno_flow_assign_op(f: *OwnoFlow, target: int64, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    guard: string = hold(f, "__place@", target, owno_place_walk(f, target))
+    old: string = hold(f, "__old@", target, target)
+    owno_flow_expr(f, value)
+    if (*f).state.is_dead { return }
+    at_store(f, target, guard, old)
+    target_node: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
+    owno_store_events(f, target, target_node.lo, f"the assignment to {owno_src(ctx, target)}")
+}
+
+/** Walks an increment or a decrement of a place: it is found, read, and written with
+ *  nothing run between, so finding it in program order is the whole judgment
+ *  @params f - The walk
+ *  @params target - The place stepped
+ *  @returns {void} - Advances the state */
+export func owno_flow_step(f: *OwnoFlow, target: int64) -> void {
+    owno_place_walk(f, target)
+}
+
+/** Walks a place the way the program finds its address, and names the handle the place
+ *  lies behind: the root is read, a dereference runs its operand, whose value is that
+ *  handle, and an index or a range's bounds run before the base is found. The elements
+ *  of a slice or a raw pointer lie behind the base; a range of a place views the storage
+ *  that place lies in.
+ *  @params f - The walk
+ *  @params id - The place
+ *  @returns {int64} - The handle expression, -1 for a place in a binding's own storage */
+export func owno_place_walk(f: *OwnoFlow, id: int64) -> int64 {
+    if id < 0 || (*f).state.is_dead { return -1 }
+    e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { owno_use(f, id); return -1 }
+    if s == xs_field() { return owno_place_walk(f, e.a) }
+    if s == xs_unary() && e.a == uop_deref() {
+        owno_flow_expr(f, e.b)
+        return e.b
+    }
+    if s == xs_index() { return index_walk(f, e) }
+    // Any other form is a value the place is read out of
+    owno_flow_expr(f, id)
+    return -1
+}
+
+// The index runs first and the base is found after it
+func index_walk(f: *OwnoFlow, e: ExprNode) -> int64 {
+    owno_flow_expr(f, e.b)
+    handle: int64 = owno_place_walk(f, e.a)
+    if is_range_index(f, e.a) || !lies_behind(f, e.a) { return handle }
+    return e.a
+}
+
+// Whether an expression is a range of a base, a slice of the storage that base lies in
+func is_range_index(f: *OwnoFlow, id: int64) -> bool {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    if own_expr_shape(e.kind) != xs_index() { return false }
+    return own_expr_shape(vec_get((*module).exprs, e.b).kind) == xs_range()
+}
+
+// Whether the elements of an indexed base lie behind its value rather than inside it: a
+// slice and a raw pointer, or a base the ground pass left untyped
+func lies_behind(f: *OwnoFlow, base: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    t: int64 = owno_ty(ctx, base)
+    if t < 0 { return true }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, t).kind
+    return kind == tyk_slice() || kind == tyk_rawptr()
+}
+
+// A hidden view of the handle a place lies behind, as a name bound to that handle holds,
+// so whatever would end that name ends it. A handle an owner binding holds needs none:
+// only an event on that owner releases its block, and the root's read at the store sees it
+func hold(f: *OwnoFlow, prefix: string, at: int64, handle: int64) -> string {
+    if handle < 0 || (*f).state.is_dead { return "" }
+    ctx: *OwnoCtx = (*f).ctx
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, handle).kind) == xs_ident() {
+        name: string = unwrap_or(map_get((*(*ctx).env).idents, handle), "")
+        if str_len(name) == 0 || owno_is_owner(f, name) { return "" }
+    }
+    key: string = prefix + int_to_string(at)
+    owno_bind(f, key, handle)
+    if map_has((*f).state.views, key) { return key }
+    map_remove((*f).origins, key)
+    return ""
+}
+
+// At the store: a root moved, released, or ended is refused as a read of it is, and
+// otherwise each hidden view the place keeps must still be alive; one refusal is enough
+func at_store(f: *OwnoFlow, target: int64, guard: string, old: string) -> void {
+    root: int64 = root_ident((*f).ctx, target)
+    if root >= 0 && has_event(f, root) {
+        owno_use(f, root)
+        drop(f, guard)
+        drop(f, old)
+        return
+    }
+    if close(f, target, guard) {
+        drop(f, old)
+        return
+    }
+    close(f, target, old)
+}
+
+// Reads a hidden view where the place is used, refusing it when what ran since ended
+// it, then drops it; true when it was refused
+func close(f: *OwnoFlow, at: int64, key: string) -> bool {
+    if str_len(key) == 0 { return false }
+    is_ended: bool = !(*f).state.is_dead && (map_has((*f).state.ended, key) || map_has((*f).state.moved, key))
+    if is_ended { owno_use_key(f, at, key) }
+    drop(f, key)
+    return is_ended
+}
+
+func drop(f: *OwnoFlow, key: string) -> void {
+    if str_len(key) == 0 { return }
+    map_remove((*f).state.views, key)
+    map_remove((*f).state.ended, key)
+    map_remove((*f).state.moved, key)
+    map_remove((*f).origins, key)
+}
+
+// The identifier at a place's root, through each field, index, and dereference, or -1
+func root_ident(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return id }
+    if s == xs_field() || s == xs_index() { return root_ident(ctx, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return root_ident(ctx, e.b) }
+    return -1
+}
+
+// Whether a binding was moved, released, or ended since the walk last read it
+func has_event(f: *OwnoFlow, id: int64) -> bool {
+    key: string = unwrap_or(map_get((*(*(*f).ctx).env).idents, id), "")
+    if str_len(key) == 0 { return false }
+    return map_has((*f).state.moved, key) || map_has((*f).state.ended, key)
+}
+
+// A whole name reassigned is reseated, and every view derived from it ends
+func assign_name(f: *OwnoFlow, target: int64, value: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+    if str_len(key) == 0 { return }
+    if (owno_is_owner(f, key) || owno_pin_frees(f, key)) && owno_pinned(f, key, target, "reassigned") { return }
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, target).lo
+    owno_event(f, key, at, ow_assign(), f"the assignment to '{owno_name(key)}'")
+    owno_rebind(f, key, value, target)
+}
