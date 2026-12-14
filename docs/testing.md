@@ -330,13 +330,9 @@ single run line. The special's name selects its handler.
 - `ir_links_runtime` links the record's `file`, a `.ll` an earlier compiler
   emitted, against every source `runtime/SOURCES` lists with `clang` alone, runs it
   with no arguments and no stdin, and compares its stdout with the record's `out`.
-  `tests/abi/old_forms.ll` is the IR `v2.0.0-alpha.1` emits for
-  `tests/abi/old_forms.dusk`, and it calls the runtime entries a string used while
-  it was one word, so the record proves the runtime still defines them.
-  `tests/abi/old_errors.ll`, the same hop's IR for `tests/abi/old_errors.dusk`,
-  takes an awaited error through the width 8 future entry, `cool_future_take`, and
-  passes std's futures a one word error slot, so its record proves the runtime still
-  reads and writes an error that was one word.
+  No record uses it now: the two that proved the runtime still defined the entries
+  a one word string and a one word error used went with those entries, which the
+  runtime no longer defines.
 - `release_fault` builds the record's `file` with `build --release`, runs the
   binary with the record's `args` and no stdin, and requires a non zero exit, the
   record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name
