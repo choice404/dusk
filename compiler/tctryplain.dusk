@@ -1,0 +1,266 @@
+// tctryplain: a try written as a value inside an expression, an argument, the base of a
+// field or an element read, a member of a literal, an operand, the tail of a branch, or
+// the operand of another try. Such a try is allowed only when what it yields is plain:
+// a number, a bool, a character, a rune, a string, an error, a pointer, or a tuple,
+// struct, or enum made of them alone, every type argument of a generic one bound and
+// plain in its turn. An array, a slice, a function value, a type parameter, and any type
+// the checker cannot read are not plain, so no copy of an array and no view reaches the
+// expression through the try. A plain yield is read off the type the pass gave the try
+// when that type is ground, and off the callee's declared result with each of its type
+// parameters bound by the argument written at it otherwise.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tctry
+@import tcesc4
+@import tryyield
+
+/** Refuses a try used as a value inside an expression whose yield is not plain. A try
+ *  whose operand was already refused is left to that refusal
+ *  @params tc - The checker
+ *  @params id - The try expression */
+export func judge_plain_try(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only || is_plain_yield(tc, id) { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    tc_emit(tc, plain_try_msg(), e.lo, e.hi)
+}
+
+/** Holds a try a statement binds or drops, with no destructure standing for it, to the
+ *  plain rule, its refusal naming the spelling that binds the value instead
+ *  @params tc - The checker
+ *  @params id - The try */
+export func judge_plain_bound_try(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only || is_plain_yield(tc, id) { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    if try_info_of(tc, id).shape == try_shape_result() {
+        tc_emit(tc, "this try yields the value a Result holds, which a statement may bind or drop only when the value is plain, and this value may hold an array or a view, or has no type the checker can read here; match on the Result instead", e.lo, e.hi)
+        return
+    }
+    tc_emit(tc, "this try yields the members it does not examine as one value, which a statement may bind only when the value is plain, and this value may hold an array or a view, or has no type the checker can read here; destructure the operand instead, naming each member and the error, as in a, b, e := f(x)", e.lo, e.hi)
+}
+
+/** The refusal for a try inside an expression whose yield is not plain
+ *  @returns {string} - The diagnostic text */
+export func plain_try_msg() -> string {
+    return "a try used inside an expression must yield a plain value, and this value may hold an array or a view, or has no type the checker can read here; bind it to a name first, as in v := try f(x), and use the name"
+}
+
+/** Whether a call holds a try among its arguments, as an argument, a member of a tuple
+ *  or an array literal argument at any depth, or the base of a field or an element read
+ *  off one, so the call's escape is judged once the try is typed
+ *  @params a - The module
+ *  @params call - The call expression
+ *  @returns {bool} - True when some argument holds a try */
+export func has_try_arg(a: *Ast, call: ExprNode) -> bool {
+    for i in 0..call.c {
+        if holds_try(a, vec_get((*a).kids, call.b + i)) { return true }
+    }
+    return false
+}
+
+// Whether an argument is a try, or holds one as a literal member or a projection's base
+func holds_try(a: *Ast, id: int64) -> bool {
+    if id < 0 { return false }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_try() { return true }
+    if e.kind == xk_field() || e.kind == xk_index() { return holds_try(a, e.a) }
+    if e.kind != xk_tuple() && e.kind != xk_array() { return false }
+    for i in 0..e.b {
+        if holds_try(a, vec_get((*a).kids, e.a + i)) { return true }
+    }
+    return false
+}
+
+/** Whether what a try yields is plain, by the type the pass gave it when that type is
+ *  ground, and by its callee's declared result otherwise
+ *  @params tc - The surface checker
+ *  @params id - The try expression
+ *  @returns {bool} - True for a plain yield, or a try the pass refused */
+export func is_plain_yield(tc: *TypeChecker, id: int64) -> bool {
+    info: TryInfo = try_info_of(tc, id)
+    if info.shape == 0 || info.shape == try_shape_error() { return true }
+    if plain_ty(tc, info.yield_ty, 0) { return true }
+    operand: ExprNode = vec_get((*(*tc).ast).exprs, vec_get((*(*tc).ast).exprs, id).a)
+    function: int64 = named_callee(tc, operand)
+    if function < 0 { return false }
+    declared: FuncNode = vec_get((*(*tc).ast).funcs, function)
+    written: int64 = try_written_yield((*tc).ast, declared.ret, (*tc).std_results)
+    return plain_written(tc, written, callee_env(tc, declared, operand), 0)
+}
+
+// The module function a call names directly, a local of the name aside, or -1
+func named_callee(tc: *TypeChecker, call: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    if call.kind != xk_call() || vec_get((*a).exprs, call.a).kind != xk_ident() { return -1 }
+    name: string = ast_name(a, vec_get((*a).exprs, call.a).a)
+    if is_local(tc, name) { return -1 }
+    return unwrap_or(map_get((*(*tc).sum_tables).module_fns, name), -1)
+}
+
+// Each type parameter of a callee to whether the argument written at the first parameter
+// declared exactly as that type parameter is plain, 0 when no parameter is so declared
+func callee_env(tc: *TypeChecker, function: FuncNode, call: ExprNode) -> *Map<string, int64> {
+    a: *Ast = (*tc).ast
+    env: *Map<string, int64> = alloc(map_new())
+    for g in 0..function.generics_len {
+        generic: int64 = vec_get((*a).kids, function.generics_off + g)
+        map_put(env, ast_name(a, generic), bound_verdict(tc, generic, function, call))
+    }
+    return env
+}
+
+// Whether the argument at the first parameter written exactly as the type parameter is
+// plain, as 1 or 0
+func bound_verdict(tc: *TypeChecker, generic: int64, function: FuncNode, call: ExprNode) -> int64 {
+    a: *Ast = (*tc).ast
+    for i in 0..function.params_len {
+        if i >= call.c { return 0 }
+        parameter: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        written: TypeNode = vec_get((*a).types, parameter.ty)
+        if written.kind != tk_named() || written.c != 0 || written.a != generic { continue }
+        if is_plain_argument(tc, vec_get((*a).kids, call.b + i)) { return 1 }
+        return 0
+    }
+    return 0
+}
+
+// Whether an argument is plain: a literal or an operator expression by what it is, a
+// try by its yield, a call by its callee's declared result, anything else by the ground
+// type the pass gave it
+func is_plain_argument(tc: *TypeChecker, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    if is_leaf_literal(e.kind) || e.kind == xk_binary() || e.kind == xk_fstr() { return true }
+    if e.kind == xk_unary() && e.a != uop_deref() { return true }
+    if e.kind == xk_try() { return is_plain_yield(tc, id) }
+    if plain_ty(tc, receiver_value_ty(tc, id), 0) { return true }
+    function: int64 = named_callee(tc, e)
+    // An alloc is a pointer, which is plain
+    if function < 0 { return is_alloc(tc, e) }
+    declared: FuncNode = vec_get((*(*tc).ast).funcs, function)
+    return plain_written(tc, declared.ret, callee_env(tc, declared, e), 0)
+}
+
+// Whether a call is the alloc builtin, a local of the name aside
+func is_alloc(tc: *TypeChecker, call: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    if call.kind != xk_call() || vec_get((*a).exprs, call.a).kind != xk_ident() { return false }
+    name: string = ast_name(a, vec_get((*a).exprs, call.a).a)
+    return str_eq(name, "alloc") && !is_local(tc, name) && !map_has((*(*tc).sum_tables).module_fns, name)
+}
+
+// Whether a type the pass gave is ground and plain: a generic struct or enum here has
+// lost its type arguments, so it is not read as plain
+func plain_ty(tc: *TypeChecker, tyid: int64, depth: int64) -> bool {
+    if depth > 32 { return false }
+    n: TyNode = ty_get((*tc).ty, tyid)
+    k: int64 = n.kind
+    if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() || k == tyk_rune() { return true }
+    if k == tyk_str() || k == tyk_error() || k == tyk_unit() || k == tyk_ptr() || k == tyk_rawptr() { return true }
+    if k == tyk_tuple() {
+        for i in 0..n.len {
+            if !plain_ty(tc, vec_get((*(*tc).ty).kids, n.off + i), depth + 1) { return false }
+        }
+        return true
+    }
+    if k != tyk_named() { return false }
+    name: string = ty_name((*tc).ty, tyid)
+    if map_has((*tc).structs, name) { return plain_struct_ty(tc, name, depth) }
+    if map_has((*tc).enums, name) { return plain_enum_ty(tc, name, depth) }
+    return false
+}
+
+// Whether a struct that takes no type parameter has plain fields only
+func plain_struct_ty(tc: *TypeChecker, name: string, depth: int64) -> bool {
+    record: StructSig = sig_struct((*tc).sigtab, name)
+    if record.is_gen { return false }
+    for i in 0..record.len {
+        if !plain_ty(tc, vec_get((*(*tc).sigtab).fields, record.off + i).ty, depth + 1) { return false }
+    }
+    return true
+}
+
+// Whether an enum that takes no type parameter has plain payloads only
+func plain_enum_ty(tc: *TypeChecker, name: string, depth: int64) -> bool {
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, name), -1)
+    if index < 0 || vec_get((*(*tc).ast).enums, index).generics_len > 0 { return false }
+    variants: EnumSig = unwrap_or(map_get((*tc).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..variants.len {
+        variant: VariantSig = sig_variant_at((*tc).sigtab, variants.off + i)
+        for j in 0..variant.len {
+            if !plain_ty(tc, sig_ty_at((*tc).sigtab, TyList { off: variant.off, len: variant.len }, j), depth + 1) { return false }
+        }
+    }
+    return true
+}
+
+// Whether a written type is plain where each type parameter of the declaration it sits
+// in reads its verdict from env: a generic struct or enum by its fields or payloads with
+// its own parameters bound to its written arguments' verdicts, and any other name by the
+// type it lowers to
+func plain_written(tc: *TypeChecker, type_id: int64, env: *Map<string, int64>, depth: int64) -> bool {
+    if type_id < 0 || depth > 32 { return false }
+    a: *Ast = (*tc).ast
+    node: TypeNode = vec_get((*a).types, type_id)
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_unit() { return true }
+    if node.kind == tk_tuple() { return plain_written_run(tc, node.a, node.b, env, depth) }
+    if node.kind != tk_named() { return false }
+    name: string = ast_name(a, node.a)
+    if node.c == 0 && map_has(env, name) { return unwrap_or(map_get(env, name), 0) == 1 }
+    if node.c == 0 { return plain_ty(tc, tc_type(tc, type_id), depth) }
+    args: *Map<string, int64> = alloc(map_new())
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).struct_idx, name), -1)
+    if index >= 0 {
+        record: StructNode = vec_get((*a).structs, index)
+        if !bind_arguments(tc, args, record.generics_off, record.generics_len, node, env, depth) { return false }
+        return plain_field_run(tc, record.fields_off, record.fields_len, args, depth)
+    }
+    index2: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, name), -1)
+    if index2 < 0 { return false }
+    enumeration: EnumNode = vec_get((*a).enums, index2)
+    if !bind_arguments(tc, args, enumeration.generics_off, enumeration.generics_len, node, env, depth) { return false }
+    for i in 0..enumeration.variants_len {
+        variant: VariantNode = vec_get((*a).variants, vec_get((*a).kids, enumeration.variants_off + i))
+        if !plain_field_run(tc, variant.fields_off, variant.fields_len, args, depth) { return false }
+    }
+    return true
+}
+
+// Binds a declaration's type parameters to the verdicts of the arguments a written
+// instance gives them, false when the counts differ
+func bind_arguments(tc: *TypeChecker, args: *Map<string, int64>, off: int64, len: int64, node: TypeNode, env: *Map<string, int64>, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    if len != node.c { return false }
+    for g in 0..len {
+        mut verdict: int64 = 0
+        if plain_written(tc, vec_get((*a).kids, node.b + g), env, depth + 1) { verdict = 1 }
+        map_put(args, ast_name(a, vec_get((*a).kids, off + g)), verdict)
+    }
+    return true
+}
+
+// Whether every one of a run of written types is plain
+func plain_written_run(tc: *TypeChecker, off: int64, len: int64, env: *Map<string, int64>, depth: int64) -> bool {
+    for i in 0..len {
+        if !plain_written(tc, vec_get((*(*tc).ast).kids, off + i), env, depth + 1) { return false }
+    }
+    return true
+}
+
+// Whether every field of a run a declaration writes is plain
+func plain_field_run(tc: *TypeChecker, off: int64, len: int64, env: *Map<string, int64>, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    for i in 0..len {
+        field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, off + i))
+        if !plain_written(tc, field.ty, env, depth + 1) { return false }
+    }
+    return true
+}

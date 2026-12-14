@@ -36,6 +36,8 @@
 @import tcdiscard
 @import tctuplefit
 @import temparm
+@import trytwin
+@import tctrystmt
 
 // What one target takes, read before any target of the statement is written
 struct DassignTake {
@@ -84,6 +86,7 @@ func not_tuple_msg(targets: int64, rendered: string) -> string {
  *  @params s - The statement */
 export func check_dassign(tc: *TypeChecker, s: StmtNode) -> void {
     a: *Ast = (*tc).ast
+    mark_statement_try(tc, s.a)
     value: ExprNode = vec_get((*a).exprs, s.a)
     isLiteral: bool = value.kind == xk_tuple() && value.b == s.c
     // Each target's type is read before the value, as a plain assignment reads its target
@@ -119,6 +122,85 @@ export func check_dassign(tc: *TypeChecker, s: StmtNode) -> void {
         vec_push(handsOwner, isLiteral && member_hands_owner(tc, kid_at(a, value.a, b)))
     }
     vt: int64 = infer_expr(tc, s.a)
+    // A destructuring assignment of a try over a tuple is judged as the one of the
+    // operand it stands for
+    twin: int64 = dassign_twin_of(tc, s)
+    if twin >= 0 {
+        judge_twin_dassign(tc, vec_get((*a).stmts, twin), statement_targets(a, s), slots, befores, s.a)
+        return
+    }
+    judge_dassign(tc, s, slots, befores, handsOwner, vt)
+}
+
+// The targets a destructuring assignment writes, in order
+func statement_targets(a: *Ast, s: StmtNode) -> *Vector<int64> {
+    targets: *Vector<int64> = alloc(vec_new())
+    for i in 0..s.c { vec_push(targets, kid_at(a, s.b, i)) }
+    return targets
+}
+
+/** Judges an assignment of a try to a name as the destructuring assignment it stands
+ *  for, the name taking the member the try yields and the try examining the error
+ *  member, with the try already typed and the name's ownership read before it ran
+ *  @params tc - The checker
+ *  @params twin - The twin sk_dassign
+ *  @params lt - The name's type
+ *  @params before - What the name owned before the try ran
+ *  @params try_id - The try the assignment holds */
+export func judge_try_assign(tc: *TypeChecker, twin: int64, lt: int64, before: int64, try_id: int64) -> void {
+    s: StmtNode = vec_get((*(*tc).ast).stmts, twin)
+    targets: *Vector<int64> = alloc(vec_new())
+    slots: *Vector<int64> = alloc(vec_new())
+    befores: *Vector<int64> = alloc(vec_new())
+    for i in 0..s.c {
+        target: int64 = kid_at((*tc).ast, s.b, i)
+        if is_try_made_target(vec_get((*(*tc).ast).exprs, target)) { continue }
+        vec_push(targets, target)
+        vec_push(slots, lt)
+        vec_push(befores, before)
+    }
+    judge_twin_dassign(tc, s, targets, slots, befores, try_id)
+}
+
+// Judges the destructuring assignment a statement holding a try stands for, each target
+// at the type and with the ownership read for it in the statement as written, the
+// discard the try made typed as no target is
+func judge_twin_dassign(tc: *TypeChecker, s: StmtNode, targets: *Vector<int64>, slots: *Vector<int64>, befores: *Vector<int64>, try_id: int64) -> void {
+    a: *Ast = (*tc).ast
+    value: ExprNode = vec_get((*a).exprs, s.a)
+    isLiteral: bool = value.kind == xk_tuple() && value.b == s.c
+    twinSlots: *Vector<int64> = alloc(vec_new())
+    twinBefores: *Vector<int64> = alloc(vec_new())
+    handsOwner: *Vector<bool> = alloc(vec_new())
+    for i in 0..s.c {
+        written: int64 = written_target_at(targets, kid_at(a, s.b, i))
+        if written < 0 {
+            vec_push(twinSlots, ty_unknown((*tc).ty))
+            vec_push(twinBefores, 0)
+        } else {
+            vec_push(twinSlots, vec_get(slots, written))
+            vec_push(twinBefores, vec_get(befores, written))
+        }
+        vec_push(handsOwner, isLiteral && member_hands_owner(tc, kid_at(a, value.a, i)))
+    }
+    judge_dassign(tc, s, twinSlots, twinBefores, handsOwner, try_info_of(tc, try_id).operand_ty)
+}
+
+// Where a twin's target stands among the targets the statement wrote, or -1 for the
+// discard the try made
+func written_target_at(targets: *Vector<int64>, target: int64) -> int64 {
+    for i in 0..vec_len(targets) {
+        if vec_get(targets, i) == target { return i }
+    }
+    return -1
+}
+
+// Judges a destructuring assignment once its targets and its value are typed: each
+// member against its target, then, on the surface pass, what each target takes
+func judge_dassign(tc: *TypeChecker, s: StmtNode, slots: *Vector<int64>, befores: *Vector<int64>, handsOwner: *Vector<bool>, vt: int64) -> void {
+    a: *Ast = (*tc).ast
+    value: ExprNode = vec_get((*a).exprs, s.a)
+    isLiteral: bool = value.kind == xk_tuple() && value.b == s.c
     parts: *Vector<int64> = dassign_parts(tc, s, vt, value)
     for k in 0..s.c { judge_member_type(tc, s, k, vec_get(slots, k), vec_get(parts, k), isLiteral) }
     // A branch's tuple tails range their literal members against the targets
@@ -291,7 +373,7 @@ func literal_take(tc: *TypeChecker, s: StmtNode, i: int64, lt: int64, rt: int64)
     target: ExprNode = vec_get((*a).exprs, target_id)
     member_id: int64 = kid_at(a, vec_get((*a).exprs, s.a).a, i)
     if is_discard(a, target.a) {
-        refuse_discard(tc, rt, discarded_expr_owns(tc, member_id, rt), target.lo, target.hi)
+        if !is_try_made_target(target) { refuse_discard(tc, rt, discarded_expr_owns(tc, member_id, rt), target.lo, target.hi) }
         return no_take()
     }
     name: string = ast_name(a, target.a)
@@ -337,7 +419,7 @@ func whole_takes(tc: *TypeChecker, s: StmtNode, slots: *Vector<int64>, parts: *V
         target: ExprNode = vec_get((*a).exprs, target_id)
         rt: int64 = vec_get(parts, i)
         if is_discard(a, target.a) {
-            refuse_discard(tc, rt, isCall && lent == 0 && is_managed_ty(tc, rt), target.lo, target.hi)
+            if !is_try_made_target(target) { refuse_discard(tc, rt, isCall && lent == 0 && is_managed_ty(tc, rt), target.lo, target.hi) }
             vec_push(takes, no_take())
             continue
         }

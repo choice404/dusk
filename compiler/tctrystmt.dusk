@@ -1,6 +1,12 @@
-// tctrystmt: what a try written as a statement or bound to a name may leave behind. A
-// statement that drops a yield owning memory leaks it, unless the statement is the tail
-// a branch yields as its value, and a binding of a try over an error binds nothing.
+// tctrystmt: a try a statement binds, assigns to names, or writes as the statement
+// itself. Over a tuple such a statement stands for a destructure of the operand, the
+// error member dropped where the try examines it, so `x := try f()` is judged as
+// `x, _ := f()`, `x = try f()` as `x, _ = f()`, `a, b = try f()` as `a, b, _ = f()`, and
+// `try f()` as `_, _ := f()`: the binding, ownership, borrow, and escape rules are the
+// destructure's own, and no type the try reads of its own takes part. Any other try is a
+// value inside an expression, held to the plain rule tctryplain gives, and so is a
+// statement whose try no destructure stands for, a try over a Result or one name bound to
+// several members. A binding of a try over an error binds nothing.
 
 @paradigm procedural
 
@@ -13,24 +19,91 @@
 @import tcown
 @import tctuple
 @import tctry
+@import tctryplain
+@import trytwin
 
-/** Refuses a try written as a statement whose yield owns memory, which nothing could free
- *  once the statement drops it. Only a try over a call's tuple yields an owner, and each
- *  member is judged as a `_` discarding it from a destructure of the call would be: a
- *  managed pointer member of a call that hands its members over is an owner. A borrowed
- *  or a plain yield may be dropped, and so may the tail of a branch, whose value the if or
- *  the match yields
- *  @params tc - The surface checker
- *  @params id - The try expression the statement holds */
-export func refuse_dropped_yield(tc: *TypeChecker, id: int64) -> void {
-    if (*tc).types_only || is_value_tail(tc, id) { return }
-    peeled: int64 = tc_peel_try(tc, id)
-    call: ExprNode = vec_get((*(*tc).ast).exprs, peeled)
-    if call.kind != xk_call() { return }
-    if !is_owning_call(tc, call) && !tuple_value_owns(tc, peeled) { return }
-    if !yield_holds_managed(tc, try_info_of(tc, id).yield_ty) { return }
-    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
-    tc_emit(tc, "the value try yields owns memory; bind it and free it", e.lo, e.hi)
+/** Marks a try a statement holds as its whole value before the try is typed, so the try
+ *  is judged by the destructure the statement stands for and not as a value inside an
+ *  expression. The tail a branch yields is such a value, so it is never marked
+ *  @params tc - The checker
+ *  @params value_id - The statement's value */
+export func mark_statement_try(tc: *TypeChecker, value_id: int64) -> void {
+    if value_id < 0 || vec_get((*(*tc).ast).exprs, value_id).kind != xk_try() { return }
+    if is_value_tail(tc, value_id) { return }
+    map_put((*tc).statement_tries, value_id, 1)
+}
+
+/** The destructure a binding of a try stands for, built once the try is typed, or -1
+ *  when its binders do not take the operand's members one for one or the operand is no
+ *  tuple, after holding that try to the plain rule
+ *  @params tc - The checker
+ *  @params stmt - The sk_let
+ *  @returns {int64} - The twin sk_let, or -1 */
+export func let_twin_of(tc: *TypeChecker, stmt: StmtNode) -> int64 {
+    if vec_get((*(*tc).ast).exprs, stmt.c).kind != xk_try() { return -1 }
+    info: TryInfo = try_info_of(tc, stmt.c)
+    if info.shape != try_shape_tuple() || operand_arity(tc, info) != stmt.b + 1 {
+        spend_try_move(tc, stmt.c)
+        judge_plain_bound_try(tc, stmt.c)
+        return -1
+    }
+    return try_let_twin((*tc).ast, (*tc).try_twins, stmt, info.err_index)
+}
+
+/** The destructure a try written as a statement stands for, or -1 for a try over an
+ *  error or a Result, after holding it to the plain rule, and for the tail a branch
+ *  yields, which the plain rule judged where it was typed
+ *  @params tc - The checker
+ *  @params try_id - The try the statement holds
+ *  @returns {int64} - The twin sk_let, or -1 */
+export func drop_twin_of(tc: *TypeChecker, try_id: int64) -> int64 {
+    if !map_has((*tc).statement_tries, try_id) { return -1 }
+    info: TryInfo = try_info_of(tc, try_id)
+    if info.shape != try_shape_tuple() {
+        spend_try_move(tc, try_id)
+        judge_plain_bound_try(tc, try_id)
+        return -1
+    }
+    return try_drop_twin((*tc).ast, (*tc).try_twins, try_id, operand_arity(tc, info))
+}
+
+/** The destructuring assignment an assignment of a try to a name stands for, or -1
+ *  when the try yields more than one member or reads no tuple, after holding that try to
+ *  the plain rule
+ *  @params tc - The checker
+ *  @params stmt - The sk_assign
+ *  @returns {int64} - The twin sk_dassign, or -1 */
+export func assign_twin_of(tc: *TypeChecker, stmt: StmtNode) -> int64 {
+    if !map_has((*tc).statement_tries, stmt.b) { return -1 }
+    info: TryInfo = try_info_of(tc, stmt.b)
+    if info.shape != try_shape_tuple() || operand_arity(tc, info) != 2 {
+        spend_try_move(tc, stmt.b)
+        judge_plain_bound_try(tc, stmt.b)
+        return -1
+    }
+    return try_assign_twin((*tc).ast, (*tc).try_twins, stmt, info.err_index)
+}
+
+/** The destructuring assignment a destructuring assignment of a try stands for, or -1
+ *  when its targets do not take the operand's members one for one or the operand is no
+ *  tuple, after holding that try to the plain rule
+ *  @params tc - The checker
+ *  @params stmt - The sk_dassign
+ *  @returns {int64} - The twin sk_dassign */
+export func dassign_twin_of(tc: *TypeChecker, stmt: StmtNode) -> int64 {
+    if !map_has((*tc).statement_tries, stmt.a) { return -1 }
+    info: TryInfo = try_info_of(tc, stmt.a)
+    if info.shape != try_shape_tuple() || operand_arity(tc, info) != stmt.c + 1 {
+        spend_try_move(tc, stmt.a)
+        judge_plain_bound_try(tc, stmt.a)
+        return -1
+    }
+    return try_dassign_twin((*tc).ast, (*tc).try_twins, stmt, info.err_index)
+}
+
+// How many members the tuple a try reads holds
+func operand_arity(tc: *TypeChecker, info: TryInfo) -> int64 {
+    return ty_get((*tc).ty, info.operand_ty).len
 }
 
 /** Refuses a binding of a try over an error, which yields nothing to bind
@@ -57,18 +130,6 @@ export func note_value_tail(tc: *TypeChecker, tail_id: int64) -> void {
 // Whether an expression is the tail of a branch of an if or a match used as a value
 func is_value_tail(tc: *TypeChecker, id: int64) -> bool {
     return map_has((*tc).value_tails, id)
-}
-
-// Whether a yield is a managed pointer or a tuple holding one
-func yield_holds_managed(tc: *TypeChecker, yield_ty: int64) -> bool {
-    if yield_ty < 0 { return false }
-    if is_managed_ty(tc, yield_ty) { return true }
-    n: TyNode = ty_get((*tc).ty, yield_ty)
-    if n.kind != tyk_tuple() { return false }
-    for i in 0..n.len {
-        if is_managed_ty(tc, vec_get((*(*tc).ty).kids, n.off + i)) { return true }
-    }
-    return false
 }
 
 /** The type a tuple literal member is judged at when it is a try yielding a string, or the

@@ -24,6 +24,7 @@
 @import docty
 @import tryyield
 @import tctemp
+@import tctryplain
 
 /** The index of a tuple type's one error member, or -1 when it has none or several
  *  @params tc - The checker holding the type arena
@@ -73,14 +74,20 @@ export func fallible_shape(tc: *TypeChecker, tyid: int64) -> int64 {
 export func infer_try(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     operand_ty: int64 = infer_expr(tc, e.a)
     mark_examined_errs(tc, e.a)
-    spend_try_move(tc, id)
+    // A move a statement's try reads is spent by the destructure the statement stands
+    // for, or by the statement once it finds it stands for none
+    if !map_has((*tc).statement_tries, id) { spend_try_move(tc, id) }
     shape: int64 = classify_operand(tc, e, operand_ty)
-    if shape == 0 { return ty_unknown((*tc).ty) }
+    // An operand of no type the pass can read tells nothing of what the try yields
+    if shape < 0 { refuse_open_try(tc, e) }
+    if shape <= 0 { return ty_unknown((*tc).ty) }
     mut err_index: int64 = -1
     if shape == try_shape_tuple() { err_index = try_err_index_ty(tc, operand_ty) }
     yield_ty: int64 = try_yield_of(tc, e, shape, operand_ty, err_index)
     judge_enclosing(tc, e, shape, operand_ty)
-    map_put((*tc).try_infos, id, TryInfo { shape: shape, err_index: err_index, yield_ty: yield_ty })
+    map_put((*tc).try_infos, id, TryInfo { shape: shape, err_index: err_index, yield_ty: yield_ty, operand_ty: operand_ty })
+    // A try no statement binds is a value inside an expression, held to the plain rule
+    if !map_has((*tc).statement_tries, id) { judge_plain_try(tc, id) }
     return yield_ty
 }
 
@@ -103,16 +110,16 @@ func mark_examined_errs(tc: *TypeChecker, operand_id: int64) -> void {
     }
 }
 
-// The operand's shape, refusing a value that is not fallible by name, or 0 when it is
-// refused or its type is open
+// The operand's shape, refusing a value that is not fallible by name, 0 when it is
+// refused, or -1 when its type is open and nothing refused it
 func classify_operand(tc: *TypeChecker, e: ExprNode, operand_ty: int64) -> int64 {
     shape: int64 = fallible_shape(tc, operand_ty)
     if shape != 0 { return shape }
     n: TyNode = ty_get((*tc).ty, operand_ty)
     operand: ExprNode = vec_get((*(*tc).ast).exprs, e.a)
     if n.kind == tyk_unknown() {
-        refuse_type_parameter(tc, e, operand)
-        return 0
+        if refuse_type_parameter(tc, e, operand) { return 0 }
+        return -1
     }
     if n.kind == tyk_tuple() && tuple_error_count(tc, operand_ty) > 1 {
         tc_emit(tc, "try needs exactly one error member; this tuple has " + int_to_string(tuple_error_count(tc, operand_ty)), operand.lo, operand.hi)
@@ -132,14 +139,22 @@ func not_fallible_msg(tc: *TypeChecker, operand_ty: int64) -> string {
 }
 
 // An operand whose written type is a bare type parameter of the function under check
-// cannot be judged on the surface, so it is refused there by name. Any other open
-// operand already earned its refusal, or is judged on the ground
-func refuse_type_parameter(tc: *TypeChecker, e: ExprNode, operand: ExprNode) -> void {
-    if (*tc).types_only { return }
+// cannot be judged on the surface, so it is refused there by name, answering whether it
+// was. Any other open operand is refused as one no reading types
+func refuse_type_parameter(tc: *TypeChecker, e: ExprNode, operand: ExprNode) -> bool {
+    if (*tc).types_only { return false }
     written: int64 = escape_receiver_ast(tc, e.a)
-    if !is_typaram_ast(tc, written) { return }
+    if !is_typaram_ast(tc, written) { return false }
     name: string = ast_name((*tc).ast, vec_get((*(*tc).ast).types, written).a)
     tc_emit(tc, "try cannot judge a value of type " + name + "; give the operand a fallible type such as (" + name + ", error)", operand.lo, operand.hi)
+    return true
+}
+
+// Refuses a try whose operand has no type the pass can read, such as a generic call
+// returning its type parameter whole, since no reading tells what such a try yields
+func refuse_open_try(tc: *TypeChecker, e: ExprNode) -> void {
+    if (*tc).types_only { return }
+    tc_emit(tc, "this try reads a value whose type the checker cannot read here, so nothing tells what the try yields; bind the operand to a name with a written type first, as in t: (int64, error) = f(x), and try the name", e.lo, e.hi)
 }
 
 // The type a try yields: a tuple without its error member, one member alone and several
