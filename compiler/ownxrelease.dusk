@@ -9,6 +9,7 @@
 @import ownmode
 @import owncall
 @import ownsumdata
+@import ownsumidentity
 @import ownodiag
 @import ownoread
 @import ownoflowdata
@@ -17,6 +18,7 @@
 @import ownxreach
 @import ownxcall
 @import ownxheld
+@import ownxpump
 
 /** Who may release a handle a thread shares (T2, X4). While a thread that captured a
  *  shared handle may run, the frame that started it keeps every such handle alive: a
@@ -37,13 +39,31 @@ export func ownx_hold_call(f: *OwnoFlow, id: int64) -> void {
         ownx_hold_shutdown(f)
         return
     }
-    if pumps(f, id, name) { ownx_hold_across(f, id, "call, which runs other tasks") }
+    if using_call(f, id, name) { return }
     r: OwnxReach = ownx_call_reach(f, id, false)
-    if r.how == rx_none() || ownx_std_keeps(ownx_std_call(ctx, name)) { return }
+    // A call that may release a handle is named by what it reaches, whatever else it runs
+    if r.how == rx_none() || ownx_std_keeps(ownx_std_call(ctx, name)) {
+        ownx_hold_pumps(f, id, name)
+        return
+    }
     at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
     text: string = ownx_live_text(f, at)
     if str_len(text) == 0 || !is_first_at(ctx, r.operand) { return }
     owno_at(ctx, r.operand, f"{ownx_reach_text(ctx, id, r)}, and {text} before this call")
+}
+
+// An alloc or a free in a body that takes a using allocator runs that allocator's own
+// method, which the table cannot clear, so it is refused while a thread holds a handle
+func using_call(f: *OwnoFlow, id: int64, name: string) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    node: OwnSumNode = (*ctx).node
+    if node.function_id < 0 || vec_len(node.using_params) == 0 { return false }
+    base: string = own_sum_builtin_name(node.builtin_names, name)
+    if !str_eq(base, "alloc") && !str_eq(base, "alloc_bytes") && !str_eq(base, "free") && !str_eq(base, "debug_free") { return false }
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    allocator: string = vec_get(node.names, vec_get(node.using_params, 0))
+    owno_at(ctx, id, f"{base} here runs a method of '{allocator}', the allocator this function takes with using, which may release a handle or run other tasks, and {ownx_live_text(f, at)} before this call")
+    return true
 }
 
 // One refusal of a release per place in the source, where a call nested in another's
@@ -54,20 +74,6 @@ func is_first_at(ctx: *OwnoCtx, operand: int64) -> bool {
     if map_has((*ctx).seen, mark) { return false }
     map_put((*ctx).seen, mark, 1)
     return true
-}
-
-// A callee whose summary runs the event loop, which lets other tasks run; a function
-// value by the body it names, since one the walk cannot name is judged by what it reaches
-func pumps(f: *OwnoFlow, id: int64, name: string) -> bool {
-    ctx: *OwnoCtx = (*f).ctx
-    mut body: string = name
-    if starts_with(name, "fnvalue#") { body = owno_known_body(f, vec_get((*(*(*ctx).env).ast).exprs, id).a) }
-    if str_len(body) == 0 { return false }
-    match map_get((*(*ctx).env).recs, body) {
-        Some(record) => { return (*record).pumps }
-        None => {}
-    }
-    return false
 }
 
 /** Judges a call inside a lambda a thread runs, directly or nested: what the call may
