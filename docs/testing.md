@@ -495,6 +495,17 @@ other word the tools do not take.
   the same text, which is how the change is shown to have moved only what it
   touched.
 
+- `--layout-exits` is a debug dump for the exit funnel, left out of the refusal's
+  list. Every exit of a body outside the standard library, a `return`, a `break`, a
+  `continue`, a failing `try`, a block's natural end, and a body's natural end,
+  prints one line on stderr naming its kind, where it leaves, how many scopes it
+  leaves, and how many exit actions it runs; the IR is the same with the dump on or
+  off. The `exit_trace_*` records in `tests/gauge.manifest` pin it:
+
+  ```
+  exit return at examples/exit_trace_run.dusk:18: leaves 4 scopes, runs 2 actions
+  ```
+
 Any other word that opens with `--layout-` is refused by name, `dusk: unknown
 layout flag '--layout-prob'; the layout tools are --layout-check and
 --layout-marks`, so a gate script with a typo never passes as a plain build, and

@@ -6,6 +6,7 @@
 
 @import std.vector
 @import ast
+@import emit
 @import emitfb
 @import genctx
 @import genstate
@@ -32,6 +33,58 @@ export func xe_construct() -> int64 { return 3 }
  *  @returns {int64} - The defer action kind */
 export func xa_defer() -> int64 { return 1 }
 
+/** The exit kinds --layout-exits names: a return, a break, a continue, a failing try,
+ *  a block's natural end, and a body's natural end
+ *  @returns {int64} - The kind */
+export func xt_return() -> int64 { return 0 }
+export func xt_break() -> int64 { return 1 }
+export func xt_continue() -> int64 { return 2 }
+export func xt_try() -> int64 { return 3 }
+export func xt_block() -> int64 { return 4 }
+export func xt_function() -> int64 { return 5 }
+
+func gx_kind_name(kind: int64) -> string {
+    if kind == xt_return() { return "return" }
+    if kind == xt_break() { return "break" }
+    if kind == xt_continue() { return "continue" }
+    if kind == xt_try() { return "try" }
+    if kind == xt_block() { return "block end" }
+    return "body end"
+}
+
+// Counts the actions an exit from the innermost entry out to depth runs
+func gx_count_actions(exits: *Vector<ExitEntry>, depth: int64) -> int64 {
+    mut total: int64 = 0
+    mut i: int64 = vec_len(exits) - 1
+    while i >= depth {
+        entry: ExitEntry = vec_get(exits, i)
+        total = total + vec_len(entry.actions)
+        i--
+    }
+    return total
+}
+
+/** Under --layout-exits, prints one line on stderr for an exit of a program body: its
+ *  kind, the location of the statement it leaves at, how many scopes it leaves, and
+ *  how many exit actions it runs. A standard library body prints nothing, and the IR is
+ *  the same with the dump on or off
+ *  @params s - The function state
+ *  @params kind - The exit kind, one of the xt_ kinds
+ *  @params depth - The outermost exit entry the exit leaves */
+export func gx_trace(s: *GenFuncState, kind: int64, depth: int64) -> void {
+    if !emit_layout((*s).module).exits { return }
+    if genctx_loc_is_std((*s).ctx, (*s).cur_lo) { return }
+    exits: *Vector<ExitEntry> = (*s).exits
+    scopes: int64 = vec_len(exits) - depth
+    actions: int64 = gx_count_actions(exits, depth)
+    loc: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    name: string = gx_kind_name(kind)
+    text: string = f"exit {name} at {loc}: leaves {scopes} scopes, runs {actions} actions"
+    printerr(text)
+    free(text)
+    free(loc)
+}
+
 /** Starts the exit stack alongside scope zero
  *  @returns {*Vector<ExitEntry>} - A stack with one empty function entry */
 export func gx_new_exits() -> *Vector<ExitEntry> {
@@ -55,8 +108,11 @@ export func gx_enter(s: *GenFuncState, kind: int64) -> void {
 export func gx_leave(s: *GenFuncState) -> void {
     depth: int64 = vec_len((*s).exits) - 1
     entry: ExitEntry = vec_get((*s).exits, depth)
+    if !(*s).terminated {
+        gx_trace(s, xt_block(), depth)
+    }
     if !(*s).terminated && vec_len(entry.actions) > 0 {
-        gx_exit_to(s, depth)
+        gx_walk(s, depth)
     }
     vec_pop((*s).exits)
     vec_free(entry.actions)
@@ -99,11 +155,19 @@ func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>) -> void {
     }
 }
 
-/** Replays actions in reverse order from the innermost scope through depth
+/** The funnel every exit leaves through: replays the actions in reverse order from
+ *  the innermost scope through depth, and names the exit to the --layout-exits dump
  *  @params s - The function state
  *  @params depth - The outermost exit entry to include
+ *  @params kind - The exit kind, one of the xt_ kinds
  *  @returns {void} - Emits the actions and leaves both stacks intact */
-export func gx_exit_to(s: *GenFuncState, depth: int64) -> void {
+export func gx_exit_to(s: *GenFuncState, depth: int64, kind: int64) -> void {
+    gx_trace(s, kind, depth)
+    gx_walk(s, depth)
+}
+
+// Replays the actions from the innermost entry out to depth
+func gx_walk(s: *GenFuncState, depth: int64) -> void {
     exits: *Vector<ExitEntry> = (*s).exits
     top: int64 = vec_len(exits) - 1
     // With --heap-sites even restoring the same location has a side effect
@@ -155,7 +219,7 @@ export func gx_break(s: *GenFuncState) -> void {
     count: int64 = vec_len((*s).loops)
     if count == 0 { return }
     rec: LoopRecord = vec_get((*s).loops, count - 1)
-    gx_exit_to(s, rec.body_depth)
+    gx_exit_to(s, rec.body_depth, xt_break())
     br((*s).fb, rec.brk)
     (*s).terminated = true
 }
@@ -167,7 +231,7 @@ export func gx_continue(s: *GenFuncState) -> void {
     count: int64 = vec_len((*s).loops)
     if count == 0 { return }
     rec: LoopRecord = vec_get((*s).loops, count - 1)
-    gx_exit_to(s, rec.body_depth)
+    gx_exit_to(s, rec.body_depth, xt_continue())
     br((*s).fb, rec.cont)
     (*s).terminated = true
 }
