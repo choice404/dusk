@@ -3,5 +3,5 @@
 ; irlint declsig must report both names.
 declare void @cool_no_such_entry(ptr, i64)
 declare i64 @cool_str_eqq(ptr, ptr)
-declare i64 @cool_str_eq(ptr, ptr)
+declare i64 @cool_str_eq_n(ptr, i64, ptr, i64)
 declare i64 @strlen(ptr)

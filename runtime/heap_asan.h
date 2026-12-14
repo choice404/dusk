@@ -108,8 +108,8 @@ static void *cool_asan_alloc(int64_t size) {
 /* Frees a block of the program's heap back to libc, after the caller's guards.
    The caller's static test reads the size word first, so a block freed before is
    reported by AddressSanitizer there, in cool_gen_free_at, before this runs.
-   The generation and the string stamp still move, so a stale reference that reads
-   the word before libc reuses the address still mismatches. */
+   The generation still moves, so a stale reference that reads the word before
+   libc reuses the address still mismatches. */
 static void cool_asan_free(void *p, const char *loc) {
     pthread_mutex_lock(&cool_free_gate);
     pthread_mutex_lock(&cool_heap_lock);
@@ -138,7 +138,6 @@ static void cool_asan_free(void *p, const char *loc) {
     // rather than marking it and counting it out a second time
     __atomic_store_n(COOL_GEN_SIZE_WORD(p), size | COOL_GEN_FREED_TAG, __ATOMIC_RELAXED);
     __atomic_fetch_add(COOL_GEN_GEN_WORD(p), 1, __ATOMIC_SEQ_CST);
-    cool_str_stamp_bump(p);
     cool_heap_blocks -= 1;
     cool_heap_bytes -= size;
     cool_heap_held -= size;

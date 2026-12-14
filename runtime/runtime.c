@@ -103,36 +103,6 @@ void cool_eprint_bytes(const char *p, int64_t n) {
     }
 }
 
-/* Content equality for the string == and != operators. A null operand reads
-   as empty, matching the printers, so the empty error message compares equal
-   to "" instead of crashing. One address is equal to itself without reading a
-   byte, and two nulls are the one pair that already answered equal through the
-   empty reading, so the pointer test changes no answer and skips the walk on
-   the interned and self compared cases the compiler asks about most. */
-int64_t cool_str_eq(const char *a, const char *b) {
-    if (a == b) {
-        return 1;
-    }
-    const char *x = a ? a : "";
-    const char *y = b ? b : "";
-    return strcmp(x, y) == 0 ? 1 : 0;
-}
-
-/* String concatenation for the + operator. The result is a fresh string on
-   the generational heap, the same allocation substring returns, so free()
-   reclaims it like any other heap string. */
-char *cool_str_concat(const char *a, const char *b) {
-    const char *x = a ? a : "";
-    const char *y = b ? b : "";
-    size_t la = strlen(x);
-    size_t lb = strlen(y);
-    char *out = (char *)cool_gen_alloc((int64_t)(la + lb + 1));
-    memcpy(out, x, la);
-    memcpy(out + la, y, lb);
-    out[la + lb] = 0;
-    return out;
-}
-
 /* Stderr printers for the printerr builtin. None appends a newline; codegen
    emits the newline as its own segment, so one set serves every call shape.
    Each flushes stdout first, so buffered program output lands before the
@@ -306,7 +276,7 @@ void cool_fsb_f64(void *h, double v) {
 }
 
 /* Copies the accumulated bytes into a fresh generational heap string, the same
-   allocation class cool_str_concat and substring return, so free() reclaims the
+   allocation class a string + and substring return, so free() reclaims the
    result like any other heap string. The scratch is released here; the builder
    is single use. */
 char *cool_fsb_fin(void *h) {
@@ -436,32 +406,6 @@ __attribute__((noreturn)) static void cool_interior_free_fault(const char *loc) 
     cool_fault(COOL_F_BAD_FREE, loc, "free of a pointer into the middle of a block");
 }
 
-/* Lifetime stamps for the string index bound. A block freed and handed out again
-   holds a new string at the old address, so a length measured for the old one
-   must not answer for it. Every path that retires or reuses a block bumps the
-   stamp its payload address hashes to, and a remembered measurement holds only
-   while that stamp is unchanged.
-
-   The table is shared by every thread and touched only through relaxed atomics,
-   which is enough: a bump is sequenced before the block can be handed out again,
-   and the new string reaches another thread only through a hand off that
-   synchronizes, so a reader that can see the new string sees the bump. Two
-   addresses sharing a slot only cost a rescan, never a fault, since a fault is
-   raised only from a fresh scan of the live bytes. */
-#define COOL_SX_STAMPS 4096
-static uint64_t cool_sx_stamp[COOL_SX_STAMPS];
-
-/* The stamp slot of an address, from the top bits of a multiplicative hash so
-   addresses one page or one block apart land in unrelated slots. */
-__attribute__((always_inline)) static inline uint64_t *cool_sx_stamp_of(const void *p) {
-    uint64_t h = (uint64_t)((uintptr_t)p >> 4) * 0x9E3779B97F4A7C15ull;
-    return &cool_sx_stamp[h >> 52];
-}
-
-void cool_str_stamp_bump(const void *p) {
-    __atomic_fetch_add(cool_sx_stamp_of(p), 1, __ATOMIC_RELAXED);
-}
-
 void *cool_alloc(size_t n) {
     return malloc(n);
 }
@@ -477,9 +421,6 @@ void cool_free(void *p) {
     if (cool_gc_is_collected(p)) {
         return;
     }
-    // libc may hand this address out again from any thread, so the stamp moves
-    // before the block leaves.
-    cool_str_stamp_bump(p);
     free(p);
 }
 
@@ -549,7 +490,6 @@ static void *cool_gen_alloc_parked(int64_t size) {
         /* Writing the new tenant's size clears the parked bit, so the block is
            live again and a free of it is a first free rather than a double. The
            class guarantees the block's capacity covers the size. */
-        cool_str_stamp_bump(p);
         *COOL_GEN_SIZE_WORD(p) = size;
         cool_site_put(p, site, chain);
         cool_heap_blocks += 1;
@@ -620,7 +560,6 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     int64_t *gen = COOL_GEN_GEN_WORD(p);
     __atomic_fetch_add(gen, 1, __ATOMIC_SEQ_CST);
     *hdr = size | COOL_GEN_FREED_TAG;
-    cool_str_stamp_bump(p);
     // A negative size can only come from a corrupt header and belongs to no
     // class, so that block is retired but never handed out again.
     if (size >= 0) {
@@ -949,142 +888,6 @@ __attribute__((noreturn)) void cool_div_overflow_fault_at(const char *loc) {
     cool_fault(COOL_F_ARITHMETIC, loc, "integer overflow in division");
 }
 
-/* The string index bound. s[i] on a string is legal when i is at most the offset
-   of the string's first NUL: s[len] reads the NUL, the language's own walk, and
-   anything past it faults. Measuring that offset at every index would make a
-   forward walk quadratic, so each thread remembers, for eight strings it indexed
-   recently, how many leading bytes it has already seen free of NUL, and scans only
-   past that, at least doubling the window each time, so a walk costs at most twice
-   its length in scanned bytes and a logarithmic number of slow calls.
-
-   A remembered measurement can only let an index through. A fault is raised only
-   after a fresh scan of the bytes as they are at that moment finds a NUL before
-   the index, so a stale or racing measurement can miss a fault but can never
-   fault a correct program. A string is immutable, so a measurement goes stale
-   only when its block is retired and the address handed out again, which the
-   retire stamps catch, or when bytes are rewritten through a raw pointer under a
-   live view, the residual the language states.
-
-   The eight entries are four sets of two ways, with one bit per set naming the
-   way used less recently. Two ways mean two strings walked together, the shape of
-   every comparison, never evict each other wherever they sit. The set mixes
-   address bits from above the page offset with those below it, since every block
-   large enough to be mapped on its own starts at the same offset into its page,
-   and bits below the page would put all of those in one set. */
-#define COOL_SX_SETS 4
-#define COOL_SX_WAYS 2
-#define COOL_SX_WINDOW 64
-
-typedef struct {
-    const char *p;
-    uint64_t k;
-    uint64_t stamp;
-    uint64_t *slot;
-    int32_t exact;
-    int32_t immortal;
-} cool_sx_entry;
-
-static __thread cool_sx_entry cool_sx_cache[COOL_SX_SETS * COOL_SX_WAYS];
-static __thread uint8_t cool_sx_older[COOL_SX_SETS];
-
-__attribute__((always_inline)) static inline uint32_t cool_sx_set(const char *s) {
-    uintptr_t q = (uintptr_t)s;
-    return (uint32_t)((q >> 4) ^ (q >> 12) ^ (q >> 20)) & (COOL_SX_SETS - 1);
-}
-
-/* The entry for s: the way of its set already holding it, or else the way used
-   less recently, which the caller overwrites. Either becomes the more recent. */
-static cool_sx_entry *cool_sx_pick(const char *s) {
-    uint32_t set = cool_sx_set(s);
-    cool_sx_entry *ways = &cool_sx_cache[set * COOL_SX_WAYS];
-    uint32_t way = cool_sx_older[set];
-    if (ways[0].p == s) {
-        way = 0;
-    } else if (ways[1].p == s) {
-        way = 1;
-    }
-    cool_sx_older[set] = (uint8_t)(way ^ 1);
-    return &ways[way];
-}
-
-/* Records that the first k bytes of s are free of NUL, measured under stamp st,
-   with exact set when the byte at k is known to be the NUL. */
-static void cool_sx_note(cool_sx_entry *e, const char *s, uint64_t k, int exact, uint64_t *slot,
-                         uint64_t st) {
-    e->p = s;
-    e->k = k;
-    e->exact = exact;
-    e->slot = slot;
-    e->stamp = st;
-    e->immortal = cool_in_image(s);
-}
-
-/* The only place an index is found out of bounds: a fresh scan of the live bytes
-   up to u. Finding no NUL means the bytes grew under a view since they were last
-   measured, and the longer run is remembered. */
-static int cool_sx_confirm(cool_sx_entry *e, const char *s, uint64_t u, uint64_t *slot, uint64_t st) {
-    if (strnlen(s, (size_t)u) < (size_t)u) {
-        return 0;
-    }
-    cool_sx_note(e, s, u, 0, slot, st);
-    return 1;
-}
-
-/* Whether s[i] is in bounds, for an index the fast path could not answer. The
-   stamp is read before any byte is scanned, so a retire racing the scan leaves
-   the entry stale rather than trusted. A negative index is out of bounds without
-   a scan; an index the address space cannot hold is too. */
-static __attribute__((noinline)) int cool_sx_measure(const char *s, int64_t i) {
-    if (i < 0 || (uint64_t)i >= (uint64_t)SIZE_MAX) {
-        return 0;
-    }
-    uint64_t u = (uint64_t)i;
-    uint64_t *slot = cool_sx_stamp_of(s);
-    uint64_t st = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    cool_sx_entry *e = cool_sx_pick(s);
-    int known = e->p == s && (e->immortal || e->stamp == st);
-    if (known && u <= e->k) {
-        return 1;
-    }
-    if (known && e->exact) {
-        return cool_sx_confirm(e, s, u, slot, st);
-    }
-    uint64_t k = known ? e->k : 0;
-    uint64_t want = u - k;
-    if (want < k) {
-        want = k;
-    }
-    if (want < COOL_SX_WINDOW) {
-        want = COOL_SX_WINDOW;
-    }
-    uint64_t r = (uint64_t)strnlen(s + k, (size_t)want);
-    cool_sx_note(e, s, k + r, r < want, slot, st);
-    if (u <= k + r) {
-        return 1;
-    }
-    return cool_sx_confirm(e, s, u, slot, st);
-}
-
-/* Checks one string index before it is read. Codegen calls this ahead of the
-   element address with the path:line of the index, so the fault names it. */
-void cool_str_index_at(const char *s, int64_t i, const char *loc) {
-    if (!s) {
-        cool_null_fault_at(loc);
-    }
-    uint32_t set = cool_sx_set(s);
-    const cool_sx_entry *ways = &cool_sx_cache[set * COOL_SX_WAYS];
-    uint32_t way = ways[0].p == s ? 0 : 1;
-    const cool_sx_entry *e = &ways[way];
-    if (e->p == s && (uint64_t)i <= e->k &&
-        (e->immortal || __atomic_load_n(e->slot, __ATOMIC_RELAXED) == e->stamp)) {
-        cool_sx_older[set] = (uint8_t)(way ^ 1);
-        return;
-    }
-    if (!cool_sx_measure(s, i)) {
-        cool_bounds_fault_at(loc);
-    }
-}
-
 /* Integer exponent by repeated squaring, entirely in uint64_t so the wrap is
    defined and matches the bare `mul` codegen emits. The result starts at 1, so
    `0 ** 0` is 1, the Rust pow convention. A negative exponent is meaningless for
@@ -1135,58 +938,6 @@ static char *cool_gen_dup(char *tmp, size_t len) {
     }
     free(tmp);
     return out;
-}
-
-/* File I/O. read slurps a whole file into a generationally allocated NUL
-   terminated buffer, returning NULL on any failure so the caller's error channel
-   can fire. The caller owns the buffer and frees it with the language `free`,
-   which routes to the same generational heap. write truncates the file and
-   writes the NUL terminated data, returning the byte count or -1 on failure. */
-char *cool_read_file(const char *path) {
-    FILE *f = fopen(path, "rbe");
-    if (!f) {
-        return NULL;
-    }
-    if (fseek(f, 0, SEEK_END) != 0) {
-        fclose(f);
-        return NULL;
-    }
-    long n = ftell(f);
-    if (n < 0 || (int64_t)n >= INT64_MAX) {
-        fclose(f);
-        return NULL;
-    }
-    rewind(f);
-    char *buf = (char *)cool_gen_alloc((int64_t)n + 1);
-    if (!buf) {
-        fclose(f);
-        return NULL;
-    }
-    size_t rd = fread(buf, 1, (size_t)n, f);
-    fclose(f);
-    buf[rd] = '\0';
-    return buf;
-}
-
-int64_t cool_write_file(const char *path, const char *data) {
-    /* The zero string names no file, and as data it is the empty string */
-    if (!path) {
-        return -1;
-    }
-    if (!data) {
-        data = "";
-    }
-    FILE *f = fopen(path, "wbe");
-    if (!f) {
-        return -1;
-    }
-    size_t len = strlen(data);
-    size_t wr = fwrite(data, 1, len, f);
-    fclose(f);
-    if (wr != len) {
-        return -1;
-    }
-    return (int64_t)wr;
 }
 
 /* The byte size of a regular file, or -1 when it cannot be stat'd. The bootstrap
@@ -1416,31 +1167,6 @@ void cool_lib_init(void) {
    A cap of zero or one, or a formatting failure, writes nothing meaningful and
    returns zero; a value that would overflow buf is truncated and the written
    length is reported. This backs json number emission. */
-/* A polynomial rolling hash over a NUL terminated string's bytes, the key hash the
-   generic map builds on. It reproduces the dusk hash `h = h*31 + c` exactly: each
-   byte reads unsigned, the accumulator wraps in uint64_t the same way dusk's int64
-   wraps in two's complement, and the final bit pattern reinterprets as int64_t, so a
-   string key probes to the identical slot the old pure dusk hash reached. The zero
-   string, a null pointer, hashes as the empty string it compares equal to, so a map
-   keyed by strings finds one under the other. */
-int64_t cool_hash_str(const char *s) {
-    uint64_t h = 0;
-    const unsigned char *p = (const unsigned char *)(s ? s : "");
-    while (*p != 0) {
-        h = h * 31u + (uint64_t)(*p);
-        p++;
-    }
-    return (int64_t)h;
-}
-
-/* The byte length of a dusk string a for loop or a range slice measures. The zero
-   string is a null pointer and reads as empty everywhere, so it measures 0, and the
-   loop over it takes no pass. Codegen calls this only for a string that is not a
-   literal; a literal keeps the plain strlen. */
-int64_t cool_text_len(const char *s) {
-    return s ? (int64_t)strlen(s) : 0;
-}
-
 int64_t cool_f64_str(double v, char *buf, int64_t cap) {
     if (cap <= 0 || cap > INT_MAX) {
         return 0;
@@ -1605,90 +1331,6 @@ int64_t cool_f32_bits(double x) {
     return bits;
 }
 
-/* Read one line from stdin into a freshly malloc'd NUL terminated buffer with
-   the trailing newline stripped, returning NULL at end of input so the caller's
-   error channel fires. Reads byte by byte through fgetc, so it needs no feature
-   macros and behaves the same whether stdin is a terminal, a pipe, or a file. An
-   empty line returns "", distinct from the NULL that marks end of input. */
-char *cool_read_line(void) {
-    size_t cap = 128;
-    size_t len = 0;
-    char *buf = malloc(cap);
-    if (!buf) {
-        return NULL;
-    }
-    int c = fgetc(stdin);
-    if (c == EOF) {
-        free(buf);
-        return NULL;
-    }
-    while (c != EOF && c != '\n') {
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                return NULL;
-            }
-            buf = nb;
-        }
-        buf[len] = (char)c;
-        len++;
-        c = fgetc(stdin);
-    }
-    buf[len] = '\0';
-    return cool_gen_dup(buf, len);
-}
-
-/* Read all of stdin into a freshly malloc'd NUL terminated buffer, returning
-   NULL only on allocation failure. Empty stdin reads as the empty string, not an
-   error, since the whole of an empty stream is nothing. */
-char *cool_read_all(void) {
-    size_t cap = 1024;
-    size_t len = 0;
-    char *buf = malloc(cap);
-    if (!buf) {
-        return NULL;
-    }
-    int c = fgetc(stdin);
-    while (c != EOF) {
-        if (len + 1 >= cap) {
-            cap *= 2;
-            char *nb = realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                return NULL;
-            }
-            buf = nb;
-        }
-        buf[len] = (char)c;
-        len++;
-        c = fgetc(stdin);
-    }
-    buf[len] = '\0';
-    return cool_gen_dup(buf, len);
-}
-
-/* Parse a base 10 floating point number, setting *ok to 1 on success and 0 when
-   the string is empty or has trailing characters strtod did not consume. The
-   value is returned through the result and the validity through *ok, so the
-   caller can build a (float64, error) pair. */
-double cool_parse_float(const char *s, int64_t *ok) {
-    /* The zero string is empty, so it is no number */
-    if (!s || s[0] == '\0') {
-        *ok = 0;
-        return 0.0;
-    }
-    char *end;
-    double v = strtod(s, &end);
-    if (*end != '\0') {
-        *ok = 0;
-        return 0.0;
-    }
-    *ok = 1;
-    return v;
-}
-
 /* The length carrying string entries. A string reaches each as its two words, a
    data pointer and a byte count, so a NUL is a byte like any other and a view
    need not end in one. Every entry answers a length of zero, or below, before it
@@ -1755,8 +1397,9 @@ char *cool_str_concat_n(const char *a, int64_t la, const char *b, int64_t lb) {
 }
 
 /* The hash builtin over a string's bytes, h = h * 31 + byte over the length in
-   uint64_t, so on a string free of NUL it equals cool_hash_str to the bit and a
-   map keyed by strings probes the slots it always did. */
+   uint64_t, each byte read unsigned and a NUL among them, so on a string free of
+   NUL it is the value the one word hash gave and a map keyed by strings probes the
+   slots it always did. */
 int64_t cool_hash_bytes(const char *p, int64_t n) {
     size_t len = cool_ct_span(p, n);
     const unsigned char *q = (const unsigned char *)p;
@@ -1854,8 +1497,8 @@ void cool_adopt_check(const char *p, int64_t n, const char *loc) {
 
 /* Reads a whole file named by a C path into a generational buffer with a NUL
    after its bytes, writing the byte count read through len. Null on any failure,
-   as cool_read_file answers, and also where that twin answers a short buffer:
-   when the read itself fails, a directory on some filesystems among them. */
+   the open and also the read itself, which fails on a directory on some
+   filesystems. */
 static char *cool_slurp_file(const char *path, int64_t *len) {
     FILE *f = fopen(path, "rbe");
     if (!f) {
@@ -1935,9 +1578,9 @@ int64_t cool_write_file_n(const char *path, int64_t pn, const char *data, int64_
     return (int64_t)wr;
 }
 
-/* parse_float over a text that carries its length. The whole length must parse,
-   as cool_parse_float requires of the text up to its NUL; a NUL inside the length
-   is a byte strtod cannot consume, so the text fails as unparsable. */
+/* parse_float over a text that carries its length. The text must not be empty
+   and strtod must consume the whole length; a text holding a NUL is refused by
+   the terminated copy, so it fails as unparsable. */
 double cool_parse_float_n(const char *s, int64_t n, int64_t *ok) {
     char stack[PATH_MAX];
     char *text = cool_ct_text(stack, sizeof stack, s, n);

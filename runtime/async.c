@@ -41,12 +41,10 @@ __attribute__((noreturn)) static void cool_async_fatal(int cls, const char *text
 /* An error as a future stores it: the message pointer and its byte count, with a
    null message for no error. This is the one canonical form. A slot handed in
    from the emitted IR or std is either this pair, width 16, or the message
-   pointer alone, width 8, the one word error a seed compiler's code still keeps,
-   and the width rides beside the slot on every _w entry. A width 16 writer stores
-   both words and a width 8 writer the pointer with its length measured here; a
-   width 16 reader gets both words and a width 8 reader the pointer alone, so a
-   width 8 slot is written exactly as before the pair existed. The pair crosses
-   only by pointer, never by value. */
+   pointer alone, width 8, and the width rides beside the slot on every _w entry.
+   A width 16 writer stores both words and a width 8 writer the pointer with its
+   length measured here; a width 16 reader gets both words and a width 8 reader
+   the pointer alone. The pair crosses only by pointer, never by value. */
 struct cool_err {
     const char *p;
     int64_t n;
@@ -443,11 +441,6 @@ int64_t cool_future_complete_w(void *f, int64_t gen, void *elem, void *err_stage
     return cool_future_complete_from(f, gen, elem, err_stage, width, 0);
 }
 
-/* The one word completion, a width 8 slot holding the message pointer. */
-int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage) {
-    return cool_future_complete_w(f, gen, elem, err_stage, 8);
-}
-
 /* The completion the runtime's own C completers use, the channel receive and
    name resolution bridges and the reactor: the message is a C string, or null
    for no error, measured when the record accepts it. */
@@ -506,11 +499,6 @@ int64_t cool_future_try_w(void *f, int64_t gen, void *out, void *err_out, int64_
     return 0;
 }
 
-/* The one word poll, a width 8 error slot. */
-int64_t cool_future_try(void *f, int64_t gen, void *out, void *err_out) {
-    return cool_future_try_w(f, gen, out, err_out, 8);
-}
-
 /* Turns a relative wait in milliseconds into an absolute monotonic deadline
    for the condvar, the channel timeout shape. A wait already due clamps to
    now, so the timespec stays valid and the caller re-checks immediately. */
@@ -561,11 +549,6 @@ void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
     }
 }
 
-/* The one word wait, a width 8 error slot. */
-void cool_future_wait(void *f, int64_t gen, void *out, void *err_out) {
-    cool_future_wait_w(f, gen, out, err_out, 8);
-}
-
 /* Parks at most ms milliseconds. Returns 0 and consumes the future when it
    completes in time, or 2 with a zeroed element and no error on timeout,
    leaving the future live, the recoverable escape from a wait the forever form
@@ -601,11 +584,6 @@ int64_t cool_future_await_ms_w(void *f, int64_t gen, int64_t ms, void *out, void
         struct timespec ts = cool_abs_deadline(until - now);
         pthread_cond_timedwait(&l->wake, &l->mu, &ts);
     }
-}
-
-/* The one word timed wait, a width 8 error slot. */
-int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *err_out) {
-    return cool_future_await_ms_w(f, gen, ms, out, err_out, 8);
 }
 
 /* Releases a future that will never be consumed, pending or completed. The
@@ -822,12 +800,6 @@ void cool_future_take_w(void *f, int64_t gen, void *out, void *err_out, int64_t 
         cool_async_fatal(COOL_F_ASYNC, "a task resumed on a pending future");
     }
     cool_future_take_locked(l, f, gen, out, err_out, width);
-}
-
-/* The one word take, a width 8 error slot, the form the emitted IR of a one word
-   error calls. */
-void cool_future_take(void *f, int64_t gen, void *out, void *err_out) {
-    cool_future_take_w(f, gen, out, err_out, 8);
 }
 
 /* Cranks the loop until the target future completes, the only sync to async

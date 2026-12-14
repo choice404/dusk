@@ -1,8 +1,9 @@
 /* The runtime's length carrying string entries and its width tagged future
-   entries, each checked against the one word twin it stands beside. The file is
+   entries, each string entry checked against a reference written here in plain C
+   and each future writer against each reader at widths 8 and 16. The file is
    compiled in through the @csource of examples/runtime_n_forms.dusk, so it links
    the runtime of whichever build runs that program, plain, --release,
-   --heap-sites, or --sanitize=address, and every check runs on that build's heap.
+   --heap-sites, or a sanitizer build, and every check runs on that build's heap.
    A view here is a malloc'd copy of exactly its bytes with no NUL after them, so
    under address a read past a view's length is a report, not a silent pass.
 
@@ -40,32 +41,24 @@ struct cool_str {
 
 #define STATIC_TAG ((int64_t)1 << 61)
 
-/* The one word forms */
+/* Printing, string building, and the heap */
 void cool_print_cstr(const char *s);
 void cool_println_cstr(const char *s);
 void cool_print_bytes(const char *p, int64_t n);
-int64_t cool_str_eq(const char *a, const char *b);
-char *cool_str_concat(const char *a, const char *b);
-int64_t cool_hash_str(const char *s);
+void cool_println_bytes(const char *p, int64_t n);
+void cool_eprint_bytes(const char *p, int64_t n);
 void *cool_fsb_new(void);
 void cool_fsb_bytes(void *h, const char *p, int64_t n);
 void cool_fsb_cstr(void *h, const char *s);
+int64_t cool_fsb_len(void *h);
 char *cool_fsb_fin(void *h);
-char *cool_read_file(const char *path);
-int64_t cool_write_file(const char *path, const char *data);
-double cool_parse_float(const char *s, int64_t *ok);
-char *cool_read_line(void);
-char *cool_read_all(void);
-void cool_eprint_bytes(const char *p, int64_t n);
 void cool_gen_free_at(void *p, const char *loc);
 int64_t cool_heap_live_blocks(void);
 
 /* The length carrying forms */
-void cool_println_bytes(const char *p, int64_t n);
 int64_t cool_str_eq_n(const char *a, int64_t la, const char *b, int64_t lb);
 char *cool_str_concat_n(const char *a, int64_t la, const char *b, int64_t lb);
 int64_t cool_hash_bytes(const char *p, int64_t n);
-int64_t cool_fsb_len(void *h);
 char *cool_read_file_n(const char *path, int64_t n, int64_t *status_len);
 int64_t cool_write_file_n(const char *path, int64_t pn, const char *data, int64_t dn);
 double cool_parse_float_n(const char *s, int64_t n, int64_t *ok);
@@ -77,22 +70,17 @@ char *cool_str_copy(const char *p, int64_t n);
 void cool_cptr_check(const char *p, int64_t n, const char *loc);
 void cool_cbuf_check(const char *p, int64_t n, const char *loc);
 
-/* The futures, the one word names and the width tagged ones */
+/* Futures with an explicit error width and the C completion entry */
 int64_t cool_loop_init(void);
 void cool_loop_free(void);
 void *cool_future_new(int64_t elem_size);
 int64_t cool_future_gen(void *f);
 void cool_future_release(void *f, int64_t gen);
-int64_t cool_future_complete(void *f, int64_t gen, void *elem, void *err_stage);
 int64_t cool_future_complete_w(void *f, int64_t gen, void *elem, void *err_stage, int64_t width);
 int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
-void cool_future_take(void *f, int64_t gen, void *out, void *err_out);
 void cool_future_take_w(void *f, int64_t gen, void *out, void *err_out, int64_t width);
-int64_t cool_future_try(void *f, int64_t gen, void *out, void *err_out);
 int64_t cool_future_try_w(void *f, int64_t gen, void *out, void *err_out, int64_t width);
-void cool_future_wait(void *f, int64_t gen, void *out, void *err_out);
 void cool_future_wait_w(void *f, int64_t gen, void *out, void *err_out, int64_t width);
-int64_t cool_future_await_ms(void *f, int64_t gen, int64_t ms, void *out, void *err_out);
 int64_t cool_future_await_ms_w(void *f, int64_t gen, int64_t ms, void *out, void *err_out, int64_t width);
 
 static const char *LOC = "tests/runtime/runtime_n_forms.c";
@@ -104,6 +92,108 @@ static void check(int ok, const char *what) {
         printf("  failed: %s\n", what);
         fails++;
     }
+}
+
+/* The references take C strings and return buffers owned by libc */
+static int reference_equal(const char *left, const char *right) {
+    return strcmp(left ? left : "", right ? right : "") == 0;
+}
+
+static char *reference_concat(const char *left, const char *right) {
+    left = left ? left : "";
+    right = right ? right : "";
+    char *result = malloc(strlen(left) + strlen(right) + 1);
+    if (!result) {
+        abort();
+    }
+    strcpy(result, left);
+    return strcat(result, right);
+}
+
+static int64_t reference_hash(const char *text) {
+    const unsigned char *bytes = (const unsigned char *)(text ? text : "");
+    uint64_t hash = 0;
+    while (*bytes) {
+        hash = hash * 31 + *bytes++;
+    }
+    return (int64_t)hash;
+}
+
+/* The stdin fixtures are regular files too */
+static char *reference_read_all(FILE *input) {
+    if (fseek(input, 0, SEEK_END) != 0) {
+        return NULL;
+    }
+    long size = ftell(input);
+    if (size < 0 || fseek(input, 0, SEEK_SET) != 0) {
+        return NULL;
+    }
+    char *text = malloc((size_t)size + 1);
+    if (!text) {
+        return NULL;
+    }
+    if (fread(text, 1, (size_t)size, input) != (size_t)size) {
+        free(text);
+        return NULL;
+    }
+    text[size] = 0;
+    return text;
+}
+
+static char *reference_read_file(const char *path) {
+    FILE *input = fopen(path ? path : "", "rb");
+    if (!input) {
+        return NULL;
+    }
+    char *text = reference_read_all(input);
+    if (fclose(input) != 0) {
+        free(text);
+        return NULL;
+    }
+    return text;
+}
+
+static int64_t reference_write_file(const char *path, const char *data) {
+    FILE *output = fopen(path ? path : "", "wb");
+    if (!output) {
+        return -1;
+    }
+    data = data ? data : "";
+    size_t length = strlen(data);
+    size_t written = fwrite(data, 1, length, output);
+    if (fclose(output) != 0 || written != length) {
+        return -1;
+    }
+    return (int64_t)written;
+}
+
+static char *reference_read_line(void) {
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&line, &capacity, stdin);
+    if (length < 0) {
+        check(feof(stdin), "getline reached the end of input");
+        free(line);
+        return NULL;
+    }
+    if (length && line[length - 1] == '\n') {
+        line[length - 1] = 0;
+    }
+    return line;
+}
+
+static double reference_parse_float(const char *text, int64_t *ok) {
+    *ok = 0;
+    if (!text || !*text) {
+        return 0.0;
+    }
+    char *end;
+    double value = strtod(text, &end);
+    if (*end) {
+        return 0.0;
+    }
+    *ok = 1;
+    return value;
 }
 
 /* Ends a family: its line, and the failures it counted */
@@ -265,8 +355,8 @@ static int64_t eq_family(void) {
         for (int j = 0; j < NUL_FREE_N; j++) {
             const char *x = nul_free[i];
             const char *y = nul_free[j];
-            int64_t want = cool_str_eq(x, y);
-            check(cool_str_eq_n(x, (int64_t)strlen(x), y, (int64_t)strlen(y)) == want, "str_eq_n against str_eq");
+            int64_t want = reference_equal(x, y);
+            check(cool_str_eq_n(x, (int64_t)strlen(x), y, (int64_t)strlen(y)) == want, "str_eq_n against strcmp");
             char *vx = view_of(x, strlen(x));
             char *vy = view_of(y, strlen(y));
             check(cool_str_eq_n(vx, (int64_t)strlen(x), vy, (int64_t)strlen(y)) == want, "str_eq_n over views");
@@ -274,9 +364,9 @@ static int64_t eq_family(void) {
             free(vy);
         }
     }
-    check(cool_str_eq_n(NULL, 0, "", 0) == cool_str_eq(NULL, ""), "the zero string against the empty one");
+    check(cool_str_eq_n(NULL, 0, "", 0) == reference_equal(NULL, ""), "the zero string against the empty one");
     check(cool_str_eq_n(NULL, 0, NULL, 0) == 1, "two zero strings");
-    check(cool_str_eq_n(NULL, 0, "a", 1) == cool_str_eq(NULL, "a"), "the zero string against a byte");
+    check(cool_str_eq_n(NULL, 0, "a", 1) == reference_equal(NULL, "a"), "the zero string against a byte");
     check(cool_str_eq_n("a", 1, NULL, 0) == 0, "a byte against the zero string");
     char *p = view_of("a\0b", 3);
     char *q = view_of("a\0c", 3);
@@ -303,14 +393,14 @@ static int64_t concat_family(void) {
             const char *y = nul_free[j];
             size_t lx = strlen(x);
             size_t ly = strlen(y);
-            char *want = cool_str_concat(x, y);
+            char *want = reference_concat(x, y);
             char *vx = view_of(x, lx);
             char *vy = view_of(y, ly);
             char *got = cool_str_concat_n(vx, (int64_t)lx, vy, (int64_t)ly);
-            check(got != NULL && memcmp(got, want, lx + ly + 1) == 0, "str_concat_n against str_concat");
+            check(got != NULL && memcmp(got, want, lx + ly + 1) == 0, "str_concat_n against strcat");
             free(vx);
             free(vy);
-            cool_gen_free_at(want, LOC);
+            free(want);
             cool_gen_free_at(got, LOC);
         }
     }
@@ -348,7 +438,7 @@ static uint64_t rng_next(void) {
     return x * 0x2545F4914F6CDD1Dull;
 }
 
-/* Hashing: hash_bytes over the length against hash_str to the NUL */
+/* Compare the byte hash with a reference that stops at the first NUL */
 static int64_t hash_family(void) {
     char buf[80];
     int64_t agreed = 0;
@@ -359,15 +449,15 @@ static int64_t hash_family(void) {
         }
         buf[n] = 0;
         char *v = view_of(buf, n);
-        if (cool_hash_bytes(v, (int64_t)n) == cool_hash_str(buf)) {
+        if (cool_hash_bytes(v, (int64_t)n) == reference_hash(buf)) {
             agreed++;
         }
         free(v);
     }
-    check(agreed == 10000, "hash_bytes against hash_str over random strings");
-    check(cool_hash_bytes(NULL, 0) == cool_hash_str(""), "the zero string hashes as the empty one");
+    check(agreed == 10000, "hash_bytes against the reference over random strings");
+    check(cool_hash_bytes(NULL, 0) == reference_hash(""), "the zero string hashes as the empty one");
     check(cool_hash_bytes("abc", 0) == 0, "a zero length hashes as the empty string");
-    check(cool_hash_bytes("a\0b", 3) != cool_hash_str("a"), "a NUL is a byte the hash reads");
+    check(cool_hash_bytes("a\0b", 3) != reference_hash("a"), "a NUL is a byte the hash reads");
     printf("hash: %lld random strings agree\n", (long long)agreed);
     return family_end("hash");
 }
@@ -416,17 +506,18 @@ static int64_t file_family(void) {
     char path[512];
     tpath(path, sizeof path, "f1");
     int64_t plen = (int64_t)strlen(path);
-    check(cool_write_file(path, "hello\n") == 6, "write_file writes six bytes");
-    char *want = cool_read_file(path);
+    check(reference_write_file(path, "hello\n") == 6, "the reference writes six bytes");
+    char *want = reference_read_file(path);
     int64_t st = 99;
     char *got = cool_read_file_n(path, plen, &st);
-    check(want != NULL && got != NULL && st == 6 && memcmp(want, got, 7) == 0, "read_file_n against read_file");
-    cool_gen_free_at(want, LOC);
+    check(want != NULL && strlen(want) == 6 && got != NULL && st == 6 && memcmp(want, got, 7) == 0,
+          "read_file_n against the reference");
+    free(want);
     cool_gen_free_at(got, LOC);
     check(cool_write_file_n(path, plen, "world!\n", 7) == 7, "write_file_n writes its length");
-    want = cool_read_file(path);
-    check(want != NULL && strcmp(want, "world!\n") == 0, "write_file_n against read_file");
-    cool_gen_free_at(want, LOC);
+    want = reference_read_file(path);
+    check(want != NULL && strcmp(want, "world!\n") == 0, "the reference reads the bytes write_file_n wrote");
+    free(want);
 
     // A path view with nothing after it, and one with other bytes after it
     char *pv = view_of(path, (size_t)plen);
@@ -451,26 +542,26 @@ static int64_t file_family(void) {
     got = cool_read_file_n(nulpath, plen + 3, &st);
     check(got == NULL && st == -2, "read_file_n refuses a NUL in the path");
     check(cool_write_file_n(nulpath, plen + 3, "no", 2) == -2, "write_file_n refuses a NUL in the path");
-    want = cool_read_file(path);
+    want = reference_read_file(path);
     check(want != NULL && strcmp(want, "abc") == 0, "a refused write leaves the file alone");
-    cool_gen_free_at(want, LOC);
+    free(want);
 
-    // A missing file and the zero path fail like their twins
+    // A missing file and the zero path both fail
     char missing[512];
     tpath(missing, sizeof missing, "nope");
     st = 99;
     got = cool_read_file_n(missing, (int64_t)strlen(missing), &st);
-    check(got == NULL && st == -1 && cool_read_file(missing) == NULL, "a missing file");
+    check(got == NULL && st == -1 && reference_read_file(missing) == NULL, "a missing file");
     st = 99;
     got = cool_read_file_n(NULL, 0, &st);
-    check(got == NULL && st == -1 && cool_read_file("") == NULL, "the zero path reads nothing");
-    check(cool_write_file_n(NULL, 0, "x", 1) == -1 && cool_write_file("", "x") == -1, "the zero path writes nothing");
+    check(got == NULL && st == -1 && reference_read_file("") == NULL, "the zero path reads nothing");
+    check(cool_write_file_n(NULL, 0, "x", 1) == -1 && reference_write_file("", "x") == -1, "the zero path writes nothing");
 
     // An empty file reads as a real block holding a NUL
     char empty[512];
     tpath(empty, sizeof empty, "empty");
     check(cool_write_file_n(empty, (int64_t)strlen(empty), NULL, 0) == 0, "write_file_n of the zero string");
-    check(cool_write_file(empty, "") == 0, "write_file of the empty string");
+    check(reference_write_file(empty, "") == 0, "the reference writes the empty string");
     st = 99;
     got = cool_read_file_n(empty, (int64_t)strlen(empty), &st);
     check(got != NULL && st == 0 && got[0] == 0, "an empty file reads as a block holding a NUL");
@@ -506,19 +597,21 @@ static int64_t file_family(void) {
         memcpy(copy, view, total);
         copy[total] = 0;
         int64_t edge_want = total < PATH_MAX ? 4 : -1;
-        int64_t tw = cool_write_file(copy, "edge");
-        int64_t nw = cool_write_file_n(view, (int64_t)total, "edge", 4);
-        check(tw == edge_want && nw == edge_want, "write_file_n at the edge of the stack copy");
-        char *tr = cool_read_file(copy);
+        int64_t reference_written = reference_write_file(copy, "edge");
+        int64_t written = cool_write_file_n(view, (int64_t)total, "edge", 4);
+        check(reference_written == edge_want && written == edge_want, "write_file_n at the edge of the stack copy");
+        char *reference_text = reference_read_file(copy);
         st = 99;
-        char *nr = cool_read_file_n(view, (int64_t)total, &st);
+        got = cool_read_file_n(view, (int64_t)total, &st);
         if (edge_want < 0) {
-            check(tr == NULL && nr == NULL && st == -1, "read_file_n past PATH_MAX fails like its twin");
+            check(reference_text == NULL && got == NULL && st == -1, "both reads fail past PATH_MAX");
         } else {
-            check(tr != NULL && nr != NULL && st == 4 && memcmp(tr, nr, 5) == 0, "read_file_n at PATH_MAX - 1 reads");
+            check(reference_text != NULL && strcmp(reference_text, "edge") == 0 &&
+                  got != NULL && st == 4 && memcmp(reference_text, got, 5) == 0,
+                  "read_file_n at PATH_MAX - 1 reads");
         }
-        cool_gen_free_at(tr, LOC);
-        cool_gen_free_at(nr, LOC);
+        free(reference_text);
+        cool_gen_free_at(got, LOC);
         free(copy);
         free(view);
     }
@@ -552,11 +645,11 @@ static int64_t parse_family(void) {
         const char *s = cases[i];
         int64_t ok_a = 9;
         int64_t ok_b = 9;
-        double a = cool_parse_float(s, &ok_a);
+        double a = reference_parse_float(s, &ok_a);
         char *v = view_of(s, strlen(s));
         double b = cool_parse_float_n(v, (int64_t)strlen(s), &ok_b);
         free(v);
-        check(ok_a == ok_b && same_double(a, b), "parse_float_n against parse_float");
+        check(ok_a == ok_b && same_double(a, b), "parse_float_n against strtod");
     }
     int64_t ok = 9;
     double d = cool_parse_float_n(&"x3.5y"[1], 3, &ok);
@@ -570,7 +663,7 @@ static int64_t parse_family(void) {
     ok = 9;
     int64_t ok_t = 9;
     d = cool_parse_float_n(NULL, 0, &ok);
-    double t = cool_parse_float("", &ok_t);
+    double t = reference_parse_float("", &ok_t);
     check(ok == 0 && ok_t == 0 && same_double(d, t), "the zero string fails like the empty one");
     static char text[6000];
     memset(text, ' ', 5000);
@@ -580,7 +673,7 @@ static int64_t parse_family(void) {
     char *v = view_of(text, 5004);
     d = cool_parse_float_n(v, 5004, &ok);
     free(v);
-    t = cool_parse_float(text, &ok_t);
+    t = reference_parse_float(text, &ok_t);
     check(ok == 1 && ok_t == 1 && d == 2.25 && same_double(d, t), "a text past the stack copy parses");
 
     // Texts at the stack copy's edge, leading zeros then 2.25: PATH_MAX - 1
@@ -593,7 +686,7 @@ static int64_t parse_family(void) {
         v = view_of(text, total);
         d = cool_parse_float_n(v, (int64_t)total, &ok);
         free(v);
-        t = cool_parse_float(text, &ok_t);
+        t = reference_parse_float(text, &ok_t);
         check(ok == 1 && ok_t == 1 && d == 2.25 && same_double(d, t), "a text at the edge of the stack copy parses");
     }
     return family_end("parse_float");
@@ -613,18 +706,18 @@ static void stdin_from(const char *name, const char *text, size_t n) {
     }
 }
 
-/* Reading stdin: read_line_n and read_all_n against their twins */
+/* Check lines against getline and the whole input against fread */
 static int64_t stdin_family(void) {
     static const char text[] = "first line\nsecond\n\nlast with no newline";
     char *lines[8];
     int nl = 0;
     stdin_from("in1", text, sizeof text - 1);
-    for (;;) {
-        char *l = cool_read_line();
-        if (!l || nl == 8) {
+    while (nl < 8) {
+        char *line = reference_read_line();
+        if (!line) {
             break;
         }
-        lines[nl++] = l;
+        lines[nl++] = line;
     }
     stdin_from("in1", text, sizeof text - 1);
     int at = 0;
@@ -636,22 +729,22 @@ static int64_t stdin_family(void) {
             break;
         }
         check(at < nl && len == (int64_t)strlen(lines[at]) && memcmp(l, lines[at], (size_t)len + 1) == 0,
-              "read_line_n against read_line");
+              "read_line_n against getline");
         cool_gen_free_at(l, LOC);
         at++;
     }
     check(at == nl && nl == 4, "read_line_n reads every line");
     for (int i = 0; i < nl; i++) {
-        cool_gen_free_at(lines[i], LOC);
+        free(lines[i]);
     }
     stdin_from("in2", text, sizeof text - 1);
-    char *all = cool_read_all();
+    char *all = reference_read_all(stdin);
     stdin_from("in2", text, sizeof text - 1);
     int64_t len = 99;
     char *all_n = cool_read_all_n(&len);
     check(all != NULL && all_n != NULL && len == (int64_t)strlen(all) && memcmp(all, all_n, (size_t)len + 1) == 0,
-          "read_all_n against read_all");
-    cool_gen_free_at(all, LOC);
+          "read_all_n against fread");
+    free(all);
     cool_gen_free_at(all_n, LOC);
     stdin_from("in3", "a\0b\ncd", 6);
     len = 99;
@@ -679,7 +772,7 @@ static int64_t stdin_family(void) {
     cool_gen_free_at(l, LOC);
 
     // Lines across the line buffer's first growth at 128 bytes and a long one,
-    // each of one repeated byte, against the expected bytes and the twin
+    // each of one repeated byte, against the expected bytes and getline
     static const size_t line_lens[] = { 0, 1, 126, 127, 128, 129, 255, 256, 257, 100000 };
     enum { LINE_N = sizeof line_lens / sizeof line_lens[0] };
     size_t total = 0;
@@ -694,9 +787,9 @@ static int64_t stdin_family(void) {
         in[pos++] = '\n';
     }
     stdin_from("in6", in, total);
-    char *twins[LINE_N];
+    char *reference_lines[LINE_N];
     for (int i = 0; i < LINE_N; i++) {
-        twins[i] = cool_read_line();
+        reference_lines[i] = reference_read_line();
     }
     stdin_from("in6", in, total);
     for (int i = 0; i < LINE_N; i++) {
@@ -707,15 +800,16 @@ static int64_t stdin_family(void) {
             same = l[k] == 'a' + i;
         }
         check(same, "read_line_n of a line across the buffer's growth");
-        check(same && twins[i] != NULL && memcmp(twins[i], l, line_lens[i] + 1) == 0, "read_line_n against read_line on a long line");
+        check(same && reference_lines[i] != NULL && strlen(reference_lines[i]) == line_lens[i] &&
+              memcmp(reference_lines[i], l, line_lens[i] + 1) == 0, "read_line_n against getline on a long line");
         cool_gen_free_at(l, LOC);
-        cool_gen_free_at(twins[i], LOC);
+        free(reference_lines[i]);
     }
     len = 99;
     check(cool_read_line_n(&len) == NULL && len == -1, "the long lines end the input");
     free(in);
 
-    // Inputs across read_all's first growth at 1024 bytes
+    // Inputs across read_all_n's first growth at 1024 bytes
     static const size_t all_lens[] = { 1023, 1024, 1025, 2047, 2048, 2049 };
     for (size_t i = 0; i < sizeof all_lens / sizeof all_lens[0]; i++) {
         char *body = malloc(all_lens[i]);
@@ -880,43 +974,43 @@ static int64_t future_family(void) {
         pairing(16, 8, via, nulmsg, 3);
     }
 
-    // The one word names are the width 8 forms
+    // Check duplicate completions and the byte past each width 8 result
     void *f = cool_future_new(8);
     int64_t gen = cool_future_gen(f);
     int64_t elem = 7;
     int64_t got = 0;
     const char *stage = "old";
-    check(cool_future_complete(f, gen, &elem, (void *)&stage) == 0, "the one word complete");
-    check(cool_future_complete(f, gen, &elem, (void *)&stage) == 1, "a second complete is refused");
+    check(cool_future_complete_w(f, gen, &elem, &stage, 8) == 0, "the width 8 complete");
+    check(cool_future_complete_w(f, gen, &elem, &stage, 8) == 1, "a second complete is refused");
     unsigned char slot[16];
     memset(slot, 0xAB, sizeof slot);
-    cool_future_take(f, gen, &got, slot);
+    cool_future_take_w(f, gen, &got, slot, 8);
     const char *p;
     memcpy(&p, slot, sizeof p);
-    check(got == 7 && p == stage && slot[sizeof p] == 0xAB, "the one word take");
+    check(got == 7 && p == stage && slot[sizeof p] == 0xAB, "the width 8 take");
     f = cool_future_new(8);
     gen = cool_future_gen(f);
     struct cool_err wide = { "wide", 4 };
     check(cool_future_complete_w(f, gen, &elem, &wide, 16) == 0, "a width 16 complete");
     check(cool_future_complete_w(f, gen, &elem, &wide, 16) == 1, "a second width 16 complete is refused");
     memset(slot, 0xAB, sizeof slot);
-    check(cool_future_try(f, gen, &got, slot) == 0, "the one word try");
+    check(cool_future_try_w(f, gen, &got, slot, 8) == 0, "the width 8 try");
     memcpy(&p, slot, sizeof p);
-    check(p == wide.p && slot[sizeof p] == 0xAB, "the one word try reads one word");
+    check(p == wide.p && slot[sizeof p] == 0xAB, "the width 8 try reads one word");
     f = cool_future_new(8);
     gen = cool_future_gen(f);
     check(cool_future_complete_w(f, gen, &elem, &wide, 16) == 0, "a width 16 complete for wait");
     memset(slot, 0xAB, sizeof slot);
-    cool_future_wait(f, gen, &got, slot);
+    cool_future_wait_w(f, gen, &got, slot, 8);
     memcpy(&p, slot, sizeof p);
-    check(p == wide.p && slot[sizeof p] == 0xAB, "the one word wait reads one word");
+    check(p == wide.p && slot[sizeof p] == 0xAB, "the width 8 wait reads one word");
     f = cool_future_new(8);
     gen = cool_future_gen(f);
     check(cool_future_complete_w(f, gen, &elem, &wide, 16) == 0, "a width 16 complete for await_ms");
     memset(slot, 0xAB, sizeof slot);
-    check(cool_future_await_ms(f, gen, 50, &got, slot) == 0, "the one word await_ms");
+    check(cool_future_await_ms_w(f, gen, 50, &got, slot, 8) == 0, "the width 8 await_ms");
     memcpy(&p, slot, sizeof p);
-    check(p == wide.p && slot[sizeof p] == 0xAB, "the one word await_ms reads one word");
+    check(p == wide.p && slot[sizeof p] == 0xAB, "the width 8 await_ms reads one word");
 
     // A pending future answers no error in either width and stays live
     f = cool_future_new(8);

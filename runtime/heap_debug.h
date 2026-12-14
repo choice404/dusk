@@ -1,6 +1,6 @@
 /* The Debug allocator's table, included by runtime.c where the allocator sits.
-   Not a standalone header: it reads cool_heap_lock and cool_str_stamp_bump from
-   the file that includes it.
+   Not a standalone header: it reads cool_heap_lock from the file that includes
+   it.
 
    The allocator tracks every block it hands out so a program can count its leaks
    and its double frees. A freed block is poisoned with 0xDD and kept, never
@@ -110,7 +110,6 @@ void cool_debug_free(void *p) {
     }
     e->freed = 1;
     cool_dbg_live--;
-    cool_str_stamp_bump(p);
     memset(p, 0xDD, (size_t)e->size);
     pthread_mutex_unlock(&cool_heap_lock);
 }
