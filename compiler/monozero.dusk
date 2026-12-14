@@ -122,14 +122,14 @@ func plain_struct_id(m: *Mono, name: string) -> int64 {
     return -1
 }
 
-func fields_fault(m: *Mono, sid: int64, args: *Vector<int64>, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+func fields_fault(m: *Mono, sid: int64, args: *Vector<int64>, path: string, depth: int64, held: *Vector<string>, can_skip_callables: bool) -> ZeroFault {
     a: *Ast = (*m).ast
     s: StructNode = vec_get((*a).structs, sid)
     fsubst: *Map<string, int64> = build_subst(m, s.generics_off, s.generics_len, args)
     for i in 0..s.fields_len {
         fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, s.fields_off + i))
         ft: int64 = subst_apply(m, fld.ty, fsubst)
-        f: ZeroFault = zero_fault(m, ft, path_join(path, ast_name(a, fld.name)), depth + 1, held)
+        f: ZeroFault = zero_fault(m, ft, path_join(path, ast_name(a, fld.name)), depth + 1, held, can_skip_callables)
         if f.kind != zk_none() { return f }
     }
     return no_fault()
@@ -153,12 +153,13 @@ func first_variant(a: *Ast, en: EnumNode) -> VariantNode {
     return vec_get((*a).variants, vec_get((*a).kids, en.variants_off))
 }
 
-func named_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+func named_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>, can_skip_callables: bool) -> ZeroFault {
     a: *Ast = (*m).ast
     zn: ZeroNamed = zero_named(m, ty)
     name: string = zn.name
     if str_eq(name, "thread") { return ZeroFault { kind: zk_thread(), at: ty, path: path } }
     if str_eq(name, "Future") { return ZeroFault { kind: zk_future(), at: ty, path: path } }
+    if map_has(m_ifaces(m), name) && can_skip_callables { return no_fault() }
     if map_has(m_ifaces(m), name) { return ZeroFault { kind: zk_iface(), at: ty, path: path } }
     args: *Vector<int64> = zn.args
     mut sid: int64 = plain_struct_id(m, name)
@@ -167,7 +168,7 @@ func named_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<
         key: string = zero_type_quoted(m, ty)
         if walk_holds(held, key) { return ZeroFault { kind: zk_cycle(), at: ty, path: path } }
         vec_push(held, key)
-        f: ZeroFault = fields_fault(m, sid, args, path, depth, held)
+        f: ZeroFault = fields_fault(m, sid, args, path, depth, held, can_skip_callables)
         vec_pop(held)
         return f
     }
@@ -182,27 +183,28 @@ func named_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<
 
 // The first member of a ground type whose zero would be a live looking value, walking
 // structs, tuples, and arrays by value and stopping at every pointer and slice.
-func zero_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>) -> ZeroFault {
+func zero_fault(m: *Mono, ty: int64, path: string, depth: int64, held: *Vector<string>, can_skip_callables: bool) -> ZeroFault {
     if ty < 0 { return no_fault() }
     if depth > zero_depth_cap() { return ZeroFault { kind: zk_deep(), at: ty, path: path } }
     a: *Ast = (*m).ast
     n: TypeNode = vec_get((*a).types, ty)
     if n.kind == tk_unit() { return ZeroFault { kind: zk_void(), at: ty, path: path } }
+    if n.kind == tk_func() && can_skip_callables { return no_fault() }
     if n.kind == tk_func() { return ZeroFault { kind: zk_func(), at: ty, path: path } }
     if n.kind == tk_collector() {
         inner: TypeNode = vec_get((*a).types, n.a)
-        if inner.kind == tk_func() { return ZeroFault { kind: zk_func(), at: ty, path: path } }
+        if inner.kind == tk_func() && !can_skip_callables { return ZeroFault { kind: zk_func(), at: ty, path: path } }
         return no_fault()
     }
-    if n.kind == tk_array() { return zero_fault(m, n.a, path_join(path, "[0]"), depth + 1, held) }
+    if n.kind == tk_array() { return zero_fault(m, n.a, path_join(path, "[0]"), depth + 1, held, can_skip_callables) }
     if n.kind == tk_tuple() {
         for i in 0..n.b {
-            f: ZeroFault = zero_fault(m, vec_get((*a).kids, n.a + i), path_join(path, int_to_string(i)), depth + 1, held)
+            f: ZeroFault = zero_fault(m, vec_get((*a).kids, n.a + i), path_join(path, int_to_string(i)), depth + 1, held, can_skip_callables)
             if f.kind != zk_none() { return f }
         }
         return no_fault()
     }
-    if n.kind == tk_named() { return named_fault(m, ty, path, depth, held) }
+    if n.kind == tk_named() { return named_fault(m, ty, path, depth, held, can_skip_callables) }
     return no_fault()
 }
 
@@ -353,13 +355,76 @@ export func rw_zero(m: *Mono, e: ExprNode, expected: int64) -> int64 {
     }
     ground: int64 = expected
     held: *Vector<string> = alloc(vec_new())
-    f: ZeroFault = zero_fault(m, ground, "", 0, held)
+    f: ZeroFault = zero_fault(m, ground, "", 0, held, false)
     vec_free(held)
     free(held)
     // A type that holds itself has no zero to judge, and the by value rule refuses it
     // by name at its declaration, so the walk stops there without a sentence of its own
     if f.kind != zk_none() && f.kind != zk_cycle() { report_zero(m, zero_fault_msg(m, ground, f), e.lo, e.hi) }
     return ast_expr(a, xk_zero_type(), e.lo, e.hi, emit_ty(m, ground, e.lo, e.hi), 0, 0, 0)
+}
+
+/** Judges the members a `try` fills with their zero when it fails, the members of the
+ *  enclosing function's result other than its error, ground for this instance. A member
+ *  whose zero would look live, a payload first enum, a thread handle, or a future at any
+ *  depth by value, is refused, once per span. A function or an interface value is left
+ *  to its own fault on use, and a result that is an error or a Result fills nothing
+ *  @params m - The mono state, whose zero_ret is the enclosing result
+ *  @params e - The try node */
+export func check_try_zero_members(m: *Mono, e: ExprNode) -> void {
+    a: *Ast = (*m).ast
+    ret: int64 = (*m).zero_ret
+    if ret < 0 { return }
+    n: TypeNode = vec_get((*a).types, ret)
+    if n.kind != tk_tuple() { return }
+    for i in 0..n.b {
+        member: int64 = vec_get((*a).kids, n.a + i)
+        if is_error_type(a, member) { continue }
+        held: *Vector<string> = alloc(vec_new())
+        f: ZeroFault = zero_fault(m, member, "", 0, held, true)
+        vec_free(held)
+        free(held)
+        if f.kind == zk_none() || f.kind == zk_cycle() { continue }
+        report_zero(m, try_zero_msg(m, i, member, f), e.lo, e.hi)
+        return
+    }
+}
+
+// Whether a written type is the builtin error
+func is_error_type(a: *Ast, ty: int64) -> bool {
+    n: TypeNode = vec_get((*a).types, ty)
+    return n.kind == tk_named() && n.c == 0 && str_eq(ast_name(a, n.a), "error")
+}
+
+// The sentence for a try whose failing path would fill a result member with a live
+// looking zero
+func try_zero_msg(m: *Mono, index: int64, member: int64, f: ZeroFault) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "try cannot fill member ")
+    sb_push_int(b, index)
+    sb_push(b, " of this function's result on failure: ")
+    if f.kind == zk_deep() {
+        sb_push(b, "its type is nested more than ")
+        sb_push_int(b, zero_depth_cap())
+        sb_push(b, " members deep to judge")
+    } else if str_len(f.path) == 0 {
+        sb_push(b, "zero() of ")
+        sb_push(b, zero_type_quoted(m, f.at))
+        sb_push(b, " would be ")
+        push_fault_value(b, m, f)
+    } else {
+        sb_push(b, "zero() of ")
+        sb_push(b, zero_type_quoted(m, member))
+        sb_push(b, " would set '")
+        sb_push(b, f.path)
+        sb_push(b, "' to ")
+        push_fault_value(b, m, f)
+    }
+    sb_push(b, "; write the failing return yourself")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
 }
 
 /** Rewrites a `void_to_raw(v)` call so it carries the raw pointer type its site
