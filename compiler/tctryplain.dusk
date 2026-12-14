@@ -31,7 +31,7 @@
 export func judge_plain_try(tc: *TypeChecker, id: int64) -> void {
     if (*tc).types_only || is_plain_yield(tc, id) { return }
     e: ExprNode = vec_get((*(*tc).ast).exprs, id)
-    tc_emit(tc, plain_try_msg(), e.lo, e.hi)
+    tc_emit(tc, "a try used inside an expression must yield a plain value, and " + why_not_plain(tc, id) + "; bind it to a name first, as in v := try f(x), and use the name", e.lo, e.hi)
 }
 
 /** Holds a try a statement binds or drops, with no destructure standing for it, to the
@@ -41,17 +41,75 @@ export func judge_plain_try(tc: *TypeChecker, id: int64) -> void {
 export func judge_plain_bound_try(tc: *TypeChecker, id: int64) -> void {
     if (*tc).types_only || is_plain_yield(tc, id) { return }
     e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    why: string = why_not_plain(tc, id)
     if try_info_of(tc, id).shape == try_shape_result() {
-        tc_emit(tc, "this try yields the value a Result holds, which a statement may bind or drop only when the value is plain, and this value may hold an array or a view, or has no type the checker can read here; match on the Result instead", e.lo, e.hi)
+        tc_emit(tc, "this try yields the value a Result holds, which a statement may bind or drop only when the value is plain, and " + why + "; match on the Result instead", e.lo, e.hi)
         return
     }
-    tc_emit(tc, "this try yields the members it does not examine as one value, which a statement may bind only when the value is plain, and this value may hold an array or a view, or has no type the checker can read here; destructure the operand instead, naming each member and the error, as in a, b, e := f(x)", e.lo, e.hi)
+    tc_emit(tc, "this try yields the members it does not examine as one value, which a statement may bind only when the value is plain, and " + why + "; destructure the operand instead, naming each member and the error, as in a, b, e := f(x)", e.lo, e.hi)
 }
 
-/** The refusal for a try inside an expression whose yield is not plain
- *  @returns {string} - The diagnostic text */
-export func plain_try_msg() -> string {
-    return "a try used inside an expression must yield a plain value, and this value may hold an array or a view, or has no type the checker can read here; bind it to a name first, as in v := try f(x), and use the name"
+// Why a try's yield is not plain, as the clause its refusal reads: a value the checker
+// sees may hold an array, a slice, or a function value, or is handed one by its call, or
+// one whose type it cannot read here, a type parameter or a generic instance its type
+// arguments left
+func why_not_plain(tc: *TypeChecker, id: int64) -> string {
+    yield_ty: int64 = try_info_of(tc, id).yield_ty
+    isSeen: bool = holds_visible_view(tc, yield_ty, 0) || is_read_ty(tc, yield_ty, 0)
+    if isSeen || hands_visible_view(tc, id, 0) { return "this value may hold an array or a view" }
+    return "the checker cannot read this value's type here"
+}
+
+// Whether the call a try reads is handed an argument the checker sees holding an array,
+// a slice, or a function value, which a generic result may carry back
+func hands_visible_view(tc: *TypeChecker, id: int64, depth: int64) -> bool {
+    a: *Ast = (*tc).ast
+    operand: ExprNode = vec_get((*a).exprs, vec_get((*a).exprs, id).a)
+    if operand.kind != xk_call() || depth > 16 { return false }
+    for i in 0..operand.c {
+        arg: int64 = vec_get((*a).kids, operand.b + i)
+        kind: int64 = vec_get((*a).exprs, arg).kind
+        if kind == xk_array() || holds_visible_view(tc, receiver_value_ty(tc, arg), 0) { return true }
+        if kind == xk_try() && hands_visible_view(tc, arg, depth + 1) { return true }
+    }
+    return false
+}
+
+// Whether a type the pass gave holds an array, a slice, or a function value where the
+// checker can see it, through tuple members, array elements, and the fields and payloads
+// of a struct or an enum that takes no type parameter
+func holds_visible_view(tc: *TypeChecker, tyid: int64, depth: int64) -> bool {
+    if depth > 32 { return false }
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind == tyk_array() || n.kind == tyk_slice() || n.kind == tyk_func() { return true }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if holds_visible_view(tc, vec_get((*(*tc).ty).kids, n.off + i), depth + 1) { return true }
+        }
+        return false
+    }
+    if n.kind != tyk_named() || !is_read_ty(tc, tyid, depth) { return false }
+    return !plain_ty(tc, tyid, depth)
+}
+
+// Whether the checker reads a type whole here: no open part, no type parameter, and no
+// generic struct or enum, whose type arguments the surface does not keep
+func is_read_ty(tc: *TypeChecker, tyid: int64, depth: int64) -> bool {
+    if depth > 32 { return false }
+    n: TyNode = ty_get((*tc).ty, tyid)
+    if n.kind == tyk_unknown() { return false }
+    if n.kind == tyk_array() || n.kind == tyk_slice() || n.kind == tyk_ptr() { return is_read_ty(tc, n.a, depth + 1) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if !is_read_ty(tc, vec_get((*(*tc).ty).kids, n.off + i), depth + 1) { return false }
+        }
+        return true
+    }
+    if n.kind != tyk_named() { return true }
+    name: string = ty_name((*tc).ty, tyid)
+    if map_has((*tc).structs, name) { return !sig_struct((*tc).sigtab, name).is_gen }
+    index: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, name), -1)
+    return index < 0 || vec_get((*(*tc).ast).enums, index).generics_len == 0
 }
 
 /** Whether a call holds a try among its arguments, as an argument, a member of a tuple
