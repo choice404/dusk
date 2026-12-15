@@ -22,6 +22,8 @@
 @import ownsumorigin
 @import ownsumcall
 @import ownsumunknown
+@import owncall
+@import ownsumidentity
 
 /** Applies effects after an expression's operands have been evaluated
  *  @params flow - The body state
@@ -34,7 +36,11 @@ export func own_sum_expression_effect(flow: *SumFlow, id: int64) -> void {
     shape: int64 = own_expr_shape(expression.kind)
     map_put((*state).values, id, own_sum_expression_value(state, id))
     own_sum_note_local_owner(flow, id)
-    if shape == xs_call() { own_sum_apply_call(flow, id); return }
+    if shape == xs_call() {
+        own_sum_apply_call(flow, id)
+        using_allocation(flow, id)
+        return
+    }
     if shape == xs_await() {
         own_sum_take_value(flow, expression.a)
         own_sum_destination(state, own_sum_value_at(state, expression.a), dest_released(), -1)
@@ -51,6 +57,46 @@ export func own_sum_expression_effect(flow: *SumFlow, id: int64) -> void {
         return
     }
     if own_is_ref_type((*env).ot, actual) { mark_ref_value(state, id) }
+}
+
+// An alloc or a free in a body that takes a using allocator runs that allocator's own
+// method, a call no source spells and no edge of the graph names. A std allocator's
+// methods run no task and release only the block they are handed; any other may do
+// anything, so the body runs other tasks, and may release what the allocator reaches
+// and what a freed value reaches
+func using_allocation(flow: *SumFlow, id: int64) -> void {
+    node: OwnSumNode = (*flow).node
+    if vec_len(node.using_params) == 0 { return }
+    env: *OwnModeEnv = (*flow).env
+    base: string = own_sum_builtin_name(node.builtin_names, own_callee_name(env, id))
+    is_free: bool = str_eq(base, "free") || str_eq(base, "debug_free")
+    if !is_free && !str_eq(base, "alloc") && !str_eq(base, "alloc_bytes") { return }
+    index: int64 = vec_get(node.using_params, 0)
+    if is_std_allocator(env, vec_get(node.types, index)) { return }
+    if !own_sum_is_async(env, node) { own_rec_set_pumps((*flow).record) }
+    own_rec_set_mutates((*flow).record, index)
+    own_rec_set_releases_top((*flow).record, index)
+    argument: int64 = own_arg_for_param(env, id, 0)
+    if !is_free || argument < 0 { return }
+    sources: *Vector<int64> = own_sum_value_at((*flow).effects, argument).params
+    for i in 0..vec_len(sources) {
+        own_rec_set_mutates((*flow).record, vec_get(sources, i))
+        own_rec_set_releases_top((*flow).record, vec_get(sources, i))
+    }
+}
+
+// Heap, FixedBuffer, and Debug of std.memory.allocator and Arena of std.memory.arena,
+// each declared there as an exported struct
+func is_std_allocator(env: *OwnModeEnv, actual: int64) -> bool {
+    if actual < 0 || ty_get((*(*env).ot).ty, actual).kind != tyk_named() { return false }
+    name: string = ty_name((*(*env).ot).ty, actual)
+    if !str_eq(name, "Heap") && !str_eq(name, "FixedBuffer") && !str_eq(name, "Debug") && !str_eq(name, "Arena") { return false }
+    module: *Ast = (*env).ast
+    for i in 0..vec_len((*module).structs) {
+        declared: StructNode = vec_get((*module).structs, i)
+        if str_eq(ast_name(module, declared.name), name) { return declared.exported }
+    }
+    return false
 }
 
 func mark_ref_value(state: *OwnSumEffects, id: int64) -> void {
