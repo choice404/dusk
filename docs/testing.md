@@ -183,7 +183,7 @@ argv, after the file. A `flags` field places its words before the file, where `r
 sanitizer and still hand the program the words after the file, or check with
 `--deny-warnings`. Each `env` field
 sets one variable as a shell assignment ahead of `timeout`, `KEY='VALUE'`, so the
-compiler and the program `run` starts both see it, `DUSK_HEAP_SIGNAL` among them,
+compiler and the program `run` starts both see it, `DUSK_HEAP_SIGNAL` and `DUSK_HEAP_POISON` among them,
 and a compiler path holding `=` stays the command where `env(1)` would read it as
 one more assignment. A `code` field on
 `run_raw` pins the exact status a program that ends on purpose exits with, beside

@@ -194,13 +194,28 @@ static void cool_fnval_entry_check(void *fn) {
     cool_fault(COOL_F_EMPTY_CALL, NULL, "call of an empty function value");
 }
 
+/* Runs an environment's glue, the function codegen hands a spawn or a submit that
+   releases the owners the environment holds, on a path where the body that would
+   have released them never runs. A null glue is the 1.x entry's environment, which
+   owns nothing, so it does nothing. Called with no runtime lock held, since the
+   glue is the program's code and frees through the heap. */
+static void cool_env_glue_run(void *glue, void *env) {
+    if (!glue || !env) {
+        return;
+    }
+    cool_body_fn(glue)(env);
+}
+
 /* Spawns a thread running fn(env). Returns the handle record's data pointer,
    or NULL when the task allocation, the handle allocation, or pthread_create
-   fails, in which case env is freed here since the trampoline never runs. */
-void *cool_thread_spawn(void *fn, void *env) {
+   fails, in which case glue(env) runs and env is freed here, since the
+   trampoline never runs. glue is the environment's release, or null for an
+   environment that owns nothing. */
+void *cool_thread_spawn_g(void *fn, void *env, void *glue) {
     cool_fnval_entry_check(fn);
     cool_task *task = malloc(sizeof(cool_task));
     if (!task) {
+        cool_env_glue_run(glue, env);
         free(env);
         return NULL;
     }
@@ -209,6 +224,7 @@ void *cool_thread_spawn(void *fn, void *env) {
     pthread_t *rec = (pthread_t *)cool_handle_alloc((int64_t)sizeof(pthread_t));
     if (!rec) {
         free(task);
+        cool_env_glue_run(glue, env);
         free(env);
         return NULL;
     }
@@ -218,11 +234,17 @@ void *cool_thread_spawn(void *fn, void *env) {
     if (pthread_create(rec, NULL, cool_thread_tramp, task) != 0) {
         __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
         free(task);
-        free(env);
         cool_handle_free(rec);
+        cool_env_glue_run(glue, env);
+        free(env);
         return NULL;
     }
     return rec;
+}
+
+/* The spawn with no environment glue, kept for IR that calls it by this name. */
+void *cool_thread_spawn(void *fn, void *env) {
+    return cool_thread_spawn_g(fn, env, NULL);
 }
 
 /* Joins the thread behind a handle record. The generation check and the
@@ -575,6 +597,7 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
 
 extern int64_t cool_net_resolve(void *host, int64_t port, void *recs, int64_t cap);
 extern char *cool_net_resolve_error(void);
+extern const char *cool_static_text(const char *msg);
 
 /* The awaitable name resolution bridge owns a host copy until its detached
    helper completes a 32 byte address future. The live-thread gauge is raised
@@ -603,7 +626,9 @@ static void *cool_net_resolve_bridge_main(void *arg) {
     int64_t count = cool_net_resolve(bridge.host, bridge.port, rec, 1);
     const char *err = NULL;
     if (count < 0) {
-        err = cool_net_resolve_error();
+        // The resolver's text lives in the C library, so the future carries a
+        // static copy of it, which a release or a free of the error passes over
+        err = cool_static_text(cool_net_resolve_error());
     } else if (count == 0) {
         err = "no address found";
     }
@@ -913,14 +938,18 @@ int64_t cool_pool_start(int64_t workers) {
 
 /* Queues fn(env) on the pool without blocking. Returns 0 when accepted and 1
    when the pool is not running, before a start or after a shutdown, in which
-   case env is freed here because no worker will ever run the body. Queue
-   node exhaustion aborts like every allocation the runtime owns. */
-int64_t cool_pool_submit(void *fn, void *env) {
+   case glue(env) runs and env is freed here because no worker will ever run the
+   body; glue is the environment's release, or null for an environment that owns
+   nothing, and it runs after the pool's lock is given up. Queue node exhaustion
+   aborts like every allocation the runtime owns. A task the pool accepted always
+   runs: shutdown drains the queue before it joins the workers. */
+int64_t cool_pool_submit_g(void *fn, void *env, void *glue) {
     cool_fnval_entry_check(fn);
     cool_pool *p = &cool_the_pool;
     pthread_mutex_lock(&p->mu);
     if (!p->running) {
         pthread_mutex_unlock(&p->mu);
+        cool_env_glue_run(glue, env);
         free(env);
         return 1;
     }
@@ -942,6 +971,11 @@ int64_t cool_pool_submit(void *fn, void *env) {
     pthread_cond_signal(&p->ready);
     pthread_mutex_unlock(&p->mu);
     return 0;
+}
+
+/* The submit with no environment glue, kept for IR that calls it by this name. */
+int64_t cool_pool_submit(void *fn, void *env) {
+    return cool_pool_submit_g(fn, env, NULL);
 }
 
 /* Stops accepting submissions, lets the workers drain everything already

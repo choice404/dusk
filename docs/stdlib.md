@@ -1604,7 +1604,7 @@ dusk heap: 5 blocks, 86 bytes live, 3 sites
       1 block        24 bytes  examples/sites_basic.dusk:13
 ```
 
-Without the flag the report prints the totals and `dusk heap: build with --heap-sites to see allocation sites`. The spec's Heap Sites section covers the report's environment variables, `DUSK_HEAP_EXIT`, `DUSK_HEAP_DEPTH`, and `DUSK_HEAP_SIGNAL`.
+Without the flag the report prints the totals and `dusk heap: build with --heap-sites to see allocation sites`. The spec's Heap Sites section covers the report's environment variables, `DUSK_HEAP_EXIT`, `DUSK_HEAP_DEPTH`, and `DUSK_HEAP_SIGNAL`. `DUSK_HEAP_POISON=1`, which overwrites a parked block and fills a fresh one so a read after a free shows up, is in the spec's Runtime Faults section.
 
 ## std.unicode
 

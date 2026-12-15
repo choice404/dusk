@@ -102,6 +102,7 @@ static void *cool_asan_alloc(int64_t size) {
     cool_heap_bytes += size;
     cool_heap_held += size;
     pthread_mutex_unlock(&cool_heap_lock);
+    cool_poison_fill(q, size, COOL_POISON_FRESH);
     return q;
 }
 
@@ -109,8 +110,10 @@ static void *cool_asan_alloc(int64_t size) {
    The caller's static test reads the size word first, so a block freed before is
    reported by AddressSanitizer there, in cool_gen_free_at, before this runs.
    The generation still moves, so a stale reference that reads the word before
-   libc reuses the address still mismatches. */
-static void cool_asan_free(void *p, const char *loc) {
+   libc reuses the address still mismatches. isStaticQuiet makes a block whose
+   static bit is set a no op rather than the constant fault, for the release
+   entries. */
+static void cool_asan_free_ex(void *p, const char *loc, int isStaticQuiet) {
     pthread_mutex_lock(&cool_free_gate);
     pthread_mutex_lock(&cool_heap_lock);
     // A leak may set the static bit between the caller's unlocked test and this
@@ -118,6 +121,9 @@ static void cool_asan_free(void *p, const char *loc) {
     if (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_STATIC_TAG) {
         pthread_mutex_unlock(&cool_heap_lock);
         pthread_mutex_unlock(&cool_free_gate);
+        if (isStaticQuiet) {
+            return;
+        }
         cool_const_free_fault(loc);
     }
     if (*COOL_GEN_FLAGS_WORD(p) & COOL_GEN_RECORD) {
@@ -142,8 +148,13 @@ static void cool_asan_free(void *p, const char *loc) {
     cool_heap_bytes -= size;
     cool_heap_held -= size;
     pthread_mutex_unlock(&cool_heap_lock);
+    cool_poison_fill(p, size, COOL_POISON_PARKED);
     free(COOL_GEN_BASE(p));
     pthread_mutex_unlock(&cool_free_gate);
+}
+
+static void cool_asan_free(void *p, const char *loc) {
+    cool_asan_free_ex(p, loc, 0);
 }
 
 /* The sanitizer's defaults for a dusk program, which ASAN_OPTIONS can still

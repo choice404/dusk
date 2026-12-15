@@ -70,6 +70,145 @@ static int64_t cool_heap_blocks = 0;
 static int64_t cool_heap_bytes = 0;
 static int64_t cool_heap_held = 0;
 
+/* The address set behind the release entries' positive test. A sanitizer build or
+   a --heap-sites build keeps every payload the heap minted in an open addressed
+   table keyed by address, so a release can ask whether an address is a block the
+   heap made before it reads a header word in front of it: a stack address, a C
+   library string, or C memory in an owned slot is then a fault by name rather than
+   a header read out of whatever sits sixteen bytes ahead. A plain build keeps no
+   table, and the test compiles to nothing.
+
+   Every payload is sixteen byte aligned, so the low four bits of an entry are free
+   and carry its state: an entry is the address of a live block, or the address with
+   COOL_REGSET_FREED for a block AddressSanitizer's heap really freed, which answers
+   a second release as the double free it is. A slot holding 0 is empty. A parking
+   build never frees a block back to libc, so there every entry stays live and the
+   parked bit in the header answers a double free. The table grows at three
+   quarters full, and a grow drops the freed entries when they outnumber the live
+   ones, so a long run under AddressSanitizer keeps it near the size of the live
+   heap; a release of a block freed before that drop reads as one the heap never
+   made. */
+#if defined(COOL_ASAN) || defined(COOL_HEAP_SITES) || defined(COOL_TSAN)
+#define COOL_REG_VERIFY 1
+#endif
+
+#ifdef COOL_REG_VERIFY
+
+#define COOL_REGSET_FREED ((uintptr_t)1)
+#define COOL_REGSET_ADDR(e) ((e) & ~(uintptr_t)15)
+
+static uintptr_t *cool_regset = NULL;
+static int64_t cool_regset_cap = 0;
+static int64_t cool_regset_used = 0;
+static int64_t cool_regset_freed = 0;
+
+/* The first slot an address probes, folded into the table's power of two. */
+static int64_t cool_regset_home(uintptr_t a, int64_t cap) {
+    uint64_t x = (uint64_t)(a >> 4) * 0x9E3779B97F4A7C15ULL;
+    return (int64_t)((x ^ (x >> 29)) & (uint64_t)(cap - 1));
+}
+
+/* The slot that holds the address, live or freed, or -1 when no slot does. */
+static int64_t cool_regset_find_locked(uintptr_t a) {
+    if (cool_regset_cap == 0) {
+        return -1;
+    }
+    int64_t i = cool_regset_home(a, cool_regset_cap);
+    while (cool_regset[i] != 0) {
+        if (COOL_REGSET_ADDR(cool_regset[i]) == a) {
+            return i;
+        }
+        i = (i + 1) & (cool_regset_cap - 1);
+    }
+    return -1;
+}
+
+/* Stores an entry into the first empty slot of a table that holds no entry for
+   its address. */
+static void cool_regset_put(uintptr_t *tab, int64_t cap, uintptr_t e) {
+    int64_t i = cool_regset_home(COOL_REGSET_ADDR(e), cap);
+    while (tab[i] != 0) {
+        i = (i + 1) & (cap - 1);
+    }
+    tab[i] = e;
+}
+
+/* Rebuilds the table at twice its size, or at its size when freed entries
+   outnumber live ones, which are then dropped. Out of memory is fatal, as it is
+   for the registry, since a table that lost an entry would fault a live block. */
+static void cool_regset_grow_locked(void) {
+    int64_t live = cool_regset_used - cool_regset_freed;
+    int isDropping = cool_regset_freed > live;
+    int64_t ncap = cool_regset_cap ? cool_regset_cap : 1024;
+    if (!isDropping && cool_regset_cap) {
+        ncap = cool_regset_cap * 2;
+    }
+    uintptr_t *tab = calloc((size_t)ncap, sizeof(uintptr_t));
+    if (!tab) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_fault(COOL_F_OOM, NULL, "out of memory");
+    }
+    int64_t used = 0;
+    int64_t freed = 0;
+    for (int64_t i = 0; i < cool_regset_cap; i++) {
+        uintptr_t e = cool_regset[i];
+        if (e == 0 || (isDropping && (e & COOL_REGSET_FREED))) {
+            continue;
+        }
+        cool_regset_put(tab, ncap, e);
+        used++;
+        freed += (e & COOL_REGSET_FREED) ? 1 : 0;
+    }
+    free(cool_regset);
+    cool_regset = tab;
+    cool_regset_cap = ncap;
+    cool_regset_used = used;
+    cool_regset_freed = freed;
+}
+
+/* Records a block the heap just minted as live. An address AddressSanitizer's heap
+   freed before and malloc handed back again turns its freed entry live. */
+static void cool_regset_add_locked(void *p) {
+    uintptr_t a = (uintptr_t)p;
+    int64_t at = cool_regset_find_locked(a);
+    if (at >= 0) {
+        if (cool_regset[at] & COOL_REGSET_FREED) {
+            cool_regset_freed--;
+        }
+        cool_regset[at] = a;
+        return;
+    }
+    if ((cool_regset_used + 1) * 4 > cool_regset_cap * 3) {
+        cool_regset_grow_locked();
+    }
+    cool_regset_put(cool_regset, cool_regset_cap, a);
+    cool_regset_used++;
+}
+
+#ifdef COOL_ASAN
+/* Marks a block AddressSanitizer's heap is about to free. */
+static void cool_regset_free_locked(void *p) {
+    int64_t at = cool_regset_find_locked((uintptr_t)p);
+    if (at < 0 || (cool_regset[at] & COOL_REGSET_FREED)) {
+        return;
+    }
+    cool_regset[at] |= COOL_REGSET_FREED;
+    cool_regset_freed++;
+}
+#endif
+
+/* What the table knows of an address, with the heap lock held: 1 for a live block,
+   2 for one AddressSanitizer's heap freed, 0 for one the heap never made. */
+static int cool_regset_state_locked(const void *p) {
+    int64_t at = cool_regset_find_locked((uintptr_t)p);
+    if (at < 0) {
+        return 0;
+    }
+    return (cool_regset[at] & COOL_REGSET_FREED) ? 2 : 1;
+}
+
+#endif
+
 /* Appends a freshly minted payload and its capacity with the heap lock held.
    Growth failure is out of memory, fatal, since dropping an entry would under
    root the collector and free a still reachable block. The fault unlocks the heap
@@ -98,6 +237,9 @@ static void cool_reg_add_locked(void *p, int64_t room) {
     *COOL_GEN_SLOT_WORD(p) = cool_reg_n;
 #endif
     cool_reg_n++;
+#ifdef COOL_REG_VERIFY
+    cool_regset_add_locked(p);
+#endif
 }
 
 #ifdef COOL_ASAN
@@ -120,6 +262,7 @@ static int cool_reg_del_locked(void *p) {
         *COOL_GEN_SLOT_WORD(cool_reg_ptr[i]) = i;
     }
     cool_reg_n = last;
+    cool_regset_free_locked(p);
     return 0;
 }
 #endif

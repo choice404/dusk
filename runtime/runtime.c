@@ -11,6 +11,7 @@
    pointer, beside the width the caller's slot holds. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <inttypes.h>
@@ -35,6 +36,17 @@
 #elif defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define COOL_ASAN 1
+#endif
+#endif
+
+/* ThreadSanitizer's sign, which keeps the parking heap but turns the release
+   entries' registry test on, as AddressSanitizer and --heap-sites do, see
+   heap_registry.h. */
+#if defined(__SANITIZE_THREAD__)
+#define COOL_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define COOL_TSAN 1
 #endif
 #endif
 
@@ -464,6 +476,7 @@ void cool_free(void *p) {
 /* Size classes and the parked block lists, then the allocation site prefix. */
 #include "heap_class.h"
 #include "heap_sites.h"
+#include "heap_poison.h"
 
 /* The block registry, its counters, and the collector's snapshot of it, then the
    real free of an AddressSanitizer build. */
@@ -495,6 +508,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
         cool_heap_blocks += 1;
         cool_heap_bytes += size;
         pthread_mutex_unlock(&cool_heap_lock);
+        cool_poison_fill(p, size, COOL_POISON_FRESH);
         return p;
     }
     pthread_mutex_unlock(&cool_heap_lock);
@@ -515,6 +529,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
     cool_heap_bytes += size;
     cool_heap_held += room;
     pthread_mutex_unlock(&cool_heap_lock);
+    cool_poison_fill(q, size, COOL_POISON_FRESH);
     return q;
 }
 
@@ -529,8 +544,11 @@ void *cool_gen_alloc(int64_t size) {
 /* The retire path with the heap lock already held. loc names the free in the
    double free fault, or is null for a caller with no location. The double free
    fault unlocks the heap lock first and comes before any write to the block, so
-   the fault hook finds the heap whole and free. */
-static void cool_gen_free_locked(void *p, const char *loc) {
+   the fault hook finds the heap whole and free. isStaticQuiet makes a block whose
+   static bit is set a no op rather than the constant fault, for the release
+   entries, where a static value is one nothing frees; the lock stays held either
+   way and the caller gives it up. */
+static void cool_gen_free_locked_ex(void *p, const char *loc, int isStaticQuiet) {
     // Double free guard: a block already parked must not be parked again, or a
     // later allocation could hand the same address out twice. The parked bit in
     // the size word answers that in one load, and it answers for every parked
@@ -544,6 +562,9 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     // A leak may set the static bit between a caller's unlocked test and this
     // lock, so the bit is tested again here, where no leak can move it
     if (size & COOL_GEN_STATIC_TAG) {
+        if (isStaticQuiet) {
+            return;
+        }
         pthread_mutex_unlock(&cool_heap_lock);
         cool_const_free_fault(loc);
     }
@@ -563,8 +584,13 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     // A negative size can only come from a corrupt header and belongs to no
     // class, so that block is retired but never handed out again.
     if (size >= 0) {
+        cool_poison_fill(p, size, COOL_POISON_PARKED);
         cool_gen_park_locked(p, cool_gen_class(size));
     }
+}
+
+static void cool_gen_free_locked(void *p, const char *loc) {
+    cool_gen_free_locked_ex(p, loc, 0);
 }
 
 /* Frees a generational block, naming the free's source line in every fault it
@@ -810,6 +836,10 @@ int64_t cool_gen_retire_checked(void *p, int64_t gen, void *out, int64_t n) {
     pthread_mutex_unlock(&cool_heap_lock);
     return 0;
 }
+
+/* The release entries the compiler places at the end of an owner's block, and the
+   static copy of a C library message. */
+#include "heap_release.h"
 
 /* The heap gauge: counter reads and the live report. */
 #include "heap_gauge.h"
@@ -1686,7 +1716,9 @@ typedef struct {
    zeroed payload. The static bit turns a free of it into the named constant
    fault, and generation zero is the untracked sentinel. It is not counted by the
    gauge or entered in the registry, so a heap report and the live counters show
-   only what the program allocated. */
+   only what the program allocated. A build that verifies releases enters it in the
+   address set alone, so a release of an argv string finds a block the heap made
+   and passes over it as static. */
 static char *cool_static_mint(size_t size) {
     if (size >= (size_t)COOL_GEN_SIZE_MAX) {
         cool_fsb_oom();
@@ -1698,6 +1730,11 @@ static char *cool_static_mint(size_t size) {
     char *q = base + COOL_GEN_PRE + COOL_GEN_HDR;
     *COOL_GEN_SIZE_WORD(q) = (int64_t)size | COOL_GEN_STATIC_TAG;
     *COOL_GEN_GEN_WORD(q) = 0;
+#ifdef COOL_REG_VERIFY
+    pthread_mutex_lock(&cool_heap_lock);
+    cool_regset_add_locked(q);
+    pthread_mutex_unlock(&cool_heap_lock);
+#endif
     return q;
 }
 
