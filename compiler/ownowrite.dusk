@@ -14,6 +14,7 @@
 @import owncall
 @import ownsumdata
 @import ownodiag
+@import ownohit
 @import ownostate
 @import ownoflowdata
 @import ownoevent
@@ -48,7 +49,12 @@ export func owno_store_events(f: *OwnoFlow, target: int64, at: int64, cause: str
 
 func write_events(f: *OwnoFlow, target: int64, at: int64, cause: string, is_store: bool) -> void {
     ctx: *OwnoCtx = (*f).ctx
-    if !map_has((*ctx).sites, target) { return }
+    // A write the summary kept no site for releases nothing; one outside the forms the
+    // summary passes over would read as releasing nothing without being judged
+    if !map_has((*ctx).sites, target) {
+        if !keeps_no_site(ctx, target, is_store) { owno_strict_unknown(ctx, "a write the summary kept no site for, " + write_text(ctx, target)) }
+        return
+    }
     site: OwnSumSite = owno_site(ctx, target)
     root: string = owno_root_key(ctx, target)
     is_inline_store: bool = is_store && is_inline_member(ctx, target)
@@ -60,6 +66,28 @@ func write_events(f: *OwnoFlow, target: int64, at: int64, cause: string, is_stor
         if (is_inline_store && str_eq(key, root)) || !is_hit(f, key, map_val_at(views, i), site, target, root) { continue }
         owno_end(f, key, root, owno_word(at, ow_free(), os_sure()), cause)
     }
+}
+
+// The writes the summary keeps no site for, since each releases nothing: a store to a
+// whole name, into a raw slot, or over a view, and a store or move of a plain value (a
+// free of one does not type). Only the strict switch reads this, to tell a site the
+// summary dropped from one it never keeps
+func keeps_no_site(ctx: *OwnoCtx, target: int64, is_store: bool) -> bool {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    ty: int64 = owno_ty(ctx, target)
+    if ty >= 0 && own_is_plainish(ot, ty) { return true }
+    if !is_store { return false }
+    if ty >= 0 && own_class(ot, ty) == oc_view() { return true }
+    ok, place := own_env_place((*ctx).env, target)
+    if !ok { return false }
+    if vec_len(place.steps) == 0 { return !str_eq(place.root, "self") }
+    return vec_get(place.steps, vec_len(place.steps) - 1).kind == pe_raw()
+}
+
+// A written place and its line, as a strict fault names it
+func write_text(ctx: *OwnoCtx, target: int64) -> string {
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, target).lo
+    return owno_src(ctx, target) + " at " + owno_line((*ctx).files, lo, lo)
 }
 
 // A place reached through a call's result is rooted at what that result views, so a
@@ -106,15 +134,17 @@ func is_hit(f: *OwnoFlow, key: string, view: OwnMode, site: OwnSumSite, target: 
     // A view whose key leaves some holder unnamed reads what it was taken from: a write
     // through the binding it derives from ends it, whatever the write's class
     if str_len(root) > 0 && owno_key_vague(view.key) && is_rooted(f, view, root) && paths_meet(f, key, target) { return true }
-    ot: *OwnTypes = (*(*(*f).ctx).env).ot
+    ctx: *OwnoCtx = (*f).ctx
     for i in 0..vec_len(site.classes) {
-        if own_hit(ot, view.key, vec_get(site.classes, i)) != hit_none() { return true }
+        if owno_hits(ctx, view.key, OwnoRelease.ReleaseClass(vec_get(site.classes, i))) { return true }
     }
     // A path the classes cannot follow names no holder, so the write may release
     // anything the type where they lost it reaches, as a path they follow does
     if is_handle(f, key, root) { return false }
-    lost: int64 = lost_type((*f).ctx, target)
-    return lost >= 0 && own_reach_ends(ot, view.key, own_reach(ot, lost))
+    lost: int64 = lost_type(ctx, target)
+    if lost == -1 { return false }
+    if lost < 0 { owno_strict_unknown(ctx, "a write whose place or root type the walk cannot name, " + write_text(ctx, target)) }
+    return owno_hits(ctx, view.key, OwnoRelease.ReleaseReach(lost))
 }
 
 // The binding a write goes through, or a view that binding was taken from: a handle to
@@ -132,21 +162,28 @@ func is_handle(f: *OwnoFlow, key: string, root: string) -> bool {
 // The type a written place's path is lost at: the element of a slice, the target of a
 // raw pointer or of a pointer the class walk does not follow, at the first step past
 // which it names no holder, or the whole base for any other step it cannot follow; -1
-// when the walk follows the whole path
+// when the walk follows the whole path, and -2 when the place or its root's type
+// cannot be named
 func lost_type(ctx: *OwnoCtx, target: int64) -> int64 {
     base: int64 = lost_base(ctx, target)
-    if base < 0 { return -1 }
+    if base < 0 { return base }
     n: TyNode = ty_get((*(*(*ctx).env).ot).ty, base)
     if n.kind == tyk_slice() || n.kind == tyk_rawptr() || n.kind == tyk_ptr() { return n.a }
     return base
 }
 
-// The base type of the first step of a written place the class walk cannot follow
+// The base type of the first step of a written place the class walk cannot follow, -1
+// when it follows every step, -2 when the place or its root's type cannot be named. A
+// value that is no place, a call's result freed, releases what its own type reaches
 func lost_base(ctx: *OwnoCtx, target: int64) -> int64 {
     is_place, place := own_env_place((*ctx).env, target)
-    if !is_place { return -1 }
+    if !is_place {
+        ty: int64 = owno_ty(ctx, target)
+        if ty < 0 { return -2 }
+        return ty
+    }
     root_ty: int64 = owno_ty(ctx, root_ident(ctx, target))
-    if root_ty < 0 { return -1 }
+    if root_ty < 0 { return -2 }
     ot: *OwnTypes = (*(*ctx).env).ot
     mut w: OwnPathWalk = OwnPathWalk { ty: root_ty, holder: root_ty, anchor: own_anchor_unknown(), slot: own_anchor_unknown(), in_buffer: false }
     for i in 0..vec_len(place.steps) {
@@ -219,15 +256,14 @@ export func owno_type_events(f: *OwnoFlow, argument: int64, at: int64, cause: st
     // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
     m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
     if m.kind == om_owned() && m.share == sh_fresh() { return }
-    ot: *OwnTypes = (*(*ctx).env).ot
-    released: OwnReach = own_oreach(ot, owno_ty(ctx, argument))
+    released: OwnoRelease = OwnoRelease.ReleaseObject(owno_ty(ctx, argument))
     key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
     views: *Map<string, OwnMode> = (*f).state.views
     for i in 0..map_len(views) {
         view: OwnMode = map_val_at(views, i)
         if owno_frame_only(f, view) || own_dset_has(view.d, key) { continue }
         // A view whose key leaves some holder unnamed is reached through anything it derives from
-        if !own_reach_ends(ot, view.key, released) && !(owno_key_vague(view.key) && owno_derives(ctx, argument, view)) { continue }
+        if !owno_hits(ctx, view.key, released) && !(owno_key_vague(view.key) && owno_derives(ctx, argument, view)) { continue }
         owno_end(f, map_key_at(views, i), "", owno_word(at, ow_free(), os_sure()), cause)
     }
 }
