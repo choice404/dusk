@@ -13,6 +13,7 @@
 @import std.functional.maybe
 @import ast
 @import ty
+@import tysigs
 @import ownclass
 @import ownleaf
 @import ownmode
@@ -73,7 +74,7 @@ func is_no_value(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
     if shape == xs_array() && e.b == 0 { return true }
     if shape == xs_unary() && e.a != uop_deref() && own_expr_shape(vec_get((*(*env).ast).exprs, e.b).kind) == xs_literal() { return true }
     if shape == xs_ident() && is_discard((*env).ast, e.a) { return true }
-    if is_ignore_call(env, e) { return true }
+    if is_ignore_call(env, id, e) { return true }
     if !map_has((*ctx).modes, id) { return false }
     tree: OwnModeTree = own_plan_tree_at((*ctx).modes, id)
     for i in 0..vec_len(tree.leaves) {
@@ -82,11 +83,18 @@ func is_no_value(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
     return true
 }
 
-// x.ignore(), the must handle discard, which yields nothing whatever x's type
-func is_ignore_call(env: *OwnModeEnv, e: ExprNode) -> bool {
+// x.ignore(), the must handle discard, which yields nothing whatever x's type. The
+// summary resolves the builtin and a method a program declares by that name to the
+// same key, Type.ignore; only the declared one has a signature, and it is a call like
+// any other
+func is_ignore_call(env: *OwnModeEnv, id: int64, e: ExprNode) -> bool {
     if own_expr_shape(e.kind) != xs_call() || e.c != 0 { return false }
     callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
-    return own_expr_shape(callee.kind) == xs_field() && str_eq(ast_name((*env).ast, callee.b), "ignore")
+    if own_expr_shape(callee.kind) != xs_field() || !str_eq(ast_name((*env).ast, callee.b), "ignore") { return false }
+    resolved: string = unwrap_or(map_get((*env).callees, id), "")
+    dot: int64 = str_len(resolved) - str_len(".ignore")
+    if dot <= 0 || !ends_with(resolved, ".ignore") { return true }
+    return !map_has((*(*(*env).ot).sigs).method_params, sig_pair_key(substring(resolved, 0, dot), "ignore"))
 }
 
 // A field read whose base is a free name: a variant with no payload, `Sel.A`
@@ -106,6 +114,12 @@ func classify(ctx: *PlanCtx, id: int64) -> void {
     e: ExprNode = vec_get((*(*env).ast).exprs, id)
     ty: int64 = own_plan_expr_type(ctx, id)
     if ty < 0 { classify_untyped(ctx, id, e); return }
+    // A variant with no payload is a constant, whatever mode the summary gives it
+    if is_variant_path(env, e) {
+        if own_has_mode((*env).ot, ty) { put_class(ctx, id, rc_static()) }
+        return
+    }
+    if own_expr_shape(e.kind) == xs_array() && e.b > 0 && frame_array(ctx, id, e) { return }
     if is_no_value(ctx, id, e) { return }
     if own_class((*env).ot, ty) == oc_unground() {
         // Its class waits for its sink: a lending one needs none, any other fails
@@ -125,12 +139,39 @@ func classify(ctx: *PlanCtx, id: int64) -> void {
     if c != rc_none() { vec_push((*ctx).body.exprs, id) }
 }
 
+func put_class(ctx: *PlanCtx, id: int64, c: int64) -> void {
+    map_put((*(*ctx).plan).expr, id, c)
+    vec_push((*ctx).body.exprs, id)
+}
+
+// An array literal is a frame array, never a heap temporary: with no owned element its
+// class is its elements', a view if one is a view, static if one is static, and none
+// otherwise. One holding an owned element keeps the summary's class, which the sinks
+// refuse where a binding would view it
+func frame_array(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    mut best: int64 = rc_none()
+    for i in 0..e.b {
+        kid: int64 = vec_get((*(*env).ast).kids, e.a + i)
+        mut kind: int64 = own_tree_whole(own_plan_tree_at((*ctx).modes, kid)).kind
+        if is_variant_path(env, vec_get((*(*env).ast).exprs, kid)) { kind = om_static() }
+        else if !map_has((*ctx).modes, kid) { kind = om_none() }
+        if kind == om_owned() || kind == om_refused() { return false }
+        if kind == om_borrowed() { best = rc_view() }
+        if kind == om_static() && best == rc_none() { best = rc_static() }
+    }
+    if best != rc_none() { put_class(ctx, id, best) }
+    return true
+}
+
 // An expression the type table does not type: a callee's name, a variant's, a method
-// selector. One whose mode is owned would be a resource nothing classes
+// selector. One whose mode is owned would be a resource nothing classes, and one the
+// summary refuses a value the plan cannot class
 func classify_untyped(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
     if !map_has((*ctx).modes, id) || is_no_value(ctx, id, e) { return }
     m: OwnMode = own_tree_whole(own_plan_tree_at((*ctx).modes, id))
     if m.kind == om_owned() { fail_at(ctx, e, "is owned and has no type in the ground table") }
+    if m.kind == om_refused() { fail_at(ctx, e, "is refused by the owner base and has no type in the ground table") }
 }
 
 func classify_leaves(ctx: *PlanCtx, id: int64, e: ExprNode, tree: OwnModeTree) -> void {
@@ -149,6 +190,10 @@ func classify_leaves(ctx: *PlanCtx, id: int64, e: ExprNode, tree: OwnModeTree) -
 
 // The class of one leaf, -1 after a totality failure
 func leaf_class(ctx: *PlanCtx, id: int64, e: ExprNode, m: OwnMode, ty: int64) -> int64 {
+    if m.kind == om_refused() && m.why == own_plan_why_missing() {
+        fail_at(ctx, e, "has no mode in its body's summary")
+        return -1
+    }
     if m.kind == om_refused() {
         fail_at(ctx, e, "is refused by the owner base")
         return -1

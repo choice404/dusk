@@ -27,6 +27,7 @@
 @import ownplanjoin
 @import ownplantaker
 @import ownplanexpr
+@import ownplanedge
 @import ownplansink
 
 /** Records the verdict of an expression at a sink and walks its operands
@@ -96,7 +97,7 @@ func member_verdict(ctx: *PlanCtx, id: int64, e: ExprNode, sink: int64, c: int64
     if c == rc_none() { return cv_nothing() }
     v: int64 = own_plan_verdict(sink, c)
     if v >= 0 { return v }
-    own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check refuses")
+    own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check should have refused")
     map_put((*(*ctx).plan).consumer, id, 0)
     return -1
 }
@@ -119,7 +120,10 @@ export func own_plan_sink_place(ctx: *PlanCtx, target: int64) -> void {
     sink_operands(ctx, target, snk_lend())
 }
 
-func record_verdict(ctx: *PlanCtx, id: int64, sink: int64) -> void {
+func record_verdict(ctx: *PlanCtx, id: int64, given: int64) -> void {
+    // A value consumed as a raw type converts at the edge, whatever sink it reaches
+    mut sink: int64 = given
+    if sink != snk_raw_store() { sink = own_plan_raw_sink(ctx, id, own_plan_consumed_as(ctx, id), given) }
     if map_has((*ctx).unground, id) {
         if !is_lending_sink(sink) { own_plan_fail_unground(ctx, id) }
         return
@@ -127,24 +131,86 @@ func record_verdict(ctx: *PlanCtx, id: int64, sink: int64) -> void {
     mut c: int64 = own_plan_class_of(ctx, id)
     if c == rc_none() { return }
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
-    // The read of an owner under return moves it, by the shape the owner check reads
-    // too; the owner check knows the name owns its value from its flow, the plan from
-    // the class of the read
+    bound: *Vector<int64> = read_binding_classes(ctx, id)
+    // A bare name under return moves its binding's value by the binding's class, whatever
+    // mode the read or the result leaf has: a slot holding a static value is zeroed for
+    // nothing, and a caller releasing a static value releases nothing
+    if (sink == snk_return_owned() || sink == snk_return_view()) && holds_owned(bound) {
+        map_put((*(*ctx).plan).expr, id, rc_implicit_move())
+        map_put((*(*ctx).plan).consumer, id, cv_root())
+        return
+    }
+    // The read of an owner under return moves it, by the shape the owner check reads too
     mode: OwnMode = own_tree_whole(own_plan_tree_at((*ctx).modes, id))
     if c == rc_owner_read() && sink == snk_return_owned() && own_return_is_implicit_move(own_expr_shape(e.kind), mode) {
         c = rc_implicit_move()
         map_put((*(*ctx).plan).expr, id, c)
     }
+    if !reads_agree(ctx, id, c, sink, bound) { return }
     if c == rc_leaves() { c = leaves_class(ctx, id) }
     if c == rc_none() { map_put((*(*ctx).plan).consumer, id, cv_nothing()); return }
     v: int64 = settle(ctx, id, sink, c, own_plan_verdict(sink, c))
     if v < 0 {
-        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check refuses")
+        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check should have refused")
         // Reported once: the consumer check does not report it again
         map_put((*(*ctx).plan).consumer, id, 0)
         return
     }
     map_put((*(*ctx).plan).consumer, id, v)
+}
+
+// The binding classes of the leaves a bare read of a binding reads, empty for any other
+// expression
+func read_binding_classes(ctx: *PlanCtx, id: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return out }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    if str_len(key) == 0 { return out }
+    plan: *RelPlan = (*ctx).plan
+    if map_has((*ctx).params, key) { vec_push(out, unwrap_or(map_get((*ctx).params, key), 0)); return out }
+    if map_has((*plan).bind, key) { vec_push(out, unwrap_or(map_get((*plan).bind, key), 0)); return out }
+    return unwrap_or(map_get((*plan).bind_leaves, key), out)
+}
+
+func holds_owned(classes: *Vector<int64>) -> bool {
+    for i in 0..vec_len(classes) {
+        if vec_get(classes, i) == lc_owned() { return true }
+    }
+    return false
+}
+
+// A read of a binding the plan classes owned must read it as an owner: a view of it,
+// or a static read reaching a sink that copies it, would give its value a second
+// owner, since every zeroing follows the read and every exit release the binding
+func reads_agree(ctx: *PlanCtx, id: int64, c: int64, sink: int64, bound: *Vector<int64>) -> bool {
+    reads: *Vector<int64> = read_classes(ctx, id, c)
+    for i in 0..vec_len(bound) {
+        mut r: int64 = rc_none()
+        if vec_len(reads) == 1 { r = vec_get(reads, 0) }
+        else if i < vec_len(reads) { r = vec_get(reads, i) }
+        is_copy: bool = r == rc_static() && !is_lending_sink(sink) && sink != snk_drop()
+        if vec_get(bound, i) == lc_owned() && (r == rc_view() || is_copy) {
+            disagree_read(ctx, id, r, sink)
+            return false
+        }
+    }
+    return true
+}
+
+// The classes a read has, one per leaf for a tuple's
+func read_classes(ctx: *PlanCtx, id: int64, c: int64) -> *Vector<int64> {
+    if c == rc_leaves() { return unwrap_or(map_get((*(*ctx).plan).expr_leaves, id), alloc(vec_new())) }
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, c)
+    return out
+}
+
+func disagree_read(ctx: *PlanCtx, id: int64, r: int64, sink: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    text: string = own_plan_src((*ctx).files, e.lo, e.hi)
+    own_plan_fail(ctx, e.lo, e.hi, "internal: `" + text + "` reads its binding as " + own_plan_rc_text(r) + " at " + own_plan_sink_text(sink) + ", and the release plan classes the binding owned")
+    map_put((*(*ctx).plan).consumer, id, 0)
 }
 
 // The sinks that only read their value, where no class decides any release
@@ -164,9 +230,36 @@ func settle(ctx: *PlanCtx, id: int64, sink: int64, c: int64, v: int64) -> int64 
     if sink == snk_mint() && own_expr_shape(e.kind) == xs_lambda() { return cv_taken() }
     ty: int64 = own_plan_expr_type(ctx, id)
     if own_plan_is_view_type(ctx, ty) { return cv_lent() }
-    if (sink == snk_free() || sink == snk_move()) && is_member_place(e) { return cv_taken() }
+    if (sink == snk_free() || sink == snk_move()) && is_member_place(e) && is_owning_place(ctx, id) { return cv_taken() }
     if own_plan_is_handle_type(ctx, ty) { return cv_taken() }
     return v
+}
+
+// A member place free or move may take: one reached from a binding the plan classes
+// owned, or one across a raw pointer, which the raw layer owns
+func is_owning_place(ctx: *PlanCtx, id: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    if own_place_crosses_raw((*env).ast, (*(*env).ot).ty, (*env).expr_ty, id) == raw_place_crosses() { return true }
+    root: int64 = place_root(ctx, id)
+    if root < 0 { return false }
+    classes: *Vector<int64> = read_binding_classes(ctx, root)
+    for i in 0..vec_len(classes) {
+        c: int64 = vec_get(classes, i)
+        if c == lc_owned() || c == lc_handle() { return true }
+    }
+    return false
+}
+
+// The expression a place's path starts from
+func place_root(ctx: *PlanCtx, id: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    mut cur: int64 = id
+    mut base: int64 = own_place_base(module, cur)
+    while base >= 0 {
+        cur = base
+        base = own_place_base(module, cur)
+    }
+    return cur
 }
 
 // A field, an element, or a pointee: a place free and move name and zero
@@ -270,10 +363,11 @@ func tail_sink(ctx: *PlanCtx, id: int64) -> int64 {
     return snk_tail_view()
 }
 
-// await, join, and detach consume a handle (T5); a named one is a taker
+// await, join, and detach consume a handle (T5); one in a binding, at any depth of the
+// place, is a taker
 func sink_consume(ctx: *PlanCtx, operand: int64) -> void {
     own_plan_sink_expr(ctx, operand, snk_consume())
-    if names_binding(ctx, operand) {
+    if operand >= 0 && names_binding(ctx, place_root(ctx, operand)) {
         e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
         own_plan_note_taker(ctx, tkr_handle_consume(), e.lo, e.hi)
     }
@@ -287,10 +381,11 @@ func sink_mint(ctx: *PlanCtx, operand: int64) -> void {
     own_plan_sink_expr(ctx, operand, snk_mint())
 }
 
-// try over a named operand moves the error out of the binding on the failing path
+// try over an operand rooted in a binding moves the error out of it on the failing
+// path, at any depth of the place
 func sink_try(ctx: *PlanCtx, operand: int64) -> void {
     own_plan_sink_expr(ctx, operand, snk_try())
-    if names_binding(ctx, operand) {
+    if operand >= 0 && names_binding(ctx, place_root(ctx, operand)) {
         e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
         own_plan_note_taker(ctx, tkr_try_named(), e.lo, e.hi)
     }
@@ -329,7 +424,8 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
         argument: int64 = own_arg_for_param(env, id, i)
         sink: int64 = argument_sink(ctx, id, name, base, i)
         own_plan_sink_expr(ctx, argument, sink)
-        if i >= shift { vec_push(takes, is_taking(sink)) }
+        edge: int64 = own_plan_raw_sink(ctx, argument, own_plan_consumed_as(ctx, argument), sink)
+        if i >= shift { vec_push(takes, is_taking(edge)) }
         note_argument_takers(ctx, base, argument, sink)
     }
     map_put((*(*ctx).plan).call_take, id, takes)
@@ -337,7 +433,7 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
 }
 
 func is_taking(sink: int64) -> bool {
-    if sink == snk_take_arg() || sink == snk_free() || sink == snk_consume() { return true }
+    if sink == snk_take_arg() || sink == snk_free() || sink == snk_consume() || sink == snk_raw_conv() { return true }
     return sink == snk_member_owned() || sink == snk_move()
 }
 
@@ -348,14 +444,16 @@ func argument_sink(ctx: *PlanCtx, id: int64, name: string, base: string, i: int6
     match map_get((*(*ctx).env).recs, name) {
         Some(record) => {
             if i >= own_rec_param_count(record) { return snk_lend() }
-            parameter: OwnParamRec = own_rec_param(record, i)
-            if parameter.take { return snk_take_arg() }
-            return own_plan_raw_sink(ctx, own_arg_for_param((*ctx).env, id, i), parameter.ty, snk_lend())
+            if own_rec_param(record, i).take { return snk_take_arg() }
+            return snk_lend()
         }
         None => {}
     }
     if str_len(variant_owner((*(*(*ctx).env).ot).sigs, name)) > 0 { return aggregate_sink(ctx, id) }
-    return snk_lend()
+    // A named callee with no record may take its argument; the plan cannot know
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    own_plan_fail(ctx, e.lo, e.hi, "internal: no ownership record for the callee '" + name + "', so the release plan cannot tell whether it takes argument " + int_to_string(i))
+    return snk_take_arg()
 }
 
 // The builtins whose operand has a row of its own (6.5 C): free and move take, a
@@ -377,5 +475,5 @@ func note_argument_takers(ctx: *PlanCtx, base: string, argument: int64, sink: in
     if (str_eq(base, "spawn") || str_eq(base, "submit")) && own_expr_shape(e.kind) == xs_lambda() {
         map_put((*ctx).lambdas, argument, lx_thread())
     }
-    if sink == snk_consume() && names_binding(ctx, argument) { own_plan_note_taker(ctx, tkr_handle_consume(), e.lo, e.hi) }
+    if sink == snk_consume() && names_binding(ctx, place_root(ctx, argument)) { own_plan_note_taker(ctx, tkr_handle_consume(), e.lo, e.hi) }
 }

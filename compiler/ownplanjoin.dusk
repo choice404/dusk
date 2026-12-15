@@ -68,7 +68,7 @@ func join_event(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoi
     kind: int64 = statement.kind
     if kind == sk_let() { intro_let(env, modes, join, statement); return }
     if kind == sk_assign() { join_store(env, modes, join, statement.a, statement.b); return }
-    if kind == sk_assign_op() { join_store(env, modes, join, statement.b, statement.c); return }
+    if kind == sk_assign_op() { join_update(env, modes, join, statement.b, statement.c); return }
     if kind == sk_dassign() { join_dassign(env, modes, join, statement) }
 }
 
@@ -128,7 +128,7 @@ func is_async_owner(env: *OwnModeEnv, node: OwnSumNode, i: int64, declared: int6
 export func own_plan_tree_at(modes: *Map<int64, OwnModeTree>, id: int64) -> OwnModeTree {
     match map_get(modes, id) {
         Some(tree) => { return tree }
-        None => { return own_tree_one(own_mode_refused(why_none())) }
+        None => { return own_tree_one(own_mode_refused(own_plan_why_missing())) }
     }
 }
 
@@ -144,7 +144,7 @@ func intro_let(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin
         if declared < 0 && statement.b == 1 { declared = own_expr_ty(env, statement.c) }
         key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
         mut member: OwnModeTree = tree
-        if statement.b > 1 { member = member_tree(tree, i) }
+        if statement.b > 1 { member = destructured(tree, i) }
         else { member = converted(env, modes, statement.c, declared) }
         if (statement.d & 2) != 0 { member = own_sum_ref_tree(member, statement.c) }
         member = hidden_view(key, member)
@@ -156,7 +156,7 @@ func intro_let(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin
 // is bound to, the reading the owner check gives such a binding (3.10 item 3, LP5)
 func hidden_view(key: string, tree: OwnModeTree) -> OwnModeTree {
     m: OwnMode = own_tree_whole(tree)
-    if !starts_with(key, "__") || m.kind != om_owned() || str_len(m.named) == 0 { return tree }
+    if !own_plan_is_hidden_key(key) || m.kind != om_owned() || str_len(m.named) == 0 { return tree }
     return own_tree_one(own_mode_borrowed(m.d, m.roots, m.key))
 }
 
@@ -218,6 +218,15 @@ export func member_tree(tree: OwnModeTree, i: int64) -> OwnModeTree {
         vec_push(out.paths, rest)
     }
     return out
+}
+
+// A destructured member takes its leaves of the value, or, when the value's tree has
+// none for it (an element, a dereference), the whole value's mode, as the summary binds
+// each name of a destructuring
+func destructured(tree: OwnModeTree, i: int64) -> OwnModeTree {
+    member: OwnModeTree = member_tree(tree, i)
+    if vec_len(member.leaves) > 0 { return member }
+    return own_tree_one(own_tree_whole(tree))
 }
 
 // A payload binder owns its payload only when the subject is an owned temporary with
@@ -294,26 +303,66 @@ func declare_binder(env: *OwnModeEnv, join: PlanJoin, kind: int64, name: string,
 // A whole assignment joins the value read as the binding's type (MD7); a store into
 // a member at hop 0 joins the aggregate (MD7a); a store behind a dereference changes
 // no binding of this body
+// An update such as += writes what the operator builds: a string's is a fresh owned
+// string whatever the right side's mode, and any other type's has no mode to join
+func join_update(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, target: int64, value: int64) -> void {
+    ty: int64 = own_expr_ty(env, target)
+    if ty < 0 || ty_get((*(*env).ot).ty, ty).kind != tyk_str() {
+        join_store(env, modes, join, target, value)
+        return
+    }
+    join_tree(env, join, target, own_tree_one(own_mode_of(om_owned(), sh_fresh())))
+}
+
 func join_store(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, target: int64, value: int64) -> void {
+    is_place, place := own_env_place(env, target)
+    if !is_place || !map_has(join.families, place.root) { return }
+    declared: int64 = unwrap_or(map_get(join.types, place.root), -1)
+    if vec_len(place.steps) > 0 {
+        join_tree(env, join, target, own_plan_tree_at(modes, value))
+        return
+    }
+    join_tree(env, join, target, converted(env, modes, value, declared))
+}
+
+// Joins a value's tree into the binding a store writes: a whole store leaf by leaf, an
+// inline member store into its binding by the member join
+func join_tree(env: *OwnModeEnv, join: PlanJoin, target: int64, incoming: OwnModeTree) -> void {
     is_place, place := own_env_place(env, target)
     if !is_place || !map_has(join.families, place.root) { return }
     current: OwnModeTree = unwrap_or(map_get(join.families, place.root), own_tree_empty())
     if vec_len(place.steps) > 0 {
-        if own_place_hops(place) == 0 { join_member(join, place.root, current, own_tree_whole(own_plan_tree_at(modes, value))) }
+        if own_place_hops(place) == 0 { join_member(join, place.root, current, own_tree_whole(incoming)) }
         return
     }
-    declared: int64 = unwrap_or(map_get(join.types, place.root), -1)
     whole: OwnMode = own_tree_whole(current)
-    old: OwnModeTree = own_tree_one(own_assign_join_old(bind_kind_of(whole), whole.share, whole))
-    incoming: OwnModeTree = converted(env, modes, value, declared)
-    if vec_len(current.leaves) > 1 && vec_len(incoming.leaves) == vec_len(current.leaves) {
-        map_put(join.families, place.root, own_tree_join(current, incoming))
+    if vec_len(current.leaves) > 1 {
+        map_put(join.families, place.root, join_leaves(current, incoming))
         return
     }
-    map_put(join.families, place.root, own_tree_one(own_mode_join(own_tree_whole(old), own_tree_whole(incoming))))
+    old: OwnMode = own_assign_join_old(bind_kind_of(whole), whole.share, whole)
+    map_put(join.families, place.root, own_tree_one(own_mode_join(old, own_tree_whole(incoming))))
+}
+
+// A tuple binding keeps its leaves: each joins the matching leaf of the value, or the
+// value's whole when the value has another shape, and a leaf with no mode stays none
+func join_leaves(current: OwnModeTree, incoming: OwnModeTree) -> OwnModeTree {
+    if vec_len(incoming.leaves) == vec_len(current.leaves) { return own_tree_join(current, incoming) }
+    whole: OwnMode = own_tree_whole(incoming)
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    for i in 0..vec_len(current.leaves) {
+        leaf: OwnMode = vec_get(current.leaves, i)
+        if leaf.kind == om_none() { vec_push(leaves, leaf) }
+        else { vec_push(leaves, own_mode_join(leaf, whole)) }
+    }
+    return OwnModeTree { leaves: leaves, paths: current.paths }
 }
 
 func join_member(join: PlanJoin, key: string, current: OwnModeTree, stored: OwnMode) -> void {
+    if vec_len(current.leaves) > 1 {
+        if own_member_join_counts(stored) { map_put(join.families, key, join_leaves(current, own_tree_one(stored))) }
+        return
+    }
     whole: OwnMode = own_tree_whole(current)
     kind: int64 = bind_kind_of(whole)
     if !own_member_join_applies(kind, -1) || !own_member_join_counts(stored) { return }
@@ -345,10 +394,26 @@ func join_dassign(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJ
         key: string = unwrap_or(map_get((*env).idents, target), "")
         if !map_has(join.families, key) { continue }
         current: OwnModeTree = unwrap_or(map_get(join.families, key), own_tree_empty())
-        member: OwnModeTree = member_tree(tree, i)
         // A value that yields nothing (every branch left) joins nothing
-        if vec_len(member.leaves) == 0 { continue }
-        if vec_len(current.leaves) == vec_len(member.leaves) { map_put(join.families, key, own_tree_join(current, member)) }
+        if vec_len(tree.leaves) == 0 { continue }
+        member: OwnModeTree = destructured(tree, i)
+        if vec_len(current.leaves) > 1 { map_put(join.families, key, join_leaves(current, member)) }
         else { map_put(join.families, key, own_tree_one(own_mode_join(own_tree_whole(current), own_tree_whole(member)))) }
     }
+}
+
+/** The type of one leaf of a binding, or -1 when the type table does not reach it
+ *  @params env - The summary environment
+ *  @params declared - The binding's type
+ *  @params path - The leaf's path
+ *  @params count - The binding's leaf count
+ *  @returns {int64} - The leaf's type */
+export func own_plan_leaf_type(env: *OwnModeEnv, declared: int64, path: string, count: int64) -> int64 {
+    if count == 1 || declared < 0 { return declared }
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*(*env).ot).ty, declared)
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        if str_eq(leaf.path, path) { return leaf.ty }
+    }
+    return -1
 }

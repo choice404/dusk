@@ -3,8 +3,8 @@
  *  saw: the mode each binding took where it was introduced, the mode each whole
  *  assignment gave it, and, at every read of the binding, the mode it had there. The
  *  join of those is the family the walk ended with. own_bind_join names the same sites
- *  after the walk; where the two differ in mode, one of them missed a store, and the
- *  plan refuses to class the binding rather than pick a side. */
+ *  after the walk; where the two differ in mode on any leaf, one of them missed a
+ *  store, and the plan refuses to class the binding rather than pick a side. */
 
 @paradigm procedural
 
@@ -23,34 +23,43 @@
 @import ownplan
 @import ownplanjoin
 
-/** Compares every single leaf binding's family with the mode the summary walk saw it
- *  take, counting the bindings compared. A binding whose type has no mode is left out:
- *  the walk gives such a value whatever mode its source had, and no release reads it
+/** Compares every binding's family with the mode the summary walk saw it take, leaf by
+ *  leaf, counting the leaves compared. A leaf whose type has no mode is left out: the
+ *  walk gives such a value whatever mode its source had, and no release reads it
  *  @params ctx - The body being built
  *  @params join - What own_bind_join found
  *  @params bound - The summary walk's kept introduction and assignment modes
- *  @returns {void} - Records a failure for each binding the two class apart */
+ *  @returns {void} - Records a failure for each leaf the two class apart */
 export func own_plan_cross_check(ctx: *PlanCtx, join: PlanJoin, bound: *Map<string, OwnMode>) -> void {
-    seen: *Map<string, int64> = observed(ctx, bound)
+    seen: *Map<string, *Vector<int64>> = observed(ctx, join, bound)
     for i in 0..map_len(join.families) {
         key: string = map_key_at(join.families, i)
-        tree: OwnModeTree = map_val_at(join.families, i)
-        if vec_len(tree.leaves) != 1 || starts_with(key, "__") || !map_has(seen, key) { continue }
-        if !has_mode(ctx, unwrap_or(map_get(join.types, key), -1)) { continue }
-        mine: int64 = own_tree_whole(tree).kind
-        theirs: int64 = unwrap_or(map_get(seen, key), om_none())
-        (*(*ctx).plan).joins_checked = (*(*ctx).plan).joins_checked + 1
-        if mine != theirs { disagree(ctx, join, key, mine, theirs) }
+        if own_plan_is_hidden_key(key) || !map_has(seen, key) { continue }
+        check_leaves(ctx, join, key, map_val_at(join.families, i), unwrap_or(map_get(seen, key), alloc(vec_new())))
     }
 }
 
-// The summary's side: the kind join of the introduction, each whole assignment, and
-// each read of the binding in the body
-func observed(ctx: *PlanCtx, bound: *Map<string, OwnMode>) -> *Map<string, int64> {
-    seen: *Map<string, int64> = alloc(map_new())
+func check_leaves(ctx: *PlanCtx, join: PlanJoin, key: string, tree: OwnModeTree, theirs: *Vector<int64>) -> void {
+    declared: int64 = unwrap_or(map_get(join.types, key), -1)
+    count: int64 = vec_len(tree.leaves)
+    for i in 0..count {
+        path: string = vec_get(tree.paths, i)
+        if !has_mode(ctx, own_plan_leaf_type((*ctx).env, declared, path, count)) { continue }
+        mine: int64 = vec_get(tree.leaves, i).kind
+        mut other: int64 = om_none()
+        if i < vec_len(theirs) { other = vec_get(theirs, i) }
+        (*(*ctx).plan).joins_checked = (*(*ctx).plan).joins_checked + 1
+        if mine != other { disagree(ctx, join, key, path, mine, other) }
+    }
+}
+
+// The summary's side, leaf by leaf: the kind join of the introduction and each whole
+// assignment of a single leaf binding, and of each read of the binding in the body
+func observed(ctx: *PlanCtx, join: PlanJoin, bound: *Map<string, OwnMode>) -> *Map<string, *Vector<int64>> {
+    seen: *Map<string, *Vector<int64>> = alloc(map_new())
     for i in 0..map_len(bound) {
         key: string = map_key_at(bound, i)
-        if !starts_with(key, "=") { note(seen, key, map_val_at(bound, i).kind) }
+        if !starts_with(key, "=") && leaf_count(join, key) == 1 { note(seen, key, 0, map_val_at(bound, i).kind) }
     }
     events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
     mut depth: int64 = 0
@@ -58,24 +67,41 @@ func observed(ctx: *PlanCtx, bound: *Map<string, OwnMode>) -> *Map<string, int64
         event: OwnSumEvent = vec_get(events, i)
         if event.kind == ev_enter_lambda() { depth++ }
         if event.kind == ev_leave_lambda() { depth-- }
-        if depth == 0 && event.kind == ev_enter_expr() { observe_read(ctx, bound, seen, event.id) }
+        if depth == 0 && event.kind == ev_enter_expr() { observe_read(ctx, join, bound, seen, event.id) }
     }
     return seen
 }
 
-func observe_read(ctx: *PlanCtx, bound: *Map<string, OwnMode>, seen: *Map<string, int64>, id: int64) -> void {
+func leaf_count(join: PlanJoin, key: string) -> int64 {
+    return vec_len(unwrap_or(map_get(join.families, key), own_tree_empty()).leaves)
+}
+
+func observe_read(ctx: *PlanCtx, join: PlanJoin, bound: *Map<string, OwnMode>, seen: *Map<string, *Vector<int64>>, id: int64) -> void {
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     if own_expr_shape(e.kind) != xs_ident() { return }
     key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
     if str_len(key) == 0 { return }
+    count: int64 = leaf_count(join, key)
     match map_get((*ctx).modes, id) {
-        Some(tree) => { if vec_len(tree.leaves) == 1 { note(seen, key, own_tree_whole(tree).kind) } }
+        Some(tree) => { note_tree(seen, key, tree, count) }
         None => {}
     }
+    if count != 1 { return }
     match map_get(bound, own_sum_assigned_key(id)) {
-        Some(m) => { note(seen, key, m.kind) }
+        Some(m) => { note(seen, key, 0, m.kind) }
         None => {}
     }
+}
+
+// A read's tree, leaf by leaf when it has the binding's leaves, and its whole on every
+// leaf when it does not
+func note_tree(seen: *Map<string, *Vector<int64>>, key: string, tree: OwnModeTree, count: int64) -> void {
+    if vec_len(tree.leaves) == count {
+        for i in 0..count { note(seen, key, i, vec_get(tree.leaves, i).kind) }
+        return
+    }
+    whole: int64 = own_tree_whole(tree).kind
+    for i in 0..count { note(seen, key, i, whole) }
 }
 
 // A type a release could read: a resource, or one the summary cannot know
@@ -85,18 +111,21 @@ func has_mode(ctx: *PlanCtx, ty: int64) -> bool {
     return own_sum_type_unknown(ot, ty) || own_has_mode(ot, ty)
 }
 
-func note(seen: *Map<string, int64>, key: string, kind: int64) -> void {
-    previous: int64 = unwrap_or(map_get(seen, key), om_none())
-    map_put(seen, key, own_mode_kind_join(previous, kind))
+func note(seen: *Map<string, *Vector<int64>>, key: string, leaf: int64, kind: int64) -> void {
+    if !map_has(seen, key) { map_put(seen, key, alloc(vec_new())) }
+    kinds: *Vector<int64> = unwrap_or(map_get(seen, key), alloc(vec_new()))
+    while vec_len(kinds) <= leaf { vec_push(kinds, om_none()) }
+    vec_set(kinds, leaf, own_mode_kind_join(vec_get(kinds, leaf), kind))
 }
 
-func disagree(ctx: *PlanCtx, join: PlanJoin, key: string, mine: int64, theirs: int64) -> void {
+func disagree(ctx: *PlanCtx, join: PlanJoin, key: string, path: string, mine: int64, theirs: int64) -> void {
     mut name: string = key
     mut lo: int64 = (*ctx).body.lo
     for i in 0..vec_len(join.decls) {
         decl: RelDecl = vec_get(join.decls, i)
         if str_eq(decl.key, key) { name = decl.name; lo = decl.lo }
     }
+    if str_len(path) > 0 { name = name + "." + path }
     own_plan_fail(ctx, lo, lo, "internal: '" + name + "' is " + kind_text(mine) + " to the release plan and " + kind_text(theirs) + " to the owner check")
 }
 

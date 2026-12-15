@@ -20,19 +20,21 @@
 @import ownplan
 
 // The walk's state: one list per open scope, the scope depth each open loop started
-// at, the exits found, and the start of the last expression it passed
+// at, the exits found, the start of the last expression it passed, and whether the
+// code it reached follows a return, a break, or a continue, which nothing emits
 struct ExitWalk {
-    scopes: *Vector<*Vector<string>>,
+    scopes: *Vector<*Vector<RelRelease>>,
     loops: *Vector<int64>,
     out: *Vector<RelExit>,
     last_lo: int64,
+    is_dead: bool,
 }
 
 /** Finds every exit of a body and the static list it runs
  *  @params ctx - The body being built
  *  @returns {void} - Fills the body's exits */
 export func own_plan_exits(ctx: *PlanCtx) -> void {
-    walk: *ExitWalk = alloc(ExitWalk { scopes: alloc(vec_new()), loops: alloc(vec_new()), out: (*ctx).body.exits, last_lo: (*ctx).body.lo })
+    walk: *ExitWalk = alloc(ExitWalk { scopes: alloc(vec_new()), loops: alloc(vec_new()), out: (*ctx).body.exits, last_lo: (*ctx).body.lo, is_dead: false })
     vec_push((*walk).scopes, taken_params(ctx))
     events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
     mut depth: int64 = 0
@@ -45,12 +47,13 @@ export func own_plan_exits(ctx: *PlanCtx) -> void {
     free(walk)
 }
 
-func taken_params(ctx: *PlanCtx) -> *Vector<string> {
-    out: *Vector<string> = alloc(vec_new())
+// A handle has no glue (3.10 item 9), so only an owned parameter joins
+func taken_params(ctx: *PlanCtx) -> *Vector<RelRelease> {
+    out: *Vector<RelRelease> = alloc(vec_new())
     keys: *Vector<string> = (*ctx).body.params
     for i in 0..vec_len(keys) {
         c: int64 = unwrap_or(map_get((*ctx).params, vec_get(keys, i)), 0)
-        if c == lc_owned() || c == lc_handle() { vec_push(out, vec_get(keys, i)) }
+        if c == lc_owned() { vec_push(out, RelRelease { key: vec_get(keys, i), leaf: -1, lo: -1 }) }
     }
     return out
 }
@@ -61,11 +64,16 @@ func exit_event(ctx: *PlanCtx, walk: *ExitWalk, event: OwnSumEvent) -> void {
     if event.kind == ev_enter_stmt() { enter_statement(ctx, walk, event.id); return }
     if event.kind == ev_leave_stmt() { leave_statement(ctx, walk, event.id); return }
     if event.kind == ev_pattern() { join_binders(ctx, walk, event.id); return }
-    if event.kind == ev_leave_expr() {
-        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, event.id)
-        (*walk).last_lo = e.lo
-        if own_expr_shape(e.kind) == xs_try() { exit_to(walk, ex_try(), e.lo, 0, true) }
-    }
+    if event.kind == ev_leave_expr() { leave_expr(ctx, walk, event.id) }
+}
+
+func leave_expr(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    (*walk).last_lo = e.lo
+    if shape == xs_try() { exit_to(walk, ex_try(), e.lo, 0, true) }
+    // Control reaches past a branch or an arm that left by another path
+    if shape == xs_ifexpr() || shape == xs_match() { (*walk).is_dead = false }
 }
 
 func enter_statement(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
@@ -77,17 +85,20 @@ func leave_statement(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
     module: *Ast = (*(*ctx).env).ast
     statement: StmtNode = vec_get((*module).stmts, id)
     kind: int64 = statement.kind
-    if kind == sk_let() { join_let(ctx, walk, statement); return }
-    if kind == sk_defer() { join_name(walk, "defer " + own_plan_pos((*ctx).files, expr_lo(ctx, statement.a, (*walk).last_lo))); return }
-    if kind == sk_return() && statement.a >= 0 { exit_to(walk, ex_return(), expr_lo(ctx, statement.a, 0), 0, true); return }
-    if kind == sk_return() { exit_to(walk, ex_return(), (*walk).last_lo, 0, false); return }
-    if kind == sk_break() || kind == sk_continue() {
-        mut exit_kind: int64 = ex_break()
-        if kind == sk_continue() { exit_kind = ex_continue() }
-        exit_to(walk, exit_kind, (*walk).last_lo, loop_depth(walk), false)
+    if kind == sk_while() || kind == sk_for() { vec_pop((*walk).loops) }
+    if kind == sk_while() || kind == sk_for() || kind == sk_if() || kind == sk_match() {
+        (*walk).is_dead = false
         return
     }
-    if kind == sk_while() || kind == sk_for() { vec_pop((*walk).loops) }
+    if (*walk).is_dead { return }
+    if kind == sk_let() { join_let(ctx, walk, statement); return }
+    if kind == sk_defer() { join_release(walk, RelRelease { key: "", leaf: -1, lo: expr_lo(ctx, statement.a, (*walk).last_lo) }); return }
+    if kind == sk_return() && statement.a >= 0 { exit_to(walk, ex_return(), expr_lo(ctx, statement.a, 0), 0, true) }
+    else if kind == sk_return() { exit_to(walk, ex_return(), (*walk).last_lo, 0, false) }
+    else if kind == sk_break() { exit_to(walk, ex_break(), (*walk).last_lo, loop_depth(walk), false) }
+    else if kind == sk_continue() { exit_to(walk, ex_continue(), (*walk).last_lo, loop_depth(walk), false) }
+    else { return }
+    (*walk).is_dead = true
 }
 
 func expr_lo(ctx: *PlanCtx, id: int64, fallback: int64) -> int64 {
@@ -100,11 +111,12 @@ func loop_depth(walk: *ExitWalk) -> int64 {
     return vec_get((*walk).loops, vec_len((*walk).loops) - 1)
 }
 
-// A block's end runs its own list, unless its last statement already left it; the
-// body's own block also runs the function's list of taken parameters
+// A block's end runs its own list unless the code before it already left, and then
+// neither the block nor a scope around it emits an end; the body's own block also runs
+// the function's list of taken parameters
 func leave_scope(ctx: *PlanCtx, walk: *ExitWalk, block: int64) -> void {
     count: int64 = vec_len((*walk).scopes)
-    if !is_terminated(ctx, block) {
+    if !(*walk).is_dead {
         mut floor: int64 = count - 1
         if block == (*ctx).node.body { floor = count - 2 }
         exit_to(walk, ex_end(), (*walk).last_lo, floor, false)
@@ -112,37 +124,28 @@ func leave_scope(ctx: *PlanCtx, walk: *ExitWalk, block: int64) -> void {
     vec_pop((*walk).scopes)
 }
 
-func is_terminated(ctx: *PlanCtx, block: int64) -> bool {
-    if block < 0 { return false }
-    module: *Ast = (*(*ctx).env).ast
-    b: BlockNode = vec_get((*module).blocks, block)
-    if b.len == 0 { return false }
-    last: StmtNode = vec_get((*module).stmts, vec_get((*module).kids, b.off + b.len - 1))
-    return last.kind == sk_return() || last.kind == sk_break() || last.kind == sk_continue()
-}
-
 // Records an exit that runs the lists of the scopes from the innermost down to floor;
 // is_at says lo is the exit's own expression, and not the last one before it
 func exit_to(walk: *ExitWalk, kind: int64, lo: int64, floor: int64, is_at: bool) -> void {
-    names: *Vector<string> = alloc(vec_new())
+    releases: *Vector<RelRelease> = alloc(vec_new())
     mut i: int64 = vec_len((*walk).scopes) - 1
     while i >= floor && i >= 0 {
-        scope: *Vector<string> = vec_get((*walk).scopes, i)
+        scope: *Vector<RelRelease> = vec_get((*walk).scopes, i)
         mut j: int64 = vec_len(scope) - 1
         while j >= 0 {
-            vec_push(names, vec_get(scope, j))
+            vec_push(releases, vec_get(scope, j))
             j--
         }
         i--
     }
-    if vec_len(names) == 0 { return }
+    if vec_len(releases) == 0 { return }
     mut hi: int64 = lo
     if !is_at { hi = -1 }
-    vec_push((*walk).out, RelExit { kind: kind, lo: lo, hi: hi, names: names })
+    vec_push((*walk).out, RelExit { kind: kind, lo: lo, hi: hi, releases: releases })
 }
 
-func join_name(walk: *ExitWalk, name: string) -> void {
-    vec_push(vec_get((*walk).scopes, vec_len((*walk).scopes) - 1), name)
+func join_release(walk: *ExitWalk, release: RelRelease) -> void {
+    vec_push(vec_get((*walk).scopes, vec_len((*walk).scopes) - 1), release)
 }
 
 func join_let(ctx: *PlanCtx, walk: *ExitWalk, statement: StmtNode) -> void {
@@ -151,31 +154,35 @@ func join_let(ctx: *PlanCtx, walk: *ExitWalk, statement: StmtNode) -> void {
         bind_id: int64 = vec_get((*module).kids, statement.a + i)
         binding: BindNode = vec_get((*module).binds, bind_id)
         if is_discard(module, binding.name) { continue }
-        name: string = ast_name(module, binding.name)
-        join_key(ctx, walk, own_sum_bind_key(module, name, 0, bind_id), name)
+        join_key(ctx, walk, own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id))
     }
 }
 
 func join_binders(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
+    if (*walk).is_dead { return }
     module: *Ast = (*(*ctx).env).ast
     names: *Vector<string> = own_sum_pattern_names(module, id)
-    for i in 0..vec_len(names) {
-        name: string = vec_get(names, i)
-        join_key(ctx, walk, own_sum_bind_key(module, name, 1, id), name)
-    }
+    for i in 0..vec_len(names) { join_key(ctx, walk, own_sum_bind_key(module, vec_get(names, i), 1, id)) }
 }
 
-// A binding joins when its class, or a leaf's, is owned
-func join_key(ctx: *PlanCtx, walk: *ExitWalk, key: string, name: string) -> void {
+// A binding joins when its class, or a leaf's, is owned; a handle has no glue
+func join_key(ctx: *PlanCtx, walk: *ExitWalk, key: string) -> void {
     plan: *RelPlan = (*ctx).plan
+    lo: int64 = decl_lo(ctx, key)
     if map_has((*plan).bind, key) {
-        c: int64 = unwrap_or(map_get((*plan).bind, key), 0)
-        if c == lc_owned() || c == lc_handle() { join_name(walk, name) }
+        if unwrap_or(map_get((*plan).bind, key), 0) == lc_owned() { join_release(walk, RelRelease { key: key, leaf: -1, lo: lo }) }
         return
     }
     classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
     for i in 0..vec_len(classes) {
-        c: int64 = vec_get(classes, i)
-        if c == lc_owned() || c == lc_handle() { join_name(walk, name + "." + int_to_string(i)) }
+        if vec_get(classes, i) == lc_owned() { join_release(walk, RelRelease { key: key, leaf: i, lo: lo }) }
     }
+}
+
+func decl_lo(ctx: *PlanCtx, key: string) -> int64 {
+    decls: *Vector<RelDecl> = (*ctx).body.decls
+    for i in 0..vec_len(decls) {
+        if str_eq(vec_get(decls, i).key, key) { return vec_get(decls, i).lo }
+    }
+    return -1
 }

@@ -1,0 +1,207 @@
+/** ownplanedge: the type each expression is consumed as. A value written where its type
+ *  becomes a raw one converts there, and the release plan reads that conversion at the
+ *  edge between a value and what consumes it, wherever the edge sits: a binding, a
+ *  store, a result, a body's tail, an argument of a named function or of a function
+ *  value, a member of a struct, an element of an array, a member of a tuple, and the
+ *  tail of a branch or an arm. Each edge records the type its consumer reads the value
+ *  as; the consumer walk compares it with the value's own type at every sink. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import owncall
+@import ownhit
+@import ownrec
+@import ownsumdata
+@import ownsumkeys
+@import ownsumwalk
+@import ownplan
+@import ownplanexpr
+@import ownplanjoin
+
+/** Records the type every value of a body is consumed as, where its consumer names one
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the context's edge table */
+export func own_plan_edges(ctx: *PlanCtx) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    node: OwnSumNode = (*ctx).node
+    note_edge(ctx, own_block_tail(module, node.body), node.result)
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    stack: *Vector<int64> = alloc(vec_new())
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth > 0 { continue }
+        if event.kind == ev_enter_stmt() { note_statement(ctx, vec_get((*module).stmts, event.id)) }
+        if event.kind == ev_enter_expr() {
+            if vec_len(stack) > 0 { note_child(ctx, vec_get(stack, vec_len(stack) - 1), event.id) }
+            vec_push(stack, event.id)
+        }
+        if event.kind == ev_leave_expr() && vec_len(stack) > 0 && vec_get(stack, vec_len(stack) - 1) == event.id { vec_pop(stack) }
+    }
+    vec_free(stack)
+    free(stack)
+}
+
+/** The type an expression is consumed as, -1 when its consumer names none
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {int64} - The type */
+export func own_plan_consumed_as(ctx: *PlanCtx, id: int64) -> int64 {
+    return unwrap_or(map_get((*ctx).edges, id), -1)
+}
+
+// The first edge an expression is given stands: a statement names its value's type
+// before the walk reaches the value's own parent
+func note_edge(ctx: *PlanCtx, id: int64, ty: int64) -> void {
+    if id < 0 || ty < 0 || map_has((*ctx).edges, id) { return }
+    map_put((*ctx).edges, id, ty)
+}
+
+// The statements that consume a value as a type: a binding as its type, a store as its
+// place's, a return as the result, and a destructuring one member by member
+func note_statement(ctx: *PlanCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    kind: int64 = statement.kind
+    if kind == sk_let() && statement.c >= 0 { note_let(ctx, statement); return }
+    if kind == sk_assign() { note_edge(ctx, statement.b, own_plan_expr_type(ctx, statement.a)); return }
+    if kind == sk_return() { note_edge(ctx, statement.a, (*ctx).node.result); return }
+    if kind != sk_dassign() { return }
+    value: ExprNode = vec_get((*module).exprs, statement.a)
+    if own_expr_shape(value.kind) != xs_tuple() { return }
+    for i in 0..statement.c {
+        if i >= value.b { return }
+        target: int64 = vec_get((*module).kids, statement.b + i)
+        note_edge(ctx, vec_get((*module).kids, value.a + i), own_plan_expr_type(ctx, target))
+    }
+}
+
+func note_let(ctx: *PlanCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    if statement.b == 1 {
+        note_edge(ctx, statement.c, binding_type(ctx, vec_get((*module).kids, statement.a)))
+        return
+    }
+    init: ExprNode = vec_get((*module).exprs, statement.c)
+    if own_expr_shape(init.kind) != xs_tuple() { return }
+    for i in 0..statement.b {
+        if i >= init.b { return }
+        note_edge(ctx, vec_get((*module).kids, init.a + i), binding_type(ctx, vec_get((*module).kids, statement.a + i)))
+    }
+}
+
+func binding_type(ctx: *PlanCtx, bind_id: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    binding: BindNode = vec_get((*module).binds, bind_id)
+    key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+    return unwrap_or(map_get((*ctx).types, key), -1)
+}
+
+// An operand its parent reads as a type: an argument, a member, an element, a tuple's
+// member, and a branch's or an arm's tail
+func note_child(ctx: *PlanCtx, parent: int64, child: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, parent)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_call() { note_edge(ctx, child, argument_type(ctx, parent, e, child)); return }
+    if shape == xs_struct() { note_edge(ctx, child, member_type(ctx, parent, e, child)); return }
+    base: int64 = consumed_or_own(ctx, parent)
+    if base < 0 { return }
+    t: TyNode = ty_get((*(*(*ctx).env).ot).ty, base)
+    if shape == xs_array() && (t.kind == tyk_array() || t.kind == tyk_slice()) { note_edge(ctx, child, t.a); return }
+    if shape == xs_tuple() && t.kind == tyk_tuple() { note_edge(ctx, child, tuple_member(ctx, e, t, child)); return }
+    if shape == xs_ifexpr() && (child == own_block_tail(module, e.b) || child == own_block_tail(module, e.c)) { note_edge(ctx, child, base); return }
+    if shape == xs_match() && is_arm_tail(module, e, child) { note_edge(ctx, child, base) }
+}
+
+// What a parent is consumed as, or its own type when its consumer names none
+func consumed_or_own(ctx: *PlanCtx, id: int64) -> int64 {
+    ty: int64 = own_plan_consumed_as(ctx, id)
+    if ty >= 0 { return ty }
+    return own_plan_expr_type(ctx, id)
+}
+
+func tuple_member(ctx: *PlanCtx, e: ExprNode, t: TyNode, child: int64) -> int64 {
+    kids: *Vector<int64> = (*(*(*(*ctx).env).ot).ty).kids
+    for i in 0..e.b {
+        if i < t.len && vec_get((*(*(*ctx).env).ast).kids, e.a + i) == child { return vec_get(kids, t.off + i) }
+    }
+    return -1
+}
+
+func is_arm_tail(module: *Ast, e: ExprNode, child: int64) -> bool {
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+        if own_block_tail(module, arm.body) == child { return true }
+    }
+    return false
+}
+
+// A struct literal's member is consumed as its field's type
+func member_type(ctx: *PlanCtx, parent: int64, e: ExprNode, child: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    base: int64 = consumed_or_own(ctx, parent)
+    if base < 0 { return -1 }
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    if ty_get(arena, base).kind != tyk_named() { return -1 }
+    for i in 0..e.c / 2 {
+        if vec_get((*module).kids, e.b + 1 + i * 2) == child {
+            return own_field_type((*(*ctx).env).ot, ty_name(arena, base), ast_name(module, vec_get((*module).kids, e.b + i * 2)))
+        }
+    }
+    return -1
+}
+
+// An argument is consumed as its parameter's type: the callee's record names it, and a
+// function value's type does when no record does
+func argument_type(ctx: *PlanCtx, call: int64, e: ExprNode, child: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
+    mut shift: int64 = 0
+    if own_expr_shape(callee.kind) == xs_field() && map_has((*env).callees, call) { shift = 1 }
+    for i in 0..e.c + shift {
+        if own_arg_for_param(env, call, i) == child { return parameter_type(ctx, call, e, i, shift) }
+    }
+    return -1
+}
+
+func parameter_type(ctx: *PlanCtx, call: int64, e: ExprNode, i: int64, shift: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    key: string = unwrap_or(map_get((*env).idents, e.a), "")
+    is_value: bool = own_expr_shape(vec_get((*(*env).ast).exprs, e.a).kind) == xs_ident() && str_len(key) > 0
+    if !is_value {
+        match map_get((*env).recs, own_callee_name(env, call)) {
+            Some(record) => {
+                if i < own_rec_param_count(record) { return own_rec_param(record, i).ty }
+                return -1
+            }
+            None => {}
+        }
+    }
+    callee_ty: int64 = callee_type(ctx, e.a, key)
+    if callee_ty < 0 || shift > 0 { return -1 }
+    arena: *TyArena = (*(*env).ot).ty
+    t: TyNode = ty_get(arena, callee_ty)
+    if t.kind != tyk_func() || i >= t.len { return -1 }
+    return vec_get((*arena).kids, t.off + i)
+}
+
+// The type of a function value a call goes through: the ground table's, or the type of
+// the parameter or the binding its name reads
+func callee_type(ctx: *PlanCtx, callee: int64, key: string) -> int64 {
+    ty: int64 = own_plan_expr_type(ctx, callee)
+    if ty >= 0 || str_len(key) == 0 { return ty }
+    node: OwnSumNode = (*ctx).node
+    for i in 0..vec_len(node.keys) {
+        if str_eq(vec_get(node.keys, i), key) { return own_plan_param_type((*ctx).env, node, i) }
+    }
+    return unwrap_or(map_get((*ctx).types, key), -1)
+}
