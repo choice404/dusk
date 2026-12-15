@@ -320,16 +320,21 @@ library's bodies classed too; without it they are listed as inert, the bodies
 lowered with no automatic release, and their contents are skipped.
 
 The plan reads the ownership summaries and the mode each summary gave every
-expression, never the owner check's own flow state, so a change to how precisely
-the check judges views cannot move what the plan releases, and the dump is the
-baseline that proves it. A value the plan cannot class is an internal error naming
-the site, never a guess: a mode the summary refused or never computed, an
-expression whose ground type is unknown at a sink that would take or release it,
-and a value meeting a consumer the owner check should have refused. The run then
-exits 1 with no dump:
+expression, never the owner check's view state, so a change to how precisely the
+check judges views cannot move what the plan releases. The summaries' own modes are
+flow sensitive, so a change to a callee's result mode, the mode table, a container's
+class, a taken parameter's class, or how a store updates a binding can move a
+release, and the dump is the baseline that shows it. A value the plan cannot class
+is an internal error naming the site, never a guess: a mode the summary refused or
+never computed, a callee or a body with no ownership record, a store whose place has
+no type, an expression whose ground type is unknown at a sink that would take or
+release it, a read of a binding the plan classes owned that reads it as a view, or
+as a static value a sink would copy, a leaf of a binding the plan and the summary
+walk class apart, and a value meeting a consumer the owner check should have
+refused. The run then exits 1 with no dump:
 
 ```text
-error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check refuses
+error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check should have refused
 ```
 
 Bodies print in source order, a function as `func {name}` and a lambda as `lambda
@@ -342,7 +347,7 @@ order:
   expr {line}:{col} {value class} {verdict} `{source}`
   call {line}:{col} {callee}: {bit}, {bit}, ...
   captures lambda {line}:{col}: {name} {capture class}, ...
-  exit {kind} {line}:{col}: {name}, {name}, ...
+  exit {kind} {line}:{col}: {name} {line}:{col}, defer {line}:{col}, ...
   release refuses {line}:{col}: automatic release does not lower {kind} yet
 ```
 
@@ -355,21 +360,30 @@ in parentheses. A verdict is `root`, the value becomes the binding's or the
 result's, `taken`, `lent`, `dropped`, released with its statement, `place`, the
 place a store writes, or `nothing`; a tuple whose members go to different consumers
 prints one verdict per member. A call line holds one bit per written argument,
-`taken` where the callee's record or the builtin's row takes it. A capture class is
+`taken` where the callee's record or the builtin's row takes it, or where the
+parameter's type converts the argument to a raw pointer. A value consumed as `*void`
+or `*raw T`, a binding's, a place's, a parameter's, a function value's parameter's,
+a result's, a member's, an element's, a tuple member's, or a branch's tail, is a raw
+conversion: an owned temporary there is taken and nothing releases it, and a named
+owner is lent. A capture class is
 `copy`, `borrowed`, `moved_in`, the owners a `spawn` or `submit` lambda takes, or
-`minted`, the owners a lambda under a collector mint takes. An exit is `return`,
-`break`, `continue`, `try`, or `end`, a block's fall through, and lists the owned
-bindings and the `defer`s it runs, innermost block first, each block's in reverse
-order of declaration; a binding moved before the exit stays listed, since its zeroed
-slot makes the release a no op. An exit with no expression of its own is placed
-`after` the last expression the block evaluates. A `release refuses` line names a
+`minted`, the owners a lambda under a collector mint takes; inside a `spawn` or
+`submit` lambda's body a moved in capture is an owned parameter. An exit is
+`return`, `break`, `continue`, `try`, or `end`, a block's fall through, and lists the
+owned bindings and the `defer`s it runs, innermost block first, each block's in
+reverse order of declaration. A binding prints with its declaration, so two
+bindings of one name stay apart, and a leaf of a tuple binding as `{name}.{index}`.
+A binding moved before the exit stays listed, since its zeroed slot makes the
+release a no op; a handle has no glue and is not listed. Code after a `return`, a
+`break`, or a `continue` runs no exit, as codegen emits nothing there. An exit with
+no expression of its own is placed `after` the last expression the block evaluates. A `release refuses` line names a
 kind of taking site the lowering does not handle yet, at the first site of each kind
 in the body, with the sentence a build asking for automatic release refuses it with:
 an owning payload binder, a `move` of one, a handle consumed by `await`, `join`, or
 `detach`, a thread or minted capture, and `try` over a named operand.
 
-The trailer, `joins checked: {n}`, counts the bindings whose plan class was compared
-with the class the summary walk reached by its own join, store by store; a
+The trailer, `joins checked: {n}`, counts the binding leaves whose plan class was
+compared with the class the summary walk reached by its own join, store by store; a
 difference is an internal error. Binding names print as the source spells them,
 with no counter a rewrite or the summary gave them, so a library edit does not move
 the dump.
