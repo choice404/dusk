@@ -307,6 +307,73 @@ belongs to; a `lambda_capture_flows` value is a list of `(param_index,
 capture_name)` pairs in place of a mask, since a capture flow is keyed by the
 outer variable's own name rather than by a parameter index alone.
 
+## The Release Plan Dump
+
+`dusk drops <file>` runs the pipeline `check --own` runs, the type pass,
+monomorphization, the ground pass, and the owner check, then prints the release
+plan, the tables a release lowers from: what each binding, parameter, and capture
+is, what each expression that holds a resource is and what consumes it, which
+arguments each call takes, and what each exit runs. It prints nothing and exits 1
+when any check refuses the program, so the plan is only ever read off a program the
+owner check accepts. `dusk drops --std <file>` prints the same with the standard
+library's bodies classed too; without it they are listed as inert, the bodies
+lowered with no automatic release, and their contents are skipped.
+
+The plan reads the ownership summaries and the mode each summary gave every
+expression, never the owner check's own flow state, so a change to how precisely
+the check judges views cannot move what the plan releases, and the dump is the
+baseline that proves it. A value the plan cannot class is an internal error naming
+the site, never a guess: a mode the summary refused or never computed, an
+expression whose ground type is unknown at a sink that would take or release it,
+and a value meeting a consumer the owner check should have refused. The run then
+exits 1 with no dump:
+
+```text
+error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check refuses
+```
+
+Bodies print in source order, a function as `func {name}` and a lambda as `lambda
+{line}:{col}`, an inert one with ` inert` after it. Each body's lines come in this
+order:
+
+```text
+  param {name}: {class}
+  bind {name} {line}:{col}: {class}
+  expr {line}:{col} {value class} {verdict} `{source}`
+  call {line}:{col} {callee}: {bit}, {bit}, ...
+  captures lambda {line}:{col}: {name} {capture class}, ...
+  exit {kind} {line}:{col}: {name}, {name}, ...
+  release refuses {line}:{col}: automatic release does not lower {kind} yet
+```
+
+A binding or parameter class is `owned`, `borrowed`, `static`, `plain`, or `handle`,
+a future or thread the body owns; a tuple binding prints one class per leaf, `0
+owned, 1 plain`. A value class is `temp`, an owned value no binding holds yet,
+`move`, `owner_read`, a read of an owned binding, `implicit_move`, such a read that a
+`return` moves, `view`, `static`, or `handle`, and a tuple value prints one per leaf
+in parentheses. A verdict is `root`, the value becomes the binding's or the
+result's, `taken`, `lent`, `dropped`, released with its statement, `place`, the
+place a store writes, or `nothing`; a tuple whose members go to different consumers
+prints one verdict per member. A call line holds one bit per written argument,
+`taken` where the callee's record or the builtin's row takes it. A capture class is
+`copy`, `borrowed`, `moved_in`, the owners a `spawn` or `submit` lambda takes, or
+`minted`, the owners a lambda under a collector mint takes. An exit is `return`,
+`break`, `continue`, `try`, or `end`, a block's fall through, and lists the owned
+bindings and the `defer`s it runs, innermost block first, each block's in reverse
+order of declaration; a binding moved before the exit stays listed, since its zeroed
+slot makes the release a no op. An exit with no expression of its own is placed
+`after` the last expression the block evaluates. A `release refuses` line names a
+kind of taking site the lowering does not handle yet, at the first site of each kind
+in the body, with the sentence a build asking for automatic release refuses it with:
+an owning payload binder, a `move` of one, a handle consumed by `await`, `join`, or
+`detach`, a thread or minted capture, and `try` over a named operand.
+
+The trailer, `joins checked: {n}`, counts the bindings whose plan class was compared
+with the class the summary walk reached by its own join, store by store; a
+difference is an internal error. Binding names print as the source spells them,
+with no counter a rewrite or the summary gave them, so a library edit does not move
+the dump.
+
 ## The `check` Differential Contract
 
 `check` produces no dump: a clean run prints `ok: {path}` to stdout and

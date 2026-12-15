@@ -201,7 +201,7 @@ the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
-`declsig_std`, `wasm_std_symbols`, and `export_table_runtime` among them. Run it
+`declsig_std`, `wasm_std_symbols`, `export_table_runtime`, and `plan_reads_no_flow` among them. Run it
 the same way:
 
 ```sh
@@ -377,6 +377,12 @@ single run line. The special's name selects its handler.
   or 20 wasm32 ones, fails too,
   since the compile then produced nothing it was meant to. The list is this
   host's, Linux with glibc, so another C library fails the record by name.
+- `plan_reads_no_flow` walks the `@import` lines of `compiler/ownplan*.dusk`, the
+  release plan behind `dusk drops`, to their closure over `compiler/`, and fails
+  naming each module of the owner check's flow walk, `compiler/owno*.dusk`, the
+  closure holds, since the plan must be read off the ownership summaries alone. A
+  closure without `ownsumflow`, the summary walk the plan reads, fails too, since
+  the walk then read nothing it was meant to.
 - The `dawn_*` family drives the dawn package tool against a project, a directory
   holding a `package.dawn` manifest. Each of these builds its own git fixture
   repositories and its own consuming project under `target/testrun/dawn_<name>/`,
