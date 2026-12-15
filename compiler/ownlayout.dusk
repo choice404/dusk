@@ -1,0 +1,195 @@
+/** ownlayout: the fields a std container's release reads belong to std. The element
+ *  walk trusts a Vector's data and len, a Map's used, keys, vals, cap, and order, a
+ *  Set's m, and a StringBuilder's data, so outside a std file a store, an update, a
+ *  move, or a free whose place passes through one of them is refused at any depth of
+ *  the place, and so is a literal of a bound container, which writes them all. Reads
+ *  stay legal. A user type that only shares a name or a field name with a container
+ *  binds no row and is not touched. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownrelfn
+
+// What a refused form does to the field
+func lv_write() -> int64 { return 1 }
+func lv_move() -> int64 { return 2 }
+func lv_free() -> int64 { return 3 }
+
+/** Judges the places a statement writes: an assignment's, an update's, and each target
+ *  of a destructuring assignment
+ *  @params ctx - The body under judgment
+ *  @params statement - The statement
+ *  @returns {void} - Reports a write through a field std keeps */
+export func owno_layout_statement(ctx: *OwnoCtx, statement: StmtNode) -> void {
+    kind: int64 = statement.kind
+    if kind == sk_assign() { seal(ctx, statement.a, lv_write()); return }
+    if kind == sk_assign_op() { seal(ctx, statement.b, lv_write()); return }
+    if kind != sk_dassign() { return }
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..statement.c {
+        seal(ctx, vec_get((*module).kids, statement.b + i), lv_write())
+    }
+}
+
+/** Judges an expression that writes, moves, or frees a place, or builds a container:
+ *  ++ and --, move, free, and a literal of a bound container
+ *  @params ctx - The body under judgment
+ *  @params id - The expression
+ *  @returns {void} - Reports a form that writes a field std keeps */
+export func owno_layout_expression(ctx: *OwnoCtx, id: int64) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_incdec() { seal(ctx, e.a, lv_write()); return }
+    if shape == xs_struct() { literal(ctx, id); return }
+    if shape != xs_call() { return }
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))
+    if str_eq(base, "free") || str_eq(base, "debug_free") { seal(ctx, own_arg_for_param(env, id, 0), lv_free()); return }
+    if str_eq(base, "move") { seal(ctx, own_arg_for_param(env, id, 0), lv_move()) }
+}
+
+// Refuses a write, a move, or a free through a field a bound row reads, outside std
+func seal(ctx: *OwnoCtx, place: int64, verb: int64) -> void {
+    if place < 0 || in_std(ctx, place) { return }
+    hit: int64 = sealed_step(ctx, place)
+    if hit < 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    field: string = ast_name(module, vec_get((*module).exprs, hit).b)
+    row: int64 = own_release_row((*(*ctx).env).ot, holder_name(ctx, hit))
+    owno_at(ctx, place, sealed_text(ctx, hit, row, field, verb, hit == place))
+}
+
+// The outermost field step of a place that reads a field a bound row names, -1 for none
+func sealed_step(ctx: *OwnoCtx, place: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    mut cur: int64 = place
+    while cur >= 0 {
+        e: ExprNode = vec_get((*module).exprs, cur)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_field() {
+            if own_rel_reads_field((*(*ctx).env).ot, holder_name(ctx, cur), ast_name(module, e.b)) { return cur }
+            cur = e.a
+        } else if s == xs_index() {
+            cur = e.a
+        } else if s == xs_unary() && e.a == uop_deref() {
+            cur = e.b
+        } else {
+            return -1
+        }
+    }
+    return -1
+}
+
+// The ground name of the type a field step reads from, through self's pointer, or ""
+func holder_name(ctx: *OwnoCtx, field: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    mut t: int64 = owno_ty(ctx, vec_get((*module).exprs, field).a)
+    if t >= 0 && ty_get(arena, t).kind == tyk_ptr() { t = ty_get(arena, t).a }
+    if t < 0 || ty_get(arena, t).kind != tyk_named() { return "" }
+    return ty_name(arena, t)
+}
+
+// A literal of a bound container writes every field its release reads
+func literal(ctx: *OwnoCtx, id: int64) -> void {
+    if in_std(ctx, id) { return }
+    t: int64 = owno_ty(ctx, id)
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    if t < 0 || ty_get(arena, t).kind != tyk_named() { return }
+    row: int64 = own_release_row((*(*ctx).env).ot, ty_name(arena, t))
+    if row == rr_none() { return }
+    r: OwnRelRow = own_rel_row(row)
+    owno_at(ctx, id, f"a {r.name} literal writes {fields_text(row)}, which {be_text(row)} part of how a {r.name} releases its {contents(row)}, so only {r.module} builds one; start from {constructor(row)}()")
+}
+
+func in_std(ctx: *OwnoCtx, id: int64) -> bool {
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    at: int64 = file_for_span((*ctx).files, lo)
+    return at >= 0 && vec_get((*ctx).files, at).is_std
+}
+
+// The refusal: what the field is part of, who writes it, and the std call that does
+// the same job
+func sealed_text(ctx: *OwnoCtx, hit: int64, row: int64, field: string, verb: int64, is_whole: bool) -> string {
+    r: OwnRelRow = own_rel_row(row)
+    head: string = f"{owno_src(ctx, hit)} is part of how a {r.name} releases its {contents(row)}, so only {r.module} {verb_text(verb, is_whole)}"
+    return f"{head}; {fix_text(row, field, verb)}"
+}
+
+func verb_text(verb: int64, is_whole: bool) -> string {
+    if verb == lv_move() && is_whole { return "moves it" }
+    if verb == lv_move() { return "moves out of it" }
+    if verb == lv_free() && is_whole { return "frees it" }
+    if verb == lv_free() { return "frees what it holds" }
+    if is_whole { return "writes it" }
+    return "writes through it"
+}
+
+func fix_text(row: int64, field: string, verb: int64) -> string {
+    if verb == lv_free() { return f"release the whole {noun(row)} with {own_rel_row(row).bound}" }
+    if verb == lv_move() { return move_fix(row) }
+    if row == rr_vector() && str_eq(field, "len") { return "use vec_pop or vec_take to shrink the vector" }
+    if row == rr_vector() { return "use vec_set to replace an element, or vec_push to add one" }
+    if row == rr_map() { return "change the entries with map_put, map_remove, or map_take" }
+    if row == rr_set() { return "change the set with set_add or set_remove" }
+    return "add text with sb_push"
+}
+
+func move_fix(row: int64) -> string {
+    if row == rr_vector() { return "take an element out with vec_take" }
+    if row == rr_map() { return "take an entry out with map_take" }
+    if row == rr_set() { return "remove an element with set_remove" }
+    return "take the text with sb_take"
+}
+
+func contents(row: int64) -> string {
+    if row == rr_map() { return "entries" }
+    if row == rr_builder() { return "buffer" }
+    return "elements"
+}
+
+func noun(row: int64) -> string {
+    if row == rr_vector() { return "vector" }
+    if row == rr_map() { return "map" }
+    if row == rr_set() { return "set" }
+    return "builder"
+}
+
+func constructor(row: int64) -> string {
+    if row == rr_vector() { return "vec_new" }
+    if row == rr_map() { return "map_new" }
+    if row == rr_set() { return "set_new" }
+    return "sb_new"
+}
+
+// The fields a row reads as a sentence lists them: data and len; used, keys, and vals
+func fields_text(row: int64) -> string {
+    names: *Vector<string> = own_rel_field_names(row)
+    n: int64 = vec_len(names)
+    mut out: string = ""
+    for i in 0..n {
+        if i > 0 && n > 2 { out = out + ", " }
+        if i > 0 && n == 2 { out = out + " " }
+        if i > 0 && i == n - 1 { out = out + "and " }
+        out = out + vec_get(names, i)
+    }
+    return out
+}
+
+func be_text(row: int64) -> string {
+    if vec_len(own_rel_field_names(row)) == 1 { return "is" }
+    return "are"
+}
