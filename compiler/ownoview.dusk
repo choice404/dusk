@@ -1,0 +1,143 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumenter
+@import ownodiag
+@import ownoflowdata
+
+// The one place the owner check reads the modes the summary gave a binding where it
+// was introduced and where it was assigned whole. Every question of what a name views
+// goes through owno_name_view, which joins those with what the walk holds now, so no
+// question is answered from a let's mode after the name was reassigned. The two
+// readers of a single recorded mode, owno_declared_mode and owno_assigned_mode, serve
+// the places that need that one mode and say so where they call it
+
+/** What a name may view where the walk stands: what the walk holds for it now, joined
+ *  with the mode its let gave it and the mode of every whole assignment of it in the
+ *  body. A name reassigned to a value the walk holds no view of is lost, and so is one
+ *  whose assignment left no mode; one its let gave no mode is undeclared */
+export struct OwnoView {
+    is_lost: bool,
+    has_declared: bool,
+    has_mode: bool,
+    mode: OwnMode,
+}
+
+/** What a name may view where the walk stands, every mode it can hold joined
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {OwnoView} - The joined view, lost or undeclared when no mode can say */
+export func owno_name_view(f: *OwnoFlow, key: string) -> OwnoView {
+    ctx: *OwnoCtx = (*f).ctx
+    // A name reassigned to a value the walk holds no view of may view anything
+    if owno_reseated_unseen(f, key) { return OwnoView { is_lost: true, has_declared: false, has_mode: false, mode: own_mode_none() } }
+    mut view: OwnoView = OwnoView { is_lost: false, has_declared: false, has_mode: false, mode: own_mode_none() }
+    match map_get((*f).state.views, key) {
+        Some(now) => { view = with_part(view, now) }
+        None => {}
+    }
+    match map_get((*ctx).bound, key) {
+        Some(declared) => {
+            view = with_part(view, declared)
+            view.has_declared = true
+        }
+        None => {}
+    }
+    return with_assignments(ctx, view, key)
+}
+
+/** The mode the summary gave a binding where it was introduced, which is what the
+ *  binding holds where it enters the walk and nowhere after a reassignment
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @returns {Maybe<OwnMode>} - The mode, None for a binding the summary never bound */
+export func owno_declared_mode(ctx: *OwnoCtx, key: string) -> Maybe<OwnMode> {
+    return map_get((*ctx).bound, key)
+}
+
+/** The mode the summary gave the value of one whole assignment, read as the assigned
+ *  binding's type, which is what the binding holds where that assignment runs
+ *  @params ctx - The body under judgment
+ *  @params target - The assigned name's expression
+ *  @returns {Maybe<OwnMode>} - The mode, None when the summary kept none */
+export func owno_assigned_mode(ctx: *OwnoCtx, target: int64) -> Maybe<OwnMode> {
+    return map_get((*ctx).bound, own_sum_assigned_key(target))
+}
+
+/** Each binding's whole assignments in a body, by the target expression the summary
+ *  kept a mode under
+ *  @params env - The module's environment
+ *  @params bound - The modes the summary kept for the body
+ *  @returns {*Map<string, *Vector<int64>>} - The targets by binding */
+export func owno_assignment_index(env: *OwnModeEnv, bound: *Map<string, OwnMode>) -> *Map<string, *Vector<int64>> {
+    index: *Map<string, *Vector<int64>> = alloc(map_new())
+    for i in 0..map_len(bound) {
+        target: int64 = assigned_target(map_key_at(bound, i))
+        if target < 0 { continue }
+        name: string = unwrap_or(map_get((*env).idents, target), "")
+        if str_len(name) == 0 { continue }
+        if !map_has(index, name) { map_put(index, name, alloc(vec_new())) }
+        match map_get(index, name) {
+            Some(targets) => { vec_push(targets, target) }
+            None => {}
+        }
+    }
+    return index
+}
+
+/** Whether a name was reassigned and the walk holds no view of it and it owns no value
+ *  of its own: what it was reassigned to is not a view the walk can follow
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {bool} - true when no mode can say what it derives from */
+export func owno_reseated_unseen(f: *OwnoFlow, key: string) -> bool {
+    if !map_has((*f).reseated, key) || map_has((*f).owners, key) { return false }
+    return !map_has((*f).state.views, key)
+}
+
+// The target expression an assignment's key names, -1 for a binding's own key
+func assigned_target(key: string) -> int64 {
+    if !starts_with(key, "=") { return -1 }
+    target, e := parse_int(substring(key, 1, str_len(key)))
+    if e.exists() { return -1 }
+    return target
+}
+
+// The view joined with the mode of every whole assignment of the name; an assignment
+// the summary kept no mode for leaves the name lost
+func with_assignments(ctx: *OwnoCtx, view: OwnoView, key: string) -> OwnoView {
+    match map_get((*ctx).assigns, key) {
+        Some(targets) => { return with_targets(ctx, view, targets) }
+        None => { return view }
+    }
+}
+
+func with_targets(ctx: *OwnoCtx, view: OwnoView, targets: *Vector<int64>) -> OwnoView {
+    mut joined: OwnoView = view
+    for i in 0..vec_len(targets) {
+        match map_get((*ctx).bound, own_sum_assigned_key(vec_get(targets, i))) {
+            Some(m) => { joined = with_part(joined, m) }
+            None => { joined.is_lost = true }
+        }
+    }
+    return joined
+}
+
+// One more mode joined into a view: D and R unite, a second name joins D, and the view
+// is borrowed only while every mode in it is
+func with_part(view: OwnoView, m: OwnMode) -> OwnoView {
+    if !view.has_mode { return OwnoView { is_lost: view.is_lost, has_declared: view.has_declared, has_mode: true, mode: m } }
+    a: OwnMode = view.mode
+    mut joined: OwnMode = a
+    joined.d = own_dset_union(a.d, m.d)
+    if str_len(m.named) > 0 && !str_eq(m.named, a.named) { joined.d = own_dset_with(joined.d, m.named) }
+    joined.roots = own_roots_union(a.roots, m.roots)
+    if a.kind == om_borrowed() && m.kind != om_borrowed() { joined.kind = m.kind }
+    return OwnoView { is_lost: view.is_lost, has_declared: view.has_declared, has_mode: true, mode: joined }
+}

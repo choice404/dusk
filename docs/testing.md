@@ -613,6 +613,27 @@ function and then `free` of the block, and the golden and its sanitizer twin
 `asan_std_free_each_balanced` hold each closing to the blocks it gives back with no
 block freed twice.
 
+## The owner reader lint
+
+The owner check answers what a binding views in one file, `compiler/ownoview.dusk`,
+which joins the view the walk holds with the mode the summary kept for the
+binding's `let` and for every whole assignment of it. A read of the `let`'s mode
+alone is wrong once the name was reassigned, so `tools/ownlint/ownlint.dusk` holds
+the rest of the check to the reader:
+
+```sh
+./target/dusk-out/dusk run tools/ownlint/ownlint.dusk compiler ownoview.dusk
+```
+
+Over every `owno*.dusk` in the directory it refuses a read of the context's bound
+modes outside the reader, and a static mode read, `owno_mode` or the reader's
+`owno_declared_mode` and `owno_assigned_mode`, without a note on the line above
+that says why that mode holds after a reassignment, `// Reads the declared mode:
+<why>`. It exits 0 when every read is in the reader or noted, 1 when one is not or
+when it finds no static mode read at all, and 2 for a usage error. The records
+`own_reader_lint` and `own_reader_lint_planted` in `tests/gauge.manifest` run it
+over the compiler and over the planted reads in `tests/ownlint/`.
+
 ## The selftest
 
 `tools/testrun-selftest.sh` proves the runner itself. It builds the runner and

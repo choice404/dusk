@@ -1,0 +1,164 @@
+// ownlint: the owner check reads what the summary recorded for a binding, the mode its
+// let gave it and the mode of each whole assignment of it, in one file, the reader, so
+// no question of what a name views is answered from a let's mode after the name was
+// reassigned. This lint holds the rest of the check to that. Outside the reader a read
+// of the context's bound modes is refused, and a static mode read, owno_mode or one of
+// the reader's single mode readers, must carry the note that says why that mode is
+// right after a reassignment on the line just above it:
+//
+//   // Reads the declared mode: <why>
+//
+// usage:
+//   ownlint <dir> <reader file name>
+//
+// It reads every owno*.dusk under the directory through grep. Exit 0 when every read
+// is in the reader or noted, 1 when one is not or the run finds no static mode read at
+// all, so a lint that matches nothing fails rather than passing a clean zero, and 2
+// for a usage error or a directory grep cannot read.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.os
+@import std.process
+@import std.functional.maybe
+
+// One line grep matched: the file, its line number, and its text
+struct Hit {
+    path: string,
+    no: int64,
+    text: string,
+}
+
+// The tally of one run: the static mode reads seen, how many carry the note, and the
+// reads the lint refuses
+struct Tally {
+    reads: int64,
+    noted: int64,
+    bad: int64,
+}
+
+// Every form the lint looks at, one extended expression, bracketed so no backslash
+// crosses the shell
+func lint_pattern() -> string {
+    return "ctx[)]?[.]bound|owno_mode[(]|owno_declared_mode[(]|owno_assigned_mode[(]|Reads the declared mode:"
+}
+
+func note_text() -> string {
+    return "// Reads the declared mode:"
+}
+
+// One grep -n -H output line split into its file, number, and text
+func split_hit(raw: string) -> (Hit, bool) {
+    empty: Hit = Hit { path: "", no: 0, text: raw }
+    first: int64 = str_find(raw, ":")
+    if first <= 0 { return (empty, false) }
+    rest: string = substring(raw, first + 1, str_len(raw))
+    second: int64 = str_find(rest, ":")
+    if second <= 0 { return (empty, false) }
+    no, e := parse_int(substring(rest, 0, second))
+    if e.exists() { return (empty, false) }
+    return (Hit { path: substring(raw, 0, first), no: no, text: substring(rest, second + 1, str_len(rest)) }, true)
+}
+
+// The matched lines of every owno*.dusk under a directory; ok false when grep could
+// not start or could not read a file
+func read_hits(dir: string) -> (*Vector<Hit>, bool) {
+    hits: *Vector<Hit> = alloc(vec_new())
+    pv, e := proc_open("grep -n -H -E " + quote(lint_pattern()) + " " + quote(dir) + "/owno*.dusk 2>/dev/null")
+    if e.exists() { return (hits, false) }
+    p: *Proc = alloc(pv)
+    mut more: bool = true
+    while more {
+        raw, found := proc_read_line(p)
+        if !found { more = false }
+        if found {
+            hit, ok := split_hit(raw)
+            if ok { vec_push(hits, hit) }
+        }
+    }
+    code, ce := proc_close(p)
+    free(p)
+    if ce.exists() || code > 1 { return (hits, false) }
+    return (hits, true)
+}
+
+func file_name(path: string) -> string {
+    slash: int64 = str_rfind(path, "/")
+    if slash < 0 { return path }
+    return substring(path, slash + 1, str_len(path))
+}
+
+func line_key(path: string, no: int64) -> string {
+    return path + ":" + int_to_string(no)
+}
+
+// The lines that carry the note, by file and number
+func noted_lines(hits: *Vector<Hit>) -> *Map<string, int64> {
+    noted: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len(hits) {
+        hit: Hit = vec_get(hits, i)
+        if str_contains(hit.text, note_text()) { map_put(noted, line_key(hit.path, hit.no), 1) }
+    }
+    return noted
+}
+
+// Whether a line calls a static mode reader, its own definition aside
+func is_static_read(text: string) -> bool {
+    if str_contains(text, "func owno_mode(") || str_contains(text, "func owno_declared_mode(") || str_contains(text, "func owno_assigned_mode(") { return false }
+    return str_contains(text, "owno_mode(") || str_contains(text, "owno_declared_mode(") || str_contains(text, "owno_assigned_mode(")
+}
+
+func is_bound_read(text: string) -> bool {
+    return str_contains(text, "ctx).bound") || str_contains(text, "ctx.bound")
+}
+
+// Judges one matched line outside the reader, printing what it refuses
+func judge_hit(hit: Hit, noted: *Map<string, int64>, t: *Tally) -> void {
+    if str_contains(hit.text, note_text()) { return }
+    if is_bound_read(hit.text) {
+        println(f"{hit.path}:{hit.no}: reads the bound modes outside the reader; ask owno_name_view what the name views")
+        (*t).bad = (*t).bad + 1
+        return
+    }
+    if !is_static_read(hit.text) { return }
+    (*t).reads = (*t).reads + 1
+    if map_has(noted, line_key(hit.path, hit.no - 1)) {
+        (*t).noted = (*t).noted + 1
+        return
+    }
+    println(f"{hit.path}:{hit.no}: reads a static mode with no note above it; ask owno_name_view, or say on the line above why the mode is right after a reassignment, starting '{note_text()}'")
+    (*t).bad = (*t).bad + 1
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len != 3 {
+        printerr("usage: ownlint <dir> <reader file name>")
+        return 2
+    }
+    dir: string = argv[1]
+    reader: string = argv[2]
+    hits, ok := read_hits(dir)
+    if !ok {
+        printerr(f"ownlint: grep cannot read the owno*.dusk files under '{dir}'")
+        return 2
+    }
+    noted: *Map<string, int64> = noted_lines(hits)
+    t: *Tally = alloc(Tally { reads: 0, noted: 0, bad: 0 })
+    for i in 0..vec_len(hits) {
+        hit: Hit = vec_get(hits, i)
+        if !str_eq(file_name(hit.path), reader) { judge_hit(hit, noted, t) }
+    }
+    reads: int64 = (*t).reads
+    marked: int64 = (*t).noted
+    bad: int64 = (*t).bad
+    println(f"ownlint: {reads} static mode reads outside {reader}, {marked} noted, {bad} refused")
+    if reads == 0 {
+        println("ownlint: no static mode read was found, so the lint checked nothing")
+        return 1
+    }
+    if bad > 0 { return 1 }
+    return 0
+}
