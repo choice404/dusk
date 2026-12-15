@@ -1,0 +1,145 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownrec
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownoflowdata
+@import ownxhandle
+@import ownxreach
+@import ownxheld
+@import ownxrelease
+
+/** A struct printed by println, print, or printerr, or written into an f-string hole,
+ *  runs the toString its Display impl declares, a call no source spells. The thread rules
+ *  judge it as the call written out, x.toString(): while a thread holds a shared handle,
+ *  a toString that runs other tasks, or that is handed a value that may hold a handle, is
+ *  refused, and one whose body the check cannot name is refused too; in a lambda a thread
+ *  runs, a toString handed a handle the thread did not make is refused. */
+
+/** Judges the struct operands of println, print, and printerr while a thread holds a
+ *  shared handle
+ *  @params f - The walk
+ *  @params id - The call
+ *  @params name - The callee's record name
+ *  @returns {bool} - true for a print call, which the rest of the call rules pass over */
+export func ownx_print_hold(f: *OwnoFlow, id: int64, name: string) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if !is_print(base) { return false }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c {
+        if hold_operand(f, id, own_arg_for_param((*ctx).env, id, i), base) { return true }
+    }
+    return true
+}
+
+/** Judges each hole of an f-string over a struct: while a thread holds a shared handle,
+ *  and in a lambda a thread runs
+ *  @params f - The walk, after the holes were read
+ *  @params id - The f-string
+ *  @returns {void} - Reports what it refuses */
+export func ownx_fstr_events(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    is_live: bool = ownx_has_live(f)
+    for i in 0..e.b {
+        hole: int64 = vec_get((*(*(*ctx).env).ast).kids, e.a + i)
+        if is_live && hold_operand(f, id, hole, "interpolation") { return }
+        thread_operand(f, hole, "interpolation")
+    }
+}
+
+/** Judges the struct operands of a print call in a lambda a thread runs
+ *  @params f - The lambda's walk
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func ownx_print_thread(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if (*ctx).node.lambda_id < 0 { return }
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, id))
+    if !is_print(base) { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c { thread_operand(f, own_arg_for_param((*ctx).env, id, i), base) }
+}
+
+func is_print(base: string) -> bool {
+    return str_eq(base, "println") || str_eq(base, "print") || str_eq(base, "printerr")
+}
+
+// The toString a printed value runs: "" when it runs none, its record's name, and "?"
+// when the check cannot read the value's type or name the body
+func display_body(ctx: *OwnoCtx, operand: int64) -> string {
+    if operand < 0 { return "" }
+    t: int64 = owno_ty(ctx, operand)
+    if t < 0 { return "?" }
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    kind: int64 = ty_get(arena, t).kind
+    if kind == tyk_unknown() { return "?" }
+    if kind != tyk_named() { return "" }
+    key: string = ty_name(arena, t) + ".toString"
+    if map_has((*(*ctx).env).recs, key) { return key }
+    return "?"
+}
+
+// One operand while a thread holds a shared handle: what its toString runs, then what
+// it may release; true when it was refused
+func hold_operand(f: *OwnoFlow, id: int64, operand: int64, verb: string) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    body: string = display_body(ctx, operand)
+    if str_len(body) == 0 { return false }
+    subject: string = owno_subject(ctx, operand)
+    at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
+    if str_eq(body, "?") {
+        owno_at(ctx, operand, f"the {verb} of {subject} runs a toString the owner check cannot name, which may release a handle or run other tasks, and {ownx_live_text(f, at)} before this {verb}")
+        return true
+    }
+    method: string = owno_bare_name(body)
+    if body_pumps(ctx, body) {
+        ownx_hold_across(f, id, f"{verb} of {subject}, which runs {method}, and {method} runs other tasks")
+        return true
+    }
+    r: OwnxReach = ownx_operand_reach(f, operand)
+    if r.how == rx_none() { return false }
+    owno_at(ctx, operand, f"the {verb} of {subject} runs {method}, which {release_text(r.word)}, and {ownx_live_text(f, at)} before this {verb}")
+    return true
+}
+
+// One operand in a lambda a thread runs: its toString may release only a handle the
+// thread made
+func thread_operand(f: *OwnoFlow, operand: int64, verb: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if (*ctx).node.lambda_id < 0 { return }
+    body: string = display_body(ctx, operand)
+    if str_len(body) == 0 { return }
+    subject: string = owno_subject(ctx, operand)
+    if str_eq(body, "?") {
+        ownx_thread_refuse(f, OwnxReach { operand: operand, how: rx_unknown(), word: "", capture: "" }, f"the {verb} of {subject} runs a toString the owner check cannot name, which may release any handle")
+        return
+    }
+    r: OwnxReach = ownx_operand_reach(f, operand)
+    if r.how == rx_none() || ownx_made_here(f, operand) { return }
+    ownx_thread_refuse(f, r, f"the {verb} of {subject} runs {owno_bare_name(body)}, which {release_text(r.word)}")
+}
+
+func body_pumps(ctx: *OwnoCtx, body: string) -> bool {
+    match map_get((*(*ctx).env).recs, body) {
+        Some(record) => { return (*record).pumps }
+        None => {}
+    }
+    return true
+}
+
+func release_text(word: string) -> string {
+    if ownx_is_handle_word(word) { return f"may release the {word} in it" }
+    return f"may release a handle it reaches, since it holds {word}"
+}
