@@ -1,0 +1,106 @@
+/** ownplanbuild: own_plan_build, the release plan of a module the owner check accepted
+ *  (6.5 A). It summarizes the ground module once more, as the check does, and for each
+ *  body the summary graph names reads the body's expression modes from the fixed
+ *  point's last transfer, or walks the body afresh when the fixed point kept none. It
+ *  reads the owner base and the summaries and nothing of the owner check's walk. A body
+ *  declared in a library file is inert: marked, and its leaves skipped, unless the
+ *  caller asks for the library too. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownsumflow
+@import ownsumstate
+@import ownsumclean
+@import ownsumenter
+@import ownsumground
+@import ownsum
+@import ownplan
+@import ownplanjoin
+@import ownplanexpr
+@import ownplansink
+@import ownplanbind
+@import ownplanexit
+@import ownplancheck
+
+/** Builds the release plan of a module the owner check accepted
+ *  @params module - The mono-expanded module the ground pass typed
+ *  @params typed - The ground pass's types, its diagnostics empty
+ *  @params files - The loader's file table
+ *  @params keep_std - Whether the library's bodies are classed too, as a census
+ *  @returns {*RelPlan} - The plan, with its totality failures in errors */
+export func own_plan_build(module: *Ast, typed: OwnSumGround, files: *Vector<FileSrc>, keep_std: bool) -> *RelPlan {
+    result: *OwnSumModule = own_sum_module(typed.types, module, typed.table, files, false, lambda (phase: string) -> void { })
+    plan: *RelPlan = own_plan_new()
+    graph: *OwnSumGraph = (*result).graph
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if !is_planned((*result).env, node) { continue }
+        lo: int64 = body_lo(module, node)
+        is_inert: bool = in_std(files, lo)
+        map_put((*plan).inert, node.name, is_inert)
+        if !is_inert || keep_std { build_body(plan, (*result).env, files, node, lo, is_inert) }
+    }
+    return plan
+}
+
+// A body the summary read from its source; a library row has a fixed record instead
+func is_planned(env: *OwnModeEnv, node: OwnSumNode) -> bool {
+    if node.body < 0 { return false }
+    rule: int64 = own_builtin_rule(env, own_sum_builtin_name(node.builtin_names, node.name))
+    return rule <= 0 || rule == bt_unruled() || own_sum_is_async(env, node)
+}
+
+func body_lo(module: *Ast, node: OwnSumNode) -> int64 {
+    if node.function_id >= 0 { return vec_get((*module).funcs, node.function_id).lo }
+    if node.lambda_id >= 0 { return vec_get((*module).exprs, node.lambda_id).lo }
+    return -1
+}
+
+func in_std(files: *Vector<FileSrc>, lo: int64) -> bool {
+    at: int64 = file_for_span(files, lo)
+    return at >= 0 && vec_get(files, at).is_std
+}
+
+func build_body(plan: *RelPlan, env: *OwnModeEnv, files: *Vector<FileSrc>, node: OwnSumNode, lo: int64, is_inert: bool) -> void {
+    is_kept, kept := own_sum_kept_modes(node)
+    has_bound, bound := own_sum_kept_bound(node)
+    if is_kept && has_bound {
+        build_from(plan, env, files, node, lo, is_inert, kept, bound)
+        own_sum_drop_events(node)
+        return
+    }
+    flow: *SumFlow = own_sum_body_flow(env, node)
+    build_from(plan, env, files, node, lo, is_inert, (*flow).modes, (*flow).bound)
+    own_sum_free_flow(flow)
+    free(flow)
+    own_sum_drop_events(node)
+}
+
+func build_from(plan: *RelPlan, env: *OwnModeEnv, files: *Vector<FileSrc>, node: OwnSumNode, lo: int64, is_inert: bool, modes: *Map<int64, OwnModeTree>, bound: *Map<string, OwnMode>) -> void {
+    body: RelBody = RelBody { name: node.name, lo: lo, is_inert: is_inert, decls: alloc(vec_new()), exprs: alloc(vec_new()), calls: alloc(vec_new()), lambdas: alloc(vec_new()), exits: alloc(vec_new()), params: alloc(vec_new()) }
+    join: PlanJoin = own_bind_join(env, node, modes)
+    ctx: *PlanCtx = alloc(PlanCtx { plan: plan, env: env, module: (*env).ast, files: files, node: node, modes: modes, families: join.families, types: join.types, unground: alloc(map_new()), params: alloc(map_new()), lambdas: alloc(map_new()), body: body })
+    own_plan_params(ctx)
+    own_plan_bindings(ctx, join)
+    own_plan_classify(ctx)
+    own_plan_sinks(ctx)
+    own_plan_captures(ctx)
+    own_plan_moves(ctx)
+    own_plan_consumers_total(ctx)
+    own_plan_exits(ctx)
+    own_plan_cross_check(ctx, join, bound)
+    vec_push((*plan).bodies, (*ctx).body)
+    free(ctx)
+}

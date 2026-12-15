@@ -1,0 +1,209 @@
+/** ownplandump: the text of `dusk drops`, the release plan of a module, body by body in
+ *  source order. Per body: its parameters' classes, each binding's class, each
+ *  expression of resource type with its value class and its consumer, each call's take
+ *  bits, each lambda's capture classes, the static release list of each exit, and the
+ *  taker kinds it uses. The text names bindings by their spelling and sites by line and
+ *  column, never by node id, so it stays put when an unrelated module changes. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownplan
+@import ownplantaker
+
+/** The plan's text
+ *  @params plan - The plan
+ *  @params module - The ground module
+ *  @params files - The loader's file table
+ *  @returns {string} - The dump, one line per fact */
+export func own_plan_dump(plan: *RelPlan, module: *Ast, files: *Vector<FileSrc>) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    order: *Vector<int64> = source_order((*plan).bodies)
+    for i in 0..vec_len(order) {
+        dump_body(b, plan, module, files, vec_get((*plan).bodies, vec_get(order, i)))
+    }
+    sb_push(b, "joins checked: " + int_to_string((*plan).joins_checked) + "\n")
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The bodies' indices sorted by where each starts, ties by name
+func source_order(bodies: *Vector<RelBody>) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(bodies) {
+        vec_push(out, i)
+        mut at: int64 = vec_len(out) - 1
+        while at > 0 && is_after(vec_get(bodies, vec_get(out, at - 1)), vec_get(bodies, i)) {
+            vec_set(out, at, vec_get(out, at - 1))
+            at--
+        }
+        vec_set(out, at, i)
+    }
+    return out
+}
+
+func is_after(x: RelBody, y: RelBody) -> bool {
+    if x.lo != y.lo { return x.lo > y.lo }
+    return str_cmp(x.name, y.name) > 0
+}
+
+func dump_body(b: *StringBuilder, plan: *RelPlan, module: *Ast, files: *Vector<FileSrc>, body: RelBody) -> void {
+    mut head: string = "func " + body.name
+    if starts_with(body.name, "lambda#") { head = "lambda " + own_plan_pos(files, body.lo) }
+    if body.is_inert { head = head + " inert" }
+    sb_push(b, head + "\n")
+    dump_params(b, plan, body)
+    dump_decls(b, plan, files, body)
+    dump_exprs(b, plan, module, files, body)
+    dump_calls(b, plan, module, files, body)
+    dump_lambdas(b, plan, module, files, body)
+    for i in 0..vec_len(body.exits) {
+        exit: RelExit = vec_get(body.exits, i)
+        mut at: string = own_plan_pos(files, exit.lo)
+        if exit.hi < 0 { at = "after " + at }
+        sb_push(b, "  exit " + own_plan_ex_text(exit.kind) + " " + at + ": " + joined(exit.names) + "\n")
+    }
+    dump_takers(b, plan, files, body)
+}
+
+func dump_params(b: *StringBuilder, plan: *RelPlan, body: RelBody) -> void {
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).param, body.name), alloc(vec_new()))
+    for i in 0..vec_len(body.params) {
+        mut c: int64 = 0
+        if i < vec_len(classes) { c = vec_get(classes, i) }
+        sb_push(b, "  param " + spelling(vec_get(body.params, i)) + ": " + own_plan_lc_text(c) + "\n")
+    }
+}
+
+func dump_decls(b: *StringBuilder, plan: *RelPlan, files: *Vector<FileSrc>, body: RelBody) -> void {
+    for i in 0..vec_len(body.decls) {
+        decl: RelDecl = vec_get(body.decls, i)
+        sb_push(b, "  bind " + spelling(decl.name) + " " + own_plan_pos(files, decl.lo) + ": " + bind_text(plan, decl.key) + "\n")
+    }
+}
+
+// A key or a name as the source spells it, without the number that keeps it apart from
+// another binding of the same name (`@`) or that a rewrite gave it (`$`): both count
+// across the merged module, so they shift with every library edit
+func spelling(key: string) -> string {
+    mut out: string = key
+    at: int64 = str_find(out, "@")
+    if at >= 0 { out = substring(out, 0, at) }
+    dollar: int64 = str_find(out, "$")
+    if dollar >= 0 { out = substring(out, 0, dollar) }
+    return out
+}
+
+func bind_text(plan: *RelPlan, key: string) -> string {
+    if map_has((*plan).bind, key) { return own_plan_lc_text(unwrap_or(map_get((*plan).bind, key), 0)) }
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
+    words: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(classes) { vec_push(words, int_to_string(i) + " " + own_plan_lc_text(vec_get(classes, i))) }
+    if vec_len(words) == 0 { return "missing" }
+    return joined(words)
+}
+
+func dump_exprs(b: *StringBuilder, plan: *RelPlan, module: *Ast, files: *Vector<FileSrc>, body: RelBody) -> void {
+    for i in 0..vec_len(body.exprs) {
+        id: int64 = vec_get(body.exprs, i)
+        e: ExprNode = vec_get((*module).exprs, id)
+        c: int64 = unwrap_or(map_get((*plan).expr, id), rc_none())
+        mut class_text: string = own_plan_rc_text(c)
+        if c == rc_leaves() { class_text = leaves_text(plan, id) }
+        mut verdict: string = own_plan_cv_text(unwrap_or(map_get((*plan).consumer, id), 0))
+        if map_has((*plan).consumer_leaves, id) { verdict = verdicts_text(plan, id) }
+        sb_push(b, "  expr " + own_plan_pos(files, e.lo) + " " + class_text + " " + verdict + " `" + own_plan_src(files, e.lo, e.hi) + "`\n")
+    }
+}
+
+// The verdict of each member of a value whose members went to different sinks
+func verdicts_text(plan: *RelPlan, id: int64) -> string {
+    verdicts: *Vector<int64> = unwrap_or(map_get((*plan).consumer_leaves, id), alloc(vec_new()))
+    words: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(verdicts) { vec_push(words, own_plan_cv_text(vec_get(verdicts, i))) }
+    return "(" + joined(words) + ")"
+}
+
+func leaves_text(plan: *RelPlan, id: int64) -> string {
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).expr_leaves, id), alloc(vec_new()))
+    words: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(classes) { vec_push(words, own_plan_rc_text(vec_get(classes, i))) }
+    return "(" + joined(words) + ")"
+}
+
+// A call with written arguments, and each argument's take bit
+func dump_calls(b: *StringBuilder, plan: *RelPlan, module: *Ast, files: *Vector<FileSrc>, body: RelBody) -> void {
+    for i in 0..vec_len(body.calls) {
+        id: int64 = vec_get(body.calls, i)
+        takes: *Vector<bool> = unwrap_or(map_get((*plan).call_take, id), alloc(vec_new()))
+        if vec_len(takes) == 0 { continue }
+        e: ExprNode = vec_get((*module).exprs, id)
+        callee: ExprNode = vec_get((*module).exprs, e.a)
+        words: *Vector<string> = alloc(vec_new())
+        for j in 0..vec_len(takes) {
+            mut word: string = "lent"
+            if vec_get(takes, j) { word = "taken" }
+            vec_push(words, word)
+        }
+        sb_push(b, "  call " + own_plan_pos(files, e.lo) + " " + callee_text(module, files, callee) + ": " + joined(words) + "\n")
+    }
+}
+
+// A callee as written, or, for a call a rewrite made (a do block's bind), the name of
+// the function it calls, since its span is the whole block's
+func callee_text(module: *Ast, files: *Vector<FileSrc>, callee: ExprNode) -> string {
+    text: string = own_plan_src(files, callee.lo, callee.hi)
+    if own_expr_shape(callee.kind) != xs_ident() { return text }
+    name: string = spelling(ast_name(module, callee.a))
+    if str_eq(text, name) || str_len(name) == 0 { return text }
+    return name
+}
+
+func dump_lambdas(b: *StringBuilder, plan: *RelPlan, module: *Ast, files: *Vector<FileSrc>, body: RelBody) -> void {
+    for i in 0..vec_len(body.lambdas) {
+        id: int64 = vec_get(body.lambdas, i)
+        keys: *Vector<string> = unwrap_or(map_get((*plan).capture_keys, id), alloc(vec_new()))
+        classes: *Vector<int64> = unwrap_or(map_get((*plan).capture, id), alloc(vec_new()))
+        words: *Vector<string> = alloc(vec_new())
+        for j in 0..vec_len(keys) {
+            mut c: int64 = 0
+            if j < vec_len(classes) { c = vec_get(classes, j) }
+            vec_push(words, spelling(vec_get(keys, j)) + " " + own_plan_cc_text(c))
+        }
+        mut text: string = "none"
+        if vec_len(words) > 0 { text = joined(words) }
+        sb_push(b, "  captures " + lambda_pos(module, files, id) + ": " + text + "\n")
+    }
+}
+
+func lambda_pos(module: *Ast, files: *Vector<FileSrc>, id: int64) -> string {
+    return "lambda " + own_plan_pos(files, vec_get((*module).exprs, id).lo)
+}
+
+// The refusal each taker site the lowering does not handle yet gives a build that asks
+// for automatic release, at the site, in the order the walk met them
+func dump_takers(b: *StringBuilder, plan: *RelPlan, files: *Vector<FileSrc>, body: RelBody) -> void {
+    if body.is_inert { return }
+    sites: *Vector<RelTaker> = (*plan).taker_sites
+    for i in 0..vec_len(sites) {
+        site: RelTaker = vec_get(sites, i)
+        if !str_eq(site.body, body.name) || own_plan_taker_lowered(site.kind) { continue }
+        sb_push(b, "  release refuses " + own_plan_pos(files, site.lo) + ": " + own_plan_taker_refusal(site.kind) + "\n")
+    }
+}
+
+func joined(words: *Vector<string>) -> string {
+    mut out: string = ""
+    for i in 0..vec_len(words) {
+        if i > 0 { out = out + ", " }
+        out = out + spelling(vec_get(words, i))
+    }
+    return out
+}

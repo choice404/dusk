@@ -1,0 +1,354 @@
+/** ownplanjoin: own_bind_join, the MD7 family of every binding a body declares. A
+ *  binding's family is its initializer under its introduction form, joined with every
+ *  value assigned to it whole, every member stored into it at hop 0 (MD7a), and every
+ *  member a destructuring assignment writes into it. The join step itself is the
+ *  shared one in ownplanbase, the one the summary walk applies as it goes; this walk
+ *  only names the sites, from the body's kept expression modes, and the cross check
+ *  compares what it finds with what the summary walk saw at each read. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownbind
+@import ownmode
+@import ownhit
+@import ownplace
+@import ownrec
+@import ownsumdata
+@import ownsumkeys
+@import ownsumwalk
+@import ownsumunknown
+@import ownsumenter
+@import ownplanbase
+@import ownplan
+
+/** What own_bind_join finds in a body: the family of each binding key, its declared
+ *  type, and the declarations in order. A store inside a lambda of the body never joins
+ *  a family here: a lambda captures by copy, so it writes its own copy or a pointee. */
+export struct PlanJoin {
+    node: OwnSumNode,
+    families: *Map<string, OwnModeTree>,
+    types: *Map<string, int64>,
+    decls: *Vector<RelDecl>,
+}
+
+/** The MD7 family of every binding a body declares, parameters included
+ *  @params env - The summary environment, its identifiers and types
+ *  @params node - The body
+ *  @params modes - The body's expression modes from its last transfer
+ *  @returns {PlanJoin} - The families, types, and declarations */
+export func own_bind_join(env: *OwnModeEnv, node: OwnSumNode, modes: *Map<int64, OwnModeTree>) -> PlanJoin {
+    join: PlanJoin = PlanJoin { node: node, families: alloc(map_new()), types: alloc(map_new()), decls: alloc(vec_new()) }
+    join_parameters(env, node, join)
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 { join_event(env, modes, join, event) }
+    }
+    return join
+}
+
+func join_event(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, event: OwnSumEvent) -> void {
+    if event.kind == ev_pattern() { intro_pattern(env, modes, join, event.id, event.aux); return }
+    if event.kind == ev_for() { intro_for(env, modes, join, event.id); return }
+    if event.kind != ev_leave_stmt() { return }
+    statement: StmtNode = vec_get((*(*env).ast).stmts, event.id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { intro_let(env, modes, join, statement); return }
+    if kind == sk_assign() { join_store(env, modes, join, statement.a, statement.b); return }
+    if kind == sk_assign_op() { join_store(env, modes, join, statement.b, statement.c); return }
+    if kind == sk_dassign() { join_dassign(env, modes, join, statement) }
+}
+
+// A parameter reads borrowed (or plain) in the body, and an async function's taken
+// resource parameter is an owner there (A1)
+func join_parameters(env: *OwnModeEnv, node: OwnSumNode, join: PlanJoin) -> void {
+    for i in 0..vec_len(node.keys) {
+        key: string = vec_get(node.keys, i)
+        declared: int64 = own_plan_param_type(env, node, i)
+        mut m: OwnMode = own_mode_none()
+        if own_sum_type_unknown((*env).ot, declared) || own_has_mode((*env).ot, declared) { m = own_mode_borrowed(own_dset_empty(), own_roots_none(), own_key_none()) }
+        if is_async_owner(env, node, i, declared) { m = own_mode_of(om_owned(), sh_arrived()) }
+        map_put(join.families, key, own_tree_one(m))
+        map_put(join.types, key, declared)
+    }
+}
+
+/** A parameter's type as the body reads it: a method's self is a pointer to its
+ *  receiver (S6a), every other parameter its declared type
+ *  @params env - The summary environment
+ *  @params node - The body
+ *  @params i - The parameter's summary index
+ *  @returns {int64} - The type */
+export func own_plan_param_type(env: *OwnModeEnv, node: OwnSumNode, i: int64) -> int64 {
+    declared: int64 = vec_get(node.types, i)
+    if str_eq(vec_get(node.keys, i), "self") && str_len(node.receiver) > 0 { return ty_ptr((*(*env).ot).ty, declared) }
+    return declared
+}
+
+/** The type of a binding's first read in a body, the type a binder the walk does not
+ *  type takes, as the summary walk reads it; -1 when nothing reads it
+ *  @params env - The summary environment
+ *  @params node - The body
+ *  @params key - The binding's key
+ *  @returns {int64} - The type */
+export func own_plan_read_type(env: *OwnModeEnv, node: OwnSumNode, key: string) -> int64 {
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        if str_eq(unwrap_or(map_get((*env).idents, event.id), ""), key) { return own_expr_ty(env, event.id) }
+    }
+    return -1
+}
+
+func is_async_owner(env: *OwnModeEnv, node: OwnSumNode, i: int64, declared: int64) -> bool {
+    if node.function_id < 0 || !vec_get((*(*env).ast).funcs, node.function_id).is_async { return false }
+    if i >= node.written_count || own_sum_type_unknown((*env).ot, declared) { return false }
+    return own_is_res((*env).ot, declared) && ty_get((*(*env).ot).ty, declared).kind != tyk_ptr()
+}
+
+/** The mode tree an expression had at its last transfer, or one refused leaf when the
+ *  summary kept none, which no reader takes for owned or borrowed
+ *  @params modes - The body's modes
+ *  @params id - The expression
+ *  @returns {OwnModeTree} - The tree */
+export func own_plan_tree_at(modes: *Map<int64, OwnModeTree>, id: int64) -> OwnModeTree {
+    match map_get(modes, id) {
+        Some(tree) => { return tree }
+        None => { return own_tree_one(own_mode_refused(why_none())) }
+    }
+}
+
+func intro_let(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, statement: StmtNode) -> void {
+    module: *Ast = (*env).ast
+    tree: OwnModeTree = own_plan_tree_at(modes, statement.c)
+    for i in 0..statement.b {
+        bind_id: int64 = vec_get((*module).kids, statement.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if is_discard(module, binding.name) { continue }
+        mut declared: int64 = own_sum_type(env, binding.ty)
+        if declared < 0 && statement.b > 1 { declared = member_type(env, own_expr_ty(env, statement.c), i) }
+        if declared < 0 && statement.b == 1 { declared = own_expr_ty(env, statement.c) }
+        key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+        mut member: OwnModeTree = tree
+        if statement.b > 1 { member = member_tree(tree, i) }
+        else { member = converted(env, modes, statement.c, declared) }
+        if (statement.d & 2) != 0 { member = own_sum_ref_tree(member, statement.c) }
+        member = hidden_view(key, member)
+        declare(env, join, 0, key, ast_name(module, binding.name), statement.c, declared, typed_tree(env, member, declared))
+    }
+}
+
+// A binding the compiler made for a rewritten loop's iterand views a named owner it
+// is bound to, the reading the owner check gives such a binding (3.10 item 3, LP5)
+func hidden_view(key: string, tree: OwnModeTree) -> OwnModeTree {
+    m: OwnMode = own_tree_whole(tree)
+    if !starts_with(key, "__") || m.kind != om_owned() || str_len(m.named) == 0 { return tree }
+    return own_tree_one(own_mode_borrowed(m.d, m.roots, m.key))
+}
+
+func declare(env: *OwnModeEnv, join: PlanJoin, kind: int64, key: string, name: string, site: int64, declared: int64, tree: OwnModeTree) -> void {
+    mut lo: int64 = -1
+    if site >= 0 { lo = vec_get((*(*env).ast).exprs, site).lo }
+    map_put(join.families, key, tree)
+    map_put(join.types, key, declared)
+    vec_push(join.decls, RelDecl { key: key, name: name, lo: lo, kind: kind })
+}
+
+// S4, the raw class, and the copy class at a binding: an unknown declared type may hold
+// a resource whatever its value, and a raw binding and a binding whose type has no mode
+// read as no mode
+func typed_tree(env: *OwnModeEnv, tree: OwnModeTree, declared: int64) -> OwnModeTree {
+    if own_sum_type_unknown((*env).ot, declared) { return own_tree_one(own_mode_of(om_owned(), sh_shared())) }
+    if own_class((*env).ot, declared) != oc_raw() && own_has_mode((*env).ot, declared) { return tree }
+    leaves: *Vector<OwnMode> = alloc(vec_new())
+    for i in 0..vec_len(tree.leaves) { vec_push(leaves, own_mode_none()) }
+    return OwnModeTree { leaves: leaves, paths: tree.paths }
+}
+
+// A value read as a binding's type: a fixed array taken as a slice and a value taken
+// as an interface are views of what they convert
+func converted(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, id: int64, want: int64) -> OwnModeTree {
+    tree: OwnModeTree = own_plan_tree_at(modes, id)
+    got: int64 = own_expr_ty(env, id)
+    if want < 0 || got < 0 || want == got || own_sum_type_unknown((*env).ot, got) { return tree }
+    arena: *TyArena = (*(*env).ot).ty
+    is_slice: bool = ty_get(arena, want).kind == tyk_slice() && ty_get(arena, got).kind == tyk_array()
+    is_iface: bool = ty_get(arena, want).kind == tyk_named() && map_has((*(*(*env).ot).sigs).ifaces, ty_name(arena, want))
+    if !is_slice && !is_iface { return tree }
+    m: OwnMode = own_tree_whole(tree)
+    if m.kind == om_refused() { return tree }
+    return own_tree_one(own_mode_borrowed(m.d, m.roots, m.key))
+}
+
+func member_type(env: *OwnModeEnv, declared: int64, index: int64) -> int64 {
+    if declared < 0 { return -1 }
+    arena: *TyArena = (*(*env).ot).ty
+    node: TyNode = ty_get(arena, declared)
+    if node.kind != tyk_tuple() || index >= node.len { return -1 }
+    return vec_get((*arena).kids, node.off + index)
+}
+
+/** The leaves of tuple member i of a tree, their paths taken relative to the member
+ *  @params tree - A tuple's tree
+ *  @params i - The member
+ *  @returns {OwnModeTree} - The member's tree */
+export func member_tree(tree: OwnModeTree, i: int64) -> OwnModeTree {
+    out: OwnModeTree = own_tree_empty()
+    prefix: string = int_to_string(i)
+    for j in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, j)
+        if !str_eq(path, prefix) && !starts_with(path, prefix + ".") { continue }
+        mut rest: string = ""
+        if !str_eq(path, prefix) { rest = substring(path, str_len(prefix) + 1, str_len(path)) }
+        vec_push(out.leaves, vec_get(tree.leaves, j))
+        vec_push(out.paths, rest)
+    }
+    return out
+}
+
+// A payload binder owns its payload only when the subject is an owned temporary with
+// no drop and no place (MV5); a binder of anything else views the subject
+func intro_pattern(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, id: int64, subject: int64) -> void {
+    module: *Ast = (*env).ast
+    pattern: PatternNode = vec_get((*module).patterns, id)
+    if is_variant_name(env, pattern, subject) { return }
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    mode: OwnMode = binder_mode(env, own_tree_whole(own_plan_tree_at(modes, subject)), subject)
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        if str_eq(name, "_") { continue }
+        key: string = own_sum_bind_key(module, name, 1, id)
+        mut declared: int64 = payload_type(env, pattern, subject, i)
+        if declared < 0 { declared = own_plan_read_type(env, join.node, key) }
+        mut m: OwnMode = mode
+        if declared >= 0 && !own_has_mode((*env).ot, declared) && !own_sum_type_unknown((*env).ot, declared) { m = own_mode_none() }
+        declare(env, join, 1, key, name, subject, declared, own_tree_one(m))
+    }
+}
+
+func binder_mode(env: *OwnModeEnv, mode: OwnMode, subject: int64) -> OwnMode {
+    actual: int64 = own_expr_ty(env, subject)
+    is_place, place := own_env_place(env, subject)
+    is_rooted: bool = is_place && str_len(place.root) > 0
+    if is_rooted || mode.kind != om_owned() || own_sum_type_unknown((*env).ot, actual) || own_has_drop((*env).ot, actual) { return own_mode_as_borrow(mode, subject) }
+    return mode
+}
+
+// A bare identifier pattern naming a variant of the subject's enum binds nothing
+func is_variant_name(env: *OwnModeEnv, pattern: PatternNode, subject: int64) -> bool {
+    if pattern.kind != pk_ident() { return false }
+    subject_ty: int64 = own_expr_ty(env, subject)
+    if subject_ty < 0 { return false }
+    owner: string = ty_name((*(*env).ot).ty, subject_ty)
+    return sig_has_variant_in((*(*env).ot).sigs, owner, ast_name((*env).ast, pattern.a))
+}
+
+// The declared type of payload i of a variant pattern, from the enum's signature, or
+// the subject's type for a bare identifier pattern
+func payload_type(env: *OwnModeEnv, pattern: PatternNode, subject: int64, i: int64) -> int64 {
+    subject_ty: int64 = own_expr_ty(env, subject)
+    if pattern.kind == pk_ident() || subject_ty < 0 { return subject_ty }
+    sigs: *TypeSigs = (*(*env).ot).sigs
+    owner: string = ty_name((*(*env).ot).ty, subject_ty)
+    variant: string = ast_name((*env).ast, pattern.a)
+    if !sig_has_variant_in(sigs, owner, variant) { return -1 }
+    vs: VariantSig = sig_variant_for_enum(sigs, owner, variant)
+    if i >= vs.len { return -1 }
+    raw: int64 = sig_ty_at(sigs, TyList { off: vs.off, len: vs.len }, i)
+    return unmangle((*(*env).ot).ty, raw, (*sigs).future_elems)
+}
+
+// A loop's binders view the iterand (LP5)
+func intro_for(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, id: int64) -> void {
+    module: *Ast = (*env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    mode: OwnMode = own_mode_as_borrow(own_tree_whole(own_plan_tree_at(modes, statement.b)), statement.b)
+    declare_binder(env, join, 2, ast_name(module, statement.a), id, statement.b, mode)
+    if statement.d == 0 { return }
+    declare_binder(env, join, 2, ast_name(module, statement.d - 1), id, statement.b, mode)
+}
+
+// A binder typed by its first read, as the summary walk types it
+func declare_binder(env: *OwnModeEnv, join: PlanJoin, kind: int64, name: string, id: int64, site: int64, mode: OwnMode) -> void {
+    key: string = own_sum_bind_key((*env).ast, name, kind, id)
+    declared: int64 = own_plan_read_type(env, join.node, key)
+    mut m: OwnMode = mode
+    if declared >= 0 && !own_has_mode((*env).ot, declared) { m = own_mode_none() }
+    declare(env, join, kind, key, name, site, declared, own_tree_one(m))
+}
+
+// A whole assignment joins the value read as the binding's type (MD7); a store into
+// a member at hop 0 joins the aggregate (MD7a); a store behind a dereference changes
+// no binding of this body
+func join_store(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, target: int64, value: int64) -> void {
+    is_place, place := own_env_place(env, target)
+    if !is_place || !map_has(join.families, place.root) { return }
+    current: OwnModeTree = unwrap_or(map_get(join.families, place.root), own_tree_empty())
+    if vec_len(place.steps) > 0 {
+        if own_place_hops(place) == 0 { join_member(join, place.root, current, own_tree_whole(own_plan_tree_at(modes, value))) }
+        return
+    }
+    declared: int64 = unwrap_or(map_get(join.types, place.root), -1)
+    whole: OwnMode = own_tree_whole(current)
+    old: OwnModeTree = own_tree_one(own_assign_join_old(bind_kind_of(whole), whole.share, whole))
+    incoming: OwnModeTree = converted(env, modes, value, declared)
+    if vec_len(current.leaves) > 1 && vec_len(incoming.leaves) == vec_len(current.leaves) {
+        map_put(join.families, place.root, own_tree_join(current, incoming))
+        return
+    }
+    map_put(join.families, place.root, own_tree_one(own_mode_join(own_tree_whole(old), own_tree_whole(incoming))))
+}
+
+func join_member(join: PlanJoin, key: string, current: OwnModeTree, stored: OwnMode) -> void {
+    whole: OwnMode = own_tree_whole(current)
+    kind: int64 = bind_kind_of(whole)
+    if !own_member_join_applies(kind, -1) || !own_member_join_counts(stored) { return }
+    joined: OwnMode = own_mode_join(own_assign_join_old(kind, whole.share, whole), stored)
+    if own_member_join_keeps(kind, joined) { return }
+    map_put(join.families, key, own_tree_one(joined))
+}
+
+/** The binding kind a family's whole mode stands for, the kind the shared join step
+ *  reads: an owner, a static, a view, or a plain binding
+ *  @params m - The whole mode
+ *  @returns {int64} - A bf_ kind */
+export func bind_kind_of(m: OwnMode) -> int64 {
+    if m.kind == om_owned() { return bf_owner() }
+    if m.kind == om_static() { return bf_static() }
+    if m.kind == om_borrowed() || m.kind == om_refused() { return bf_view() }
+    return bf_plain()
+}
+
+// A destructuring assignment writes member i into target i, and the target's family
+// takes it as a weak update like any other store
+func join_dassign(env: *OwnModeEnv, modes: *Map<int64, OwnModeTree>, join: PlanJoin, statement: StmtNode) -> void {
+    module: *Ast = (*env).ast
+    tree: OwnModeTree = own_plan_tree_at(modes, statement.a)
+    for i in 0..statement.c {
+        target: int64 = vec_get((*module).kids, statement.b + i)
+        e: ExprNode = vec_get((*module).exprs, target)
+        if is_discard(module, e.a) { continue }
+        key: string = unwrap_or(map_get((*env).idents, target), "")
+        if !map_has(join.families, key) { continue }
+        current: OwnModeTree = unwrap_or(map_get(join.families, key), own_tree_empty())
+        member: OwnModeTree = member_tree(tree, i)
+        // A value that yields nothing (every branch left) joins nothing
+        if vec_len(member.leaves) == 0 { continue }
+        if vec_len(current.leaves) == vec_len(member.leaves) { map_put(join.families, key, own_tree_join(current, member)) }
+        else { map_put(join.families, key, own_tree_one(own_mode_join(own_tree_whole(current), own_tree_whole(member)))) }
+    }
+}

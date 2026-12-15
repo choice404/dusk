@@ -1,0 +1,381 @@
+/** ownplansinkx: the expression half of the consumer walk. Each expression takes the
+ *  verdict of its sink, then hands its operands the sinks its own kind gives them: an
+ *  operator, a field base, an index, a condition, and a hole lend; a member of an owned
+ *  literal is taken; a call's argument is taken when the callee's record takes it and
+ *  lent otherwise; try, free, move, await, and a mint take their operands by their own
+ *  rows. It also marks each lambda literal's context and records the taker kinds the
+ *  body's sites use. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownrec
+@import ownroot
+@import ownsumdata
+@import ownplan
+@import ownplanbase
+@import ownplanjoin
+@import ownplantaker
+@import ownplanexpr
+@import ownplansink
+
+/** Records the verdict of an expression at a sink and walks its operands
+ *  @params ctx - The body being built
+ *  @params id - The expression, -1 for none
+ *  @params sink - Its sink
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_expr(ctx: *PlanCtx, id: int64, sink: int64) -> void {
+    if id < 0 { return }
+    record_verdict(ctx, id, sink)
+    sink_operands(ctx, id, sink)
+}
+
+/** Walks a tuple literal whose members each have their own sink, the members of a
+ *  binding's or a result's leaves. The literal is no value of its own there: its
+ *  verdict per member is its member's, and as a whole the strongest of them
+ *  @params ctx - The body being built
+ *  @params id - The tuple literal
+ *  @params sinks - One sink per member
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_tuple(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    verdicts: *Vector<int64> = alloc(vec_new())
+    mut whole: int64 = cv_nothing()
+    for i in 0..e.b {
+        mut sink: int64 = snk_lend()
+        if i < vec_len(sinks) { sink = vec_get(sinks, i) }
+        member: int64 = vec_get((*(*(*ctx).env).ast).kids, e.a + i)
+        own_plan_sink_expr(ctx, member, sink)
+        v: int64 = unwrap_or(map_get((*(*ctx).plan).consumer, member), cv_nothing())
+        vec_push(verdicts, v)
+        whole = stronger_verdict(whole, v)
+    }
+    if own_plan_class_of(ctx, id) == rc_none() { return }
+    map_put((*(*ctx).plan).consumer_leaves, id, verdicts)
+    map_put((*(*ctx).plan).consumer, id, whole)
+}
+
+/** Walks a tuple typed value whose members go to different sinks, a destructured
+ *  temporary: each member gets the verdict of its sink, and the value as a whole the
+ *  strongest of them, a root before a drop before a lend
+ *  @params ctx - The body being built
+ *  @params id - The value
+ *  @params sinks - One sink per member
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_members(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>) -> void {
+    if own_plan_class_of(ctx, id) != rc_leaves() {
+        own_plan_sink_expr(ctx, id, vec_get(sinks, 0))
+        return
+    }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    classes: *Vector<int64> = own_plan_member_classes(ctx, id, vec_len(sinks))
+    verdicts: *Vector<int64> = alloc(vec_new())
+    mut whole: int64 = cv_nothing()
+    for i in 0..vec_len(sinks) {
+        v: int64 = member_verdict(ctx, id, e, vec_get(sinks, i), vec_get(classes, i))
+        if v < 0 { return }
+        vec_push(verdicts, v)
+        whole = stronger_verdict(whole, v)
+    }
+    map_put((*(*ctx).plan).consumer_leaves, id, verdicts)
+    map_put((*(*ctx).plan).consumer, id, whole)
+    sink_operands(ctx, id, snk_lend())
+}
+
+func member_verdict(ctx: *PlanCtx, id: int64, e: ExprNode, sink: int64, c: int64) -> int64 {
+    if c == rc_none() { return cv_nothing() }
+    v: int64 = own_plan_verdict(sink, c)
+    if v >= 0 { return v }
+    own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check refuses")
+    map_put((*(*ctx).plan).consumer, id, 0)
+    return -1
+}
+
+func stronger_verdict(a: int64, b: int64) -> int64 {
+    if a == cv_root() || b == cv_root() { return cv_root() }
+    if a == cv_taken() || b == cv_taken() { return cv_taken() }
+    if a == cv_dropped() || b == cv_dropped() { return cv_dropped() }
+    if a == cv_lent() || b == cv_lent() { return cv_lent() }
+    return cv_nothing()
+}
+
+/** Marks the place a store writes and lends the operands its path evaluates
+ *  @params ctx - The body being built
+ *  @params target - The place expression
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_place(ctx: *PlanCtx, target: int64) -> void {
+    if target < 0 { return }
+    if map_has((*(*ctx).plan).expr, target) { map_put((*(*ctx).plan).consumer, target, cv_place()) }
+    sink_operands(ctx, target, snk_lend())
+}
+
+func record_verdict(ctx: *PlanCtx, id: int64, sink: int64) -> void {
+    if map_has((*ctx).unground, id) {
+        if !is_lending_sink(sink) { own_plan_fail_unground(ctx, id) }
+        return
+    }
+    mut c: int64 = own_plan_class_of(ctx, id)
+    if c == rc_none() { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    // The read of an owner under return moves it, by the shape the owner check reads
+    // too; the owner check knows the name owns its value from its flow, the plan from
+    // the class of the read
+    mode: OwnMode = own_tree_whole(own_plan_tree_at((*ctx).modes, id))
+    if c == rc_owner_read() && sink == snk_return_owned() && own_return_is_implicit_move(own_expr_shape(e.kind), mode) {
+        c = rc_implicit_move()
+        map_put((*(*ctx).plan).expr, id, c)
+    }
+    if c == rc_leaves() { c = leaves_class(ctx, id) }
+    if c == rc_none() { map_put((*(*ctx).plan).consumer, id, cv_nothing()); return }
+    v: int64 = settle(ctx, id, sink, c, own_plan_verdict(sink, c))
+    if v < 0 {
+        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check refuses")
+        // Reported once: the consumer check does not report it again
+        map_put((*(*ctx).plan).consumer, id, 0)
+        return
+    }
+    map_put((*(*ctx).plan).consumer, id, v)
+}
+
+// The sinks that only read their value, where no class decides any release
+func is_lending_sink(sink: int64) -> bool {
+    if sink == snk_lend() || sink == snk_view_bind() || sink == snk_member_view() { return true }
+    return sink == snk_return_view() || sink == snk_tail_view()
+}
+
+// The cells the table refuses that are safe after all: a value of a view or function
+// type is never released (K1, K5), so no sink can free it early or twice; free and move
+// take a member, element, or pointee place they name, zeroing it (MV4, PM2); a mint
+// takes the lambda it mints, whose captures the capture classes judge; and a future or
+// a thread handle has no glue (3.10 item 9), so any sink takes it and none releases it
+func settle(ctx: *PlanCtx, id: int64, sink: int64, c: int64, v: int64) -> int64 {
+    if v >= 0 { return v }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if sink == snk_mint() && own_expr_shape(e.kind) == xs_lambda() { return cv_taken() }
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if own_plan_is_view_type(ctx, ty) { return cv_lent() }
+    if (sink == snk_free() || sink == snk_move()) && is_member_place(e) { return cv_taken() }
+    if own_plan_is_handle_type(ctx, ty) { return cv_taken() }
+    return v
+}
+
+// A field, an element, or a pointee: a place free and move name and zero
+func is_member_place(e: ExprNode) -> bool {
+    shape: int64 = own_expr_shape(e.kind)
+    return shape == xs_field() || shape == xs_index() || (shape == xs_unary() && e.a == uop_deref())
+}
+
+// The class a tuple's consumer is judged by: its strongest leaf, a temporary before a
+// read of an owner, before a view, before a static
+func leaves_class(ctx: *PlanCtx, id: int64) -> int64 {
+    classes: *Vector<int64> = unwrap_or(map_get((*(*ctx).plan).expr_leaves, id), alloc(vec_new()))
+    mut best: int64 = rc_none()
+    for i in 0..vec_len(classes) {
+        c: int64 = vec_get(classes, i)
+        if own_plan_is_temp_class(c) { return rc_temp() }
+        if c == rc_owner_read() { best = rc_owner_read() }
+        if c == rc_view() && best != rc_owner_read() { best = rc_view() }
+        if c == rc_static() && best == rc_none() { best = rc_static() }
+    }
+    return best
+}
+
+func sink_operands(ctx: *PlanCtx, id: int64, sink: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_literal() || shape == xs_str() || shape == xs_ident() || shape == xs_sizeof() || shape == xs_zero() { return }
+    if shape == xs_unary() || shape == xs_incdec() {
+        if shape == xs_unary() { own_plan_sink_expr(ctx, e.b, base_sink(ctx, id, e, sink)) }
+        else { own_plan_sink_expr(ctx, e.a, snk_lend()) }
+        return
+    }
+    if shape == xs_binary() { own_plan_sink_expr(ctx, e.b, snk_lend()); own_plan_sink_expr(ctx, e.c, snk_lend()); return }
+    if shape == xs_field() { own_plan_sink_expr(ctx, e.a, base_sink(ctx, id, e, sink)); return }
+    if shape == xs_index() { own_plan_sink_expr(ctx, e.a, base_sink(ctx, id, e, sink)); own_plan_sink_expr(ctx, e.b, snk_lend()); return }
+    if shape == xs_range() { own_plan_sink_expr(ctx, e.a, snk_lend()); own_plan_sink_expr(ctx, e.b, snk_lend()); return }
+    if shape == xs_tuple() { sink_list(ctx, e.a, e.b, 1, sink); return }
+    if shape == xs_fstr() { sink_list(ctx, e.a, e.b, 1, snk_lend()); return }
+    if shape == xs_array() { sink_list(ctx, e.a, e.b, 1, aggregate_sink(ctx, id)); return }
+    if shape == xs_struct() { sink_list(ctx, e.b + 1, e.c / 2, 2, aggregate_sink(ctx, id)); return }
+    if shape == xs_call() { sink_call(ctx, id, e); return }
+    sink_compound(ctx, id, e, shape)
+}
+
+// The base of a field, an element, or a dereference is lent, but a raw pointer read out
+// of it derives from it: a read of a raw typed member, and every base on the path to
+// one, is a raw conversion of the value it starts from (3.10 item 2)
+func base_sink(ctx: *PlanCtx, id: int64, e: ExprNode, sink: int64) -> int64 {
+    if own_expr_shape(e.kind) == xs_unary() && e.a != uop_deref() { return snk_lend() }
+    if sink == snk_raw_conv() { return snk_raw_conv() }
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if own_expr_shape(e.kind) != xs_unary() && ty >= 0 && own_class((*(*ctx).env).ot, ty) == oc_raw() { return snk_raw_conv() }
+    return snk_lend()
+}
+
+func sink_compound(ctx: *PlanCtx, id: int64, e: ExprNode, shape: int64) -> void {
+    if shape == xs_lambda() {
+        if !map_has((*ctx).lambdas, id) { map_put((*ctx).lambdas, id, lx_plain()) }
+        return
+    }
+    if shape == xs_match() {
+        own_plan_sink_expr(ctx, e.a, snk_lend())
+        own_plan_sink_arms(ctx, e.b, e.c, tail_sink(ctx, id))
+        return
+    }
+    if shape == xs_ifexpr() {
+        own_plan_sink_expr(ctx, e.a, snk_lend())
+        own_plan_sink_block(ctx, e.b, tail_sink(ctx, id))
+        own_plan_sink_block(ctx, e.c, tail_sink(ctx, id))
+        return
+    }
+    if shape == xs_await() { sink_consume(ctx, e.a); return }
+    if shape == xs_collect() { sink_mint(ctx, e.b); return }
+    if shape == xs_try() { sink_try(ctx, e.a); return }
+    own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan met an expression shape it has no sink for")
+}
+
+func sink_list(ctx: *PlanCtx, offset: int64, count: int64, stride: int64, sink: int64) -> void {
+    for i in 0..count {
+        own_plan_sink_expr(ctx, vec_get((*(*(*ctx).env).ast).kids, offset + i * stride), sink)
+    }
+}
+
+// The members of a literal the summary calls owned are taken; of one it calls a view
+// or static (an owned type built of borrowed members, or a view type), lent
+func aggregate_sink(ctx: *PlanCtx, id: int64) -> int64 {
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if ty < 0 || !own_has_mode((*(*ctx).env).ot, ty) { return snk_lend() }
+    c: int64 = own_plan_class_of(ctx, id)
+    if own_plan_is_temp_class(c) { return snk_member_owned() }
+    return snk_member_view()
+}
+
+// The tail of a value block is rooted into the value when the value is owned
+func tail_sink(ctx: *PlanCtx, id: int64) -> int64 {
+    mut c: int64 = own_plan_class_of(ctx, id)
+    if c == rc_leaves() { c = leaves_class(ctx, id) }
+    if c == rc_none() { return snk_lend() }
+    if own_plan_is_temp_class(c) || c == rc_owner_read() { return snk_tail_owned() }
+    return snk_tail_view()
+}
+
+// await, join, and detach consume a handle (T5); a named one is a taker
+func sink_consume(ctx: *PlanCtx, operand: int64) -> void {
+    own_plan_sink_expr(ctx, operand, snk_consume())
+    if names_binding(ctx, operand) {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+        own_plan_note_taker(ctx, tkr_handle_consume(), e.lo, e.hi)
+    }
+}
+
+// A mint takes what reaches it and never releases it; a lambda it mints captures by move
+func sink_mint(ctx: *PlanCtx, operand: int64) -> void {
+    if operand >= 0 && own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, operand).kind) == xs_lambda() {
+        map_put((*ctx).lambdas, operand, lx_mint())
+    }
+    own_plan_sink_expr(ctx, operand, snk_mint())
+}
+
+// try over a named operand moves the error out of the binding on the failing path
+func sink_try(ctx: *PlanCtx, operand: int64) -> void {
+    own_plan_sink_expr(ctx, operand, snk_try())
+    if names_binding(ctx, operand) {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+        own_plan_note_taker(ctx, tkr_try_named(), e.lo, e.hi)
+    }
+}
+
+/** Whether an expression is a bare read of a binding of the body
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {bool} - true for an identifier naming a binding */
+export func names_binding(ctx: *PlanCtx, id: int64) -> bool {
+    if id < 0 { return false }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    return str_len(unwrap_or(map_get((*(*ctx).env).idents, id), "")) > 0
+}
+
+// A call: the callee is lent (a method's receiver is its argument 0), and each argument
+// goes to the sink its parameter's row gives it
+func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
+    callee_shape: int64 = own_expr_shape(callee.kind)
+    is_method: bool = callee_shape == xs_field() && map_has((*env).callees, id)
+    is_named: bool = callee_shape == xs_ident() && !names_binding(ctx, e.a)
+    if is_method || is_named {
+        if map_has((*(*ctx).plan).expr, e.a) { map_put((*(*ctx).plan).consumer, e.a, cv_lent()) }
+    } else {
+        own_plan_sink_expr(ctx, e.a, snk_lend())
+    }
+    name: string = own_callee_name(env, id)
+    base: string = own_plan_call_base(ctx, id)
+    mut shift: int64 = 0
+    if is_method { shift = 1 }
+    takes: *Vector<bool> = alloc(vec_new())
+    for i in 0..e.c + shift {
+        argument: int64 = own_arg_for_param(env, id, i)
+        sink: int64 = argument_sink(ctx, id, name, base, i)
+        own_plan_sink_expr(ctx, argument, sink)
+        if i >= shift { vec_push(takes, is_taking(sink)) }
+        note_argument_takers(ctx, base, argument, sink)
+    }
+    map_put((*(*ctx).plan).call_take, id, takes)
+    vec_push((*ctx).body.calls, id)
+}
+
+func is_taking(sink: int64) -> bool {
+    if sink == snk_take_arg() || sink == snk_free() || sink == snk_consume() { return true }
+    return sink == snk_member_owned() || sink == snk_move()
+}
+
+func argument_sink(ctx: *PlanCtx, id: int64, name: string, base: string, i: int64) -> int64 {
+    special: int64 = builtin_sink(base, i)
+    if special > 0 { return special }
+    if str_len(name) == 0 { return snk_lend() }
+    match map_get((*(*ctx).env).recs, name) {
+        Some(record) => {
+            if i >= own_rec_param_count(record) { return snk_lend() }
+            parameter: OwnParamRec = own_rec_param(record, i)
+            if parameter.take { return snk_take_arg() }
+            return own_plan_raw_sink(ctx, own_arg_for_param((*ctx).env, id, i), parameter.ty, snk_lend())
+        }
+        None => {}
+    }
+    if str_len(variant_owner((*(*(*ctx).env).ot).sigs, name)) > 0 { return aggregate_sink(ctx, id) }
+    return snk_lend()
+}
+
+// The builtins whose operand has a row of its own (6.5 C): free and move take, a
+// handle is consumed, and a raw conversion takes a temporary it derives from
+func builtin_sink(base: string, i: int64) -> int64 {
+    if i != 0 { return 0 }
+    if str_eq(base, "free") || str_eq(base, "debug_free") { return snk_free() }
+    if str_eq(base, "move") { return snk_move() }
+    if str_eq(base, "alloc") { return snk_member_owned() }
+    if str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "void_to_raw") { return snk_raw_conv() }
+    if str_eq(base, "await") || str_eq(base, "await_timeout") || str_eq(base, "try_poll") { return snk_consume() }
+    if str_eq(base, "join") || str_eq(base, "detach") || str_eq(base, "thread_detach") { return snk_consume() }
+    return 0
+}
+
+func note_argument_takers(ctx: *PlanCtx, base: string, argument: int64, sink: int64) -> void {
+    if argument < 0 { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if (str_eq(base, "spawn") || str_eq(base, "submit")) && own_expr_shape(e.kind) == xs_lambda() {
+        map_put((*ctx).lambdas, argument, lx_thread())
+    }
+    if sink == snk_consume() && names_binding(ctx, argument) { own_plan_note_taker(ctx, tkr_handle_consume(), e.lo, e.hi) }
+}

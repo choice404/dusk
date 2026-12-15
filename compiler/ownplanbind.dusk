@@ -1,0 +1,253 @@
+/** ownplanbind: the classes of a body's bindings, parameters, and captures (6.5 A.3,
+ *  A.4, A.6). A binding's class is its own_bind_join family, leaf by leaf; a parameter
+ *  is owned when its record takes it and borrowed otherwise; a capture is moved in for
+ *  a spawn or submit literal, minted under a collector mint, borrowed for any other
+ *  closure, and a copy when it is plain or static. A family that joins an owned value
+ *  with a borrowed one, a minted capture of a borrowed local, and a move of a parameter
+ *  the record does not take are totality errors: each is a refusal the owner check
+ *  should have made first. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownrec
+@import ownsumdata
+@import ownsumwalk
+@import ownsumunknown
+@import ownplan
+@import ownplantaker
+@import ownplanjoin
+@import ownplanexpr
+
+/** Classes every binding the body declares, from its family
+ *  @params ctx - The body being built
+ *  @params join - What own_bind_join found in the body
+ *  @returns {void} - Fills the plan's bind tables */
+export func own_plan_bindings(ctx: *PlanCtx, join: PlanJoin) -> void {
+    for i in 0..vec_len(join.decls) {
+        decl: RelDecl = vec_get(join.decls, i)
+        tree: OwnModeTree = unwrap_or(map_get(join.families, decl.key), own_tree_empty())
+        mut declared: int64 = unwrap_or(map_get(join.types, decl.key), -1)
+        if declared < 0 { declared = own_plan_read_type((*ctx).env, (*ctx).node, decl.key) }
+        classes: *Vector<int64> = alloc(vec_new())
+        for j in 0..vec_len(tree.leaves) {
+            leaf_ty: int64 = leaf_type(ctx, declared, vec_get(tree.paths, j), vec_len(tree.leaves))
+            vec_push(classes, binding_class(ctx, decl, vec_get(tree.leaves, j), leaf_ty))
+        }
+        if vec_len(classes) == 1 { map_put((*(*ctx).plan).bind, decl.key, vec_get(classes, 0)) }
+        else { map_put((*(*ctx).plan).bind_leaves, decl.key, classes) }
+        vec_push((*ctx).body.decls, decl)
+        if decl.kind == 1 && has_owned(classes) { own_plan_note_taker(ctx, tkr_owning_binder(), decl.lo, decl.lo) }
+    }
+}
+
+func has_owned(classes: *Vector<int64>) -> bool {
+    for i in 0..vec_len(classes) {
+        c: int64 = vec_get(classes, i)
+        if c == lc_owned() || c == lc_handle() { return true }
+    }
+    return false
+}
+
+func leaf_type(ctx: *PlanCtx, declared: int64, path: string, count: int64) -> int64 {
+    if count == 1 || declared < 0 { return declared }
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*(*(*ctx).env).ot).ty, declared)
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        if str_eq(leaf.path, path) { return leaf.ty }
+    }
+    return -1
+}
+
+// A family leaf's class, 0 after a totality failure
+func binding_class(ctx: *PlanCtx, decl: RelDecl, m: OwnMode, ty: int64) -> int64 {
+    if m.kind == om_refused() {
+        own_plan_fail(ctx, decl.lo, decl.lo, "internal: '" + decl.name + "' joins an owned value with a borrowed one, and the owner check accepted it; the release plan has no class for it")
+        return 0
+    }
+    if ty >= 0 && !own_sum_type_unknown((*(*ctx).env).ot, ty) && !own_has_mode((*(*ctx).env).ot, ty) { return lc_plain() }
+    if m.kind == om_none() { return lc_plain() }
+    // A view type is never released whatever its mode (K1): a slice a call allocated
+    // holds no glue, so its binding releases nothing
+    if m.kind == om_owned() && own_plan_is_view_type(ctx, ty) { return lc_borrowed() }
+    if m.kind == om_static() { return lc_static() }
+    if m.kind == om_borrowed() { return lc_borrowed() }
+    if ty < 0 || own_sum_type_unknown((*(*ctx).env).ot, ty) {
+        own_plan_fail(ctx, decl.lo, decl.lo, "internal: no ownership record for '" + decl.name + "': it is owned and its type is not known")
+        return 0
+    }
+    if own_plan_is_handle_type(ctx, ty) { return lc_handle() }
+    return lc_owned()
+}
+
+// A store inside a lambda into a binding of this body is not in the binding's family
+/** Classes a body's parameters in summary order: the record's take bit owns one, a
+ *  capture of a lambda reads borrowed inside it, and a parameter with no mode is plain
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the plan's param table and the body's parameter keys */
+export func own_plan_params(ctx: *PlanCtx) -> void {
+    node: OwnSumNode = (*ctx).node
+    classes: *Vector<int64> = alloc(vec_new())
+    first_capture: int64 = vec_len(node.keys) - capture_count(ctx)
+    for i in 0..vec_len(node.keys) {
+        key: string = vec_get(node.keys, i)
+        c: int64 = param_class(ctx, i, own_plan_param_type((*ctx).env, node, i), i >= first_capture)
+        vec_push(classes, c)
+        map_put((*ctx).params, key, c)
+        vec_push((*ctx).body.params, key)
+    }
+    map_put((*(*ctx).plan).param, node.name, classes)
+}
+
+func capture_count(ctx: *PlanCtx) -> int64 {
+    if (*ctx).node.lambda_id < 0 { return 0 }
+    match map_get((*(*ctx).env).captures, (*ctx).node.lambda_id) {
+        Some(keys) => { return vec_len(keys) }
+        None => { return 0 }
+    }
+}
+
+func param_class(ctx: *PlanCtx, i: int64, declared: int64, is_capture: bool) -> int64 {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if declared >= 0 && !own_sum_type_unknown(ot, declared) && !own_has_mode(ot, declared) { return lc_plain() }
+    if is_capture { return lc_borrowed() }
+    match map_get((*(*ctx).env).recs, (*ctx).node.name) {
+        Some(record) => {
+            if i < own_rec_param_count(record) && own_rec_param(record, i).take {
+                if own_plan_is_handle_type(ctx, declared) { return lc_handle() }
+                return lc_owned()
+            }
+        }
+        None => {}
+    }
+    return lc_borrowed()
+}
+
+/** Classes the captures of every lambda literal the body holds
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the plan's capture tables */
+export func own_plan_captures(ctx: *PlanCtx) -> void {
+    lambdas: *Vector<int64> = (*ctx).body.lambdas
+    for i in 0..vec_len(lambdas) {
+        id: int64 = vec_get(lambdas, i)
+        keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, id), alloc(vec_new()))
+        context: int64 = unwrap_or(map_get((*ctx).lambdas, id), lx_plain())
+        classes: *Vector<int64> = alloc(vec_new())
+        for j in 0..vec_len(keys) { vec_push(classes, capture_class(ctx, id, vec_get(keys, j), context)) }
+        map_put((*(*ctx).plan).capture, id, classes)
+        map_put((*(*ctx).plan).capture_keys, id, keys)
+    }
+}
+
+func capture_class(ctx: *PlanCtx, id: int64, key: string, context: int64) -> int64 {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    c: int64 = key_class(ctx, key)
+    if c == lc_plain() || c == lc_static() { return cc_copy() }
+    is_param: bool = map_has((*ctx).params, key)
+    if c == lc_owned() || c == lc_handle() {
+        if context == lx_thread() { own_plan_note_taker(ctx, tkr_thread_capture(), e.lo, e.hi); return cc_moved_in() }
+        if context == lx_mint() { own_plan_note_taker(ctx, tkr_minted_capture(), e.lo, e.hi); return cc_minted() }
+        return cc_borrowed()
+    }
+    // A value whose glue does nothing loses nothing when the minted lambda keeps it
+    if c == lc_borrowed() && context == lx_mint() && own_plan_glue_free((*(*ctx).env).ot, key_type(ctx, key), 0) { return cc_borrowed() }
+    if c == lc_borrowed() && context == lx_mint() {
+        mut what: string = "a borrowed local"
+        if is_param { what = "a parameter its function's record does not take" }
+        own_plan_fail(ctx, e.lo, e.hi, "internal: a minted lambda captures '" + key + "', " + what + "; the owner check should refuse it")
+        return 0
+    }
+    if c == lc_borrowed() { return cc_borrowed() }
+    own_plan_fail(ctx, e.lo, e.hi, "internal: no ownership record for the capture '" + key + "'")
+    return 0
+}
+
+// The type of a key of the body: a parameter's as the body reads it, or a binding's
+func key_type(ctx: *PlanCtx, key: string) -> int64 {
+    node: OwnSumNode = (*ctx).node
+    for i in 0..vec_len(node.keys) {
+        if str_eq(vec_get(node.keys, i), key) { return own_plan_param_type((*ctx).env, node, i) }
+    }
+    return unwrap_or(map_get((*ctx).types, key), -1)
+}
+
+// The class of a key of the body: a parameter's, or a binding's whole class, owned when
+// any leaf of a tuple binding is owned
+func key_class(ctx: *PlanCtx, key: string) -> int64 {
+    if map_has((*ctx).params, key) { return unwrap_or(map_get((*ctx).params, key), 0) }
+    if map_has((*(*ctx).plan).bind, key) { return unwrap_or(map_get((*(*ctx).plan).bind, key), 0) }
+    classes: *Vector<int64> = unwrap_or(map_get((*(*ctx).plan).bind_leaves, key), alloc(vec_new()))
+    if vec_len(classes) == 0 { return 0 }
+    if has_owned(classes) { return lc_owned() }
+    for i in 0..vec_len(classes) { if vec_get(classes, i) == lc_borrowed() { return lc_borrowed() } }
+    return lc_plain()
+}
+
+/** Checks each move the body makes against the classes: a move of a parameter or a
+ *  member of one takes the parameter (S1), so its record must take it; a move of a
+ *  payload binder is a taker the binder lowering must zero
+ *  @params ctx - The body being built
+ *  @returns {void} - Records failures and takers */
+export func own_plan_moves(ctx: *PlanCtx) -> void {
+    calls: *Vector<int64> = (*ctx).body.calls
+    for i in 0..vec_len(calls) {
+        id: int64 = vec_get(calls, i)
+        if !own_plan_is_move(ctx, id) { continue }
+        operand: int64 = own_arg_for_param((*ctx).env, id, 0)
+        if operand < 0 { continue }
+        is_place, place := own_env_place((*ctx).env, operand)
+        if !is_place { continue }
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+        // A move through a dereference zeroes the pointee's member, which the caller's
+        // release then skips, so only the parameter or an inline member of it needs a take
+        if own_place_hops(place) == 0 && map_has((*ctx).params, place.root) && unwrap_or(map_get((*ctx).params, place.root), 0) != lc_owned() && !is_capture_key(ctx, place.root) {
+            own_plan_fail(ctx, e.lo, e.hi, "internal: the body moves the parameter '" + place.root + "', and its record does not take it")
+        }
+        if is_binder(ctx, place.root) { own_plan_note_taker(ctx, tkr_binder_move(), e.lo, e.hi) }
+    }
+}
+
+func is_capture_key(ctx: *PlanCtx, key: string) -> bool {
+    node: OwnSumNode = (*ctx).node
+    first_capture: int64 = vec_len(node.keys) - capture_count(ctx)
+    for i in first_capture..vec_len(node.keys) { if str_eq(vec_get(node.keys, i), key) { return true } }
+    return false
+}
+
+func is_binder(ctx: *PlanCtx, key: string) -> bool {
+    decls: *Vector<RelDecl> = (*ctx).body.decls
+    for i in 0..vec_len(decls) {
+        decl: RelDecl = vec_get(decls, i)
+        if decl.kind == 1 && str_eq(decl.key, key) { return true }
+    }
+    return false
+}
+
+// An expression whose class a failure left out has no consumer to check
+func is_classed(ctx: *PlanCtx, id: int64) -> bool {
+    return map_has((*(*ctx).plan).expr, id)
+}
+
+/** Checks that every expression of resource type the body classed has a consumer
+ *  @params ctx - The body being built
+ *  @returns {void} - Records a failure for each one the walk did not reach */
+export func own_plan_consumers_total(ctx: *PlanCtx) -> void {
+    exprs: *Vector<int64> = (*ctx).body.exprs
+    for i in 0..vec_len(exprs) {
+        id: int64 = vec_get(exprs, i)
+        if map_has((*(*ctx).plan).consumer, id) { continue }
+        if !is_classed(ctx, id) { continue }
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan found no consumer for `" + own_plan_src((*ctx).files, e.lo, e.hi) + "`")
+    }
+}

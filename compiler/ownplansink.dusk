@@ -1,0 +1,342 @@
+/** ownplansink: the consumer of every expression of resource type (6.5 C), and the
+ *  statement half of the walk that finds it. A sink is the place a value goes: a
+ *  binding's initializer, a store, an argument, a member of a literal, a result, a
+ *  block's tail, the operand of free, try, await, or a mint. The verdict is the sink
+ *  table's cell for the sink and the value's class. A cell the table marks as a pair the
+ *  owner check refuses is a totality error here, since the check accepted the program:
+ *  either the check lacks the refusal or the plan misread the site. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownleaf
+@import ownmode
+@import ownroot
+@import ownrec
+@import ownsumdata
+@import ownsumkeys
+@import ownplanbase
+@import ownplan
+@import ownplanjoin
+@import ownplanexpr
+@import ownplansinkx
+
+// The sinks of the table's rows
+export func snk_lend() -> int64 { return 1 }
+export func snk_root_bind() -> int64 { return 2 }
+export func snk_view_bind() -> int64 { return 3 }
+export func snk_drop() -> int64 { return 4 }
+export func snk_root_store() -> int64 { return 5 }
+export func snk_raw_store() -> int64 { return 6 }
+export func snk_take_arg() -> int64 { return 7 }
+export func snk_raw_conv() -> int64 { return 8 }
+export func snk_member_owned() -> int64 { return 9 }
+export func snk_member_view() -> int64 { return 10 }
+export func snk_return_owned() -> int64 { return 11 }
+export func snk_return_view() -> int64 { return 12 }
+export func snk_tail_owned() -> int64 { return 13 }
+export func snk_tail_view() -> int64 { return 14 }
+export func snk_try() -> int64 { return 15 }
+export func snk_free() -> int64 { return 16 }
+export func snk_consume() -> int64 { return 17 }
+export func snk_mint() -> int64 { return 18 }
+export func snk_move() -> int64 { return 19 }
+
+/** The sink table's cell (6.5 C): the verdict for a value of a class at a sink, or -1
+ *  for a pair the owner check refuses
+ *  @params sink - A snk_ row
+ *  @params c - A value class, not rc_none and not rc_leaves
+ *  @returns {int64} - A cv_ verdict, or -1 */
+export func own_plan_verdict(sink: int64, c: int64) -> int64 {
+    if own_plan_is_temp_class(c) { return temp_verdict(sink) }
+    if c == rc_static() { return static_verdict(sink) }
+    if c == rc_view() { return view_verdict(sink) }
+    if c == rc_implicit_move() {
+        if sink == snk_return_owned() { return cv_root() }
+        return -1
+    }
+    return owner_read_verdict(sink)
+}
+
+func temp_verdict(sink: int64) -> int64 {
+    if sink == snk_root_bind() || sink == snk_root_store() || sink == snk_return_owned() || sink == snk_tail_owned() { return cv_root() }
+    if sink == snk_view_bind() || sink == snk_member_view() || sink == snk_return_view() || sink == snk_tail_view() { return -1 }
+    if sink == snk_drop() { return cv_dropped() }
+    if sink == snk_lend() { return cv_lent() }
+    return cv_taken()
+}
+
+func static_verdict(sink: int64) -> int64 {
+    if sink == snk_free() || sink == snk_consume() { return -1 }
+    if is_lending(sink) { return cv_lent() }
+    return cv_nothing()
+}
+
+func view_verdict(sink: int64) -> int64 {
+    if is_lending(sink) || sink == snk_drop() || sink == snk_try() || sink == snk_raw_conv() { return cv_lent() }
+    return -1
+}
+
+func owner_read_verdict(sink: int64) -> int64 {
+    if sink == snk_free() || sink == snk_consume() || sink == snk_move() { return cv_taken() }
+    if is_lending(sink) || sink == snk_drop() || sink == snk_try() || sink == snk_raw_conv() { return cv_lent() }
+    return -1
+}
+
+// The rows whose every cell lends
+func is_lending(sink: int64) -> bool {
+    if sink == snk_lend() || sink == snk_view_bind() || sink == snk_member_view() { return true }
+    return sink == snk_return_view() || sink == snk_tail_view()
+}
+
+/** The text of a sink, for the messages
+ *  @params sink - A snk_ row
+ *  @returns {string} - Its name */
+export func own_plan_sink_text(sink: int64) -> string {
+    if sink == snk_root_bind() { return "an owned binding's initializer" }
+    if sink == snk_view_bind() { return "a borrowed binding's initializer" }
+    if sink == snk_drop() { return "an expression statement" }
+    if sink == snk_root_store() { return "a store into an owning place" }
+    if sink == snk_raw_store() { return "a store across a raw pointer" }
+    if sink == snk_take_arg() { return "a taking argument" }
+    if sink == snk_raw_conv() { return "a raw conversion" }
+    if sink == snk_member_owned() { return "a member of an owned aggregate" }
+    if sink == snk_member_view() { return "a member of a view aggregate" }
+    if sink == snk_return_owned() { return "an owned result" }
+    if sink == snk_return_view() { return "a view result" }
+    if sink == snk_tail_owned() { return "an owned block tail" }
+    if sink == snk_tail_view() { return "a view block tail" }
+    if sink == snk_try() { return "the operand of try" }
+    if sink == snk_free() { return "the operand of free" }
+    if sink == snk_consume() { return "a consumed handle" }
+    if sink == snk_mint() { return "a collector mint" }
+    if sink == snk_move() { return "the operand of move" }
+    return "a lending sink"
+}
+
+/** Walks a body's statements, recording the consumer of each expression
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the plan's consumer table */
+export func own_plan_sinks(ctx: *PlanCtx) -> void {
+    node: OwnSumNode = (*ctx).node
+    own_plan_sink_block(ctx, node.body, body_tail_sink(ctx))
+}
+
+// A body's tail is its result when the body's result has a mode, as the summary reads
+// it; otherwise the tail is a statement
+func body_tail_sink(ctx: *PlanCtx) -> int64 {
+    tail: int64 = own_block_tail((*(*ctx).env).ast, (*ctx).node.body)
+    result: int64 = (*ctx).node.result
+    if tail < 0 || result < 0 || !own_has_mode((*(*ctx).env).ot, result) { return 0 }
+    if own_expr_ty((*ctx).env, tail) != result { return 0 }
+    return return_sink(ctx, "")
+}
+
+/** Walks a block's statements; its tail takes tail_sink when one is given, which a
+ *  value block (an arm or a branch of a value) passes
+ *  @params ctx - The body being built
+ *  @params block - The block
+ *  @params tail_sink - The sink of the tail expression, 0 for a statement block
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_block(ctx: *PlanCtx, block: int64, tail_sink: int64) -> void {
+    if block < 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    b: BlockNode = vec_get((*module).blocks, block)
+    tail: int64 = own_block_tail(module, block)
+    for i in 0..b.len {
+        id: int64 = vec_get((*module).kids, b.off + i)
+        statement: StmtNode = vec_get((*module).stmts, id)
+        if statement.kind == sk_expr() && statement.a == tail && tail_sink > 0 { own_plan_sink_expr(ctx, tail, tail_sink) }
+        else { sink_statement(ctx, statement) }
+    }
+}
+
+func sink_statement(ctx: *PlanCtx, statement: StmtNode) -> void {
+    kind: int64 = statement.kind
+    if kind == sk_let() { sink_let(ctx, statement); return }
+    if kind == sk_assign() { sink_store(ctx, statement.a, statement.b); return }
+    if kind == sk_assign_op() { own_plan_sink_place(ctx, statement.b); own_plan_sink_expr(ctx, statement.c, snk_lend()); return }
+    if kind == sk_dassign() { sink_dassign(ctx, statement); return }
+    if kind == sk_return() { sink_return(ctx, statement.a); return }
+    if kind == sk_defer() || kind == sk_expr() { own_plan_sink_expr(ctx, statement.a, snk_drop()); return }
+    if kind == sk_if() {
+        own_plan_sink_expr(ctx, statement.a, snk_lend())
+        own_plan_sink_block(ctx, statement.b, 0)
+        own_plan_sink_block(ctx, statement.c, 0)
+        return
+    }
+    if kind == sk_while() { own_plan_sink_expr(ctx, statement.a, snk_lend()); own_plan_sink_block(ctx, statement.b, 0); return }
+    if kind == sk_for() { own_plan_sink_expr(ctx, statement.b, snk_lend()); own_plan_sink_block(ctx, statement.c, 0); return }
+    if kind == sk_match() { own_plan_sink_expr(ctx, statement.a, snk_lend()); own_plan_sink_arms(ctx, statement.b, statement.c, 0); return }
+}
+
+/** Walks a match's arm bodies
+ *  @params ctx - The body being built
+ *  @params offset - The arms' kids offset
+ *  @params count - The arm count
+ *  @params tail_sink - The sink of each arm's tail, 0 for a statement match
+ *  @returns {void} - Records the verdicts */
+export func own_plan_sink_arms(ctx: *PlanCtx, offset: int64, count: int64, tail_sink: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..count {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, offset + i))
+        own_plan_sink_block(ctx, arm.body, tail_sink)
+    }
+}
+
+// A binding's initializer: an owned or static binding roots it, a borrowed one lends
+// it, and a tuple literal gives each member the sink of its leaf of the binding
+func sink_let(ctx: *PlanCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    if statement.c < 0 { return }
+    if statement.b != 1 { sink_destructure(ctx, statement); return }
+    bind_id: int64 = vec_get((*module).kids, statement.a)
+    binding: BindNode = vec_get((*module).binds, bind_id)
+    key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+    family: OwnModeTree = unwrap_or(map_get((*ctx).families, key), own_tree_empty())
+    init: ExprNode = vec_get((*module).exprs, statement.c)
+    if own_expr_shape(init.kind) == xs_tuple() && vec_len(family.leaves) > 1 {
+        own_plan_sink_tuple(ctx, statement.c, family_sinks(family, init.b))
+        return
+    }
+    declared: int64 = unwrap_or(map_get((*ctx).types, key), -1)
+    own_plan_sink_expr(ctx, statement.c, own_plan_raw_sink(ctx, statement.c, declared, family_sink(own_tree_whole(family))))
+}
+
+/** The sink of a value written where its type becomes a raw one, a *void or *raw T
+ *  binding, place, parameter, or result: the conversion takes an owned temporary and
+ *  nothing ever releases it (3.10 item 2); anywhere else the sink it would have
+ *  @params ctx - The body being built
+ *  @params value - The value
+ *  @params target - The type it is written as, -1 when unknown
+ *  @params sink - Its sink otherwise
+ *  @returns {int64} - The sink */
+export func own_plan_raw_sink(ctx: *PlanCtx, value: int64, target: int64, sink: int64) -> int64 {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if value < 0 || target < 0 || own_class(ot, target) != oc_raw() { return sink }
+    actual: int64 = own_plan_expr_type(ctx, value)
+    if actual < 0 || own_class(ot, actual) == oc_raw() || !own_has_mode(ot, actual) { return sink }
+    return snk_raw_conv()
+}
+
+/** The sink a binding of a family gives its initializer
+ *  @params m - The family's whole mode
+ *  @returns {int64} - The sink */
+export func family_sink(m: OwnMode) -> int64 {
+    if m.kind == om_owned() || m.kind == om_static() { return snk_root_bind() }
+    if m.kind == om_borrowed() { return snk_view_bind() }
+    return snk_lend()
+}
+
+// The sink of each member of a tuple literal bound to a tuple binding
+func family_sinks(family: OwnModeTree, count: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..count { vec_push(out, family_sink(own_tree_whole(member_tree(family, i)))) }
+    return out
+}
+
+// A destructuring let: each member goes to the sink of its binding, and a `_` member
+// of a temporary is dropped with the statement (3.10 item 16); a tuple literal hands
+// each member its sink, and any other value gets one verdict per member
+func sink_destructure(ctx: *PlanCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    sinks: *Vector<int64> = alloc(vec_new())
+    for i in 0..statement.b {
+        bind_id: int64 = vec_get((*module).kids, statement.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
+        m: OwnMode = own_tree_whole(unwrap_or(map_get((*ctx).families, key), own_tree_empty()))
+        if is_discard(module, binding.name) { vec_push(sinks, snk_drop()) }
+        else { vec_push(sinks, family_sink(m)) }
+    }
+    init: ExprNode = vec_get((*module).exprs, statement.c)
+    if own_expr_shape(init.kind) == xs_tuple() { own_plan_sink_tuple(ctx, statement.c, sinks); return }
+    own_plan_sink_members(ctx, statement.c, sinks)
+}
+
+// A store: the place is evaluated, then the value goes to a raw slot, an owning place,
+// or a view place, by the place's path and the binding or type it writes
+func sink_store(ctx: *PlanCtx, target: int64, value: int64) -> void {
+    own_plan_sink_place(ctx, target)
+    sink: int64 = store_sink(ctx, target)
+    if sink == snk_raw_store() { own_plan_sink_expr(ctx, value, sink); return }
+    own_plan_sink_expr(ctx, value, own_plan_raw_sink(ctx, value, own_plan_expr_type(ctx, target), sink))
+}
+
+func store_sink(ctx: *PlanCtx, target: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    if own_place_crosses_raw((*env).ast, (*(*env).ot).ty, (*env).expr_ty, target) { return snk_raw_store() }
+    // A store into a binding, or inline into a member of one (no dereference on the
+    // path), takes the sink of the binding's family, which MD7 joined the value into
+    is_place, place := own_env_place(env, target)
+    if is_place && own_place_hops(place) == 0 {
+        key: string = place.root
+        if map_has((*ctx).families, key) {
+            m: OwnMode = own_tree_whole(unwrap_or(map_get((*ctx).families, key), own_tree_empty()))
+            if m.kind == om_owned() || m.kind == om_static() { return snk_root_store() }
+            if m.kind == om_borrowed() { return snk_view_bind() }
+            return snk_lend()
+        }
+    }
+    ty: int64 = own_plan_expr_type(ctx, target)
+    if ty < 0 { return snk_lend() }
+    c: int64 = own_class((*env).ot, ty)
+    if c == oc_owned() { return snk_root_store() }
+    if c == oc_view() || c == oc_func() { return snk_view_bind() }
+    return snk_lend()
+}
+
+func sink_dassign(ctx: *PlanCtx, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    mut sink: int64 = snk_view_bind()
+    for i in 0..statement.c {
+        target: int64 = vec_get((*module).kids, statement.b + i)
+        own_plan_sink_place(ctx, target)
+        if store_sink(ctx, target) == snk_root_store() { sink = snk_root_store() }
+    }
+    own_plan_sink_expr(ctx, statement.a, sink)
+}
+
+// A return moves its value into the result: an owned result leaf roots it, and a bare
+// read of an owner there is the implicit move (MV5); a view result lends it
+func sink_return(ctx: *PlanCtx, value: int64) -> void {
+    if value < 0 { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
+    if own_expr_shape(e.kind) == xs_tuple() && result_leaf_count(ctx) > 1 {
+        sinks: *Vector<int64> = alloc(vec_new())
+        for i in 0..e.b { vec_push(sinks, return_sink(ctx, int_to_string(i))) }
+        own_plan_sink_tuple(ctx, value, sinks)
+        return
+    }
+    own_plan_sink_expr(ctx, value, own_plan_raw_sink(ctx, value, (*ctx).node.result, return_sink(ctx, "")))
+}
+
+func result_leaf_count(ctx: *PlanCtx) -> int64 {
+    match map_get((*(*ctx).env).recs, (*ctx).node.name) {
+        Some(record) => { return vec_len((*record).results) }
+        None => { return 0 }
+    }
+}
+
+// The sink of the result leaves under a member path, "" for every leaf: owned when any
+// of them is owned
+func return_sink(ctx: *PlanCtx, prefix: string) -> int64 {
+    match map_get((*(*ctx).env).recs, (*ctx).node.name) {
+        Some(record) => {
+            results: *Vector<OwnResultRec> = (*record).results
+            for i in 0..vec_len(results) {
+                leaf: OwnResultRec = vec_get(results, i)
+                is_under: bool = str_len(prefix) == 0 || str_eq(leaf.path, prefix) || starts_with(leaf.path, prefix + ".")
+                if is_under && leaf.mode == om_owned() { return snk_return_owned() }
+            }
+        }
+        None => {}
+    }
+    return snk_return_view()
+}

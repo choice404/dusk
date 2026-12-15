@@ -1,0 +1,355 @@
+/** ownplanexpr: the value class of every expression of resource type in a body (6.5
+ *  A.2), read off the body's expression modes. An owned leaf with a name is a read of
+ *  an owner, one made by move is a move, a future or a thread is a handle, and any
+ *  other owned leaf is a temporary; static, borrowed, and none map to themselves. A
+ *  refused leaf, and an expression of resource type with no mode at all, is a totality
+ *  error: neither is ever read as owned or as borrowed. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownrec
+@import ownsumdata
+@import ownsumwalk
+@import ownsumidentity
+@import ownplan
+@import ownplanjoin
+
+/** Classes every expression of a body outside its lambdas, and lists the body's own
+ *  lambda literals
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the plan's expr tables and the body's expression list */
+export func own_plan_classify(ctx: *PlanCtx) -> void {
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
+    names: *Map<int64, bool> = alloc(map_new())
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() {
+            if depth == 0 { vec_push((*ctx).body.lambdas, event.id) }
+            depth++
+        }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 && event.kind == ev_enter_expr() {
+            note_callee(ctx, names, event.id)
+            if !map_has(names, event.id) { classify(ctx, event.id) }
+        }
+    }
+    map_free(names)
+    free(names)
+}
+
+// The callee of a call that names a function or a method is a name, not a value: the
+// call is the value, so the name has no class and no consumer
+func note_callee(ctx: *PlanCtx, names: *Map<int64, bool>, id: int64) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_call() { return }
+    callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
+    shape: int64 = own_expr_shape(callee.kind)
+    is_method: bool = shape == xs_field() && map_has((*env).callees, id)
+    is_named: bool = shape == xs_ident() && is_free_name(env, e.a)
+    is_qualified: bool = shape == xs_field() && is_free_name(env, callee.a)
+    if is_method || is_named || is_qualified { map_put(names, e.a, true) }
+}
+
+// What holds nothing to release whatever the type table says of it: a range, an empty
+// array literal, a free name (a function, or the type or variant of a qualified path),
+// a literal and its negation, a value that never arrives (every branch leaves), and a
+// value the summary gave no mode
+func is_no_value(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_range() || shape == xs_literal() || is_free_name(env, id) || is_variant_path(env, e) { return true }
+    if shape == xs_array() && e.b == 0 { return true }
+    if shape == xs_unary() && e.a != uop_deref() && own_expr_shape(vec_get((*(*env).ast).exprs, e.b).kind) == xs_literal() { return true }
+    if shape == xs_ident() && is_discard((*env).ast, e.a) { return true }
+    if is_ignore_call(env, e) { return true }
+    if !map_has((*ctx).modes, id) { return false }
+    tree: OwnModeTree = own_plan_tree_at((*ctx).modes, id)
+    for i in 0..vec_len(tree.leaves) {
+        if vec_get(tree.leaves, i).kind != om_none() { return false }
+    }
+    return true
+}
+
+// x.ignore(), the must handle discard, which yields nothing whatever x's type
+func is_ignore_call(env: *OwnModeEnv, e: ExprNode) -> bool {
+    if own_expr_shape(e.kind) != xs_call() || e.c != 0 { return false }
+    callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
+    return own_expr_shape(callee.kind) == xs_field() && str_eq(ast_name((*env).ast, callee.b), "ignore")
+}
+
+// A field read whose base is a free name: a variant with no payload, `Sel.A`
+func is_variant_path(env: *OwnModeEnv, e: ExprNode) -> bool {
+    return own_expr_shape(e.kind) == xs_field() && is_free_name(env, e.a)
+}
+
+// An identifier that names no binding: a function, a type, or a variant
+func is_free_name(env: *OwnModeEnv, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    return str_len(unwrap_or(map_get((*env).idents, id), "")) == 0
+}
+
+func classify(ctx: *PlanCtx, id: int64) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if ty < 0 { classify_untyped(ctx, id, e); return }
+    if is_no_value(ctx, id, e) { return }
+    if own_class((*env).ot, ty) == oc_unground() {
+        // Its class waits for its sink: a lending one needs none, any other fails
+        map_put((*ctx).unground, id, true)
+        return
+    }
+    if !own_has_mode((*env).ot, ty) { return }
+    if !map_has((*ctx).modes, id) {
+        fail_at(ctx, e, "has no mode in its body's summary")
+        return
+    }
+    tree: OwnModeTree = own_plan_tree_at((*ctx).modes, id)
+    if ty_get((*(*env).ot).ty, ty).kind == tyk_tuple() { classify_leaves(ctx, id, e, tree); return }
+    c: int64 = leaf_class(ctx, id, e, own_tree_whole(tree), ty)
+    if c < 0 { return }
+    map_put((*(*ctx).plan).expr, id, c)
+    if c != rc_none() { vec_push((*ctx).body.exprs, id) }
+}
+
+// An expression the type table does not type: a callee's name, a variant's, a method
+// selector. One whose mode is owned would be a resource nothing classes
+func classify_untyped(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
+    if !map_has((*ctx).modes, id) || is_no_value(ctx, id, e) { return }
+    m: OwnMode = own_tree_whole(own_plan_tree_at((*ctx).modes, id))
+    if m.kind == om_owned() { fail_at(ctx, e, "is owned and has no type in the ground table") }
+}
+
+func classify_leaves(ctx: *PlanCtx, id: int64, e: ExprNode, tree: OwnModeTree) -> void {
+    classes: *Vector<int64> = alloc(vec_new())
+    mut has_mode: bool = false
+    for i in 0..vec_len(tree.leaves) {
+        c: int64 = leaf_class(ctx, id, e, vec_get(tree.leaves, i), -1)
+        if c < 0 { return }
+        if c != rc_none() { has_mode = true }
+        vec_push(classes, c)
+    }
+    map_put((*(*ctx).plan).expr_leaves, id, classes)
+    map_put((*(*ctx).plan).expr, id, rc_leaves())
+    if has_mode { vec_push((*ctx).body.exprs, id) }
+}
+
+// The class of one leaf, -1 after a totality failure
+func leaf_class(ctx: *PlanCtx, id: int64, e: ExprNode, m: OwnMode, ty: int64) -> int64 {
+    if m.kind == om_refused() {
+        fail_at(ctx, e, "is refused by the owner base")
+        return -1
+    }
+    if m.kind == om_none() { return rc_none() }
+    if m.kind == om_static() { return rc_static() }
+    if m.kind == om_borrowed() { return rc_view() }
+    if m.kind != om_owned() {
+        fail_at(ctx, e, "has a mode the release plan has no class for")
+        return -1
+    }
+    if own_plan_is_move(ctx, id) { return rc_move() }
+    if str_len(m.named) > 0 { return rc_owner_read() }
+    if ty >= 0 && own_plan_is_handle_type(ctx, ty) { return rc_handle() }
+    return rc_temp()
+}
+
+/** An expression's type: the ground table's, or for a read of a binding the table left
+ *  out, the binding's type, and for a dereference of such a read its pointee
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {int64} - The type, -1 when neither gives one */
+export func own_plan_expr_type(ctx: *PlanCtx, id: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    ty: int64 = own_expr_ty(env, id)
+    if ty >= 0 && own_class((*env).ot, ty) != oc_unground() { return ty }
+    known: int64 = fallback_type(ctx, id)
+    if known >= 0 && own_class((*env).ot, known) != oc_unground() { return known }
+    return ty
+}
+
+// The type a read of a binding, a dereference of one, or a call of a function with a
+// record has by its declaration
+func fallback_type(ctx: *PlanCtx, id: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, id), "")
+        return unwrap_or(map_get((*ctx).types, key), -1)
+    }
+    if shape == xs_call() { return record_type(ctx, id) }
+    if shape != xs_unary() || e.a != uop_deref() { return -1 }
+    pointer: int64 = own_plan_expr_type(ctx, e.b)
+    if pointer < 0 { return -1 }
+    node: TyNode = ty_get((*(*env).ot).ty, pointer)
+    if node.kind != tyk_ptr() { return -1 }
+    return node.a
+}
+
+// The declared result of the function a call names, when its record has one leaf
+func record_type(ctx: *PlanCtx, id: int64) -> int64 {
+    name: string = own_callee_name((*ctx).env, id)
+    if str_len(name) == 0 { return -1 }
+    match map_get((*(*ctx).env).recs, name) {
+        Some(record) => {
+            if own_rec_result_count(record) != 1 { return -1 }
+            leaf: OwnResultRec = own_rec_result(record, 0)
+            if str_len(leaf.path) > 0 { return -1 }
+            return leaf.ty
+        }
+        None => { return -1 }
+    }
+}
+
+/** The class of each member of a tuple typed expression, the strongest of its leaves
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @params count - The member count
+ *  @returns {*Vector<int64>} - One class per member */
+export func own_plan_member_classes(ctx: *PlanCtx, id: int64, count: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    classes: *Vector<int64> = unwrap_or(map_get((*(*ctx).plan).expr_leaves, id), alloc(vec_new()))
+    tree: OwnModeTree = own_plan_tree_at((*ctx).modes, id)
+    for i in 0..count {
+        prefix: string = int_to_string(i)
+        mut best: int64 = rc_none()
+        for j in 0..vec_len(tree.paths) {
+            path: string = vec_get(tree.paths, j)
+            if j >= vec_len(classes) || (!str_eq(path, prefix) && !starts_with(path, prefix + ".")) { continue }
+            best = own_plan_stronger(best, vec_get(classes, j))
+        }
+        vec_push(out, best)
+    }
+    return out
+}
+
+/** The stronger of two classes at one consumer: a temporary before a read of an owner,
+ *  before a view, before a static
+ *  @params a - A class
+ *  @params b - A class
+ *  @returns {int64} - The stronger */
+export func own_plan_stronger(a: int64, b: int64) -> int64 {
+    if own_plan_is_temp_class(a) || own_plan_is_temp_class(b) { return rc_temp() }
+    if a == rc_owner_read() || b == rc_owner_read() { return rc_owner_read() }
+    if a == rc_view() || b == rc_view() { return rc_view() }
+    if a == rc_static() || b == rc_static() { return rc_static() }
+    return rc_none()
+}
+
+/** Whether a type is a future or a thread handle, whose value a taker consumes
+ *  @params ctx - The body being built
+ *  @params ty - The type
+ *  @returns {bool} - true for a handle */
+export func own_plan_is_handle_type(ctx: *PlanCtx, ty: int64) -> bool {
+    if ty < 0 { return false }
+    k: int64 = ty_get((*(*(*ctx).env).ot).ty, ty).kind
+    return k == tyk_future() || k == tyk_thread()
+}
+
+/** Whether a type is of class view or function, which no release ever frees (K1, K5)
+ *  @params ctx - The body being built
+ *  @params ty - The type, -1 for none
+ *  @returns {bool} - true for a view or a function type */
+export func own_plan_is_view_type(ctx: *PlanCtx, ty: int64) -> bool {
+    if ty < 0 { return false }
+    c: int64 = own_class((*(*ctx).env).ot, ty)
+    return c == oc_view() || c == oc_func()
+}
+
+/** Whether no release ever frees anything a value of a type holds (4.1): a plain or
+ *  raw value, a view, a closure, a collected value, a future, a thread handle, and an
+ *  aggregate of those with no drop of its own
+ *  @params ot - The class tables
+ *  @params ty - The type
+ *  @params depth - The nesting walked so far
+ *  @returns {bool} - true when the type's glue would do nothing */
+export func own_plan_glue_free(ot: *OwnTypes, ty: int64, depth: int64) -> bool {
+    if ty < 0 || depth > 16 { return false }
+    c: int64 = own_class(ot, ty)
+    if c == oc_copy() || c == oc_raw() || c == oc_view() || c == oc_func() { return true }
+    if c == oc_unground() { return false }
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    if n.kind == tyk_collector() || n.kind == tyk_future() || n.kind == tyk_thread() { return true }
+    if n.kind == tyk_array() { return own_plan_glue_free(ot, n.a, depth + 1) }
+    if n.kind != tyk_tuple() && (n.kind != tyk_named() || own_name_has_drop(ot, ty_name(arena, ty))) { return false }
+    members: *Vector<int64> = member_types(ot, ty)
+    for i in 0..vec_len(members) {
+        if !own_plan_glue_free(ot, vec_get(members, i), depth + 1) { return false }
+    }
+    return true
+}
+
+// The members of a tuple or of a declared struct or enum
+func member_types(ot: *OwnTypes, ty: int64) -> *Vector<int64> {
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    if n.kind != tyk_tuple() { return own_member_types(ot, ty_name(arena, ty)) }
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..n.len { vec_push(out, vec_get((*arena).kids, n.off + i)) }
+    return out
+}
+
+/** The builtin a call names, with its library spelling resolved, or "" for any other
+ *  expression or a call of a function value
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {string} - The base name */
+export func own_plan_call_base(ctx: *PlanCtx, id: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_call() { return "" }
+    name: string = own_callee_name((*ctx).env, id)
+    if str_len(name) == 0 { return "" }
+    return own_sum_builtin_name((*ctx).node.builtin_names, name)
+}
+
+/** Whether an expression is a call of move
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {bool} - true for move(...) */
+export func own_plan_is_move(ctx: *PlanCtx, id: int64) -> bool {
+    return str_eq(own_plan_call_base(ctx, id), "move")
+}
+
+/** Fails an expression of a type the table left unknown at a sink that would take,
+ *  root, or drop it, where its class would decide a release
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {void} - Records the failure */
+export func own_plan_fail_unground(ctx: *PlanCtx, id: int64) -> void {
+    fail_at(ctx, vec_get((*(*(*ctx).env).ast).exprs, id), "has a type that is not ground, and its consumer would release or take it")
+}
+
+func fail_at(ctx: *PlanCtx, e: ExprNode, what: string) -> void {
+    own_plan_fail(ctx, e.lo, e.hi, "internal: no ownership record for `" + own_plan_src((*ctx).files, e.lo, e.hi) + "`: it " + what)
+}
+
+/** The value class the plan holds for an expression, rc_none when it holds none
+ *  @params ctx - The body being built
+ *  @params id - The expression
+ *  @returns {int64} - The class */
+export func own_plan_class_of(ctx: *PlanCtx, id: int64) -> int64 {
+    if id < 0 { return rc_none() }
+    return unwrap_or(map_get((*(*ctx).plan).expr, id), rc_none())
+}
+
+/** Whether a class is a value the plan treats as a temporary at a sink: a temporary, a
+ *  move, or a handle
+ *  @params c - A value class
+ *  @returns {bool} - true for one */
+export func own_plan_is_temp_class(c: int64) -> bool {
+    return c == rc_temp() || c == rc_move() || c == rc_handle()
+}

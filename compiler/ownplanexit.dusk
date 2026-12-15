@@ -1,0 +1,181 @@
+/** ownplanexit: the static form of each exit's release list (3.2, DR2, DR3). A binding
+ *  joins its block's list when its initializer finishes, a defer when its statement
+ *  runs, an owning payload binder when its arm is entered, and a taken parameter joins
+ *  the function's list at entry. An exit runs, innermost block first, each list it
+ *  leaves in reverse order of joining: a return and a failing try leave every block, a
+ *  break or a continue the blocks of its loop, and a block's end its own list. Codegen
+ *  places the releases the same way, from its scope tables at each exit site. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownsumdata
+@import ownsumkeys
+@import ownsumwalk
+@import ownplan
+
+// The walk's state: one list per open scope, the scope depth each open loop started
+// at, the exits found, and the start of the last expression it passed
+struct ExitWalk {
+    scopes: *Vector<*Vector<string>>,
+    loops: *Vector<int64>,
+    out: *Vector<RelExit>,
+    last_lo: int64,
+}
+
+/** Finds every exit of a body and the static list it runs
+ *  @params ctx - The body being built
+ *  @returns {void} - Fills the body's exits */
+export func own_plan_exits(ctx: *PlanCtx) -> void {
+    walk: *ExitWalk = alloc(ExitWalk { scopes: alloc(vec_new()), loops: alloc(vec_new()), out: (*ctx).body.exits, last_lo: (*ctx).body.lo })
+    vec_push((*walk).scopes, taken_params(ctx))
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 && event.kind != ev_leave_lambda() { exit_event(ctx, walk, event) }
+    }
+    free(walk)
+}
+
+func taken_params(ctx: *PlanCtx) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    keys: *Vector<string> = (*ctx).body.params
+    for i in 0..vec_len(keys) {
+        c: int64 = unwrap_or(map_get((*ctx).params, vec_get(keys, i)), 0)
+        if c == lc_owned() || c == lc_handle() { vec_push(out, vec_get(keys, i)) }
+    }
+    return out
+}
+
+func exit_event(ctx: *PlanCtx, walk: *ExitWalk, event: OwnSumEvent) -> void {
+    if event.kind == ev_enter_scope() { vec_push((*walk).scopes, alloc(vec_new())); return }
+    if event.kind == ev_leave_scope() { leave_scope(ctx, walk, event.id); return }
+    if event.kind == ev_enter_stmt() { enter_statement(ctx, walk, event.id); return }
+    if event.kind == ev_leave_stmt() { leave_statement(ctx, walk, event.id); return }
+    if event.kind == ev_pattern() { join_binders(ctx, walk, event.id); return }
+    if event.kind == ev_leave_expr() {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, event.id)
+        (*walk).last_lo = e.lo
+        if own_expr_shape(e.kind) == xs_try() { exit_to(walk, ex_try(), e.lo, 0, true) }
+    }
+}
+
+func enter_statement(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
+    statement: StmtNode = vec_get((*(*(*ctx).env).ast).stmts, id)
+    if statement.kind == sk_while() || statement.kind == sk_for() { vec_push((*walk).loops, vec_len((*walk).scopes)) }
+}
+
+func leave_statement(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    kind: int64 = statement.kind
+    if kind == sk_let() { join_let(ctx, walk, statement); return }
+    if kind == sk_defer() { join_name(walk, "defer " + own_plan_pos((*ctx).files, expr_lo(ctx, statement.a, (*walk).last_lo))); return }
+    if kind == sk_return() && statement.a >= 0 { exit_to(walk, ex_return(), expr_lo(ctx, statement.a, 0), 0, true); return }
+    if kind == sk_return() { exit_to(walk, ex_return(), (*walk).last_lo, 0, false); return }
+    if kind == sk_break() || kind == sk_continue() {
+        mut exit_kind: int64 = ex_break()
+        if kind == sk_continue() { exit_kind = ex_continue() }
+        exit_to(walk, exit_kind, (*walk).last_lo, loop_depth(walk), false)
+        return
+    }
+    if kind == sk_while() || kind == sk_for() { vec_pop((*walk).loops) }
+}
+
+func expr_lo(ctx: *PlanCtx, id: int64, fallback: int64) -> int64 {
+    if id < 0 { return fallback }
+    return vec_get((*(*(*ctx).env).ast).exprs, id).lo
+}
+
+func loop_depth(walk: *ExitWalk) -> int64 {
+    if vec_len((*walk).loops) == 0 { return 0 }
+    return vec_get((*walk).loops, vec_len((*walk).loops) - 1)
+}
+
+// A block's end runs its own list, unless its last statement already left it; the
+// body's own block also runs the function's list of taken parameters
+func leave_scope(ctx: *PlanCtx, walk: *ExitWalk, block: int64) -> void {
+    count: int64 = vec_len((*walk).scopes)
+    if !is_terminated(ctx, block) {
+        mut floor: int64 = count - 1
+        if block == (*ctx).node.body { floor = count - 2 }
+        exit_to(walk, ex_end(), (*walk).last_lo, floor, false)
+    }
+    vec_pop((*walk).scopes)
+}
+
+func is_terminated(ctx: *PlanCtx, block: int64) -> bool {
+    if block < 0 { return false }
+    module: *Ast = (*(*ctx).env).ast
+    b: BlockNode = vec_get((*module).blocks, block)
+    if b.len == 0 { return false }
+    last: StmtNode = vec_get((*module).stmts, vec_get((*module).kids, b.off + b.len - 1))
+    return last.kind == sk_return() || last.kind == sk_break() || last.kind == sk_continue()
+}
+
+// Records an exit that runs the lists of the scopes from the innermost down to floor;
+// is_at says lo is the exit's own expression, and not the last one before it
+func exit_to(walk: *ExitWalk, kind: int64, lo: int64, floor: int64, is_at: bool) -> void {
+    names: *Vector<string> = alloc(vec_new())
+    mut i: int64 = vec_len((*walk).scopes) - 1
+    while i >= floor && i >= 0 {
+        scope: *Vector<string> = vec_get((*walk).scopes, i)
+        mut j: int64 = vec_len(scope) - 1
+        while j >= 0 {
+            vec_push(names, vec_get(scope, j))
+            j--
+        }
+        i--
+    }
+    if vec_len(names) == 0 { return }
+    mut hi: int64 = lo
+    if !is_at { hi = -1 }
+    vec_push((*walk).out, RelExit { kind: kind, lo: lo, hi: hi, names: names })
+}
+
+func join_name(walk: *ExitWalk, name: string) -> void {
+    vec_push(vec_get((*walk).scopes, vec_len((*walk).scopes) - 1), name)
+}
+
+func join_let(ctx: *PlanCtx, walk: *ExitWalk, statement: StmtNode) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..statement.b {
+        bind_id: int64 = vec_get((*module).kids, statement.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if is_discard(module, binding.name) { continue }
+        name: string = ast_name(module, binding.name)
+        join_key(ctx, walk, own_sum_bind_key(module, name, 0, bind_id), name)
+    }
+}
+
+func join_binders(ctx: *PlanCtx, walk: *ExitWalk, id: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        join_key(ctx, walk, own_sum_bind_key(module, name, 1, id), name)
+    }
+}
+
+// A binding joins when its class, or a leaf's, is owned
+func join_key(ctx: *PlanCtx, walk: *ExitWalk, key: string, name: string) -> void {
+    plan: *RelPlan = (*ctx).plan
+    if map_has((*plan).bind, key) {
+        c: int64 = unwrap_or(map_get((*plan).bind, key), 0)
+        if c == lc_owned() || c == lc_handle() { join_name(walk, name) }
+        return
+    }
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
+    for i in 0..vec_len(classes) {
+        c: int64 = vec_get(classes, i)
+        if c == lc_owned() || c == lc_handle() { join_name(walk, name + "." + int_to_string(i)) }
+    }
+}

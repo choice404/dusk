@@ -1,0 +1,260 @@
+/** ownplan: the release plan's data and its vocabulary. The plan is a set of side
+ *  tables keyed by the ground module's ids, built from the owner base and the
+ *  summaries alone (the K and S layers), never from the owner check's flow state, so a
+ *  change to how precisely the check judges views cannot move a release. Each table
+ *  holds what codegen will read: the class of every binding leaf and parameter, the
+ *  value class of every expression of resource type, the take bit of every argument,
+ *  the class of every capture, and the consumer of every expression. A missing or
+ *  refused entry is an internal error with a site, never read as owned or borrowed. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownleaf
+@import ownmode
+@import ownsumdata
+
+/** One exit site's static release list: the owned bindings and the defers in scope
+ *  there, in the order they run (the reverse of joining), innermost block first. kind
+ *  is an ex_ constant; lo is the exit's own expression, or, with hi -1, the last
+ *  expression evaluated before an exit that has none. */
+export struct RelExit { kind: int64, lo: int64, hi: int64, names: *Vector<string> }
+
+/** One binding a body declares: its key, its spelling, where, and its form (0 a let,
+ *  1 a pattern's binder, 2 a loop's binder). */
+export struct RelDecl { key: string, name: string, lo: int64, kind: int64 }
+
+/** A taker kind a body uses, at the first site that uses it */
+export struct RelTaker { body: string, kind: int64, lo: int64, hi: int64 }
+
+/** One body the plan covers, in the graph's order, with what the dump prints of it */
+export struct RelBody {
+    name: string,
+    lo: int64,
+    is_inert: bool,
+    decls: *Vector<RelDecl>,
+    exprs: *Vector<int64>,
+    calls: *Vector<int64>,
+    lambdas: *Vector<int64>,
+    exits: *Vector<RelExit>,
+    params: *Vector<string>,
+}
+
+/** The release plan of a module (6.1). expr holds a value class per expression of
+ *  resource type and expr_leaves one per flattened leaf of a tuple typed one; bind and
+ *  bind_leaves the leaf classes of each binding, keyed by its binding key; param the
+ *  class of each parameter of a body in summary order; capture the class of each
+ *  capture of a lambda, in the order capture_keys names them; consumer the verdict on
+ *  each expression's consumer, and consumer_leaves one per member of a tuple literal
+ *  or a destructured temporary whose members go to different sinks; takers the set of taker kinds each
+ *  body uses, as bits;
+ *  call_take the take bit of each written argument of a call; inert the bodies lowered
+ *  with no automatic release; errors the totality failures. */
+export struct RelPlan {
+    expr: *Map<int64, int64>,
+    expr_leaves: *Map<int64, *Vector<int64>>,
+    bind: *Map<string, int64>,
+    bind_leaves: *Map<string, *Vector<int64>>,
+    param: *Map<string, *Vector<int64>>,
+    capture: *Map<int64, *Vector<int64>>,
+    capture_keys: *Map<int64, *Vector<string>>,
+    consumer: *Map<int64, int64>,
+    consumer_leaves: *Map<int64, *Vector<int64>>,
+    takers: *Map<string, int64>,
+    taker_sites: *Vector<RelTaker>,
+    call_take: *Map<int64, *Vector<bool>>,
+    inert: *Map<string, bool>,
+    bodies: *Vector<RelBody>,
+    joins_checked: int64,
+    errors: *Vector<SpanDiagnostic>,
+}
+
+/** An empty plan
+ *  @returns {*RelPlan} - Every table empty */
+export func own_plan_new() -> *RelPlan {
+    return alloc(RelPlan {
+        expr: alloc(map_new()), expr_leaves: alloc(map_new()), bind: alloc(map_new()),
+        bind_leaves: alloc(map_new()), param: alloc(map_new()), capture: alloc(map_new()),
+        capture_keys: alloc(map_new()), consumer: alloc(map_new()), consumer_leaves: alloc(map_new()), takers: alloc(map_new()),
+        taker_sites: alloc(vec_new()), call_take: alloc(map_new()), inert: alloc(map_new()),
+        bodies: alloc(vec_new()), joins_checked: 0, errors: alloc(vec_new()),
+    })
+}
+
+/** The builder's view of one body: the plan it writes, the summary environment it
+ *  reads, the body's expression modes from its last transfer, the binding families
+ *  own_bind_join computed with each binding's type, the expressions the type table left
+ *  unknown (classed only by their sink), the class of each parameter key, and the
+ *  context each lambda literal of the body sits in (lx_ constants). */
+export struct PlanCtx {
+    plan: *RelPlan,
+    env: *OwnModeEnv,
+    module: *Ast,
+    files: *Vector<FileSrc>,
+    node: OwnSumNode,
+    modes: *Map<int64, OwnModeTree>,
+    families: *Map<string, OwnModeTree>,
+    types: *Map<string, int64>,
+    unground: *Map<int64, bool>,
+    params: *Map<string, int64>,
+    lambdas: *Map<int64, int64>,
+    body: RelBody,
+}
+
+// The value classes of an expression (6.1). rc_leaves marks a tuple typed expression
+// whose classes are per leaf, in expr_leaves
+export func rc_none() -> int64 { return 0 }
+export func rc_static() -> int64 { return 1 }
+export func rc_view() -> int64 { return 2 }
+export func rc_owner_read() -> int64 { return 3 }
+export func rc_implicit_move() -> int64 { return 4 }
+export func rc_move() -> int64 { return 5 }
+export func rc_temp() -> int64 { return 6 }
+export func rc_handle() -> int64 { return 7 }
+export func rc_leaves() -> int64 { return 8 }
+
+// The leaf classes of a binding or a parameter (6.1); 0 is no class, a totality error
+export func lc_plain() -> int64 { return 1 }
+export func lc_static() -> int64 { return 2 }
+export func lc_borrowed() -> int64 { return 3 }
+export func lc_owned() -> int64 { return 4 }
+export func lc_handle() -> int64 { return 5 }
+
+// The classes of a capture (6.5 A.6)
+export func cc_copy() -> int64 { return 1 }
+export func cc_borrowed() -> int64 { return 2 }
+export func cc_moved_in() -> int64 { return 3 }
+export func cc_minted() -> int64 { return 4 }
+
+// The verdicts on an expression's consumer (6.5 C): nothing to do (a static or plain
+// value at an owning sink), taken, lent, a statement root, dropped with the statement's
+// temporaries, and the place a store writes
+export func cv_nothing() -> int64 { return 1 }
+export func cv_taken() -> int64 { return 2 }
+export func cv_lent() -> int64 { return 3 }
+export func cv_root() -> int64 { return 4 }
+export func cv_dropped() -> int64 { return 5 }
+export func cv_place() -> int64 { return 6 }
+
+// The contexts of a lambda literal: an ordinary closure, a spawn or submit argument,
+// and the operand of a collector mint
+export func lx_plain() -> int64 { return 0 }
+export func lx_thread() -> int64 { return 1 }
+export func lx_mint() -> int64 { return 2 }
+
+// The exit kinds of a static release list
+export func ex_return() -> int64 { return 1 }
+export func ex_break() -> int64 { return 2 }
+export func ex_continue() -> int64 { return 3 }
+export func ex_end() -> int64 { return 4 }
+export func ex_try() -> int64 { return 5 }
+
+/** The text of a value class
+ *  @params c - An rc_ class
+ *  @returns {string} - Its name in the dump */
+export func own_plan_rc_text(c: int64) -> string {
+    if c == rc_static() { return "static" }
+    if c == rc_view() { return "view" }
+    if c == rc_owner_read() { return "owner_read" }
+    if c == rc_implicit_move() { return "implicit_move" }
+    if c == rc_move() { return "move" }
+    if c == rc_temp() { return "temp" }
+    if c == rc_handle() { return "handle" }
+    if c == rc_leaves() { return "leaves" }
+    return "none"
+}
+
+/** The text of a leaf class
+ *  @params c - An lc_ class
+ *  @returns {string} - Its name in the dump */
+export func own_plan_lc_text(c: int64) -> string {
+    if c == lc_plain() { return "plain" }
+    if c == lc_static() { return "static" }
+    if c == lc_borrowed() { return "borrowed" }
+    if c == lc_owned() { return "owned" }
+    if c == lc_handle() { return "handle" }
+    return "missing"
+}
+
+/** The text of a capture class
+ *  @params c - A cc_ class
+ *  @returns {string} - Its name in the dump */
+export func own_plan_cc_text(c: int64) -> string {
+    if c == cc_copy() { return "copy" }
+    if c == cc_borrowed() { return "borrowed" }
+    if c == cc_moved_in() { return "moved_in" }
+    if c == cc_minted() { return "minted" }
+    return "missing"
+}
+
+/** The text of a consumer verdict
+ *  @params v - A cv_ verdict
+ *  @returns {string} - Its name in the dump */
+export func own_plan_cv_text(v: int64) -> string {
+    if v == cv_nothing() { return "nothing" }
+    if v == cv_taken() { return "taken" }
+    if v == cv_lent() { return "lent" }
+    if v == cv_root() { return "root" }
+    if v == cv_dropped() { return "dropped" }
+    if v == cv_place() { return "place" }
+    return "missing"
+}
+
+/** The text of an exit kind
+ *  @params k - An ex_ kind
+ *  @returns {string} - Its name in the dump */
+export func own_plan_ex_text(k: int64) -> string {
+    if k == ex_return() { return "return" }
+    if k == ex_break() { return "break" }
+    if k == ex_continue() { return "continue" }
+    if k == ex_try() { return "try" }
+    return "end"
+}
+
+/** Records a totality failure at a site
+ *  @params ctx - The body being built
+ *  @params lo - The site's start
+ *  @params hi - Its end
+ *  @params msg - The message, starting "internal: "
+ *  @returns {void} - Appends to the plan's errors */
+export func own_plan_fail(ctx: *PlanCtx, lo: int64, hi: int64, msg: string) -> void {
+    vec_push((*(*ctx).plan).errors, span_diag(lo, hi, msg))
+}
+
+/** The source text of an expression's span, one line, at most 40 bytes, for the dump
+ *  and the messages
+ *  @params files - The loader's file table
+ *  @params lo - The span's start
+ *  @params hi - Its end
+ *  @returns {string} - The text */
+export func own_plan_src(files: *Vector<FileSrc>, lo: int64, hi: int64) -> string {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 || hi < lo { return "?" }
+    f: FileSrc = vec_get(files, at)
+    mut end: int64 = hi - f.base
+    if end > f.len { end = f.len }
+    text: string = substring(f.src, lo - f.base, end)
+    cut: int64 = str_find(text, "\n")
+    mut line: string = text
+    if cut >= 0 { line = substring(text, 0, cut) + " ..." }
+    if str_len(line) > 40 { line = substring(line, 0, 40) + " ..." }
+    return line
+}
+
+/** Where a span starts, as line:col in its file
+ *  @params files - The loader's file table
+ *  @params lo - The span's start
+ *  @returns {string} - The position */
+export func own_plan_pos(files: *Vector<FileSrc>, lo: int64) -> string {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return "?" }
+    f: FileSrc = vec_get(files, at)
+    loc: SpanLoc = span_loc(f.src, f.len, f.lines, lo - f.base, lo - f.base)
+    return int_to_string(loc.line) + ":" + int_to_string(loc.col)
+}
