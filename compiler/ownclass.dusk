@@ -79,13 +79,17 @@ export func own_mode_kind_join(a: int64, b: int64) -> int64 {
 
 /** The class tables of one module. memo holds one slot per type id: 0 not asked, -1
  *  being asked (a cycle through by value members), and a class id once answered.
- *  leaked holds every leaked type id (GV1) with 1. */
+ *  leaked holds every leaked type id (GV1) with 1. release_rows holds each ground std
+ *  container the release table binds, by name, with its row (ownrelfn.dusk); it stays
+ *  empty until the owner pass binds the rows, so no container is released by a row
+ *  outside it. */
 export struct OwnTypes {
     ty: *TyArena,
     sigs: *TypeSigs,
     memo: *Vector<int64>,
     leaked: *Map<int64, int64>,
     cycle_hit: bool,
+    release_rows: *Map<string, int64>,
     // The cause text (DUSK_OWN_CAUSE=1): whether it is on, the last call hit's cause and
     // the key it hit, which no judgment reads
     is_cause_on: bool,
@@ -100,7 +104,8 @@ export struct OwnTypes {
 export func own_types_new(t: *TyArena, sigs: *TypeSigs) -> *OwnTypes {
     memo: *Vector<int64> = alloc(vec_new())
     leaked: *Map<int64, int64> = alloc(map_new())
-    return alloc(OwnTypes { ty: t, sigs: sigs, memo: memo, leaked: leaked, cycle_hit: false, is_cause_on: env_eq("DUSK_OWN_CAUSE", "1"), cause: "", cause_key: "" })
+    rows: *Map<string, int64> = alloc(map_new())
+    return alloc(OwnTypes { ty: t, sigs: sigs, memo: memo, leaked: leaked, cycle_hit: false, release_rows: rows, is_cause_on: env_eq("DUSK_OWN_CAUSE", "1"), cause: "", cause_key: "" })
 }
 
 func memo_get(ot: *OwnTypes, id: int64) -> int64 {
@@ -244,8 +249,9 @@ export func own_declares_type(ot: *OwnTypes, name: string) -> bool {
 }
 
 // A named type: an interface is a view (K1); a declared struct or enum is judged by
-// its members, and a type with an impl Drop is owned whatever its members (K2) unless
-// a member makes it a view; a reserved name nobody declares stops the compiler
+// its members, and a type with an impl Drop or a bound std container row is owned
+// whatever its members (K2) unless a member makes it a view; a reserved name nobody
+// declares stops the compiler
 func class_of_named(ot: *OwnTypes, id: int64) -> int64 {
     name: string = ty_name((*ot).ty, id)
     s: *TypeSigs = (*ot).sigs
@@ -298,12 +304,23 @@ export func own_member_types(ot: *OwnTypes, name: string) -> *Vector<int64> {
     return out
 }
 
+/** Whether a named type has a drop: a user drop, or the release the std container
+ *  table binds to it, which stands in for the drop std will declare. Either makes
+ *  the type owned whatever its members, and a raw buffer member of it is followed by the
+ *  owned reach, since releasing the value releases what the buffer holds.
+ *  @params ot - The class tables
+ *  @params name - The type's name
+ *  @returns {bool} - true when a drop or a bound row covers it */
+export func own_name_has_drop(ot: *OwnTypes, name: string) -> bool {
+    return own_name_has_user_drop(ot, name) || own_release_row(ot, name) > 0
+}
+
 /** Whether a named type has a user drop, an `impl Drop for` it, by its own name or,
  *  for a ground instance mono named, by the generic receiver it came from.
  *  @params ot - The class tables
  *  @params name - The type's name
  *  @returns {bool} - true when an impl Drop covers it */
-export func own_name_has_drop(ot: *OwnTypes, name: string) -> bool {
+export func own_name_has_user_drop(ot: *OwnTypes, name: string) -> bool {
     s: *TypeSigs = (*ot).sigs
     if map_has((*s).impls, sig_pair_key("Drop", name)) { return true }
     base: string = base_type_name(name)
@@ -312,7 +329,16 @@ export func own_name_has_drop(ot: *OwnTypes, name: string) -> bool {
     return has
 }
 
-/** Whether a type has a user drop (MD8): a named type with an impl Drop.
+/** The release table row bound to a ground type name, 0 for none. Only the owner pass
+ *  binds rows, from the std declarations (ownrelfn.dusk).
+ *  @params ot - The class tables
+ *  @params name - A ground type name
+ *  @returns {int64} - The row id */
+export func own_release_row(ot: *OwnTypes, name: string) -> int64 {
+    return unwrap_or(map_get((*ot).release_rows, name), 0)
+}
+
+/** Whether a type has a drop (MD8): a named type with an impl Drop or a bound row.
  *  @params ot - The class tables
  *  @params id - The type id
  *  @returns {bool} - true for a drop type */
@@ -320,6 +346,16 @@ export func own_has_drop(ot: *OwnTypes, id: int64) -> bool {
     n: TyNode = ty_get((*ot).ty, id)
     if n.kind != tyk_named() { return false }
     return own_name_has_drop(ot, ty_name((*ot).ty, id))
+}
+
+/** Whether a type has a user drop, an impl Drop, as a sentence that names one needs.
+ *  @params ot - The class tables
+ *  @params id - The type id
+ *  @returns {bool} - true for a user drop type */
+export func own_has_user_drop(ot: *OwnTypes, id: int64) -> bool {
+    n: TyNode = ty_get((*ot).ty, id)
+    if n.kind != tyk_named() { return false }
+    return own_name_has_user_drop(ot, ty_name((*ot).ty, id))
 }
 
 /** res(τ): class owned (1.1).

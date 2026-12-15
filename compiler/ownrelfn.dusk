@@ -1,0 +1,368 @@
+/** ownrelfn: the release table of the std containers, and the release a ground type
+ *  takes. A std container holds its elements in raw buffers, which structural glue
+ *  never follows, so the compiler releases one by an element walk it emits from a
+ *  closed row of this table and then a call of the container's own free function. A
+ *  row binds only the declaration std makes, by the loader's is_std mark and
+ *  the declaring module, as S9 binds the fixed summary rows; a user type of the same
+ *  name is a user type. Each bound instance is checked against its row when the owner
+ *  pass loads the module, and a std layout the row does not describe stops the
+ *  compiler. The class tables read the bound rows (own_release_row in ownclass.dusk), so
+ *  a bound container is class owned, and the fields a row names belong to std
+ *  (ownlayout.dusk). */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import diag
+@import ty
+@import tysigs
+@import ownclass
+@import ownhit
+
+// The rows of the table. rr_none answers for a type no row describes
+export func rr_none() -> int64 { return 0 }
+export func rr_vector() -> int64 { return 1 }
+export func rr_map() -> int64 { return 2 }
+export func rr_set() -> int64 { return 3 }
+export func rr_builder() -> int64 { return 4 }
+
+// The element walk a row's release emits before the bound call
+export func rw_none() -> int64 { return 0 }
+// glue(T) on data[i] for i in 0..len, when T is a resource
+export func rw_elements() -> int64 { return 1 }
+// for i in 0..cap with used[i]: glue(K) on keys[i], glue(V) on vals[i]; order is a shadow
+export func rw_slots() -> int64 { return 2 }
+// the generation check on m, then the Map walk on *m
+export func rw_inner_map() -> int64 { return 3 }
+
+/** One row. witness is the field the walk tests first and skips the whole release on
+ *  null; bound is the std function called on the value's address after the walk; fields
+ *  lists the fields the release reads, "name: shape" joined by "; ", and nothing else.
+ *  A shape is int64, raw X (a *raw X), or ptr R A.. (a managed pointer to a bound row R
+ *  instance whose own letters are A..). X and A are a letter the row binds where it
+ *  first appears, or bool or char. */
+export struct OwnRelRow {
+    row: int64,
+    name: string,
+    module: string,
+    witness: string,
+    walk: int64,
+    bound: string,
+    fields: string,
+}
+
+/** The release table, one row per std container. Bytes joins as a row of its own, with
+ *  no walk and bytes_free bound, when http's bodies land as Bytes.
+ *  @params row - A row id
+ *  @returns {OwnRelRow} - The row; rr_none answers an empty row */
+export func own_rel_row(row: int64) -> OwnRelRow {
+    if row == rr_vector() {
+        return OwnRelRow { row: row, name: "Vector", module: "std.vector", witness: "data", walk: rw_elements(), bound: "vec_free",
+            fields: "data: raw T; len: int64" }
+    }
+    if row == rr_map() {
+        return OwnRelRow { row: row, name: "Map", module: "std.map", witness: "used", walk: rw_slots(), bound: "map_free",
+            fields: "used: raw bool; keys: raw K; vals: raw V; cap: int64; order: ptr Vector K" }
+    }
+    if row == rr_set() {
+        return OwnRelRow { row: row, name: "Set", module: "std.set", witness: "m", walk: rw_inner_map(), bound: "set_free",
+            fields: "m: ptr Map T bool" }
+    }
+    if row == rr_builder() {
+        return OwnRelRow { row: row, name: "StringBuilder", module: "std.string", witness: "data", walk: rw_none(), bound: "sb_free",
+            fields: "data: raw char" }
+    }
+    return OwnRelRow { row: rr_none(), name: "", module: "", witness: "", walk: rw_none(), bound: "", fields: "" }
+}
+
+/** The number of rows, ids 1 through this
+ *  @returns {int64} - The row count */
+export func own_rel_row_count() -> int64 { return 4 }
+
+/** The row a type name would take if std declared it, by the name without its instance
+ *  arguments
+ *  @params base - A type name, no $ suffix
+ *  @returns {int64} - The row id, or rr_none */
+export func own_rel_row_of_base(base: string) -> int64 {
+    for row in 1..own_rel_row_count() + 1 {
+        if str_eq(own_rel_row(row).name, base) { return row }
+    }
+    return rr_none()
+}
+
+/** The names of the fields a row's release reads, in the row's order. These are the
+ *  fields that belong to std (ownlayout.dusk).
+ *  @params row - A row id
+ *  @returns {*Vector<string>} - The field names */
+export func own_rel_field_names(row: int64) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    specs: *Vector<string> = field_specs(row)
+    for i in 0..vec_len(specs) {
+        vec_push(out, spec_name(vec_get(specs, i)))
+    }
+    return out
+}
+
+/** Whether a field of a bound type is one its row's release reads
+ *  @params ot - The class tables, rows bound
+ *  @params type_name - A ground type name
+ *  @params field - A field name
+ *  @returns {bool} - true for a field that belongs to std */
+export func own_rel_reads_field(ot: *OwnTypes, type_name: string, field: string) -> bool {
+    row: int64 = own_release_row(ot, type_name)
+    if row == rr_none() { return false }
+    names: *Vector<string> = own_rel_field_names(row)
+    return vec_contains(names, field)
+}
+
+// A ground instance name as source writes it, Vector$string as Vector<string>
+func instance_text(name: string) -> string {
+    parts: *Vector<string> = str_split(name, "$")
+    mut out: string = vec_get(parts, 0)
+    for i in 1..vec_len(parts) {
+        if i == 1 { out = out + "<" } else { out = out + ", " }
+        out = out + vec_get(parts, i)
+    }
+    if vec_len(parts) > 1 { out = out + ">" }
+    return out
+}
+
+/** Binds the rows to the std declarations of the ground module and checks each bound
+ *  instance against its row. A struct binds only when its declaration sits in a std file
+ *  of the row's module; any other struct of a row's name is a user type and keeps the
+ *  class its members give it.
+ *  @params ot - The class tables, whose bound rows this fills
+ *  @params module - The ground module
+ *  @params files - The loader's file table, is_std and module marked
+ *  @returns {void} - Stops the compiler on a std layout the table does not describe */
+export func own_rel_bind(ot: *OwnTypes, module: *Ast, files: *Vector<FileSrc>) -> void {
+    for i in 0..vec_len((*module).structs) {
+        s: StructNode = vec_get((*module).structs, i)
+        name: string = ast_name(module, s.name)
+        row: int64 = std_row(ot, name, s.lo, files)
+        if row != rr_none() { map_put((*ot).release_rows, name, row) }
+    }
+    bound: *Map<string, int64> = (*ot).release_rows
+    for j in 0..map_len(bound) {
+        check_instance(ot, map_key_at(bound, j), map_val_at(bound, j))
+    }
+}
+
+// The row a declared struct binds to: its name's row, declared in that row's std module
+func std_row(ot: *OwnTypes, name: string, lo: int64, files: *Vector<FileSrc>) -> int64 {
+    base: string = base_type_name(name)
+    row: int64 = own_rel_row_of_base(base)
+    free(base)
+    if row == rr_none() || !map_has((*(*ot).sigs).structs, name) { return rr_none() }
+    if sig_struct((*ot).sigs, name).is_gen { return rr_none() }
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return rr_none() }
+    file: FileSrc = vec_get(files, at)
+    if !file.is_std || !str_eq(file.module, own_rel_row(row).module) { return rr_none() }
+    return row
+}
+
+// One bound instance against its row: a missing field or another shape stops the compiler
+func check_instance(ot: *OwnTypes, name: string, row: int64) -> void {
+    letters: *Map<string, int64> = alloc(map_new())
+    why: string = match_fields(ot, name, row, letters)
+    if str_len(why) == 0 { return }
+    fault_raise(FaultClass.Internal, f"internal: the std layout of {own_rel_row(row).name} does not match the compiler's release table: {why}")
+}
+
+// Matches every field a row reads, binding the row's letters; the empty string on a match
+func match_fields(ot: *OwnTypes, name: string, row: int64, letters: *Map<string, int64>) -> string {
+    shown: string = instance_text(name)
+    specs: *Vector<string> = field_specs(row)
+    for i in 0..vec_len(specs) {
+        spec: string = vec_get(specs, i)
+        field: string = spec_name(spec)
+        actual: int64 = own_field_type(ot, name, field)
+        if actual < 0 { return f"{shown} has no field {field}" }
+        tokens: *Vector<string> = str_split(spec_shape(spec), " ")
+        if !match_shape(ot, actual, tokens, letters) { return f"{field} of {shown} is {ty_src((*ot).ty, actual)}, not {shape_text(tokens)}" }
+    }
+    return ""
+}
+
+// A field's type against a shape: int64, raw X, or ptr R A..
+func match_shape(ot: *OwnTypes, actual: int64, tokens: *Vector<string>, letters: *Map<string, int64>) -> bool {
+    head: string = vec_get(tokens, 0)
+    n: TyNode = ty_get((*ot).ty, actual)
+    if str_eq(head, "int64") { return is_int64(n) }
+    if str_eq(head, "raw") { return n.kind == tyk_rawptr() && unify(ot, letters, vec_get(tokens, 1), n.a) }
+    if !str_eq(head, "ptr") || n.kind != tyk_ptr() { return false }
+    return match_pointee(ot, n.a, tokens, letters)
+}
+
+// A managed pointer's target: an instance bound to the named row, whose own letters
+// agree with the arguments the shape gives them
+func match_pointee(ot: *OwnTypes, target: int64, tokens: *Vector<string>, letters: *Map<string, int64>) -> bool {
+    row: int64 = own_rel_row_of_base(vec_get(tokens, 1))
+    if ty_get((*ot).ty, target).kind != tyk_named() { return false }
+    name: string = ty_name((*ot).ty, target)
+    if own_release_row(ot, name) != row { return false }
+    inner: *Map<string, int64> = alloc(map_new())
+    if str_len(match_fields(ot, name, row, inner)) > 0 { return false }
+    order: *Vector<string> = row_letters(row)
+    for i in 2..vec_len(tokens) {
+        if i - 2 >= vec_len(order) { return false }
+        bound: int64 = unwrap_or(map_get(inner, vec_get(order, i - 2)), -1)
+        if bound < 0 || !unify(ot, letters, vec_get(tokens, i), bound) { return false }
+    }
+    return true
+}
+
+// A letter binds where it first appears and must agree after; bool, char, and int64 are
+// the types they name
+func unify(ot: *OwnTypes, letters: *Map<string, int64>, token: string, actual: int64) -> bool {
+    n: TyNode = ty_get((*ot).ty, actual)
+    if str_eq(token, "bool") { return n.kind == tyk_bool() }
+    if str_eq(token, "char") { return n.kind == tyk_char() }
+    if str_eq(token, "int64") { return is_int64(n) }
+    match map_get(letters, token) {
+        Some(known) => { return known == actual }
+        None => {
+            map_put(letters, token, actual)
+            return true
+        }
+    }
+    return false
+}
+
+func is_int64(n: TyNode) -> bool {
+    return n.kind == tyk_int() && n.w == 64 && n.a == 0
+}
+
+// The letters a row binds, in the order they first appear in its fields
+func row_letters(row: int64) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    specs: *Vector<string> = field_specs(row)
+    for i in 0..vec_len(specs) {
+        tokens: *Vector<string> = str_split(spec_shape(vec_get(specs, i)), " ")
+        mut first: int64 = 1
+        if str_eq(vec_get(tokens, 0), "ptr") { first = 2 }
+        for j in first..vec_len(tokens) {
+            token: string = vec_get(tokens, j)
+            if is_letter(token) && !vec_contains(out, token) { vec_push(out, token) }
+        }
+    }
+    return out
+}
+
+func is_letter(token: string) -> bool {
+    return str_len(token) == 1 && token[0] >= 65 && token[0] <= 90
+}
+
+// A shape as source would write the type
+func shape_text(tokens: *Vector<string>) -> string {
+    head: string = vec_get(tokens, 0)
+    if str_eq(head, "raw") { return "*raw " + vec_get(tokens, 1) }
+    if !str_eq(head, "ptr") { return head }
+    mut out: string = "*" + vec_get(tokens, 1) + "<"
+    for i in 2..vec_len(tokens) {
+        if i > 2 { out = out + ", " }
+        out = out + vec_get(tokens, i)
+    }
+    return out + ">"
+}
+
+func field_specs(row: int64) -> *Vector<string> {
+    fields: string = own_rel_row(row).fields
+    if str_len(fields) == 0 { return alloc(vec_new()) }
+    return str_split(fields, "; ")
+}
+
+func spec_name(spec: string) -> string {
+    return substring(spec, 0, str_find(spec, ": "))
+}
+
+func spec_shape(spec: string) -> string {
+    return substring(spec, str_find(spec, ": ") + 2, str_len(spec))
+}
+
+// The release a value of a ground type takes when it is released whole
+export func rf_none() -> int64 { return 0 }
+// string and error: the string entry on the text pointer
+export func rf_text() -> int64 { return 1 }
+// a managed *T: the release entry's checks, the glue of T on the pointee, the block
+export func rf_pointee() -> int64 { return 2 }
+// a struct: each resource field in declaration order
+export func rf_fields() -> int64 { return 3 }
+// an enum: the active variant's payload members
+export func rf_variant() -> int64 { return 4 }
+// a fixed array: each element in index order
+export func rf_elements() -> int64 { return 5 }
+// a tuple held inside an aggregate, an element slot, or a pointee: its members in order
+export func rf_tuple() -> int64 { return 6 }
+// a bound std container: its row's element walk, then its bound function
+export func rf_table() -> int64 { return 7 }
+
+/** The release of a ground type, the one source for the class tables and the glue.
+ *  Only an owned type releases anything; a future, a thread handle, a collected value,
+ *  and every type of another class have no glue. A tuple has glue like any aggregate,
+ *  its members in order: inside a struct, a payload, a fixed array, a
+ *  container's element slot, or a pointee a tuple has no per leaf mode and is owned
+ *  whole, so it is released by its glue, called only from the glue of what encloses it,
+ *  an element walk, or a pointee release. A tuple bound to a name is released leaf by
+ *  leaf at the site from its modes and never through this glue, and no type is refused
+ *  for holding a tuple.
+ *  @params ot - The class tables, rows bound
+ *  @params id - A ground type
+ *  @returns {int64} - An rf_ kind */
+export func own_release_fn(ot: *OwnTypes, id: int64) -> int64 {
+    if id < 0 || own_class(ot, id) != oc_owned() { return rf_none() }
+    n: TyNode = ty_get((*ot).ty, id)
+    k: int64 = n.kind
+    if k == tyk_str() || k == tyk_error() { return rf_text() }
+    if k == tyk_ptr() { return rf_pointee() }
+    if k == tyk_array() { return rf_elements() }
+    if k == tyk_tuple() { return rf_tuple() }
+    if k != tyk_named() { return rf_none() }
+    name: string = ty_name((*ot).ty, id)
+    if own_release_row(ot, name) != rr_none() { return rf_table() }
+    if map_has((*(*ot).sigs).enums, name) { return rf_variant() }
+    return rf_fields()
+}
+
+/** The name the dumps and the tests print for a release kind
+ *  @params kind - An rf_ kind
+ *  @returns {string} - The name */
+export func rf_name(kind: int64) -> string {
+    if kind == rf_text() { return "text" }
+    if kind == rf_pointee() { return "pointee" }
+    if kind == rf_fields() { return "fields" }
+    if kind == rf_variant() { return "variant" }
+    if kind == rf_elements() { return "elements" }
+    if kind == rf_tuple() { return "tuple" }
+    if kind == rf_table() { return "table" }
+    return "none"
+}
+
+/** The types a bound container's walk releases: T of a Vector, K and V of a Map, the
+ *  inner Map of a Set, none for a StringBuilder. A type here with no release (rf_none)
+ *  is skipped by the walk.
+ *  @params ot - The class tables, rows bound
+ *  @params name - A bound ground type name
+ *  @returns {*Vector<int64>} - The element types, in walk order */
+export func own_rel_walked(ot: *OwnTypes, name: string) -> *Vector<int64> {
+    row: int64 = own_release_row(ot, name)
+    out: *Vector<int64> = alloc(vec_new())
+    letters: *Map<string, int64> = alloc(map_new())
+    if row == rr_none() || str_len(match_fields(ot, name, row, letters)) > 0 { return out }
+    if row == rr_set() {
+        vec_push(out, ty_get((*ot).ty, own_field_type(ot, name, "m")).a)
+        return out
+    }
+    if row == rr_builder() { return out }
+    order: *Vector<string> = row_letters(row)
+    for i in 0..vec_len(order) {
+        vec_push(out, unwrap_or(map_get(letters, vec_get(order, i)), -1))
+    }
+    return out
+}

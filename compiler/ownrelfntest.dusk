@@ -1,0 +1,124 @@
+/** ownrelfntest: the release table of the std containers, proven on a loaded program.
+ *  "table" prints every row, then each container instance the program's ground module
+ *  binds with the walk and the release of each type it walks. "mismatch" loads a
+ *  program whose root declares a container of another shape and reads the root as the
+ *  std module of that name, which must stop the compiler at the load check. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.fault
+@import std.functional.maybe
+@import ast
+@import loader
+@import dump
+@import diag
+@import desugar
+@import resolve
+@import tcrun
+@import tcstate
+@import foriter
+@import mono
+@import monoemit
+@import ty
+@import ownclass
+@import ownroot
+@import ownrelfn
+@import ownsumground
+
+func main(argc: int32, argv: string[]) -> int32 {
+    if argv.len < 3 { printerr("usage: ownrelfntest table|mismatch <root.dusk>"); return 2 }
+    section: string = argv[1]
+    if !str_eq(section, "table") && !str_eq(section, "mismatch") { printerr("ownrelfntest: unknown section " + section); return 2 }
+    loaded: Program = load_project(argv[2], argv[0], false)
+    for i in 0..vec_len(loaded.errors) { printerr(vec_get(loaded.errors, i).msg) }
+    if !loaded.has_module || vec_len(loaded.errors) > 0 { println("status=load_failed"); return 1 }
+    expanded: *Mono = ground_of(loaded)
+    files: *Vector<FileSrc> = files_for(section, loaded.files)
+    module: *Ast = mono_ground(expanded)
+    typed: OwnSumGround = own_sum_ground(module, (*expanded).future_table, files)
+    if has_errors(typed.errors, "ground") { return 1 }
+    if str_eq(section, "mismatch") {
+        println("the release table let a Vector of another shape through")
+        return 1
+    }
+    print_rows()
+    print_bound(typed.types)
+    return 0
+}
+
+// The front of the pipeline up to mono, stopping at the first phase with errors
+func ground_of(loaded: Program) -> *Mono {
+    desugar(loaded.module)
+    stop_on(resolve_check(loaded.module, loaded.files), "resolve")
+    checker: *TypeChecker = typeck_run_with_info(loaded.module, compute_escape_info(loaded.module), loaded.files)
+    stop_on((*checker).errors, "surface")
+    foriter(loaded.module, (*checker).for_iters, (*checker).for_iter_asts)
+    mut root_end: int64 = 9223372036854775807
+    if vec_len(loaded.files) > 1 { root_end = vec_get(loaded.files, 1).base }
+    expanded: *Mono = mono_expand_at(loaded.module, (*checker).ty, root_end)
+    stop_on((*expanded).diags, "mono")
+    return expanded
+}
+
+func stop_on(errors: *Vector<SpanDiagnostic>, phase: string) -> void {
+    if has_errors(errors, phase) { fault_raise(FaultClass.Internal, "internal: the release table fixture failed " + phase) }
+}
+
+func has_errors(errors: *Vector<SpanDiagnostic>, phase: string) -> bool {
+    for i in 0..vec_len(errors) { printerr(phase + ": " + vec_get(errors, i).msg) }
+    return vec_len(errors) > 0
+}
+
+// The loader's table as the section reads it: "mismatch" reads the root as std.vector
+func files_for(section: string, files: *Vector<FileSrc>) -> *Vector<FileSrc> {
+    if str_eq(section, "mismatch") { return root_as(files, "std.vector") }
+    return files
+}
+
+// The loader's table with the root read as a std module, as if std declared it
+func root_as(files: *Vector<FileSrc>, module: string) -> *Vector<FileSrc> {
+    out: *Vector<FileSrc> = alloc(vec_new())
+    for i in 0..vec_len(files) {
+        mut file: FileSrc = vec_get(files, i)
+        if i == 0 {
+            file.is_std = true
+            file.module = module
+        }
+        vec_push(out, file)
+    }
+    return out
+}
+
+func print_rows() -> void {
+    for row in 1..own_rel_row_count() + 1 {
+        r: OwnRelRow = own_rel_row(row)
+        println(f"row {r.name} {r.module} witness {r.witness} walk {walk_name(r.walk)} bound {r.bound} reads {r.fields}")
+    }
+}
+
+func walk_name(walk: int64) -> string {
+    if walk == rw_elements() { return "elements" }
+    if walk == rw_slots() { return "slots" }
+    if walk == rw_inner_map() { return "inner map" }
+    return "none"
+}
+
+// Each bound instance in name order, the types its walk reaches and how each releases
+func print_bound(ot: *OwnTypes) -> void {
+    names: *Vector<string> = own_sorted_strings(map_keys((*ot).release_rows))
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        r: OwnRelRow = own_rel_row(own_release_row(ot, name))
+        walked: *Vector<int64> = own_rel_walked(ot, name)
+        mut line: string = f"bound {name} {r.name} class {oc_name(own_class(ot, ty_named((*ot).ty, name)))} walks"
+        if vec_len(walked) == 0 { line = line + " nothing" }
+        for j in 0..vec_len(walked) {
+            t: int64 = vec_get(walked, j)
+            line = line + f" {ty_src((*ot).ty, t)} ({rf_name(own_release_fn(ot, t))})"
+        }
+        println(line)
+    }
+}
