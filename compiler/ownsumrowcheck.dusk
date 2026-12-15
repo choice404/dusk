@@ -34,14 +34,14 @@
  *  module's rows off, so its bodies are summarized as written, and every release fact
  *  an instance's body has must be one its row has. A gap stops the compiler, naming the
  *  instance and the fact. "rows-layout" checks a Map of another shape against the Map
- *  row's layout, and "rows-weak" a Map row emptied of its facts, which must both stop
- *  the compiler.
- *  @params section - rows, rows-weak, or rows-layout
+ *  row's layout, and "rows-weak" a Map row and "rows-weak-vec" a Vector row emptied of
+ *  their facts, which must each stop the compiler.
+ *  @params section - rows, rows-weak, rows-weak-vec, or rows-layout
  *  @params program - The test executable path, for the loader
  *  @returns {void} - Prints one line per instance checked */
 export func own_sum_check_rows(section: string, program: string) -> void {
     if str_eq(section, "rows-layout") { check_layout(program); return }
-    if !str_eq(section, "rows") && !str_eq(section, "rows-weak") { fault_raise(FaultClass.Internal, "internal: unknown row section " + section) }
+    weak: string = weak_target(section)
     loaded: Program = load_fixture("rows", rows_main(), program)
     expanded: *Mono = ground_fixture(loaded)
     module: *Ast = mono_ground(expanded)
@@ -51,8 +51,18 @@ export func own_sum_check_rows(section: string, program: string) -> void {
     modules: string[] = ["std.vector", "std.map", "std.string"]
     for i in 0..modules.len {
         body: *OwnSumModule = own_sum_module(typed.types, module, typed.table, without_std(loaded.files, modules[i]), false, ignore_phase)
-        compare_module(typed.types, fixed, body, modules[i], str_eq(section, "rows-weak"))
+        compare_module(typed.types, fixed, body, modules[i], weak)
     }
+}
+
+// The row a weak section empties of its release classes: map_put for rows-weak, and
+// vec_append, an older row, for rows-weak-vec; none for rows
+func weak_target(section: string) -> string {
+    if str_eq(section, "rows") { return "" }
+    if str_eq(section, "rows-weak") { return "map_put" }
+    if str_eq(section, "rows-weak-vec") { return "vec_append" }
+    fault_raise(FaultClass.Internal, "internal: unknown row section " + section)
+    return ""
 }
 
 // The loader's table with one std module read as a user module, so no row binds to it
@@ -67,7 +77,7 @@ func without_std(files: *Vector<FileSrc>, name: string) -> *Vector<FileSrc> {
 }
 
 // Every instance the fixed run bound to a row of this module, in name order
-func compare_module(ot: *OwnTypes, fixed: *OwnSumModule, body: *OwnSumModule, module: string, is_weak: bool) -> void {
+func compare_module(ot: *OwnTypes, fixed: *OwnSumModule, body: *OwnSumModule, module: string, weak: string) -> void {
     names: *Vector<string> = own_sorted_strings(map_keys((*(*fixed).graph).builtin_names))
     mut count: int64 = 0
     for i in 0..vec_len(names) {
@@ -76,18 +86,18 @@ func compare_module(ot: *OwnTypes, fixed: *OwnSumModule, body: *OwnSumModule, mo
         // An intrinsic, and a functional row specialized at one call site, have no body
         if !is_body((*fixed).graph, name) || !in_module(base, module) { continue }
         if str_len(own_sum_builtin_name((*(*body).graph).builtin_names, name)) > 0 { fault_raise(FaultClass.Internal, "internal: the row of " + name + " stayed bound with its module off") }
-        compare_record(ot, row_of(ot, fixed, name, is_weak), record_of(body, name))
+        compare_record(ot, row_of(ot, fixed, name, weak), record_of(body, name))
         println("row " + name + " checked")
         count++
     }
     if count == 0 { fault_raise(FaultClass.Internal, "internal: the row check bound no instance of " + module) }
 }
 
-// The row of an instance; rows-weak proves the check stops on a Map row that lost its
-// release classes, by handing map_put its row with every class taken out
-func row_of(ot: *OwnTypes, fixed: *OwnSumModule, name: string, is_weak: bool) -> *OwnRec {
+// The row of an instance; a weak section proves the check stops on a row that lost its
+// release classes, by handing the weak target its row with every class taken out
+func row_of(ot: *OwnTypes, fixed: *OwnSumModule, name: string, weak: string) -> *OwnRec {
     row: *OwnRec = record_of(fixed, name)
-    if !is_weak || !starts_with(name, "map_put") { return row }
+    if str_len(weak) == 0 || !starts_with(name, weak) { return row }
     names: *Vector<string> = alloc(vec_new())
     types: *Vector<int64> = alloc(vec_new())
     for i in 0..own_rec_param_count(row) {
@@ -132,13 +142,13 @@ func compare_record(ot: *OwnTypes, row: *OwnRec, body: *OwnRec) -> void {
         b: OwnParamRec = own_rec_param(body, i)
         f: OwnParamRec = own_rec_param(row, i)
         where: string = (*row).name + " parameter " + int_to_string(i)
-        if b.take { compare_take(f, b, where) }
+        if b.take && !adopts_buffer(row, i, b) { compare_take(f, b, where) }
         if f.take { continue }
         // A by value parameter that holds no pointer is the callee's own copy
         if b.mutates && !f.mutates && !own_is_plain_sigma(ot, b.ty) { gap(where, "mutates") }
         if f.releases_top { continue }
         if b.releases_top {
-            gap(where, "its body releases top")
+            gap(where, "its body releases top, from " + b.top_why)
             continue
         }
         for k in 0..vec_len(b.releases) {
@@ -150,6 +160,20 @@ func compare_record(ot: *OwnTypes, row: *OwnRec, body: *OwnRec) -> void {
             if !reach_covered(ot, f, vec_get(b.releases_reach, j)) { gap(where, "the reach of " + ty_src((*ot).ty, vec_get(b.releases_reach, j))) }
         }
     }
+}
+
+// A body that hands a parameter's own buffer to its owned result, as sb_take adopts the
+// builder's bytes into the string it returns, reads as a take of the parameter, since a
+// summary keeps no member of what it takes. The parameter itself stays the caller's, so
+// a row that releases its buffer and returns an owned value says what the body does
+func adopts_buffer(row: *OwnRec, i: int64, b: OwnParamRec) -> bool {
+    if !b.dest_result || b.dest_unknown || b.dest_released || vec_len(b.dest_params) > 0 { return false }
+    if own_rec_result_count(row) != 1 || own_rec_result(row, 0).mode != om_owned() { return false }
+    f: OwnParamRec = own_rec_param(row, i)
+    for k in 0..vec_len(f.releases) {
+        if vec_get(f.releases, k).kind == bk_buffer() { return true }
+    }
+    return false
 }
 
 func compare_take(f: OwnParamRec, b: OwnParamRec, where: string) -> void {
@@ -204,11 +228,9 @@ func reach_within(need: OwnReach, have: OwnReach) -> bool {
     return true
 }
 
-// A Map row that misses a fact of its body stops the compiler. An older row that does
-// stands on the trust boundary (5.4) and is printed, so a new gap changes this output
+// A fixed row that misses a fact of its body stops the compiler
 func gap(where: string, fact: string) -> void {
-    if starts_with(where, "map_") { fault_raise(FaultClass.Internal, "internal: the fixed row of " + where + " does not cover its body: " + fact) }
-    println("row " + where + " unproved: " + fact)
+    fault_raise(FaultClass.Internal, "internal: the fixed row of " + where + " does not cover its body: " + fact)
 }
 
 // A Map of another shape, read against the Map row's layout
