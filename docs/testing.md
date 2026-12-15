@@ -547,6 +547,48 @@ a source that stops being read is seen. The goldens `irlint_callsig_planted`,
 `irlint_declsig_runtime`, and their neighbors run both modes over planted files and
 over the compiler's own declaration lists.
 
+## The free lint
+
+A standard library function that frees a field through a pointer, `free((*v).data)`,
+or an element through an index, stores `zero()` into the same place on the next
+line of code, so the place never holds a freed pointer: a second call frees null,
+which does nothing, and a read finds the zero value rather than freed bytes.
+`tools/std-free-lint.sh` holds `lib/` to that:
+
+```sh
+tools/std-free-lint.sh                 # lib
+tools/std-free-lint.sh tests/lint/free_place
+```
+
+It reads every `.dusk` file under each directory it is given, `lib` when none is,
+skips comments and quoted text, and finds each `free` whose argument begins with
+`(*` or holds `[`. One passes when the next line of code assigns that exact place.
+A `free` of a local name bound to such a place, `sv := (*f).specs` and later
+`free(sv)`, frees the place too, and it passes when a line after the binding in the
+same function assigns the place, before the free, the way a grow reseats its
+buffer, or after it.
+Each one that does not is named, `lib/std/x.dusk:12: free((*p).f) leaves the place
+holding a freed pointer; store zero() into it on the next line`, and the last line
+counts both, `std-free-lint: 51 frees of a place, 0 left holding a freed pointer`.
+A free through a local is named as `lib/std/x.dusk:12: free(sv) frees (*f).specs
+through sv and leaves the place holding a freed pointer; store zero() into
+(*f).specs`.
+It exits 0 when none is left, 1 when one is, and 2 for a directory that is not
+there. A free of a bare local, or of a field of a local value, is outside it.
+
+The golden `std_free_lint` runs `examples/std_free_lint.dusk`, which runs the lint
+over `lib`, where it must pass and find at least 40 places, and over
+`tests/lint/free_place`, a fixture with a cleared free, a reseat before the free,
+and one free left of each kind, where it must name exactly the two left.
+
+A free function of a container clears the whole container with its buffer, the
+length and the capacity zero beside a null buffer, so a later walk of its elements
+finds none. `examples/std_free_each_balanced.dusk` closes a value of every free
+function the standard library exports the way its documentation says to, the free
+function and then `free` of the block, and the golden and its sanitizer twin
+`asan_std_free_each_balanced` hold each closing to the blocks it gives back with no
+block freed twice.
+
 ## The selftest
 
 `tools/testrun-selftest.sh` proves the runner itself. It builds the runner and
