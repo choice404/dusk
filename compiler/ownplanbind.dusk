@@ -229,8 +229,9 @@ func key_class(ctx: *PlanCtx, key: string) -> int64 {
 }
 
 /** Checks each move the body makes against the classes: a move of a parameter or a
- *  member of one takes the parameter (S1), so its record must take it; a move of a
- *  payload binder is a taker the binder lowering must zero
+ *  member of one takes the parameter (S1), so its record must take it; each leaf the
+ *  move takes from an owner is a moved value in the result; a move of a payload binder
+ *  is a taker the binder lowering must zero
  *  @params ctx - The body being built
  *  @returns {void} - Records failures and takers */
 export func own_plan_moves(ctx: *PlanCtx) -> void {
@@ -240,18 +241,46 @@ export func own_plan_moves(ctx: *PlanCtx) -> void {
         if !own_plan_is_move(ctx, id) { continue }
         operand: int64 = own_arg_for_param((*ctx).env, id, 0)
         if operand < 0 { continue }
+        check_move_leaves(ctx, id, operand)
         is_place, place := own_env_place((*ctx).env, operand)
         if !is_place { continue }
         e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
         // A move through a dereference zeroes the pointee's member, which the caller's
         // release then skips, so only the parameter or an inline member of it needs a
-        // take; a move of a plain parameter, a generic one at int64 among them, copies
+        // take; a move of a plain parameter, a generic one at int64 among them, copies,
+        // and a handle parameter is owned like any other the record takes
         c: int64 = unwrap_or(map_get((*ctx).params, place.root), 0)
-        if own_place_hops(place) == 0 && map_has((*ctx).params, place.root) && c != lc_owned() && c != lc_plain() && !is_capture_key(ctx, place.root) {
+        is_held: bool = c == lc_owned() || c == lc_handle() || c == lc_plain()
+        if own_place_hops(place) == 0 && map_has((*ctx).params, place.root) && !is_held && !is_capture_key(ctx, place.root) {
             own_plan_fail(ctx, e.lo, e.hi, "internal: the body moves the parameter '" + place.root + "', and its record does not take it")
         }
         if is_binder(ctx, place.root) { own_plan_note_taker(ctx, tkr_binder_move(), e.lo, e.hi) }
     }
+}
+
+// A leaf move takes from an owner is the moved value there: a view or a static leaf
+// in its place would leave the taken value with no owner, so the plan refuses it
+func check_move_leaves(ctx: *PlanCtx, id: int64, operand: int64) -> void {
+    taken: *Vector<int64> = expr_classes(ctx, operand)
+    moved: *Vector<int64> = expr_classes(ctx, id)
+    for i in 0..vec_len(taken) {
+        if vec_get(taken, i) != rc_owner_read() { continue }
+        if i < vec_len(moved) && vec_get(moved, i) == rc_move() { continue }
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+        mut leaf: string = ""
+        if vec_len(taken) > 1 { leaf = " leaf " + int_to_string(i) + " of" }
+        own_plan_fail(ctx, e.lo, e.hi, "internal: `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` takes" + leaf + " an owner, and its value there is no moved value, so nothing would own what it takes")
+        return
+    }
+}
+
+// An expression's classes leaf by leaf, one for a value that is not a tuple
+func expr_classes(ctx: *PlanCtx, id: int64) -> *Vector<int64> {
+    c: int64 = unwrap_or(map_get((*(*ctx).plan).expr, id), rc_none())
+    if c == rc_leaves() { return unwrap_or(map_get((*(*ctx).plan).expr_leaves, id), alloc(vec_new())) }
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, c)
+    return out
 }
 
 func is_capture_key(ctx: *PlanCtx, key: string) -> bool {
