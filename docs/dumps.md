@@ -333,7 +333,10 @@ as a static value a sink would copy, a leaf of a binding the plan and the summar
 walk class apart, a value meeting a consumer the owner check should have refused, a
 method call whose receiver's type names no method the summaries could find, with an
 argument that holds a resource, other than the builtin `x.ignore()`, which takes
-nothing, a `return`, `break`, or `continue` the code reaches
+nothing, a view of a parameter or capture the body owns that leaves the body as its
+result or through a store or a capture that outlives it, a `move` whose result is no
+moved value on a leaf it takes from an owner, a `*void` consumed as a managed pointer
+at any edge, a `return`, `break`, or `continue` the code reaches
 that has no exit, an exit for one no code reaches, an owned binding or parameter no
 exit lists, and an exit list, at a block end, a terminator, or a `try`, that differs
 from the owned bindings and `defer`s live there. Which code runs is read off the tree
