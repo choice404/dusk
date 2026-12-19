@@ -1,0 +1,119 @@
+/** ownsumtableagree: two tables read a std container's fields, the release table
+ *  (ownrelfn.dusk), which the glue and the class tables read, and the summaries'
+ *  container rows, the fixed Map row's layout (own_sum_map_layout in ownsummaprow.dusk)
+ *  and the data buffer a Vector's or a StringBuilder's row reads its element from
+ *  (container_release in ownsumfixed.dusk). Each checks its own facts against the std
+ *  declaration; this reads every bound instance by both and answers whether a field
+ *  both name gives one type, for ownrelfntest's "agree" section. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ty
+@import ownclass
+@import ownhit
+@import ownroot
+@import ownrelfn
+@import ownsummaprow
+
+/** Prints one line per bound instance in name order, "agree" with the facts both
+ *  tables read or "disagree" with the first fact they read apart
+ *  @params ot - The class tables, rows bound
+ *  @returns {int32} - 0 when every instance agrees, 1 otherwise */
+export func own_sum_table_agree(ot: *OwnTypes) -> int32 {
+    names: *Vector<string> = own_sorted_strings(map_keys((*ot).release_rows))
+    mut is_agreed: bool = true
+    for i in 0..vec_len(names) {
+        name: string = vec_get(names, i)
+        line: string = instance_agreement(ot, name)
+        println(name + " " + line)
+        if starts_with(line, "disagree") { is_agreed = false }
+    }
+    if is_agreed { return 0 }
+    return 1
+}
+
+// One instance by its row: a Map and a Set's inner Map against the Map row, a Vector's
+// element and a StringBuilder's char against the data buffer the summaries read
+func instance_agreement(ot: *OwnTypes, name: string) -> string {
+    row: int64 = own_release_row(ot, name)
+    walked: *Vector<int64> = own_rel_walked(ot, name)
+    if row == rr_map() { return map_agreement(ot, ty_named((*ot).ty, name), walked) }
+    if row == rr_set() { return set_agreement(ot, name, walked) }
+    if row == rr_vector() {
+        if vec_len(walked) != 1 { return "disagree: the release table walks " + int_to_string(vec_len(walked)) + " types" }
+        return data_agreement(ot, name, vec_get(walked, 0))
+    }
+    if row == rr_builder() { return data_agreement(ot, name, -1) }
+    return "disagree: no row of the release table"
+}
+
+// The element a container row of the summaries reads, as container_release does: the
+// pointee of the data buffer
+func summary_element(ot: *OwnTypes, name: string) -> int64 {
+    data: int64 = own_field_type(ot, name, "data")
+    if data < 0 || ty_get((*ot).ty, data).kind != tyk_rawptr() { return -1 }
+    return ty_get((*ot).ty, data).a
+}
+
+// A Vector's element the release table walks, or a StringBuilder's char at walked -1
+func data_agreement(ot: *OwnTypes, name: string, walked: int64) -> string {
+    arena: *TyArena = (*ot).ty
+    element: int64 = summary_element(ot, name)
+    if element < 0 { return "disagree: the summaries find no raw data buffer" }
+    if walked >= 0 && element != walked {
+        return "disagree: the release table walks " + ty_src(arena, walked) + ", the summaries read " + ty_src(arena, element)
+    }
+    if walked < 0 && ty_get(arena, element).kind != tyk_char() {
+        return "disagree: the release table reads data as *raw char, the summaries read " + ty_src(arena, element)
+    }
+    return "agree data *raw " + ty_src(arena, element)
+}
+
+// A Set's inner Map is the one its row walks, and the Map row reads it as any Map
+func set_agreement(ot: *OwnTypes, name: string, walked: *Vector<int64>) -> string {
+    arena: *TyArena = (*ot).ty
+    inner: int64 = own_field_type(ot, name, "m")
+    if inner < 0 || ty_get(arena, inner).kind != tyk_ptr() { return "disagree: m is not a managed pointer" }
+    target: int64 = ty_get(arena, inner).a
+    if vec_len(walked) != 1 || vec_get(walked, 0) != target { return "disagree: the release table walks another inner Map" }
+    line: string = map_agreement(ot, target, own_rel_walked(ot, ty_name(arena, target)))
+    if starts_with(line, "disagree") { return line }
+    // The inner Map's facts follow the field that holds it
+    return "agree m *" + ty_src(arena, target) + substring(line, 5, str_len(line))
+}
+
+// Every field of a Map the release table reads against the Map row's layout
+func map_agreement(ot: *OwnTypes, holder: int64, walked: *Vector<int64>) -> string {
+    arena: *TyArena = (*ot).ty
+    layout: OwnMapLayout = own_sum_map_layout(ot, holder)
+    if layout.key < 0 { return "disagree: the Map row finds its key or value not ground" }
+    if vec_len(walked) != 2 || vec_get(walked, 0) != layout.key || vec_get(walked, 1) != layout.val {
+        return "disagree: the release table walks other key and value types than the Map row reads"
+    }
+    name: string = ty_name(arena, holder)
+    fields: *Vector<string> = own_rel_field_names(rr_map())
+    for i in 0..vec_len(fields) {
+        field: string = vec_get(fields, i)
+        if !map_row_reads(ot, layout, name, field) { return "disagree: the Map row reads " + field + " as another type or not at all" }
+    }
+    order: *Vector<int64> = own_rel_walked(ot, ty_name(arena, layout.order))
+    if vec_len(order) != 1 || vec_get(order, 0) != layout.key { return "disagree: the order Vector the release table walks holds another type" }
+    return "agree keys *raw " + ty_src(arena, layout.key) + " vals *raw " + ty_src(arena, layout.val) + " order " + ty_src(arena, layout.order_ptr)
+}
+
+// Whether the Map row's layout reads a field as the declared type the release table matched
+func map_row_reads(ot: *OwnTypes, layout: OwnMapLayout, name: string, field: string) -> bool {
+    arena: *TyArena = (*ot).ty
+    actual: int64 = own_field_type(ot, name, field)
+    if actual < 0 { return false }
+    n: TyNode = ty_get(arena, actual)
+    if str_eq(field, "used") { return n.kind == tyk_rawptr() && ty_get(arena, n.a).kind == tyk_bool() }
+    if str_eq(field, "keys") { return n.kind == tyk_rawptr() && n.a == layout.key }
+    if str_eq(field, "vals") { return n.kind == tyk_rawptr() && n.a == layout.val }
+    if str_eq(field, "len") || str_eq(field, "cap") { return n.kind == tyk_int() && n.w == 64 && n.a == 0 }
+    if str_eq(field, "order") { return actual == layout.order_ptr }
+    return false
+}
