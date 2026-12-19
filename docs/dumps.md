@@ -332,7 +332,8 @@ release it, a read of a binding the plan classes owned that reads it as a view, 
 as a static value a sink would copy, a leaf of a binding the plan and the summary
 walk class apart, a value meeting a consumer the owner check should have refused, a
 method call whose receiver's type names no method the summaries could find, with an
-argument that holds a resource, a `return`, `break`, or `continue` the code reaches
+argument that holds a resource, other than the builtin `x.ignore()`, which takes
+nothing, a `return`, `break`, or `continue` the code reaches
 that has no exit, an exit for one no code reaches, an owned binding or parameter no
 exit lists, and an exit list, at a block end, a terminator, or a `try`, that differs
 from the owned bindings and `defer`s live there. Which code runs is read off the tree
@@ -388,7 +389,10 @@ pointer. A member with no dereference on its path lies in its root binding's own
 storage, and is taken only when that binding is an owned one. A capture class is
 `copy`, `borrowed`, `moved_in`, the owners a `spawn` or `submit` lambda takes, or
 `minted`, the owners a lambda under a collector mint takes; inside a `spawn` or
-`submit` lambda's body a moved in capture is an owned parameter. An exit is
+`submit` lambda's body a moved in capture is an owned parameter. A parameter the
+body's record takes is owned too, and a bare read of either is `owner_read`, the
+owner reading its own value, whatever mode the summary gives it, since the summary
+reads every parameter as its caller's. An exit is
 `return`, `break`, `continue`, `try`, or `end`, a block's fall through, and lists the
 owned bindings and the `defer`s it runs, innermost block first, each block's in
 reverse order of declaration. A binding prints with its declaration, so two
