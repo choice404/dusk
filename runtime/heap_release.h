@@ -164,16 +164,39 @@ bool cool_release_begin(void *p, int64_t gen, const char *loc) {
     return cool_release_check_gen(p, gen, loc);
 }
 
+/* Under a build that verifies releases, whether a generation 0 pointer names a block
+   the heap made and marked static. The address set answers first, so no header is
+   read in front of a using allocator's memory. A plain build cannot tell without
+   that read, and answers false. */
+static bool cool_free_gen0_static(void *p) {
+#ifdef COOL_REG_VERIFY
+    pthread_mutex_lock(&cool_heap_lock);
+    bool isStatic = cool_regset_state_locked(p) == 1 &&
+        (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_STATIC_TAG) != 0;
+    pthread_mutex_unlock(&cool_heap_lock);
+    return isStatic;
+#else
+    (void)p;
+    return false;
+#endif
+}
+
 /* The explicit free's begin, the twin of cool_release_begin with one difference: a
    generation 0 pointer answers true with no header read, since the program's own
    free of it goes to the allocator inside a using function or to the heap's free
-   elsewhere, as it always has, and that free makes its own tests. */
+   elsewhere, as it always has, and that free makes its own tests. The image test
+   reads no header either, so it comes first: a constant answers false whatever
+   generation it carries, and so does a static block in a build that verifies. */
 bool cool_free_begin(void *p, int64_t gen, const char *loc) {
     if (!p) {
         return false;
     }
+    cool_image_self_test(loc);
+    if (cool_in_image(p)) {
+        return false;
+    }
     if (gen == 0) {
-        return true;
+        return !cool_free_gen0_static(p);
     }
     if (!cool_release_heap_block(p, true, loc)) {
         return false;
@@ -182,10 +205,21 @@ bool cool_free_begin(void *p, int64_t gen, const char *loc) {
 }
 
 /* Closes a release or an explicit free its begin answered true for: frees the
-   block, after the glue of its type ran on the payload. The free is the explicit
-   free's own, so a block the glue freed through a cycle is the double free fault
-   here, named at loc. */
+   block, after the glue of its type ran on the payload. A block the glue freed
+   through a cycle is the double free fault here, named at loc: the free's own test
+   names it in a plain build, and a build that verifies asks the address set first,
+   so an AddressSanitizer build names it too rather than reporting a use after free.
+   A generation 0 block a using allocator made is not in the set, and goes to the
+   free as before. */
 void cool_release_end(void *p, const char *loc) {
+#ifdef COOL_REG_VERIFY
+    pthread_mutex_lock(&cool_heap_lock);
+    int state = cool_regset_state_locked(p);
+    pthread_mutex_unlock(&cool_heap_lock);
+    if (state == 2) {
+        cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
+    }
+#endif
     cool_gen_free_at(p, loc);
 }
 
@@ -194,15 +228,16 @@ void cool_release_end(void *p, const char *loc) {
    release, or a free, of such a pointer would read a header in front of bytes no
    allocator handed out, so the text is copied once into a block whose static bit
    is set, which every release passes over and every free names. Copies are kept by
-   the source pointer and its text, so a message the library hands out again is
-   copied once, and a buffer the library rewrote with new text is copied anew; past
-   COOL_STATIC_TEXT_CAP distinct sources each later one is copied anew. Null answers
-   null. A copy that cannot get memory is the out of memory fault, since a null
+   their text, so a message is copied once however often the library hands it out
+   and from whatever buffer, and a buffer the library rewrote with new text is
+   copied anew. The table holds COOL_STATIC_TEXT_CAP distinct texts, more than the
+   C library's resolver and error messages number; a text past that is copied anew
+   at every call, a static block that stays for the life of the process. Null
+   answers null. A copy that cannot get memory is the out of memory fault, since a null
    answer would read as no message at all. */
 #define COOL_STATIC_TEXT_CAP 64
 
 static pthread_mutex_t cool_static_text_lock = PTHREAD_MUTEX_INITIALIZER;
-static const char *cool_static_text_src[COOL_STATIC_TEXT_CAP];
 static const char *cool_static_text_copy[COOL_STATIC_TEXT_CAP];
 static int64_t cool_static_text_n = 0;
 
@@ -212,7 +247,7 @@ const char *cool_static_text(const char *msg) {
     }
     pthread_mutex_lock(&cool_static_text_lock);
     for (int64_t i = 0; i < cool_static_text_n; i++) {
-        if (cool_static_text_src[i] == msg && strcmp(cool_static_text_copy[i], msg) == 0) {
+        if (strcmp(cool_static_text_copy[i], msg) == 0) {
             const char *hit = cool_static_text_copy[i];
             pthread_mutex_unlock(&cool_static_text_lock);
             return hit;
@@ -227,10 +262,58 @@ const char *cool_static_text(const char *msg) {
     memcpy(copy, msg, len + 1);
     cool_gen_leak_at(copy, NULL);
     if (cool_static_text_n < COOL_STATIC_TEXT_CAP) {
-        cool_static_text_src[cool_static_text_n] = msg;
         cool_static_text_copy[cool_static_text_n] = copy;
         cool_static_text_n++;
     }
     pthread_mutex_unlock(&cool_static_text_lock);
     return copy;
+}
+
+/* The registry scan: how many live blocks of the generational heap hold a word that
+   points into [lo, lo + len), with up to cap of them written to hits. A block whose
+   own payload starts in the range is the range's block and is skipped. It is the
+   oracle that finds a pointer a call kept: release a block, then ask whether any
+   live block still points into it. It reads the collector's snapshot of the
+   registry and scans each payload a word at a time, through the size its tenant
+   asked for, so call it where no other thread allocates or frees. It is built where
+   the address set is, under --heap-sites and the sanitizers, and answers -1
+   elsewhere. */
+int64_t cool_heap_scan_range(const void *lo, int64_t len, void **hits, int64_t cap) {
+#ifdef COOL_REG_VERIFY
+    if (!lo || len <= 0) {
+        return 0;
+    }
+    uintptr_t from = (uintptr_t)lo;
+    uintptr_t to = from + (uintptr_t)len;
+    void **ptrs = NULL;
+    int64_t *sizes = NULL;
+    int64_t n = cool_gen_registry_snapshot(&ptrs, &sizes);
+    int64_t found = 0;
+    for (int64_t i = 0; i < n; i++) {
+        uintptr_t at = (uintptr_t)ptrs[i];
+        if (at >= from && at < to) {
+            continue;
+        }
+        for (int64_t off = 0; off + (int64_t)sizeof(uintptr_t) <= sizes[i]; off += (int64_t)sizeof(uintptr_t)) {
+            uintptr_t word;
+            memcpy(&word, (char *)ptrs[i] + off, sizeof word);
+            if (word >= from && word < to) {
+                if (hits && found < cap) {
+                    hits[found] = ptrs[i];
+                }
+                found++;
+                break;
+            }
+        }
+    }
+    free(ptrs);
+    free(sizes);
+    return found;
+#else
+    (void)lo;
+    (void)len;
+    (void)hits;
+    (void)cap;
+    return -1;
+#endif
 }

@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -26,6 +27,7 @@ void cool_release_end(void *p, const char *loc);
 const char *cool_static_text(const char *msg);
 void *cool_thread_spawn_g(void *fn, void *env, void *glue);
 int64_t cool_pool_submit_g(void *fn, void *env, void *glue);
+int64_t cool_heap_scan_range(const void *lo, int64_t len, void **hits, int64_t cap);
 
 #define RT_LOC "tests/runtime/rt_release.c"
 
@@ -157,16 +159,23 @@ int64_t rt_release_unknown_malloc(void) {
     return 0;
 }
 
-/* A C library message is copied once into a static block: the same source answers
-   the same copy, the copy is static and equal, and a release of it frees nothing */
+/* A C library message is copied once into a static block: the same text answers
+   the same copy from any buffer, a buffer rewritten with new text answers a new
+   copy, the copy is static and equal, and a release of it frees nothing */
 int64_t rt_static_text(void) {
     const char *src = gai_strerror(EAI_NONAME);
     const char *a = cool_static_text(src);
     const char *b = cool_static_text(src);
+    char buf[128];
+    snprintf(buf, sizeof buf, "%s", src);
+    bool isSameText = cool_static_text(buf) == a;
+    snprintf(buf, sizeof buf, "a rewritten message");
+    const char *c = cool_static_text(buf);
+    bool isNewText = c != a && strcmp(c, "a rewritten message") == 0;
     int64_t before = cool_heap_live_blocks();
     cool_release_str_at((void *)a, RT_LOC);
     return a == b && a != src && strcmp(a, src) == 0 && cool_gen_is_static((void *)a) == 1 &&
-           cool_heap_live_blocks() == before && cool_static_text(NULL) == NULL;
+           isSameText && isNewText && cool_heap_live_blocks() == before && cool_static_text(NULL) == NULL;
 }
 
 /* Whether a message the program got back from the runtime is static, and that a
@@ -300,4 +309,55 @@ int64_t rt_release_static_race(void) {
         still += cool_gen_is_static(rt_static_blocks[i]);
     }
     return still;
+}
+
+/* The registry scan over a fresh block: one holder points at its start, one into
+   its middle, one at nothing. Answers the count the scan found when both holders
+   are the hits it names, 100 plus the count when the hits are wrong, and the scan's
+   -1 in a build without the address set */
+int64_t rt_heap_scan(void) {
+    char *target = cool_gen_alloc(64);
+    void **atStart = cool_gen_alloc(16);
+    void **inside = cool_gen_alloc(16);
+    void **neither = cool_gen_alloc(16);
+    atStart[0] = target;
+    atStart[1] = NULL;
+    inside[0] = NULL;
+    inside[1] = target + 40;
+    neither[0] = NULL;
+    neither[1] = NULL;
+    void *hits[4] = {NULL, NULL, NULL, NULL};
+    int64_t n = cool_heap_scan_range(target, 64, hits, 4);
+    if (n < 0) {
+        return n;
+    }
+    bool hasStart = false;
+    bool hasInside = false;
+    for (int64_t i = 0; i < n && i < 4; i++) {
+        hasStart = hasStart || hits[i] == (void *)atStart;
+        hasInside = hasInside || hits[i] == (void *)inside;
+    }
+    int64_t answer = (n == 2 && hasStart && hasInside) ? n : 100 + n;
+    cool_gen_free_at(neither, RT_LOC);
+    cool_gen_free_at(inside, RT_LOC);
+    cool_gen_free_at(atStart, RT_LOC);
+    cool_gen_free_at(target, RT_LOC);
+    return answer;
+}
+
+/* A constant and a static block at generation 0: the explicit free's begin answers
+   false for the constant in every build, and 1 is the answer to check */
+int64_t rt_free_begin_constant(void) {
+    return !cool_free_begin((void *)"a literal", 0, RT_LOC) && !cool_free_begin((void *)"a literal", 7, RT_LOC);
+}
+
+/* A release whose end runs twice, as glue that freed its block through a cycle
+   would: the second end is the double free fault, by name in every build */
+int64_t rt_release_end_twice(void) {
+    void *p = cool_gen_alloc(32);
+    if (cool_release_begin(p, rt_gen_of(p), RT_LOC)) {
+        cool_release_end(p, RT_LOC);
+        cool_release_end(p, RT_LOC);
+    }
+    return 0;
 }
