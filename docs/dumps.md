@@ -331,10 +331,13 @@ no type, an expression whose ground type is unknown at a sink that would take or
 release it, a read of a binding the plan classes owned that reads it as a view, or
 as a static value a sink would copy, a leaf of a binding the plan and the summary
 walk class apart, a value meeting a consumer the owner check should have refused, a
-`return`, `break`, or `continue` the code reaches that has no exit, an exit for one
-no code reaches, and an owned binding or parameter no exit lists. Which code runs is
-read off the blocks for that last check, apart from the exit lists themselves. The
-run then exits 1 with no dump:
+method call whose receiver's type names no method the summaries could find, with an
+argument that holds a resource, a `return`, `break`, or `continue` the code reaches
+that has no exit, an exit for one no code reaches, an owned binding or parameter no
+exit lists, and an exit list, at a block end, a terminator, or a `try`, that differs
+from the owned bindings and `defer`s live there. Which code runs is read off the tree
+for those last checks, apart from the exit lists themselves. The run then exits 1
+with no dump:
 
 ```text
 error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check should have refused
@@ -361,9 +364,11 @@ owned, 1 plain`. A value class is `temp`, an owned value no binding holds yet,
 `return` moves, `view`, `static`, or `handle`, and a tuple value prints one per leaf
 in parentheses. A verdict is `root`, the value becomes the binding's or the
 result's, `taken`, `lent`, `dropped`, released with its statement, `place`, the
-place a store writes, or `nothing`; a tuple whose members go to different consumers
-prints one verdict per member. A call line holds one bit per written argument, the
-argument's own verdict, `taken` or `lent`; an argument whose verdict decides nothing
+place a store writes, or `nothing`; a tuple value whose members go to different
+consumers prints one verdict per member. A tuple literal has no line of its own: its
+members meet its consumer directly and each prints its own verdict. A call line holds
+one bit per written argument, the argument's own verdict, `taken` or `lent`, and for
+a tuple literal `taken` when any of its members is; an argument whose verdict decides nothing
 takes the bit of its sink, `taken` where the callee's record or the builtin's row
 takes it, or where the parameter's type converts the argument to a raw pointer. A
 value consumed as `*void` or `*raw T` is a raw conversion: an owned temporary there
@@ -393,7 +398,9 @@ release a no op; a handle has no glue and is not listed. Code after a `return`, 
 `break`, or a `continue` runs no exit, as codegen emits nothing there, while a
 branch or an arm after one that left starts live, and so does the code after an
 `if`, a `match`, or a loop unless every branch left and the branches cover every
-case; a loop's body may run no turn, so the code after a loop runs. A `return`, a
+case; a loop's body may run no turn, so the code after a loop runs, and the right
+operand of `&&` or `||` may not run, so the code after it runs even when that operand
+always leaves. A `return`, a
 `break`, or a `continue` with nothing to release prints no line. An exit with no
 expression of its own is placed `after` the last expression the block evaluates. A
 `release refuses` line names a
