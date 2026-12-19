@@ -1,0 +1,141 @@
+@paradigm procedural
+
+// A deferred expression runs while its function or block exits, so nothing under it may
+// leave: a return, or a break or a continue aimed at a loop outside the defer, would
+// start a second exit from inside the first. A loop the deferred expression holds keeps
+// its own break and continue, and a lambda body's statements are its own. A try under
+// defer is refused where the defer is parsed
+
+@import std.vector
+@import ast
+@import tcstate
+
+func de_leave_msg(word: string, why: string) -> string {
+    return word + " cannot appear under defer; a defer runs at exit and " + why
+}
+
+/** Refuses each return, break, and continue under a deferred expression that would
+ *  leave it
+ *  @params tc - The checker
+ *  @params id - The deferred expression, -1 for none
+ *  @returns {void} - Emits one error per leaving statement */
+export func tc_check_defer_exits(tc: *TypeChecker, id: int64) -> void {
+    if id < 0 { return }
+    de_expr(tc, id, id, 0)
+}
+
+// anchor is the innermost expression around the walk that holds a block, where a bare
+// return, which has no span of its own, is placed; loops counts the loops opened under
+// the defer
+func de_expr(tc: *TypeChecker, id: int64, anchor: int64, loops: int64) -> void {
+    if id < 0 { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    k: int64 = e.kind
+    if k == xk_lambda() { return }
+    if k == xk_ifexpr() {
+        de_expr(tc, e.a, anchor, loops)
+        de_block(tc, e.b, id, loops)
+        de_block(tc, e.c, id, loops)
+        return
+    }
+    if k == xk_match() {
+        de_expr(tc, e.a, anchor, loops)
+        for i in 0..e.c { de_block(tc, vec_get((*a).arms, vec_get((*a).kids, e.b + i)).body, id, loops) }
+        return
+    }
+    de_operands(tc, e, anchor, loops)
+}
+
+func de_operands(tc: *TypeChecker, e: ExprNode, anchor: int64, loops: int64) -> void {
+    k: int64 = e.kind
+    if k == xk_call() {
+        de_expr(tc, e.a, anchor, loops)
+        de_slice(tc, e.b, e.c, 1, anchor, loops)
+    } else if k == xk_unary() || k == xk_collect() {
+        de_expr(tc, e.b, anchor, loops)
+    } else if k == xk_binary() {
+        de_expr(tc, e.b, anchor, loops)
+        de_expr(tc, e.c, anchor, loops)
+    } else if k == xk_index() || k == xk_range() {
+        de_expr(tc, e.a, anchor, loops)
+        de_expr(tc, e.b, anchor, loops)
+    } else if k == xk_field() || k == xk_incdec() || k == xk_try() || k == xk_await() {
+        de_expr(tc, e.a, anchor, loops)
+    } else if k == xk_tuple() || k == xk_array() || k == xk_fstr() {
+        de_slice(tc, e.a, e.b, 1, anchor, loops)
+    } else if k == xk_struct_lit() {
+        de_slice(tc, e.b, e.c, 2, anchor, loops)
+    }
+}
+
+// A step of 2 reads the value of each name and value pair a struct literal lays out
+func de_slice(tc: *TypeChecker, off: int64, len: int64, step: int64, anchor: int64, loops: int64) -> void {
+    a: *Ast = (*tc).ast
+    mut i: int64 = step - 1
+    while i < len {
+        de_expr(tc, vec_get((*a).kids, off + i), anchor, loops)
+        i = i + step
+    }
+}
+
+func de_block(tc: *TypeChecker, block_id: int64, anchor: int64, loops: int64) -> void {
+    if block_id < 0 { return }
+    a: *Ast = (*tc).ast
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    for i in 0..b.len { de_stmt(tc, vec_get((*a).kids, b.off + i), anchor, loops) }
+}
+
+func de_stmt(tc: *TypeChecker, id: int64, anchor: int64, loops: int64) -> void {
+    a: *Ast = (*tc).ast
+    s: StmtNode = vec_get((*a).stmts, id)
+    k: int64 = s.kind
+    if k == sk_return() { de_return(tc, s, anchor, loops); return }
+    if k == sk_break() && loops == 0 { tc_emit(tc, de_leave_msg("break", "cannot break out of a loop around it"), s.a, s.b); return }
+    if k == sk_continue() && loops == 0 { tc_emit(tc, de_leave_msg("continue", "cannot continue a loop around it"), s.a, s.b); return }
+    if k == sk_while() {
+        de_expr(tc, s.a, anchor, loops)
+        de_block(tc, s.b, anchor, loops + 1)
+    } else if k == sk_for() {
+        de_expr(tc, s.b, anchor, loops)
+        de_block(tc, s.c, anchor, loops + 1)
+    } else if k == sk_if() {
+        de_expr(tc, s.a, anchor, loops)
+        de_block(tc, s.b, anchor, loops)
+        de_block(tc, s.c, anchor, loops)
+    } else if k == sk_match() {
+        de_expr(tc, s.a, anchor, loops)
+        for i in 0..s.c { de_block(tc, vec_get((*a).arms, vec_get((*a).kids, s.b + i)).body, anchor, loops) }
+    } else {
+        de_stmt_values(tc, s, anchor, loops)
+    }
+}
+
+func de_stmt_values(tc: *TypeChecker, s: StmtNode, anchor: int64, loops: int64) -> void {
+    k: int64 = s.kind
+    if k == sk_let() {
+        de_expr(tc, s.c, anchor, loops)
+    } else if k == sk_assign() {
+        de_expr(tc, s.a, anchor, loops)
+        de_expr(tc, s.b, anchor, loops)
+    } else if k == sk_assign_op() {
+        de_expr(tc, s.b, anchor, loops)
+        de_expr(tc, s.c, anchor, loops)
+    } else if k == sk_dassign() || k == sk_expr() || k == sk_defer() {
+        de_expr(tc, s.a, anchor, loops)
+    }
+}
+
+// A return with a value is placed at its value, a bare one at the expression around it
+func de_return(tc: *TypeChecker, s: StmtNode, anchor: int64, loops: int64) -> void {
+    a: *Ast = (*tc).ast
+    msg: string = de_leave_msg("return", "cannot itself return")
+    if s.a >= 0 {
+        value: ExprNode = vec_get((*a).exprs, s.a)
+        tc_emit(tc, msg, value.lo, value.hi)
+        de_expr(tc, s.a, anchor, loops)
+        return
+    }
+    around: ExprNode = vec_get((*a).exprs, anchor)
+    tc_emit(tc, msg, around.lo, around.hi)
+}

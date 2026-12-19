@@ -1431,6 +1431,13 @@ y: int64 = *p + 1
 
 A `defer` sits at the top level of its function. Registration is lexical and every return replays the list, so a `defer` inside a conditional or a loop cannot be honored and is a compile error. Dynamic registration is planned.
 
+A deferred expression runs while its function exits, so nothing under it may leave. A `return` under a `defer` is a compile error, `return cannot appear under defer; a defer runs at exit and cannot itself return`, placed at the returned value, or at the `if` or `match` around a bare `return`. A `break` or a `continue` aimed at a loop outside the deferred expression is refused the same way, `break cannot appear under defer; a defer runs at exit and cannot break out of a loop around it` and its `continue` twin, and a `try` under a `defer` has its own refusal, listed with `try`. A loop written inside the deferred expression keeps its own `break` and `continue`, and a lambda body's `return` returns from the lambda, so a deferred expression may hold either. An `if` or a `match` whose branches give values is legal under a `defer`:
+
+```text
+defer note(if c { 1 } else { 2 })           // ok, both branches give a value
+defer note(if c { return 1 } else { 2 })    // error: return cannot appear under defer
+```
+
 A `defer` reads the names in its deferred expression when it runs, at a function return. A name the deferred expression binds within itself, a `match` arm binder inside the deferred expression among them, resolves normally in that expression's own scopes; a name that reaches outward to the enclosing function resolves in the function frame the `defer` was registered in, not in whatever nested block is open at the return site. Because registration is confined to the top level of the function body, that frame is exactly the environment the `defer` was written against. A `defer println(x)` registered while `x` is the outer binding prints the outer value even when a nested block has shadowed `x` and returns from inside that shadow, so the block prints its own binding and the deferred read prints the frame's.
 
 ### Arena Allocation
