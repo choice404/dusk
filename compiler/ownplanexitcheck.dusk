@@ -1,0 +1,226 @@
+/** ownplanexitcheck: the exit lists checked against the code's own shape. Which code
+ *  runs is read here from the blocks alone, apart from the exit walk's own state: a
+ *  statement runs when its block runs and no statement before it in the block always
+ *  leaves, a return, a break, or a continue, an if and an else that both always leave,
+ *  a match whose every arm does, or a binding or a statement whose value is such an if
+ *  or match. Every return, break, and continue that runs must have its exit and none
+ *  that does not may; every owned binding whose declaration runs, and every owned
+ *  parameter, must be in some exit's list. A difference is an internal error. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownsumdata
+@import ownsumkeys
+@import ownsumwalk
+@import ownplan
+
+// What the check reads off the events: whether each statement runs, the statements in
+// the order they start, the statements open around the event, whether each block runs
+// and whether a statement in it already left, the start of the last expression before
+// each terminator, and the keys whose declarations run
+struct ReachWalk {
+    runs: *Map<int64, bool>,
+    order: *Vector<int64>,
+    open: *Vector<int64>,
+    blocks: *Map<int64, bool>,
+    left: *Map<int64, bool>,
+    los: *Map<int64, int64>,
+    last_lo: int64,
+    declared: *Vector<string>,
+}
+
+/** Checks a body's exits against the statements that run and the owners they declare
+ *  @params ctx - The body being built, its exits found
+ *  @returns {void} - Records an internal error per difference */
+export func own_plan_exits_check(ctx: *PlanCtx) -> void {
+    walk: *ReachWalk = alloc(ReachWalk { runs: alloc(map_new()), order: alloc(vec_new()), open: alloc(vec_new()), blocks: alloc(map_new()), left: alloc(map_new()), los: alloc(map_new()), last_lo: (*ctx).body.lo, declared: alloc(vec_new()) })
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 && event.kind != ev_leave_lambda() { reach_event(ctx, walk, event) }
+    }
+    check_terminators(ctx, walk)
+    check_listed(ctx, walk)
+    free(walk)
+}
+
+func reach_event(ctx: *PlanCtx, walk: *ReachWalk, event: OwnSumEvent) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    if event.kind == ev_enter_scope() && event.id >= 0 { map_put((*walk).blocks, event.id, is_open_running(walk)); return }
+    if event.kind == ev_leave_expr() { (*walk).last_lo = vec_get((*module).exprs, event.id).lo; return }
+    if event.kind == ev_enter_stmt() {
+        is_running: bool = unwrap_or(map_get((*walk).blocks, event.aux), false) && !unwrap_or(map_get((*walk).left, event.aux), false)
+        map_put((*walk).runs, event.id, is_running)
+        vec_push((*walk).order, event.id)
+        vec_push((*walk).open, event.id)
+        return
+    }
+    if event.kind == ev_leave_stmt() { leave_statement(ctx, walk, event); return }
+    if event.kind == ev_pattern() && is_open_running(walk) { declare_pattern(module, walk, event.id); return }
+    if event.kind == ev_for() && is_open_running(walk) { declare_for(module, walk, event.id) }
+}
+
+// The body's own block runs; any other block runs when the statement around it does
+func is_open_running(walk: *ReachWalk) -> bool {
+    count: int64 = vec_len((*walk).open)
+    if count == 0 { return true }
+    return unwrap_or(map_get((*walk).runs, vec_get((*walk).open, count - 1)), false)
+}
+
+func leave_statement(ctx: *PlanCtx, walk: *ReachWalk, event: OwnSumEvent) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    vec_pop((*walk).open)
+    statement: StmtNode = vec_get((*module).stmts, event.id)
+    is_running: bool = unwrap_or(map_get((*walk).runs, event.id), false)
+    is_leaving: bool = stmt_leaves(module, event.id)
+    if is_leaving { map_put((*walk).left, event.aux, true) }
+    if is_terminator(statement.kind) { map_put((*walk).los, event.id, (*walk).last_lo) }
+    // A binding whose value always leaves is never bound
+    if !is_running || is_leaving || statement.kind != sk_let() { return }
+    for i in 0..statement.b {
+        bind_id: int64 = vec_get((*module).kids, statement.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if is_discard(module, binding.name) { continue }
+        vec_push((*walk).declared, own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id))
+    }
+}
+
+func declare_pattern(module: *Ast, walk: *ReachWalk, id: int64) -> void {
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    for i in 0..vec_len(names) { vec_push((*walk).declared, own_sum_bind_key(module, vec_get(names, i), 1, id)) }
+}
+
+func declare_for(module: *Ast, walk: *ReachWalk, id: int64) -> void {
+    statement: StmtNode = vec_get((*module).stmts, id)
+    vec_push((*walk).declared, own_sum_bind_key(module, ast_name(module, statement.a), 2, id))
+    if statement.d == 0 { return }
+    vec_push((*walk).declared, own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id))
+}
+
+func is_terminator(kind: int64) -> bool {
+    return kind == sk_return() || kind == sk_break() || kind == sk_continue()
+}
+
+// Whether a statement always leaves its block, read off the blocks alone
+func stmt_leaves(module: *Ast, id: int64) -> bool {
+    s: StmtNode = vec_get((*module).stmts, id)
+    if is_terminator(s.kind) { return true }
+    if s.kind == sk_if() { return s.c >= 0 && block_leaves(module, s.b) && block_leaves(module, s.c) }
+    if s.kind == sk_match() { return arms_leave(module, s.b, s.c) }
+    if s.kind == sk_let() { return value_leaves(module, s.c) }
+    if s.kind == sk_expr() { return value_leaves(module, s.a) }
+    if s.kind == sk_assign() { return value_leaves(module, s.b) }
+    if s.kind == sk_assign_op() { return value_leaves(module, s.c) }
+    if s.kind == sk_dassign() { return value_leaves(module, s.a) }
+    return false
+}
+
+// An if or a match used as a value whose every branch always leaves
+func value_leaves(module: *Ast, id: int64) -> bool {
+    if id < 0 { return false }
+    e: ExprNode = vec_get((*module).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_ifexpr() { return e.c >= 0 && block_leaves(module, e.b) && block_leaves(module, e.c) }
+    if shape == xs_match() { return arms_leave(module, e.b, e.c) }
+    return false
+}
+
+func arms_leave(module: *Ast, offset: int64, count: int64) -> bool {
+    if count == 0 { return false }
+    for i in 0..count {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, offset + i))
+        if !block_leaves(module, arm.body) { return false }
+    }
+    return true
+}
+
+func block_leaves(module: *Ast, block: int64) -> bool {
+    if block < 0 { return false }
+    b: BlockNode = vec_get((*module).blocks, block)
+    for i in 0..b.len {
+        if stmt_leaves(module, vec_get((*module).kids, b.off + i)) { return true }
+    }
+    return false
+}
+
+// Every return, break, and continue that runs has its exit, and none that does not
+func check_terminators(ctx: *PlanCtx, walk: *ReachWalk) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    exits: *Vector<RelExit> = (*ctx).body.exits
+    seen: *Map<int64, bool> = alloc(map_new())
+    for i in 0..vec_len(exits) {
+        exit: RelExit = vec_get(exits, i)
+        if exit.stmt < 0 { continue }
+        map_put(seen, exit.stmt, true)
+        if !unwrap_or(map_get((*walk).runs, exit.stmt), false) { own_plan_fail(ctx, exit.lo, exit.lo, "internal: the release plan records an exit for a " + own_plan_ex_text(exit.kind) + " no code reaches") }
+    }
+    for i in 0..vec_len((*walk).order) {
+        id: int64 = vec_get((*walk).order, i)
+        kind: int64 = vec_get((*module).stmts, id).kind
+        if !is_terminator(kind) || !unwrap_or(map_get((*walk).runs, id), false) || map_has(seen, id) { continue }
+        lo: int64 = unwrap_or(map_get((*walk).los, id), (*ctx).body.lo)
+        own_plan_fail(ctx, lo, lo, "internal: the release plan records no exit for the " + terminator_text(kind) + " after this, which the code reaches")
+    }
+}
+
+func terminator_text(kind: int64) -> string {
+    if kind == sk_break() { return "break" }
+    if kind == sk_continue() { return "continue" }
+    return "return"
+}
+
+// Every owned binding the code declares, and every owned parameter, is in some list
+func check_listed(ctx: *PlanCtx, walk: *ReachWalk) -> void {
+    listed: *Map<string, bool> = listed_keys((*ctx).body.exits)
+    params: *Vector<string> = (*ctx).body.params
+    for i in 0..vec_len(params) {
+        key: string = vec_get(params, i)
+        if unwrap_or(map_get((*ctx).params, key), 0) == lc_owned() && !map_has(listed, key) { unlisted(ctx, key) }
+    }
+    for i in 0..vec_len((*walk).declared) {
+        key: string = vec_get((*walk).declared, i)
+        if is_owned_binding(ctx, key) && !map_has(listed, key) { unlisted(ctx, key) }
+    }
+}
+
+func listed_keys(exits: *Vector<RelExit>) -> *Map<string, bool> {
+    out: *Map<string, bool> = alloc(map_new())
+    for i in 0..vec_len(exits) {
+        releases: *Vector<RelRelease> = vec_get(exits, i).releases
+        for j in 0..vec_len(releases) { map_put(out, vec_get(releases, j).key, true) }
+    }
+    return out
+}
+
+func is_owned_binding(ctx: *PlanCtx, key: string) -> bool {
+    plan: *RelPlan = (*ctx).plan
+    if map_has((*plan).bind, key) { return unwrap_or(map_get((*plan).bind, key), 0) == lc_owned() }
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
+    for i in 0..vec_len(classes) {
+        if vec_get(classes, i) == lc_owned() { return true }
+    }
+    return false
+}
+
+func unlisted(ctx: *PlanCtx, key: string) -> void {
+    decls: *Vector<RelDecl> = (*ctx).body.decls
+    mut lo: int64 = (*ctx).body.lo
+    mut name: string = key
+    for i in 0..vec_len(decls) {
+        decl: RelDecl = vec_get(decls, i)
+        if str_eq(decl.key, key) {
+            lo = decl.lo
+            name = decl.name
+        }
+    }
+    own_plan_fail(ctx, lo, lo, "internal: '" + name + "' is owned and no exit of its body releases it")
+}
