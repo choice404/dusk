@@ -330,8 +330,11 @@ never computed, a callee or a body with no ownership record, a store whose place
 no type, an expression whose ground type is unknown at a sink that would take or
 release it, a read of a binding the plan classes owned that reads it as a view, or
 as a static value a sink would copy, a leaf of a binding the plan and the summary
-walk class apart, and a value meeting a consumer the owner check should have
-refused. The run then exits 1 with no dump:
+walk class apart, a value meeting a consumer the owner check should have refused, a
+`return`, `break`, or `continue` the code reaches that has no exit, an exit for one
+no code reaches, and an owned binding or parameter no exit lists. Which code runs is
+read off the blocks for that last check, apart from the exit lists themselves. The
+run then exits 1 with no dump:
 
 ```text
 error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check should have refused
@@ -359,17 +362,25 @@ owned, 1 plain`. A value class is `temp`, an owned value no binding holds yet,
 in parentheses. A verdict is `root`, the value becomes the binding's or the
 result's, `taken`, `lent`, `dropped`, released with its statement, `place`, the
 place a store writes, or `nothing`; a tuple whose members go to different consumers
-prints one verdict per member. A call line holds one bit per written argument,
-`taken` where the callee's record or the builtin's row takes it, or where the
-parameter's type converts the argument to a raw pointer. A value consumed as `*void`
-or `*raw T`, a binding's, a place's, a parameter's, a function value's parameter's,
-a result's, a member's, an element's, a tuple member's, or a branch's tail, is a raw
-conversion: an owned temporary there is taken and nothing releases it, and a named
-owner is lent. A `free` or a `move` of a member is `taken`, the member released or
-handed on and its slot zeroed, when the slot lies in a block reached through managed
-pointers, whatever class the pointer's binding has, in an owned binding's own
-storage, or across a raw pointer; a member reached through a slice's element, a
-value of view type, or a call's result is an internal error. A capture class is
+prints one verdict per member. A call line holds one bit per written argument, the
+argument's own verdict, `taken` or `lent`; an argument whose verdict decides nothing
+takes the bit of its sink, `taken` where the callee's record or the builtin's row
+takes it, or where the parameter's type converts the argument to a raw pointer. A
+value consumed as `*void` or `*raw T` is a raw conversion: an owned temporary there
+is taken and nothing releases it, and a named owner is lent. The type a value is
+consumed as is a binding's, a place's, a result's, a member's, an element's, a tuple
+member's, a branch's tail, a parameter's as the callee's record names it, as a
+function value's own type names it, a function value a field holds included, as an
+interface declares it, or a variant's payload as its enum declares it. A tuple value
+consumed as a tuple type converts member by member, so a `(*Rec, int64)` result
+bound as `(*void, int64)` takes its first member alone. A `free` or a `move` of a
+member is `taken`, the member released or handed on and its slot zeroed, when the
+first dereference walking from the slot toward the root reads a managed pointer,
+whatever the pointer value was read from, a slice's element, a value of view type,
+or a call's result among them, and whatever class the pointer's binding has, since
+the block the pointer reaches owns the member; or when that dereference reads a raw
+pointer. A member with no dereference on its path lies in its root binding's own
+storage, and is taken only when that binding is an owned one. A capture class is
 `copy`, `borrowed`, `moved_in`, the owners a `spawn` or `submit` lambda takes, or
 `minted`, the owners a lambda under a collector mint takes; inside a `spawn` or
 `submit` lambda's body a moved in capture is an owned parameter. An exit is
@@ -379,8 +390,13 @@ reverse order of declaration. A binding prints with its declaration, so two
 bindings of one name stay apart, and a leaf of a tuple binding as `{name}.{index}`.
 A binding moved before the exit stays listed, since its zeroed slot makes the
 release a no op; a handle has no glue and is not listed. Code after a `return`, a
-`break`, or a `continue` runs no exit, as codegen emits nothing there. An exit with
-no expression of its own is placed `after` the last expression the block evaluates. A `release refuses` line names a
+`break`, or a `continue` runs no exit, as codegen emits nothing there, while a
+branch or an arm after one that left starts live, and so does the code after an
+`if`, a `match`, or a loop unless every branch left and the branches cover every
+case; a loop's body may run no turn, so the code after a loop runs. A `return`, a
+`break`, or a `continue` with nothing to release prints no line. An exit with no
+expression of its own is placed `after` the last expression the block evaluates. A
+`release refuses` line names a
 kind of taking site the lowering does not handle yet, at the first site of each kind
 in the body, with the sentence a build asking for automatic release refuses it with:
 an owning payload binder, a `move` of one, a handle consumed by `await`, `join`, or
