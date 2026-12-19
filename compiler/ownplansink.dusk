@@ -234,11 +234,44 @@ func has_family(ctx: *PlanCtx, key: string, site: int64) -> bool {
  *  @params sink - Its sink otherwise
  *  @returns {int64} - The sink */
 export func own_plan_raw_sink(ctx: *PlanCtx, value: int64, target: int64, sink: int64) -> int64 {
+    if value < 0 { return sink }
+    return own_plan_raw_member_sink(ctx, own_plan_expr_type(ctx, value), target, sink)
+}
+
+/** The sink of a value of one type consumed as another: a raw target takes a value
+ *  whose own type has a mode and is not raw, and any other pair keeps its sink
+ *  @params ctx - The body being built
+ *  @params actual - The value's type, -1 when unknown
+ *  @params target - The type it is consumed as, -1 when unknown
+ *  @params sink - Its sink otherwise
+ *  @returns {int64} - The sink */
+export func own_plan_raw_member_sink(ctx: *PlanCtx, actual: int64, target: int64, sink: int64) -> int64 {
     ot: *OwnTypes = (*(*ctx).env).ot
-    if value < 0 || target < 0 || own_class(ot, target) != oc_raw() { return sink }
-    actual: int64 = own_plan_expr_type(ctx, value)
-    if actual < 0 || own_class(ot, actual) == oc_raw() || !own_has_mode(ot, actual) { return sink }
+    if actual < 0 || target < 0 || own_class(ot, target) != oc_raw() { return sink }
+    if own_class(ot, actual) == oc_raw() || !own_has_mode(ot, actual) { return sink }
     return snk_raw_conv()
+}
+
+/** Whether a tuple value consumed as another tuple type converts some member, at any
+ *  depth, to a raw one: a member of the target that is raw where the value's member
+ *  has a mode and is not
+ *  @params ot - The class tables
+ *  @params target - The type the value is consumed as
+ *  @params actual - The value's type
+ *  @returns {bool} - true when a member converts */
+export func own_plan_tuple_converts(ot: *OwnTypes, target: int64, actual: int64) -> bool {
+    if target < 0 || actual < 0 { return false }
+    arena: *TyArena = (*ot).ty
+    t: TyNode = ty_get(arena, target)
+    a: TyNode = ty_get(arena, actual)
+    if t.kind != tyk_tuple() || a.kind != tyk_tuple() || t.len != a.len { return false }
+    for i in 0..t.len {
+        tm: int64 = vec_get((*arena).kids, t.off + i)
+        am: int64 = vec_get((*arena).kids, a.off + i)
+        if own_class(ot, tm) == oc_raw() && own_class(ot, am) != oc_raw() && own_has_mode(ot, am) { return true }
+        if own_plan_tuple_converts(ot, tm, am) { return true }
+    }
+    return false
 }
 
 /** The sink a binding of a family gives its initializer
@@ -263,18 +296,20 @@ func family_sinks(family: OwnModeTree, count: int64) -> *Vector<int64> {
 func sink_destructure(ctx: *PlanCtx, statement: StmtNode) -> void {
     module: *Ast = (*(*ctx).env).ast
     sinks: *Vector<int64> = alloc(vec_new())
+    targets: *Vector<int64> = alloc(vec_new())
     for i in 0..statement.b {
         bind_id: int64 = vec_get((*module).kids, statement.a + i)
         binding: BindNode = vec_get((*module).binds, bind_id)
         key: string = own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id)
         m: OwnMode = own_tree_whole(unwrap_or(map_get((*ctx).families, key), own_tree_empty()))
+        vec_push(targets, unwrap_or(map_get((*ctx).types, key), -1))
         if is_discard(module, binding.name) { vec_push(sinks, snk_drop()) }
         else if has_family(ctx, key, statement.c) { vec_push(sinks, family_sink(m)) }
         else { return }
     }
     init: ExprNode = vec_get((*module).exprs, statement.c)
     if own_expr_shape(init.kind) == xs_tuple() { own_plan_sink_tuple(ctx, statement.c, sinks); return }
-    own_plan_sink_members(ctx, statement.c, sinks)
+    own_plan_sink_members(ctx, statement.c, sinks, targets)
 }
 
 // A store: the place is evaluated, then the value goes to a raw slot, an owning place,
@@ -310,6 +345,7 @@ func store_sink(ctx: *PlanCtx, target: int64) -> int64 {
     c: int64 = own_class((*env).ot, ty)
     if c == oc_owned() { return snk_root_store() }
     if c == oc_view() || c == oc_func() { return snk_view_bind() }
+    if c == oc_unground() { return fail_store(ctx, target, "its type is not ground") }
     return snk_lend()
 }
 
@@ -325,15 +361,21 @@ func fail_store(ctx: *PlanCtx, target: int64, why: string) -> int64 {
 func sink_dassign(ctx: *PlanCtx, statement: StmtNode) -> void {
     module: *Ast = (*(*ctx).env).ast
     sinks: *Vector<int64> = alloc(vec_new())
+    targets: *Vector<int64> = alloc(vec_new())
     for i in 0..statement.c {
         target: int64 = vec_get((*module).kids, statement.b + i)
         own_plan_sink_place(ctx, target)
-        if is_discard_target(module, target) { vec_push(sinks, snk_drop()) }
-        else { vec_push(sinks, store_sink(ctx, target)) }
+        if is_discard_target(module, target) {
+            vec_push(sinks, snk_drop())
+            vec_push(targets, -1)
+            continue
+        }
+        vec_push(sinks, store_sink(ctx, target))
+        vec_push(targets, own_plan_expr_type(ctx, target))
     }
     value: ExprNode = vec_get((*module).exprs, statement.a)
     if own_expr_shape(value.kind) == xs_tuple() { own_plan_sink_tuple(ctx, statement.a, sinks); return }
-    own_plan_sink_members(ctx, statement.a, sinks)
+    own_plan_sink_members(ctx, statement.a, sinks, targets)
 }
 
 // A `_` target of a destructuring assignment drops its member

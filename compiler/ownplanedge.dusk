@@ -14,6 +14,7 @@
 @import std.functional.maybe
 @import ast
 @import ty
+@import tysigs
 @import ownclass
 @import owncall
 @import ownhit
@@ -178,30 +179,97 @@ func parameter_type(ctx: *PlanCtx, call: int64, e: ExprNode, i: int64, shift: in
     key: string = unwrap_or(map_get((*env).idents, e.a), "")
     is_value: bool = own_expr_shape(vec_get((*(*env).ast).exprs, e.a).kind) == xs_ident() && str_len(key) > 0
     if !is_value {
-        match map_get((*env).recs, own_callee_name(env, call)) {
-            Some(record) => {
-                if i < own_rec_param_count(record) { return own_rec_param(record, i).ty }
-                return -1
+        name: string = own_callee_name(env, call)
+        // The summary's record of a call through a function value or an interface takes
+        // its parameter types from the arguments, so the declared ones answer instead
+        if ends_with(name, "#dispatch") { return interface_param_type(ctx, name, i - shift) }
+        if !starts_with(name, "fnvalue#") {
+            match map_get((*env).recs, name) {
+                Some(record) => {
+                    if i < own_rec_param_count(record) { return own_rec_param(record, i).ty }
+                    return -1
+                }
+                None => {}
             }
-            None => {}
         }
+        variant: string = variant_enum(ctx, call, name)
+        if str_len(variant) > 0 { return payload_type(ctx, variant, name, i) }
     }
+    // A function value a field holds is called with its struct as argument 0, which
+    // the function's own type does not name
     callee_ty: int64 = callee_type(ctx, e.a, key)
-    if callee_ty < 0 || shift > 0 { return -1 }
+    if callee_ty < 0 || i < shift { return -1 }
     arena: *TyArena = (*(*env).ot).ty
     t: TyNode = ty_get(arena, callee_ty)
-    if t.kind != tyk_func() || i >= t.len { return -1 }
-    return vec_get((*arena).kids, t.off + i)
+    if t.kind != tyk_func() || i - shift >= t.len { return -1 }
+    return vec_get((*arena).kids, t.off + i - shift)
 }
 
-// The type of a function value a call goes through: the ground table's, or the type of
-// the parameter or the binding its name reads
+// The enum a call constructs a variant of: the call's own enum type when it declares
+// the variant with a payload, or the one enum the variant's name belongs to, and none
+// otherwise
+func variant_enum(ctx: *PlanCtx, call: int64, name: string) -> string {
+    if str_len(name) == 0 { return "" }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    ty: int64 = own_plan_expr_type(ctx, call)
+    if ty >= 0 && ty_get((*ot).ty, ty).kind == tyk_named() {
+        enum_name: string = ty_name((*ot).ty, ty)
+        if sig_variant_for_enum((*ot).sigs, enum_name, name).len > 0 { return enum_name }
+    }
+    if map_has((*(*ot).sigs).variant_shared, name) { return "" }
+    return variant_owner((*ot).sigs, name)
+}
+
+// An interface method's parameter, Iface.method#dispatch naming the method, is
+// consumed as the type the interface declares for it
+func interface_param_type(ctx: *PlanCtx, name: string, i: int64) -> int64 {
+    if i < 0 { return -1 }
+    method: string = substring(name, 0, str_len(name) - str_len("#dispatch"))
+    dot: int64 = str_rfind(method, ".")
+    if dot <= 0 { return -1 }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    sigs: *TypeSigs = (*ot).sigs
+    key: string = sig_pair_key(substring(method, 0, dot), substring(method, dot + 1, str_len(method)))
+    match map_get((*sigs).iface_method_params, key) {
+        Some(params) => {
+            if i >= params.len { return -1 }
+            return unmangle((*ot).ty, vec_get((*sigs).tys, params.off + i), (*sigs).future_elems)
+        }
+        None => { return -1 }
+    }
+}
+
+// A variant's payload member is consumed as the type the enum declares for it
+func payload_type(ctx: *PlanCtx, enum_name: string, name: string, i: int64) -> int64 {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    sigs: *TypeSigs = (*ot).sigs
+    payload: VariantSig = sig_variant_for_enum(sigs, enum_name, name)
+    if i >= payload.len { return -1 }
+    return unmangle((*ot).ty, vec_get((*sigs).tys, payload.off + i), (*sigs).future_elems)
+}
+
+// The type of a function value a call goes through: the ground table's, the type of
+// the parameter or the binding its name reads, or the declared type of the field it
+// reads off a struct
 func callee_type(ctx: *PlanCtx, callee: int64, key: string) -> int64 {
     ty: int64 = own_plan_expr_type(ctx, callee)
-    if ty >= 0 || str_len(key) == 0 { return ty }
+    if ty >= 0 { return ty }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, callee)
+    if own_expr_shape(e.kind) == xs_field() { return field_value_type(ctx, e) }
+    if str_len(key) == 0 { return ty }
     node: OwnSumNode = (*ctx).node
     for i in 0..vec_len(node.keys) {
         if str_eq(vec_get(node.keys, i), key) { return own_plan_param_type((*ctx).env, node, i) }
     }
     return unwrap_or(map_get((*ctx).types, key), -1)
+}
+
+// A field's declared type, read off the struct its base is or points to
+func field_value_type(ctx: *PlanCtx, e: ExprNode) -> int64 {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    mut base: int64 = own_plan_expr_type(ctx, e.a)
+    if base < 0 { return -1 }
+    if ty_get((*ot).ty, base).kind == tyk_ptr() { base = ty_get((*ot).ty, base).a }
+    if ty_get((*ot).ty, base).kind != tyk_named() { return -1 }
+    return own_field_type(ot, ty_name((*ot).ty, base), ast_name((*(*ctx).env).ast, e.b))
 }

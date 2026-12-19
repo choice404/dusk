@@ -38,8 +38,30 @@
  *  @returns {void} - Records the verdicts */
 export func own_plan_sink_expr(ctx: *PlanCtx, id: int64, sink: int64) -> void {
     if id < 0 { return }
+    if sink != snk_raw_store() && splits_raw(ctx, id, sink) { return }
     record_verdict(ctx, id, sink)
     sink_operands(ctx, id, sink)
+}
+
+// A tuple value other than a literal, consumed as a tuple type that converts a member to
+// a raw one, goes to its sink member by member, so the converted member alone is taken;
+// a literal's members meet their own edges
+func splits_raw(ctx: *PlanCtx, id: int64, sink: int64) -> bool {
+    target: int64 = own_plan_consumed_as(ctx, id)
+    if target < 0 { return false }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if own_expr_shape(e.kind) == xs_tuple() { return false }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if !own_plan_tuple_converts(ot, target, own_plan_expr_type(ctx, id)) { return false }
+    t: TyNode = ty_get((*ot).ty, target)
+    sinks: *Vector<int64> = alloc(vec_new())
+    targets: *Vector<int64> = alloc(vec_new())
+    for i in 0..t.len {
+        vec_push(sinks, sink)
+        vec_push(targets, vec_get((*(*ot).ty).kids, t.off + i))
+    }
+    own_plan_sink_members(ctx, id, sinks, targets)
+    return true
 }
 
 /** Walks a tuple literal whose members each have their own sink, the members of a
@@ -68,23 +90,28 @@ export func own_plan_sink_tuple(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>)
 }
 
 /** Walks a tuple typed value whose members go to different sinks, a destructured
- *  temporary: each member gets the verdict of its sink, and the value as a whole the
- *  strongest of them, a root before a drop before a lend
+ *  temporary: each member gets the verdict of its sink, raw conversion at the type its
+ *  target reads it as included, and the value as a whole the strongest of them, a root
+ *  before a drop before a lend
  *  @params ctx - The body being built
  *  @params id - The value
  *  @params sinks - One sink per member
+ *  @params targets - The type each member is consumed as, -1 when unknown
  *  @returns {void} - Records the verdicts */
-export func own_plan_sink_members(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>) -> void {
-    if own_plan_class_of(ctx, id) != rc_leaves() {
-        own_plan_sink_expr(ctx, id, vec_get(sinks, 0))
+export func own_plan_sink_members(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>, targets: *Vector<int64>) -> void {
+    c: int64 = own_plan_class_of(ctx, id)
+    if c != rc_leaves() {
+        own_plan_sink_expr(ctx, id, whole_sink(ctx, id, c, sinks))
         return
     }
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     classes: *Vector<int64> = own_plan_member_classes(ctx, id, vec_len(sinks))
+    members: *Vector<int64> = member_types(ctx, id, vec_len(sinks))
     verdicts: *Vector<int64> = alloc(vec_new())
     mut whole: int64 = cv_nothing()
     for i in 0..vec_len(sinks) {
-        v: int64 = member_verdict(ctx, id, e, vec_get(sinks, i), vec_get(classes, i))
+        sink: int64 = member_sink(ctx, e, vec_get(members, i), leaf_or_none(targets, i), vec_get(sinks, i))
+        v: int64 = member_verdict(ctx, id, e, sink, vec_get(classes, i), vec_get(members, i))
         if v < 0 { return }
         vec_push(verdicts, v)
         whole = stronger_verdict(whole, v)
@@ -94,10 +121,63 @@ export func own_plan_sink_members(ctx: *PlanCtx, id: int64, sinks: *Vector<int64
     sink_operands(ctx, id, snk_lend())
 }
 
-func member_verdict(ctx: *PlanCtx, id: int64, e: ExprNode, sink: int64, c: int64) -> int64 {
+// A value whose members go to different sinks but that has one class: with no class,
+// or a view's, nothing is released whatever the sinks, so it lends; one sink for all
+// is that sink; any other class split across sinks is an internal error
+func whole_sink(ctx: *PlanCtx, id: int64, c: int64, sinks: *Vector<int64>) -> int64 {
+    if c == rc_none() || c == rc_view() { return snk_lend() }
+    first: int64 = vec_get(sinks, 0)
+    for i in 1..vec_len(sinks) {
+        if vec_get(sinks, i) == first { continue }
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan has one class for `" + own_plan_src((*ctx).files, e.lo, e.hi) + "`, whose members go to different consumers")
+        return snk_lend()
+    }
+    return first
+}
+
+// Entry i of a list of types, -1 past its end
+func leaf_or_none(types: *Vector<int64>, i: int64) -> int64 {
+    if i < vec_len(types) { return vec_get(types, i) }
+    return -1
+}
+
+// The type of each member of a tuple typed value, -1 past what its type names
+func member_types(ctx: *PlanCtx, id: int64, count: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if ty < 0 || ty_get(arena, ty).kind != tyk_tuple() {
+        for i in 0..count { vec_push(out, -1) }
+        return out
+    }
+    t: TyNode = ty_get(arena, ty)
+    for i in 0..count {
+        if i < t.len { vec_push(out, vec_get((*arena).kids, t.off + i)) }
+        else { vec_push(out, -1) }
+    }
+    return out
+}
+
+// A member's sink at the type its target reads it as: a raw target takes it, and a
+// nested tuple converting a member of its own deeper down is an internal error, since a
+// verdict per member cannot split it
+func member_sink(ctx: *PlanCtx, e: ExprNode, member: int64, target: int64, sink: int64) -> int64 {
+    if own_plan_tuple_converts((*(*ctx).env).ot, target, member) {
+        own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan cannot split `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` where a member of a member converts to a raw pointer")
+        return snk_raw_conv()
+    }
+    return own_plan_raw_member_sink(ctx, member, target, sink)
+}
+
+// A member's verdict, settled as a whole value's is: a member of view or function type
+// is never released, and a future or a thread handle has no glue
+func member_verdict(ctx: *PlanCtx, id: int64, e: ExprNode, sink: int64, c: int64, member: int64) -> int64 {
     if c == rc_none() { return cv_nothing() }
     v: int64 = own_plan_verdict(sink, c)
     if v >= 0 { return v }
+    if own_plan_is_view_type(ctx, member) { return cv_lent() }
+    if own_plan_is_handle_type(ctx, member) { return cv_taken() }
     own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan meets " + own_plan_rc_text(c) + " `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` at " + own_plan_sink_text(sink) + ", a pair the owner check should have refused")
     map_put((*(*ctx).plan).consumer, id, 0)
     return -1
@@ -186,17 +266,26 @@ func holds_owned(classes: *Vector<int64>) -> bool {
 // owner, since every zeroing follows the read and every exit release the binding
 func reads_agree(ctx: *PlanCtx, id: int64, c: int64, sink: int64, bound: *Vector<int64>) -> bool {
     reads: *Vector<int64> = read_classes(ctx, id, c)
-    for i in 0..vec_len(bound) {
-        mut r: int64 = rc_none()
-        if vec_len(reads) == 1 { r = vec_get(reads, 0) }
-        else if i < vec_len(reads) { r = vec_get(reads, i) }
+    if vec_len(bound) == 0 { return true }
+    // A whole read or a whole binding pairs with every leaf of the other side
+    mut count: int64 = vec_len(bound)
+    if vec_len(reads) > count { count = vec_len(reads) }
+    for i in 0..count {
+        r: int64 = leaf_or_whole(reads, i, rc_none())
         is_copy: bool = r == rc_static() && !is_lending_sink(sink) && sink != snk_drop()
-        if vec_get(bound, i) == lc_owned() && (r == rc_view() || is_copy) {
+        if leaf_or_whole(bound, i, lc_plain()) == lc_owned() && (r == rc_view() || is_copy) {
             disagree_read(ctx, id, r, sink)
             return false
         }
     }
     return true
+}
+
+// Leaf i of a list, its one entry when it has one, or the default past its end
+func leaf_or_whole(classes: *Vector<int64>, i: int64, otherwise: int64) -> int64 {
+    if vec_len(classes) == 1 { return vec_get(classes, 0) }
+    if i < vec_len(classes) { return vec_get(classes, i) }
+    return otherwise
 }
 
 // The classes a read has, one per leaf for a tuple's
@@ -417,12 +506,20 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
         argument: int64 = own_arg_for_param(env, id, i)
         sink: int64 = argument_sink(ctx, id, name, base, i)
         own_plan_sink_expr(ctx, argument, sink)
-        edge: int64 = own_plan_raw_sink(ctx, argument, own_plan_consumed_as(ctx, argument), sink)
-        if i >= shift { vec_push(takes, is_taking(edge)) }
+        if i >= shift { vec_push(takes, takes_argument(ctx, argument, sink)) }
         note_argument_takers(ctx, base, argument, sink)
     }
     map_put((*(*ctx).plan).call_take, id, takes)
     vec_push((*ctx).body.calls, id)
+}
+
+// An argument's bit is its verdict, taken or not, so the bit and the expression line
+// never disagree; an argument whose verdict decides nothing, or that has none, takes
+// its sink's bit, raw conversion at the parameter's type included
+func takes_argument(ctx: *PlanCtx, argument: int64, sink: int64) -> bool {
+    v: int64 = unwrap_or(map_get((*(*ctx).plan).consumer, argument), 0)
+    if v > 0 && v != cv_nothing() { return v == cv_taken() }
+    return is_taking(own_plan_raw_sink(ctx, argument, own_plan_consumed_as(ctx, argument), sink))
 }
 
 func is_taking(sink: int64) -> bool {

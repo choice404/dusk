@@ -22,6 +22,7 @@
 @import ownsumdata
 @import ownsumwalk
 @import ownsumidentity
+@import ownsumunknown
 @import ownplan
 @import ownplanjoin
 
@@ -83,14 +84,17 @@ func is_no_value(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
     return true
 }
 
-// x.ignore(), the must handle discard, which yields nothing whatever x's type. The
-// summary resolves the builtin and a method a program declares by that name to the
-// same key, Type.ignore; only the declared one has a signature, and it is a call like
-// any other
+// x.ignore(), the must handle discard, which yields nothing whatever x's type. A call
+// whose ground type has a mode yields something, so it is a declared method, an
+// interface's, or a function value a field holds, and a call like any other. With no
+// ground type, the summary resolves the builtin and a declared method to the same key,
+// Type.ignore, and only the declared one has a signature
 func is_ignore_call(env: *OwnModeEnv, id: int64, e: ExprNode) -> bool {
     if own_expr_shape(e.kind) != xs_call() || e.c != 0 { return false }
     callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
     if own_expr_shape(callee.kind) != xs_field() || !str_eq(ast_name((*env).ast, callee.b), "ignore") { return false }
+    ty: int64 = own_expr_ty(env, id)
+    if ty >= 0 && own_class((*env).ot, ty) != oc_unground() { return !own_has_mode((*env).ot, ty) }
     resolved: string = unwrap_or(map_get((*env).callees, id), "")
     dot: int64 = str_len(resolved) - str_len(".ignore")
     if dot <= 0 || !ends_with(resolved, ".ignore") { return true }
@@ -147,7 +151,8 @@ func put_class(ctx: *PlanCtx, id: int64, c: int64) -> void {
 // An array literal is a frame array, never a heap temporary: with no owned element its
 // class is its elements', a view if one is a view, static if one is static, and none
 // otherwise. One holding an owned element keeps the summary's class, which the sinks
-// refuse where a binding would view it
+// refuse where a binding would view it, and an element of a resource type the summary
+// gave no mode is an internal error
 func frame_array(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
     env: *OwnModeEnv = (*ctx).env
     mut best: int64 = rc_none()
@@ -155,6 +160,10 @@ func frame_array(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
         kid: int64 = vec_get((*(*env).ast).kids, e.a + i)
         mut kind: int64 = own_tree_whole(own_plan_tree_at((*ctx).modes, kid)).kind
         if is_variant_path(env, vec_get((*(*env).ast).exprs, kid)) { kind = om_static() }
+        else if !map_has((*ctx).modes, kid) && may_hold_mode(ctx, kid) {
+            fail_at(ctx, vec_get((*(*env).ast).exprs, kid), "has no mode in its body's summary")
+            return true
+        }
         else if !map_has((*ctx).modes, kid) { kind = om_none() }
         if kind == om_owned() || kind == om_refused() { return false }
         if kind == om_borrowed() { best = rc_view() }
@@ -162,6 +171,12 @@ func frame_array(ctx: *PlanCtx, id: int64, e: ExprNode) -> bool {
     }
     if best != rc_none() { put_class(ctx, id, best) }
     return true
+}
+
+// A value whose type has a mode, or whose type the plan cannot read
+func may_hold_mode(ctx: *PlanCtx, id: int64) -> bool {
+    ty: int64 = own_plan_expr_type(ctx, id)
+    return ty < 0 || own_sum_type_unknown((*(*ctx).env).ot, ty) || own_has_mode((*(*ctx).env).ot, ty)
 }
 
 // An expression the type table does not type: a callee's name, a variant's, a method
