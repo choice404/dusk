@@ -762,6 +762,12 @@ void *cool_gen_leak(void *p) {
     return cool_gen_leak_at(p, NULL);
 }
 
+/* 1 when p is null. A dusk pointer has no null test, so std's free functions ask
+   this of a field they set to zero, to make a second call do nothing. */
+int64_t cool_ptr_is_null(const void *p) {
+    return p == NULL;
+}
+
 /* Whether p names memory no free releases: an address in the program image, or a
    generational block whose size word carries the static bit. Null and a collected
    block answer 0. */

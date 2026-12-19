@@ -561,12 +561,17 @@ tools/std-free-lint.sh tests/lint/free_place
 ```
 
 It reads every `.dusk` file under each directory it is given, `lib` when none is,
-skips comments and quoted text, and finds each `free` whose argument begins with
-`(*` or holds `[`. One passes when the next line of code assigns that exact place.
+skips comments and quoted text, and finds each `free` whose argument is a place,
+a dereference or an index and the fields after it, with any spaces inside the
+parentheses and over as many lines as the call takes. One passes when the next line
+of code after the call assigns that exact place something other than itself.
 A `free` of a local name bound to such a place, `sv := (*f).specs` and later
-`free(sv)`, frees the place too, and it passes when a line after the binding in the
-same function assigns the place, before the free, the way a grow reseats its
-buffer, or after it.
+`free(sv)`, frees the place too, and so does a local bound to such a local, a field
+of a local holding a whole copy, `q: Pair = *pair` and `free(q.left)`, and each name
+of a destructured tuple literal. It passes when a line after the binding in the
+same function, no deeper in its blocks than the free, assigns the place something
+other than the freed local, before the free, the way a grow reseats its buffer, or
+after it, so a store on one branch only, or of the freed pointer back, is named.
 Each one that does not is named, `lib/std/x.dusk:12: free((*p).f) leaves the place
 holding a freed pointer; store zero() into it on the next line`, and the last line
 counts both, `std-free-lint: 51 frees of a place, 0 left holding a freed pointer`.
@@ -574,12 +579,17 @@ A free through a local is named as `lib/std/x.dusk:12: free(sv) frees (*f).specs
 through sv and leaves the place holding a freed pointer; store zero() into
 (*f).specs`.
 It exits 0 when none is left, 1 when one is, and 2 for a directory that is not
-there. A free of a bare local, or of a field of a local value, is outside it.
+there. A free of a local bound to no place is outside it, and so is what it
+cannot see from one function's text: a store through another pointer to the same
+block or inside a call, a place reached through a call's result, and a free inside
+a helper. A store on every branch with none at the free's own depth clears the
+place, and the lint still names it; the store goes after the branches.
 
 The golden `std_free_lint` runs `examples/std_free_lint.dusk`, which runs the lint
 over `lib`, where it must pass and find at least 40 places, and over
 `tests/lint/free_place`, a fixture with a cleared free, a reseat before the free,
-and one free left of each kind, where it must name exactly the two left.
+one free left of each kind, and one of each shape above, where it must name exactly
+the nine left.
 
 A free function of a container clears the whole container with its buffer, the
 length and the capacity zero beside a null buffer, so a later walk of its elements

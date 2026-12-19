@@ -2543,7 +2543,7 @@ Bad input on the command line is an error value the caller must handle, not a fa
 
 `std.set` is `Set<T>`, an unordered set generic over its element type, a thin wrap over `std.map` keyed by the element with a `bool` value that is always true. The wrap is a real type rather than an alias, so a `*Set<string>` parameter cannot take a map by mistake, and it seals the value channel: membership is exactly key presence, and there is no way to hold an element that is present but false. `set_new`, `set_add`, `set_has`, `set_remove`, `set_len`, and `set_items` are the surface; `set_add` and `set_remove` return whether the call changed the set, and `set_items` returns the members in first insertion order as a fresh vector the caller owns, the `map_keys` contract verbatim.
 
-The element contract is the map key contract verbatim: an element is any hashable type compared with `==`, and a string element is borrowed and must outlive the set. `set_free` releases the backing map's buffers and the map allocation only; the elements themselves are never freed, and the caller frees the `Set`.
+The element contract is the map key contract verbatim: an element is any hashable type compared with `==`, and a string element is borrowed and must outlive the set. `set_free` releases the backing map's buffers and the map allocation only; the elements themselves are never freed, and the caller frees the `Set`. It leaves the set with no map, and a second call does nothing, as a second `map_free` does on a map it left with no room.
 
 ### Mapping and Filtering a Vector
 
