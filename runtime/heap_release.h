@@ -12,7 +12,7 @@
 
      string   cool_release_str_at(p, loc)
      *T       cool_release_begin(p, gen, loc), then the glue of T, then
-              cool_release_end(p, loc) when begin answered true
+              cool_release_end(p, gen, loc) when begin answered true
      free(*T) cool_free_begin(p, gen, loc), the explicit free's begin
 
    loc is the "path:line" the fault sentences name, or null. The tests run in this
@@ -167,7 +167,7 @@ bool cool_release_begin(void *p, int64_t gen, const char *loc) {
 /* Under a build that verifies releases, whether a generation 0 pointer names a block
    the heap made and marked static. The address set answers first, so no header is
    read in front of a using allocator's memory. A plain build cannot tell without
-   that read, and answers false. */
+   that read, and answers false, and the free that follows names the constant. */
 static bool cool_free_gen0_static(void *p) {
 #ifdef COOL_REG_VERIFY
     pthread_mutex_lock(&cool_heap_lock);
@@ -186,7 +186,9 @@ static bool cool_free_gen0_static(void *p) {
    free of it goes to the allocator inside a using function or to the heap's free
    elsewhere, as it always has, and that free makes its own tests. The image test
    reads no header either, so it comes first: a constant answers false whatever
-   generation it carries, and so does a static block in a build that verifies. */
+   generation it carries. A static block at generation 0 is the constant free fault,
+   the sentence and status the heap's free gives it in a plain build, so a build that
+   verifies names it here before any glue runs and every build ends the same way. */
 bool cool_free_begin(void *p, int64_t gen, const char *loc) {
     if (!p) {
         return false;
@@ -196,7 +198,10 @@ bool cool_free_begin(void *p, int64_t gen, const char *loc) {
         return false;
     }
     if (gen == 0) {
-        return !cool_free_gen0_static(p);
+        if (cool_free_gen0_static(p)) {
+            cool_const_free_fault(loc);
+        }
+        return true;
     }
     if (!cool_release_heap_block(p, true, loc)) {
         return false;
@@ -205,13 +210,16 @@ bool cool_free_begin(void *p, int64_t gen, const char *loc) {
 }
 
 /* Closes a release or an explicit free its begin answered true for: frees the
-   block, after the glue of its type ran on the payload. A block the glue freed
-   through a cycle is the double free fault here, named at loc: the free's own test
-   names it in a plain build, and a build that verifies asks the address set first,
-   so an AddressSanitizer build names it too rather than reporting a use after free.
-   A generation 0 block a using allocator made is not in the set, and goes to the
-   free as before. */
-void cool_release_end(void *p, const char *loc) {
+   block, after the glue of its type ran on the payload. gen is the generation the
+   begin was given. A block the glue freed through a cycle is the double free fault
+   here, named at loc, in every build, whether the block is still parked or was
+   handed out again before the end: a block parked has its freed bit set, and one
+   handed out again carries a newer generation, so the end never frees the new
+   tenant. A build that verifies asks the address set first, so an AddressSanitizer
+   build names it without reading the header of a freed block. Generation 0 skips
+   the generation test, and a generation 0 block a using allocator made is not in
+   the set, so it goes to the free as before. */
+void cool_release_end(void *p, int64_t gen, const char *loc) {
 #ifdef COOL_REG_VERIFY
     pthread_mutex_lock(&cool_heap_lock);
     int state = cool_regset_state_locked(p);
@@ -220,6 +228,15 @@ void cool_release_end(void *p, const char *loc) {
         cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
     }
 #endif
+    if (gen != 0) {
+        pthread_mutex_lock(&cool_heap_lock);
+        bool isFreed = (*COOL_GEN_SIZE_WORD(p) & COOL_GEN_FREED_TAG) != 0;
+        bool isMoved = __atomic_load_n(COOL_GEN_GEN_WORD(p), __ATOMIC_SEQ_CST) != gen;
+        pthread_mutex_unlock(&cool_heap_lock);
+        if (isFreed || isMoved) {
+            cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
+        }
+    }
     cool_gen_free_at(p, loc);
 }
 
@@ -275,7 +292,10 @@ const char *cool_static_text(const char *msg) {
    oracle that finds a pointer a call kept: release a block, then ask whether any
    live block still points into it. It reads the collector's snapshot of the
    registry and scans each payload a word at a time, through the size its tenant
-   asked for, so call it where no other thread allocates or frees. It is built where
+   asked for, inside the free gate the collector holds over the same snapshot and
+   scan, so an AddressSanitizer build never reads a block another thread frees
+   meanwhile. A word another thread writes during the scan is still a race, so call
+   it where no other thread writes the heap. It is built where
    the address set is, under --heap-sites and the sanitizers, and answers -1
    elsewhere. */
 int64_t cool_heap_scan_range(const void *lo, int64_t len, void **hits, int64_t cap) {
@@ -287,6 +307,7 @@ int64_t cool_heap_scan_range(const void *lo, int64_t len, void **hits, int64_t c
     uintptr_t to = from + (uintptr_t)len;
     void **ptrs = NULL;
     int64_t *sizes = NULL;
+    cool_gen_scan_begin();
     int64_t n = cool_gen_registry_snapshot(&ptrs, &sizes);
     int64_t found = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -306,6 +327,7 @@ int64_t cool_heap_scan_range(const void *lo, int64_t len, void **hits, int64_t c
             }
         }
     }
+    cool_gen_scan_end();
     free(ptrs);
     free(sizes);
     return found;

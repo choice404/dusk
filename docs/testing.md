@@ -562,16 +562,21 @@ tools/std-free-lint.sh tests/lint/free_place
 
 It reads every `.dusk` file under each directory it is given, `lib` when none is,
 skips comments and quoted text, and finds each `free` whose argument is a place,
-a dereference or an index and the fields after it, with any spaces inside the
-parentheses and over as many lines as the call takes. One passes when the next line
-of code after the call assigns that exact place something other than itself.
+a dereference or an index and the fields after it, a dereference or an index
+allowed inside either, with any spaces inside the parentheses and over as many
+lines as the call takes. One passes when the lines right after the call, a run of
+frees and stores, assign that exact place a new value or free the block it lies
+in, the way a destructor frees each field and then the block. A `defer free` of a
+place never passes, since it frees what the place holds after every store.
 A `free` of a local name bound to such a place, `sv := (*f).specs` and later
 `free(sv)`, frees the place too, and so does a local bound to such a local, a field
-of a local holding a whole copy, `q: Pair = *pair` and `free(q.left)`, and each name
-of a destructured tuple literal. It passes when a line after the binding in the
-same function, no deeper in its blocks than the free, assigns the place something
-other than the freed local, before the free, the way a grow reseats its buffer, or
-after it, so a store on one branch only, or of the freed pointer back, is named.
+of a local holding a whole copy, `q: Pair = *pair` and `free(q.left)`, each name of
+a destructured tuple literal, and a binding whose value sits on the next line or in
+parentheses. It passes when a line after the binding in the same function, in the
+block of the free or one around it, assigns the place a new value, before the free,
+the way a grow reseats its buffer, or after it. A store of the place itself, of
+the freed local, or of another local bound to the place is not a new value, and
+neither is a store spelled the same after a name its index reads was reassigned.
 Each one that does not is named, `lib/std/x.dusk:12: free((*p).f) leaves the place
 holding a freed pointer; store zero() into it on the next line`, and the last line
 counts both, `std-free-lint: 51 frees of a place, 0 left holding a freed pointer`.
@@ -581,15 +586,18 @@ through sv and leaves the place holding a freed pointer; store zero() into
 It exits 0 when none is left, 1 when one is, and 2 for a directory that is not
 there. A free of a local bound to no place is outside it, and so is what it
 cannot see from one function's text: a store through another pointer to the same
-block or inside a call, a place reached through a call's result, and a free inside
-a helper. A store on every branch with none at the free's own depth clears the
-place, and the lint still names it; the store goes after the branches.
+block or inside a call, a place reached through a call's result, a free inside a
+helper, and a binding that picks one of two places, `c ? (*p).a : (*p).b`, which
+it passes. Two forms that leave nothing readable are named anyway: a store on every
+branch of an `if` with none in the block of the free, where the store goes after
+the branches, and a free of a slot past a count that was just dropped.
 
 The golden `std_free_lint` runs `examples/std_free_lint.dusk`, which runs the lint
 over `lib`, where it must pass and find at least 40 places, and over
 `tests/lint/free_place`, a fixture with a cleared free, a reseat before the free,
-one free left of each kind, and one of each shape above, where it must name exactly
-the nine left.
+one free left of each kind, one of each shape above, and the destructor, the two
+frees then two stores, and the store with no spaces that pass, where it must name
+exactly the seventeen left.
 
 A free function of a container clears the whole container with its buffer, the
 length and the capacity zero beside a null buffer, so a later walk of its elements

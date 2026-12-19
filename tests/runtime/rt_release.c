@@ -23,7 +23,7 @@ void *cool_collect_alloc(int64_t size);
 void cool_release_str_at(void *p, const char *loc);
 bool cool_release_begin(void *p, int64_t gen, const char *loc);
 bool cool_free_begin(void *p, int64_t gen, const char *loc);
-void cool_release_end(void *p, const char *loc);
+void cool_release_end(void *p, int64_t gen, const char *loc);
 const char *cool_static_text(const char *msg);
 void *cool_thread_spawn_g(void *fn, void *env, void *glue);
 int64_t cool_pool_submit_g(void *fn, void *env, void *glue);
@@ -81,7 +81,7 @@ int64_t rt_release_ptr_kinds(void) {
     bool isLive = cool_release_begin(p, rt_gen_of(p), RT_LOC);
     int64_t mid = cool_heap_live_blocks();
     if (isLive) {
-        cool_release_end(p, RT_LOC);
+        cool_release_end(p, rt_gen_of(p), RT_LOC);
     }
     return !isNull && !isZero && !isStatic && isLive && mid == before && cool_heap_live_blocks() == before - 1;
 }
@@ -96,7 +96,7 @@ int64_t rt_free_gen_zero_still_frees(void) {
     int64_t mid = cool_heap_live_blocks();
     bool isFreed = cool_free_begin(p, 0, RT_LOC);
     if (isFreed) {
-        cool_release_end(p, RT_LOC);
+        cool_release_end(p, 0, RT_LOC);
     }
     return !isReleased && mid == before && isFreed && cool_heap_live_blocks() == before - 1;
 }
@@ -355,9 +355,38 @@ int64_t rt_free_begin_constant(void) {
    would: the second end is the double free fault, by name in every build */
 int64_t rt_release_end_twice(void) {
     void *p = cool_gen_alloc(32);
-    if (cool_release_begin(p, rt_gen_of(p), RT_LOC)) {
-        cool_release_end(p, RT_LOC);
-        cool_release_end(p, RT_LOC);
+    int64_t gen = rt_gen_of(p);
+    if (cool_release_begin(p, gen, RT_LOC)) {
+        cool_release_end(p, gen, RT_LOC);
+        cool_release_end(p, gen, RT_LOC);
+    }
+    return 0;
+}
+
+/* A release whose glue frees the block, and an allocation of the same size takes
+   it before the end runs: the end is the double free fault and the new tenant
+   stays live. Prints whether the address came back, which only the parking heap
+   does */
+int64_t rt_release_end_reused(void) {
+    void *p = cool_gen_alloc(32);
+    int64_t gen = rt_gen_of(p);
+    if (!cool_release_begin(p, gen, RT_LOC)) {
+        return 0;
+    }
+    cool_gen_free_at(p, RT_LOC);
+    void *q = cool_gen_alloc(32);
+    printf("reused: %d\n", q == p);
+    fflush(stdout);
+    cool_release_end(p, gen, RT_LOC);
+    return 0;
+}
+
+/* A static block at generation 0 sent to the explicit free's begin: the constant
+   free fault, in every build */
+int64_t rt_free_begin_static_gen0(void) {
+    void *p = cool_gen_leak_at(cool_gen_alloc(24), NULL);
+    if (cool_free_begin(p, 0, RT_LOC)) {
+        cool_release_end(p, 0, RT_LOC);
     }
     return 0;
 }
