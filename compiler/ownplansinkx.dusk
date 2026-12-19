@@ -38,6 +38,8 @@
  *  @returns {void} - Records the verdicts */
 export func own_plan_sink_expr(ctx: *PlanCtx, id: int64, sink: int64) -> void {
     if id < 0 { return }
+    // A tuple literal is no value of its own: its members meet its sink directly
+    if is_tuple_literal(ctx, id) { sink_operands(ctx, id, sink); return }
     if sink != snk_raw_store() && splits_raw(ctx, id, sink) { return }
     record_verdict(ctx, id, sink)
     sink_operands(ctx, id, sink)
@@ -65,28 +67,24 @@ func splits_raw(ctx: *PlanCtx, id: int64, sink: int64) -> bool {
 }
 
 /** Walks a tuple literal whose members each have their own sink, the members of a
- *  binding's or a result's leaves. The literal is no value of its own there: its
- *  verdict per member is its member's, and as a whole the strongest of them
+ *  binding's or a result's leaves. The literal is no value of its own, here as at any
+ *  other sink: each member carries its own verdict, and the literal none
  *  @params ctx - The body being built
  *  @params id - The tuple literal
  *  @params sinks - One sink per member
- *  @returns {void} - Records the verdicts */
+ *  @returns {void} - Records the members' verdicts */
 export func own_plan_sink_tuple(ctx: *PlanCtx, id: int64, sinks: *Vector<int64>) -> void {
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
-    verdicts: *Vector<int64> = alloc(vec_new())
-    mut whole: int64 = cv_nothing()
     for i in 0..e.b {
         mut sink: int64 = snk_lend()
         if i < vec_len(sinks) { sink = vec_get(sinks, i) }
-        member: int64 = vec_get((*(*(*ctx).env).ast).kids, e.a + i)
-        own_plan_sink_expr(ctx, member, sink)
-        v: int64 = unwrap_or(map_get((*(*ctx).plan).consumer, member), cv_nothing())
-        vec_push(verdicts, v)
-        whole = stronger_verdict(whole, v)
+        own_plan_sink_expr(ctx, vec_get((*(*(*ctx).env).ast).kids, e.a + i), sink)
     }
-    if own_plan_class_of(ctx, id) == rc_none() { return }
-    map_put((*(*ctx).plan).consumer_leaves, id, verdicts)
-    map_put((*(*ctx).plan).consumer, id, whole)
+}
+
+func is_tuple_literal(ctx: *PlanCtx, id: int64) -> bool {
+    if id < 0 { return false }
+    return own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, id).kind) == xs_tuple()
 }
 
 /** Walks a tuple typed value whose members go to different sinks, a destructured
@@ -501,6 +499,7 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
     base: string = own_plan_call_base(ctx, id)
     mut shift: int64 = 0
     if is_method { shift = 1 }
+    unknown_receiver(ctx, id, name, e.c + shift)
     takes: *Vector<bool> = alloc(vec_new())
     for i in 0..e.c + shift {
         argument: int64 = own_arg_for_param(env, id, i)
@@ -513,10 +512,36 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
     vec_push((*ctx).body.calls, id)
 }
 
+// A method call on a receiver whose type the summary could not name a method for may
+// call any method of that spelling, so whether it takes an argument that holds a
+// resource is unknown; the receiver counts as argument 0
+func unknown_receiver(ctx: *PlanCtx, id: int64, name: string, count: int64) -> void {
+    if !str_contains(name, "#dispatch#") { return }
+    env: *OwnModeEnv = (*ctx).env
+    for i in 0..count {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument < 0 { continue }
+        ty: int64 = own_plan_expr_type(ctx, argument)
+        if ty < 0 || own_has_mode((*env).ot, ty) {
+            e: ExprNode = vec_get((*(*env).ast).exprs, id)
+            own_plan_fail(ctx, e.lo, e.hi, "internal: the summary could not tell which method `" + own_plan_src((*ctx).files, e.lo, e.hi) + "` calls, so the release plan cannot tell whether it takes argument " + int_to_string(i))
+            return
+        }
+    }
+}
+
 // An argument's bit is its verdict, taken or not, so the bit and the expression line
 // never disagree; an argument whose verdict decides nothing, or that has none, takes
-// its sink's bit, raw conversion at the parameter's type included
+// its sink's bit, raw conversion at the parameter's type included. A tuple literal has
+// no verdict of its own and takes when any of its members does
 func takes_argument(ctx: *PlanCtx, argument: int64, sink: int64) -> bool {
+    if is_tuple_literal(ctx, argument) {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+        for i in 0..e.b {
+            if takes_argument(ctx, vec_get((*(*(*ctx).env).ast).kids, e.a + i), sink) { return true }
+        }
+        return false
+    }
     v: int64 = unwrap_or(map_get((*(*ctx).plan).consumer, argument), 0)
     if v > 0 && v != cv_nothing() { return v == cv_taken() }
     return is_taking(own_plan_raw_sink(ctx, argument, own_plan_consumed_as(ctx, argument), sink))
