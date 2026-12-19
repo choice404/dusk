@@ -1,0 +1,131 @@
+/** ownplanplace: the path of a member place free and move name (MV4, PM2). Each takes
+ *  the value at its place and zeroes the slot, so the place is an owning one only when
+ *  the slot's storage is one the zero reaches: a pointee block, reached through managed
+ *  pointers, whose holder's glue later reads the zero; the root binding's own storage,
+ *  which only an owning binding's exits release; or a block across a raw pointer, which
+ *  the raw layer owns. A path through a value read as a view, a slice's element, a
+ *  value of view type, a call's result, or anything but a binding at its root, owns
+ *  nothing the zero could reach. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownsumdata
+@import ownplan
+@import ownplanbase
+@import ownplanexpr
+
+/** A path the zero cannot reach, or a slot that holds nothing to take
+ *  @returns {int64} - 0 */
+export func own_plan_path_refused() -> int64 { return 0 }
+
+/** A path whose slot lies in a pointee block it reaches through managed pointers
+ *  @returns {int64} - 1 */
+export func own_plan_path_block() -> int64 { return 1 }
+
+/** A path whose slot lies in its root binding's own storage
+ *  @returns {int64} - 2 */
+export func own_plan_path_frame() -> int64 { return 2 }
+
+/** A path that crosses a raw pointer
+ *  @returns {int64} - 3 */
+export func own_plan_path_raw() -> int64 { return 3 }
+
+/** Where the slot of a member place free or move names lies, walking every base from
+ *  the slot to the root: each base must be typed and of no view or function class, a
+ *  dereference must read a managed or a raw pointer, and the root must be a binding.
+ *  @params ctx - The body being built
+ *  @params id - The place expression
+ *  @returns {int64} - own_plan_path_block, _frame, _raw, or _refused */
+export func own_plan_place_path(ctx: *PlanCtx, id: int64) -> int64 {
+    if !slot_has_mode(ctx, id) { return own_plan_path_refused() }
+    module: *Ast = (*(*ctx).env).ast
+    mut cur: int64 = id
+    mut path: int64 = own_plan_path_frame()
+    mut base: int64 = own_place_base(module, cur)
+    while base >= 0 {
+        step: int64 = step_path(ctx, cur, base)
+        if step == own_plan_path_refused() { return step }
+        path = stronger_path(path, step)
+        cur = base
+        base = own_place_base(module, cur)
+    }
+    if !is_binding_root(ctx, cur) { return own_plan_path_refused() }
+    return path
+}
+
+/** The expression a place's path starts from
+ *  @params ctx - The body being built
+ *  @params id - The place expression
+ *  @returns {int64} - The root, id itself when it has no base */
+export func own_plan_place_root(ctx: *PlanCtx, id: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    mut cur: int64 = id
+    mut base: int64 = own_place_base(module, cur)
+    while base >= 0 {
+        cur = base
+        base = own_place_base(module, cur)
+    }
+    return cur
+}
+
+// A slot whose type has a mode: a resource free or move could take
+func slot_has_mode(ctx: *PlanCtx, id: int64) -> bool {
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if ty < 0 { return false }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if own_class(ot, ty) == oc_unground() { return false }
+    return own_has_mode(ot, ty)
+}
+
+// One step from a place to its base: a raw pointer crosses into the raw layer, a
+// managed pointer into its pointee block, and a field of a value or an element of a
+// fixed array stays in the storage the base lies in
+func step_path(ctx: *PlanCtx, cur: int64, base: int64) -> int64 {
+    ty: int64 = own_plan_expr_type(ctx, base)
+    if ty < 0 { return own_plan_path_refused() }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    c: int64 = own_class(ot, ty)
+    if c == oc_unground() || c == oc_view() || c == oc_func() { return own_plan_path_refused() }
+    if c == oc_raw() && is_pointer(ot, ty) { return own_plan_path_raw() }
+    if c == oc_raw() { return own_plan_path_refused() }
+    if ty_get((*ot).ty, ty).kind == tyk_ptr() { return own_plan_path_block() }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, cur)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_field() { return own_plan_path_frame() }
+    if shape == xs_index() && ty_get((*ot).ty, ty).kind == tyk_array() { return own_plan_path_frame() }
+    return own_plan_path_refused()
+}
+
+// A *raw T, or a *void the type table spells as a managed pointer to unit
+func is_pointer(ot: *OwnTypes, ty: int64) -> bool {
+    k: int64 = ty_get((*ot).ty, ty).kind
+    return k == tyk_rawptr() || k == tyk_ptr()
+}
+
+// The path a place has when one more step joins it: a raw crossing outranks a pointee
+// block, which outranks the root's own storage
+func stronger_path(path: int64, step: int64) -> int64 {
+    if path == own_plan_path_raw() || step == own_plan_path_raw() { return own_plan_path_raw() }
+    if path == own_plan_path_block() || step == own_plan_path_block() { return own_plan_path_block() }
+    return own_plan_path_frame()
+}
+
+// A root that reads a binding, never a call's result or a literal, and is of no view
+// or function class
+func is_binding_root(ctx: *PlanCtx, id: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    if str_len(unwrap_or(map_get((*env).idents, id), "")) == 0 { return false }
+    ty: int64 = own_plan_expr_type(ctx, id)
+    if ty < 0 { return false }
+    c: int64 = own_class((*env).ot, ty)
+    return c != oc_unground() && c != oc_view() && c != oc_func()
+}

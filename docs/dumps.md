@@ -365,7 +365,11 @@ parameter's type converts the argument to a raw pointer. A value consumed as `*v
 or `*raw T`, a binding's, a place's, a parameter's, a function value's parameter's,
 a result's, a member's, an element's, a tuple member's, or a branch's tail, is a raw
 conversion: an owned temporary there is taken and nothing releases it, and a named
-owner is lent. A capture class is
+owner is lent. A `free` or a `move` of a member is `taken`, the member released or
+handed on and its slot zeroed, when the slot lies in a block reached through managed
+pointers, whatever class the pointer's binding has, in an owned binding's own
+storage, or across a raw pointer; a member reached through a slice's element, a
+value of view type, or a call's result is an internal error. A capture class is
 `copy`, `borrowed`, `moved_in`, the owners a `spawn` or `submit` lambda takes, or
 `minted`, the owners a lambda under a collector mint takes; inside a `spawn` or
 `submit` lambda's body a moved in capture is an owned parameter. An exit is
