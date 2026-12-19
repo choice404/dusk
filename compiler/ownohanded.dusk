@@ -1,0 +1,179 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownreach
+@import ownroot
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownoflowdata
+@import ownostate
+@import ownoevent
+@import ownohit
+@import ownoview
+@import ownocall
+
+// A function value a body was handed as a declared parameter. Every caller of a plain
+// function the program never takes as a value calls it by name, and the call overlap
+// check there judged the value passed for the parameter against every argument passed
+// beside it: a capture that may release what such an argument reaches was refused at
+// that call, and a closure that captures the frame is never handed on through a
+// function value at all. What the value may release of what this body's parameters
+// reach is then what its own arguments at the call reach, by their types
+
+/** Ends the views a call of a handed function value may reach: a view of this frame
+ *  an argument derives from, a view that reads anything but this body's parameters,
+ *  and a view of the parameters that an argument of the call reaches by its type
+ *  @params f - The walk
+ *  @params id - The call
+ *  @params cause - The event as a sentence names it
+ *  @returns {void} - Ends the views */
+export func owno_end_handed(f: *OwnoFlow, id: int64, cause: string) -> void {
+    views: *Map<string, OwnMode> = (*f).state.views
+    e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, id)
+    for j in 0..map_len(views) {
+        view: OwnMode = map_val_at(views, j)
+        if owno_frame_only(f, view) && !owno_argument_derives(f, id, view) { continue }
+        if owno_reads_params(f, view) && !arguments_reach(f, id, view) { continue }
+        owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
+    }
+}
+
+/** Whether a function value is one this body was handed and its callers judged: a
+ *  declared parameter of a plain function that is neither async nor exported to C and
+ *  that no expression of the program takes as a value, so every caller names it
+ *  @params f - The walk
+ *  @params callee - The function value's expression
+ *  @returns {bool} - true when it is */
+export func owno_is_handed_value(f: *OwnoFlow, callee: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    node: OwnSumNode = (*ctx).node
+    if node.lambda_id >= 0 || node.function_id < 0 || str_find(node.name, ".") >= 0 { return false }
+    decl: FuncNode = vec_get((*(*(*ctx).env).ast).funcs, node.function_id)
+    if decl.abi_export || decl.is_async { return false }
+    if !owno_is_declared_param(ctx, callee) { return false }
+    return !map_has((*ctx).valued, owno_bare_name(node.name))
+}
+
+/** The functions a program takes as values: each one an identifier names anywhere but
+ *  as a call's callee, by its name and by its name without an instance's suffix
+ *  @params module - The ground module
+ *  @returns {*Map<string, bool>} - The names */
+export func owno_valued_functions(module: *Ast) -> *Map<string, bool> {
+    names: *Map<string, bool> = alloc(map_new())
+    for i in 0..vec_len((*module).funcs) { map_put(names, ast_name(module, vec_get((*module).funcs, i).name), true) }
+    callees: *Map<int64, bool> = alloc(map_new())
+    for i in 0..vec_len((*module).exprs) {
+        e: ExprNode = vec_get((*module).exprs, i)
+        if e.kind == xk_call() { map_put(callees, e.a, true) }
+    }
+    out: *Map<string, bool> = alloc(map_new())
+    for i in 0..vec_len((*module).exprs) {
+        e: ExprNode = vec_get((*module).exprs, i)
+        if e.kind != xk_ident() || map_has(callees, i) { continue }
+        name: string = ast_name(module, e.a)
+        if !map_has(names, name) { continue }
+        map_put(out, name, true)
+        map_put(out, owno_bare_name(name), true)
+    }
+    return out
+}
+
+// Whether an argument of the call may reach a view: any, for a view whose key leaves a
+// holder unnamed, else one whose type's reach the view's key lies in
+func arguments_reach(f: *OwnoFlow, id: int64, view: OwnMode) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    if owno_key_vague(view.key) { return true }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument >= 0 && argument_reaches(ctx, argument, view) { return true }
+    }
+    return false
+}
+
+// A plain value reaches nothing; one the walk cannot type, or one holding a function
+// value the callee could run, may reach anything
+func argument_reaches(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    ty: int64 = owno_ty(ctx, argument)
+    if ty < 0 { return true }
+    if own_class(ot, ty) == oc_copy() { return false }
+    if may_call(ot, ty) { return true }
+    return owno_hits(ctx, view.key, OwnoRelease.ReleaseReach(ty))
+}
+
+// Whether a value of a type may hold a function value: a function type, or a reach the
+// walk cannot bound
+func may_call(ot: *OwnTypes, ty: int64) -> bool {
+    if ty_get((*ot).ty, ty).kind == tyk_func() { return true }
+    r: OwnReach = own_reach(ot, ty)
+    if r.all { return true }
+    for i in 0..map_len(r.ids) {
+        if ty_get((*ot).ty, map_key_at(r.ids, i)).kind == tyk_func() { return true }
+    }
+    return false
+}
+
+/** Whether an identifier names a parameter this body declares; a lambda's captures are
+ *  parameters of its record that no caller passes
+ *  @params ctx - The body under judgment
+ *  @params ident - The identifier, -1 for none
+ *  @returns {bool} - true when it does */
+export func owno_is_declared_param(ctx: *OwnoCtx, ident: int64) -> bool {
+    if ident < 0 { return false }
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, ident), "")
+    if str_len(key) == 0 { return false }
+    return owno_declared_index(ctx, key) >= 0
+}
+
+/** The index of a declared parameter among the body's parameters
+ *  @params ctx - The body under judgment
+ *  @params key - The binding's key
+ *  @returns {int64} - The index, -1 for none */
+export func owno_declared_index(ctx: *OwnoCtx, key: string) -> int64 {
+    keys: *Vector<string> = (*ctx).node.keys
+    mut written: int64 = vec_len(keys)
+    if (*ctx).node.lambda_id >= 0 { written = vec_get((*(*(*ctx).env).ast).exprs, (*ctx).node.lambda_id).b }
+    for i in 0..vec_len(keys) {
+        if i < written && str_eq(vec_get(keys, i), key) { return i }
+    }
+    return -1
+}
+
+/** Whether a view reads only through the body's declared parameters, directly or
+ *  through a binding that is never reassigned and reads only them, a loop's binder over
+ *  a parameter among them
+ *  @params f - The walk
+ *  @params view - The view
+ *  @returns {bool} - true when it does */
+export func owno_reads_params(f: *OwnoFlow, view: OwnMode) -> bool {
+    if vec_len(view.d) == 0 { return false }
+    for i in 0..vec_len(view.d) {
+        if !is_param_read(f, vec_get(view.d, i), 0) { return false }
+    }
+    return true
+}
+
+func is_param_read(f: *OwnoFlow, key: string, depth: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    if owno_declared_index(ctx, key) >= 0 { return true }
+    if depth >= 8 || map_has((*f).mutables, key) || map_has((*f).reseated, key) { return false }
+    view: OwnoView = owno_name_view(f, key)
+    if view.is_lost || !view.has_declared || view.mode.kind != om_borrowed() { return false }
+    // The mode a binding's read takes names the binding itself, which adds nothing
+    mut count: int64 = 0
+    for i in 0..vec_len(view.mode.d) {
+        source: string = vec_get(view.mode.d, i)
+        if str_eq(source, key) { continue }
+        if !is_param_read(f, source, depth + 1) { return false }
+        count++
+    }
+    return count > 0
+}
