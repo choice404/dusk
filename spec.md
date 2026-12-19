@@ -1538,7 +1538,7 @@ The standard library's own faults by class, each a program bug rather than input
 | Class         | The standard library's faults |
 | ------------- | ----------------------------- |
 | `Bounds`      | `vec_get`, `vec_set`, and `vec_take` out of bounds, `fatal: vector index out of bounds`, and `flags_pos_at` out of bounds, `fatal: flags: positional index out of bounds` |
-| `Contract`    | `map_take` of a missing key, `fatal: map_take of a missing key`; a flag registered twice or read as a kind it was not registered as, `fatal: flags: flag '--quiet' already registered` and `fatal: flags: no int flag named '--quiet'`; an `addr_ip4` octet or a port out of range, `fatal: net: addr_ip4: octet 256 is outside 0..255` |
+| `Contract`    | `map_take` of a missing key, `fatal: map_take of a missing key`; `map_put` into a map with no table, one `map_free` released or the zero map, `fatal: map_put on a map that was freed or never made; make one with map_new`; a flag registered twice or read as a kind it was not registered as, `fatal: flags: flag '--quiet' already registered` and `fatal: flags: no int flag named '--quiet'`; an `addr_ip4` octet or a port out of range, `fatal: net: addr_ip4: octet 256 is outside 0..255` |
 | `OutOfMemory` | an `Arena` or a `FixedBuffer` with no room for a request, `fatal: arena exhausted` and `fatal: fixed buffer exhausted` |
 | `Internal`    | `rng_seed_os` when the system gives no entropy, `fatal: rand: rng_seed_os: the system gave no entropy`, the one row that is the system's failure rather than the program's, kept `Internal` since no class names a missing system service and the seed has no error to answer |
 
@@ -2543,7 +2543,7 @@ Bad input on the command line is an error value the caller must handle, not a fa
 
 `std.set` is `Set<T>`, an unordered set generic over its element type, a thin wrap over `std.map` keyed by the element with a `bool` value that is always true. The wrap is a real type rather than an alias, so a `*Set<string>` parameter cannot take a map by mistake, and it seals the value channel: membership is exactly key presence, and there is no way to hold an element that is present but false. `set_new`, `set_add`, `set_has`, `set_remove`, `set_len`, and `set_items` are the surface; `set_add` and `set_remove` return whether the call changed the set, and `set_items` returns the members in first insertion order as a fresh vector the caller owns, the `map_keys` contract verbatim.
 
-The element contract is the map key contract verbatim: an element is any hashable type compared with `==`, and a string element is borrowed and must outlive the set. `set_free` releases the backing map's buffers and the map allocation only; the elements themselves are never freed, and the caller frees the `Set`. It leaves the set with no map, and a second call does nothing, as a second `map_free` does on a map it left with no room.
+The element contract is the map key contract verbatim: an element is any hashable type compared with `==`, and a string element is borrowed and must outlive the set. `set_free` releases the backing map's buffers and the map allocation only; the elements themselves are never freed, and the caller frees the `Set`. It leaves the set with no map, and a second call does nothing, as a second `map_free` does on a map it left with no room; any other call on it reaches through the null map and is the null pointer fault, `fatal: dereference of a null pointer`.
 
 ### Mapping and Filtering a Vector
 
