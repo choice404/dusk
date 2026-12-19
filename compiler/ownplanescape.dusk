@@ -1,0 +1,194 @@
+/** ownplanescape: a view of what the body owns, leaving the body. A parameter the
+ *  record takes and a capture a thread moved in are owned here and released at the
+ *  body's exits, yet the summary reads each as its caller's, so the escape rule lets a
+ *  view of one out: as the result, as the body's tail, as a value stored through a
+ *  pointer or into a place the body does not own, or as a capture of a lambda that
+ *  outlives the body. A release at the exit would leave such a view dangling, so each
+ *  is a totality failure until the owner check reads a taken parameter as a local
+ *  owner. The walk reads the body's statements, never a nested lambda's, and goes
+ *  through tuple literals and the tails of branch and arm values to the leaves. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownleaf
+@import ownroot
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+@import ownplan
+@import ownplanjoin
+
+/** Refuses every view of an owned parameter or capture that leaves the body
+ *  @params ctx - The body being built, its consumers and captures recorded
+ *  @returns {void} - Records a failure for each such view */
+export func own_plan_escapes(ctx: *PlanCtx) -> void {
+    owned: *Vector<string> = owned_keys(ctx)
+    if vec_len(owned) == 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    node: OwnSumNode = (*ctx).node
+    if node.result >= 0 && own_has_mode((*(*ctx).env).ot, node.result) {
+        check_value(ctx, owned, own_block_tail(module, node.body), "as the body's result")
+    }
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 && event.kind == ev_enter_stmt() { check_statement(ctx, owned, vec_get((*module).stmts, event.id)) }
+    }
+    check_captures(ctx, owned)
+}
+
+// The keys the body owns: each parameter and capture the plan classes owned or a handle
+func owned_keys(ctx: *PlanCtx) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    params: *Vector<string> = (*ctx).body.params
+    for i in 0..vec_len(params) {
+        key: string = vec_get(params, i)
+        c: int64 = unwrap_or(map_get((*ctx).params, key), 0)
+        if c == lc_owned() || c == lc_handle() { vec_push(out, key) }
+    }
+    return out
+}
+
+func check_statement(ctx: *PlanCtx, owned: *Vector<string>, s: StmtNode) -> void {
+    if s.kind == sk_return() && s.a >= 0 { check_value(ctx, owned, s.a, "as the body's result"); return }
+    if s.kind == sk_assign() {
+        if outlives(ctx, s.a) { check_value(ctx, owned, s.b, "through a store that outlives the body") }
+        return
+    }
+    if s.kind != sk_dassign() { return }
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..s.c {
+        if outlives(ctx, vec_get((*module).kids, s.b + i)) {
+            check_value(ctx, owned, s.a, "through a store that outlives the body")
+            return
+        }
+    }
+}
+
+// A store outlives the body unless it writes a binding of the body, or a member of one
+// inline: a path through a dereference, or a root the body does not bind, reaches
+// storage the caller or the heap holds
+func outlives(ctx: *PlanCtx, target: int64) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, target)
+    if own_expr_shape(e.kind) == xs_ident() && is_discard(module, e.a) { return false }
+    is_place, place := own_env_place((*ctx).env, target)
+    if !is_place || own_place_hops(place) > 0 { return true }
+    return !map_has((*ctx).families, place.root)
+}
+
+// A value and, through a tuple literal or the tail of a branch or an arm, each value it
+// is made of
+func check_value(ctx: *PlanCtx, owned: *Vector<string>, id: int64, how: string) -> void {
+    if id < 0 { return }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    if shape == xs_tuple() {
+        for i in 0..e.b { check_value(ctx, owned, vec_get((*module).kids, e.a + i), how) }
+        return
+    }
+    if shape == xs_ifexpr() {
+        check_value(ctx, owned, own_block_tail(module, e.b), how)
+        check_value(ctx, owned, own_block_tail(module, e.c), how)
+    }
+    if shape == xs_match() {
+        for i in 0..e.c {
+            arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+            check_value(ctx, owned, own_block_tail(module, arm.body), how)
+        }
+    }
+    check_leaves(ctx, owned, id, e, how)
+}
+
+// Each borrowed leaf the value's class leaves a view, rooted at an owned key
+func check_leaves(ctx: *PlanCtx, owned: *Vector<string>, id: int64, e: ExprNode, how: string) -> void {
+    whole: int64 = unwrap_or(map_get((*(*ctx).plan).expr, id), rc_none())
+    classes: *Vector<int64> = unwrap_or(map_get((*(*ctx).plan).expr_leaves, id), alloc(vec_new()))
+    tree: OwnModeTree = own_plan_tree_at((*ctx).modes, id)
+    for i in 0..vec_len(tree.leaves) {
+        mut c: int64 = whole
+        if whole == rc_leaves() && i < vec_len(classes) { c = vec_get(classes, i) }
+        if !is_view_class(c) { continue }
+        m: OwnMode = vec_get(tree.leaves, i)
+        if m.kind != om_borrowed() { continue }
+        key: string = owned_root(ctx, owned, m)
+        if str_len(key) == 0 { continue }
+        fail_view(ctx, e, key, how)
+        return
+    }
+}
+
+// A move, an implicit move, and an owner's read hand the owner on or are judged at
+// their own sinks; a view, a temporary, and a value classed by its leaves can hold a view
+func is_view_class(c: int64) -> bool {
+    if c == rc_none() || c == rc_static() || c == rc_move() { return false }
+    return c != rc_implicit_move() && c != rc_owner_read()
+}
+
+// The owned key a leaf derives from or is rooted at, "" for none: a key of D, a member
+// path under one, a parameter root, or a by value parameter's slot
+func owned_root(ctx: *PlanCtx, owned: *Vector<string>, m: OwnMode) -> string {
+    for i in 0..vec_len(m.d) {
+        key: string = owned_match(owned, vec_get(m.d, i))
+        if str_len(key) > 0 { return key }
+    }
+    keys: *Vector<string> = (*ctx).node.keys
+    for i in 0..vec_len(m.roots) {
+        r: OwnRoot = vec_get(m.roots, i)
+        mut name: string = ""
+        if r.kind == rk_param() && r.idx >= 0 && r.idx < vec_len(keys) { name = vec_get(keys, r.idx) }
+        if r.kind == rk_local() && r.idx == fo_param_slot() && starts_with(r.name, "slot(") { name = substring(r.name, 5, str_len(r.name) - 1) }
+        key: string = owned_match(owned, name)
+        if str_len(key) > 0 { return key }
+    }
+    return ""
+}
+
+func owned_match(owned: *Vector<string>, name: string) -> string {
+    if str_len(name) == 0 { return "" }
+    for i in 0..vec_len(owned) {
+        key: string = vec_get(owned, i)
+        if str_eq(name, key) || starts_with(name, key + ".") { return key }
+    }
+    return ""
+}
+
+// A capture of a minted or a thread lambda outlives the body that makes it
+func check_captures(ctx: *PlanCtx, owned: *Vector<string>) -> void {
+    lambdas: *Vector<int64> = (*ctx).body.lambdas
+    for i in 0..vec_len(lambdas) {
+        id: int64 = vec_get(lambdas, i)
+        context: int64 = unwrap_or(map_get((*ctx).lambdas, id), lx_plain())
+        if context == lx_plain() { continue }
+        keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, id), alloc(vec_new()))
+        for j in 0..vec_len(keys) { check_capture(ctx, owned, id, vec_get(keys, j)) }
+    }
+}
+
+func check_capture(ctx: *PlanCtx, owned: *Vector<string>, lambda_id: int64, key: string) -> void {
+    family: OwnModeTree = unwrap_or(map_get((*ctx).families, key), own_tree_empty())
+    for i in 0..vec_len(family.leaves) {
+        m: OwnMode = vec_get(family.leaves, i)
+        if m.kind != om_borrowed() { continue }
+        root: string = owned_root(ctx, owned, m)
+        if str_len(root) == 0 { continue }
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, lambda_id)
+        fail_view(ctx, e, root, "as '" + own_plan_key_name(key) + "', a capture of a lambda that outlives the body")
+        return
+    }
+}
+
+func fail_view(ctx: *PlanCtx, e: ExprNode, key: string, how: string) -> void {
+    src: string = own_plan_src((*ctx).files, e.lo, e.hi)
+    own_plan_fail(ctx, e.lo, e.hi, "internal: `" + src + "` views '" + own_plan_key_name(key) + "', which this body owns and releases at its exits, and it leaves the body " + how + "; the owner check should refuse it")
+}
