@@ -1,0 +1,242 @@
+/** ownplanexitlist: the lists each exit must run, rebuilt from the code's shape and set
+ *  against the ones the exit walk recorded. An owned binding joins its block when its
+ *  declaration runs, a defer when its statement does, an owned binder when its arm or
+ *  its loop is entered. A block end that runs must run exactly its own block's list, and
+ *  the body's end the taken parameters after it; a return and a try that runs must run
+ *  every open list, and a break or a continue every list opened inside its loop. Every
+ *  defer is thus in every exit after it that the code reaches. A difference is an
+ *  internal error. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownsumdata
+@import ownplan
+
+/** The lists rebuilt so far: one per open scope with the taken parameters at the bottom,
+ *  the scope depth each open loop started at, and what each block end, each terminator,
+ *  and each try that the code meets must run */
+export struct ExitLists {
+    scopes: *Vector<*Vector<RelRelease>>,
+    loops: *Vector<int64>,
+    ends: *Vector<ExpectedList>,
+    stops: *Map<int64, *Vector<RelRelease>>,
+    tries: *Vector<ExpectedList>,
+}
+
+// One list the code must run where it is reached: where, whether the code reaches it,
+// and the releases in the order they run
+struct ExpectedList { lo: int64, is_reached: bool, releases: *Vector<RelRelease> }
+
+/** Starts the lists of a body with its taken parameters, in the order the parameters
+ *  come
+ *  @params ctx - The body being built
+ *  @returns {*ExitLists} - The empty lists */
+export func own_plan_lists_new(ctx: *PlanCtx) -> *ExitLists {
+    lists: *ExitLists = alloc(ExitLists { scopes: alloc(vec_new()), loops: alloc(vec_new()), ends: alloc(vec_new()), stops: alloc(map_new()), tries: alloc(vec_new()) })
+    params: *Vector<RelRelease> = alloc(vec_new())
+    keys: *Vector<string> = (*ctx).body.params
+    for i in 0..vec_len(keys) {
+        if unwrap_or(map_get((*ctx).params, vec_get(keys, i)), 0) == lc_owned() { vec_push(params, RelRelease { key: vec_get(keys, i), leaf: -1, lo: -1 }) }
+    }
+    vec_push((*lists).scopes, params)
+    return lists
+}
+
+/** Opens a scope's list
+ *  @params lists - The lists
+ *  @returns {void} - Pushes an empty list */
+export func own_plan_lists_open(lists: *ExitLists) -> void {
+    vec_push((*lists).scopes, alloc(vec_new()))
+}
+
+/** Closes a scope's list, and when its end runs, expects that end to run the list
+ *  @params ctx - The body being built
+ *  @params lists - The lists
+ *  @params block - The scope's block, or -1 for an arm's or a loop's binders
+ *  @params is_reached - Whether the code reaches the scope's end
+ *  @params lo - The start of the last expression before the end
+ *  @returns {void} - Pops the list */
+export func own_plan_lists_close(ctx: *PlanCtx, lists: *ExitLists, block: int64, is_reached: bool, lo: int64) -> void {
+    count: int64 = vec_len((*lists).scopes)
+    mut floor: int64 = count - 1
+    if block >= 0 && block == (*ctx).node.body { floor = count - 2 }
+    if is_reached {
+        releases: *Vector<RelRelease> = gather(lists, floor)
+        if vec_len(releases) > 0 { vec_push((*lists).ends, ExpectedList { lo: lo, is_reached: true, releases: releases }) }
+    }
+    vec_pop((*lists).scopes)
+}
+
+/** Marks where a loop's scopes start, for its breaks and continues
+ *  @params lists - The lists
+ *  @params is_open - True when the loop starts, false when it ends
+ *  @returns {void} - Pushes or pops the loop's depth */
+export func own_plan_lists_loop(lists: *ExitLists, is_open: bool) -> void {
+    if is_open { vec_push((*lists).loops, vec_len((*lists).scopes)); return }
+    vec_pop((*lists).loops)
+}
+
+/** Joins a binding's owned value, whole or by leaf, to the innermost list
+ *  @params ctx - The body being built
+ *  @params lists - The lists
+ *  @params key - The binding's key
+ *  @returns {void} - Appends one release per owned leaf */
+export func own_plan_lists_join(ctx: *PlanCtx, lists: *ExitLists, key: string) -> void {
+    plan: *RelPlan = (*ctx).plan
+    if map_has((*plan).bind, key) {
+        if unwrap_or(map_get((*plan).bind, key), 0) == lc_owned() { push_inner(lists, RelRelease { key: key, leaf: -1, lo: -1 }) }
+        return
+    }
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
+    for i in 0..vec_len(classes) {
+        if vec_get(classes, i) == lc_owned() { push_inner(lists, RelRelease { key: key, leaf: i, lo: -1 }) }
+    }
+}
+
+/** Joins a defer, named by where its expression starts, to the innermost list
+ *  @params lists - The lists
+ *  @params lo - The start of the deferred expression
+ *  @returns {void} - Appends the defer */
+export func own_plan_lists_defer(lists: *ExitLists, lo: int64) -> void {
+    push_inner(lists, RelRelease { key: "", leaf: -1, lo: lo })
+}
+
+/** Expects a return, a break, or a continue the code reaches to run its lists
+ *  @params lists - The lists
+ *  @params stmt - The terminator
+ *  @params kind - Its statement kind
+ *  @returns {void} - Records the list it must run */
+export func own_plan_lists_stop(lists: *ExitLists, stmt: int64, kind: int64) -> void {
+    mut floor: int64 = 0
+    if kind != sk_return() && vec_len((*lists).loops) > 0 { floor = vec_get((*lists).loops, vec_len((*lists).loops) - 1) }
+    map_put((*lists).stops, stmt, gather(lists, floor))
+}
+
+/** Expects a try to run every open list where it fails
+ *  @params lists - The lists
+ *  @params lo - The start of the try
+ *  @params is_reached - Whether the code reaches it
+ *  @returns {void} - Records the list it must run */
+export func own_plan_lists_try(lists: *ExitLists, lo: int64, is_reached: bool) -> void {
+    vec_push((*lists).tries, ExpectedList { lo: lo, is_reached: is_reached, releases: gather(lists, 0) })
+}
+
+func push_inner(lists: *ExitLists, release: RelRelease) -> void {
+    vec_push(vec_get((*lists).scopes, vec_len((*lists).scopes) - 1), release)
+}
+
+// The lists from the innermost scope down to floor, each in the reverse of joining
+func gather(lists: *ExitLists, floor: int64) -> *Vector<RelRelease> {
+    out: *Vector<RelRelease> = alloc(vec_new())
+    mut i: int64 = vec_len((*lists).scopes) - 1
+    while i >= floor && i >= 0 {
+        scope: *Vector<RelRelease> = vec_get((*lists).scopes, i)
+        mut j: int64 = vec_len(scope) - 1
+        while j >= 0 {
+            vec_push(out, vec_get(scope, j))
+            j--
+        }
+        i--
+    }
+    return out
+}
+
+/** Sets the rebuilt lists against the recorded exits
+ *  @params ctx - The body being built, its exits found
+ *  @params lists - The rebuilt lists
+ *  @returns {void} - Records an internal error per difference */
+export func own_plan_lists_check(ctx: *PlanCtx, lists: *ExitLists) -> void {
+    check_ends(ctx, lists)
+    check_stops(ctx, lists)
+    check_tries(ctx, lists)
+}
+
+// The block ends that run, in the order the code meets them, against the end exits
+func check_ends(ctx: *PlanCtx, lists: *ExitLists) -> void {
+    recorded: *Vector<RelExit> = exits_of(ctx, ex_end())
+    expected: *Vector<ExpectedList> = (*lists).ends
+    for i in 0..vec_len(expected) {
+        want: ExpectedList = vec_get(expected, i)
+        if i >= vec_len(recorded) {
+            own_plan_fail(ctx, want.lo, want.lo, "internal: the release plan records no list for the block end after this, where owners or defers are live")
+            return
+        }
+        if !same_list(vec_get(recorded, i).releases, want.releases) {
+            own_plan_fail(ctx, want.lo, want.lo, "internal: the release plan's list for the block end after this differs from the owners and defers live there")
+            return
+        }
+    }
+    if vec_len(recorded) <= vec_len(expected) { return }
+    extra: RelExit = vec_get(recorded, vec_len(expected))
+    own_plan_fail(ctx, extra.lo, extra.lo, "internal: the release plan records a list for a block end after this that no code reaches with owners or defers live")
+}
+
+// Each terminator's recorded list against the one rebuilt where the code reaches it
+func check_stops(ctx: *PlanCtx, lists: *ExitLists) -> void {
+    exits: *Vector<RelExit> = (*ctx).body.exits
+    for i in 0..vec_len(exits) {
+        exit: RelExit = vec_get(exits, i)
+        if exit.stmt < 0 || !map_has((*lists).stops, exit.stmt) { continue }
+        want: *Vector<RelRelease> = unwrap_or(map_get((*lists).stops, exit.stmt), alloc(vec_new()))
+        if !same_list(exit.releases, want) { own_plan_fail(ctx, exit.lo, exit.lo, "internal: the release plan's list for the " + own_plan_ex_text(exit.kind) + " after this differs from the owners and defers live there") }
+    }
+}
+
+// Each try's recorded list, matched by where it starts and in order, against the one
+// rebuilt there; a reached try with live owners or defers must have one, and an
+// unreached one may not
+func check_tries(ctx: *PlanCtx, lists: *ExitLists) -> void {
+    recorded: *Vector<RelExit> = exits_of(ctx, ex_try())
+    used: *Vector<bool> = alloc(vec_new())
+    for i in 0..vec_len(recorded) { vec_push(used, false) }
+    for i in 0..vec_len((*lists).tries) {
+        want: ExpectedList = vec_get((*lists).tries, i)
+        at: int64 = first_unused(recorded, used, want.lo)
+        if at >= 0 { vec_set(used, at, true) }
+        try_differs(ctx, want, recorded, at)
+    }
+}
+
+func try_differs(ctx: *PlanCtx, want: ExpectedList, recorded: *Vector<RelExit>, at: int64) -> void {
+    if at < 0 {
+        if want.is_reached && vec_len(want.releases) > 0 { own_plan_fail(ctx, want.lo, want.lo, "internal: the release plan records no list for this try, which the code reaches with owners or defers live") }
+        return
+    }
+    if !want.is_reached { own_plan_fail(ctx, want.lo, want.lo, "internal: the release plan records a list for a try no code reaches"); return }
+    if !same_list(vec_get(recorded, at).releases, want.releases) { own_plan_fail(ctx, want.lo, want.lo, "internal: the release plan's list for this try differs from the owners and defers live there") }
+}
+
+func first_unused(recorded: *Vector<RelExit>, used: *Vector<bool>, lo: int64) -> int64 {
+    for i in 0..vec_len(recorded) {
+        if !vec_get(used, i) && vec_get(recorded, i).lo == lo { return i }
+    }
+    return -1
+}
+
+func exits_of(ctx: *PlanCtx, kind: int64) -> *Vector<RelExit> {
+    out: *Vector<RelExit> = alloc(vec_new())
+    exits: *Vector<RelExit> = (*ctx).body.exits
+    for i in 0..vec_len(exits) {
+        if vec_get(exits, i).kind == kind { vec_push(out, vec_get(exits, i)) }
+    }
+    return out
+}
+
+// Two lists match when they name the same bindings and leaves, and the same defers by
+// where they start, in the same order
+func same_list(left: *Vector<RelRelease>, right: *Vector<RelRelease>) -> bool {
+    if vec_len(left) != vec_len(right) { return false }
+    for i in 0..vec_len(left) {
+        a: RelRelease = vec_get(left, i)
+        b: RelRelease = vec_get(right, i)
+        if !str_eq(a.key, b.key) || a.leaf != b.leaf { return false }
+        if str_eq(a.key, "") && a.lo != b.lo { return false }
+    }
+    return true
+}
