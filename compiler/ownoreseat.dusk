@@ -1,0 +1,126 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownostate
+@import ownoflowdata
+@import ownodiag
+@import ownoread
+
+// The walk state key of a member moved out through a borrowed handle; no binding key
+// starts with the mark, so a read or a release of a binding never meets one
+func reseat_key(place: OwnPlace) -> string {
+    return "#" + own_place_text(place)
+}
+
+/** Holds a member moved out of storage a borrowed handle reaches, move((*r).b) with r a
+ *  parameter or a view of the caller's storage: the caller still holds the place and
+ *  reads it after the call, so the walk keeps it until a store puts a value back
+ *  @params f - The walk
+ *  @params argument - The moved place
+ *  @returns {void} - Marks the place moved in the walk state */
+export func owno_borrowed_move(f: *OwnoFlow, argument: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    ok, place := own_env_place(env, argument)
+    if !ok || own_place_hops(place) == 0 { return }
+    for i in 0..vec_len(place.steps) { if vec_get(place.steps, i).kind == pe_raw() { return } }
+    if !owno_typed(ctx, argument) || !own_is_res((*env).ot, owno_ty(ctx, argument)) { return }
+    if !owno_borrowed_root(ctx, argument) { return }
+    key: string = reseat_key(place)
+    at: int64 = vec_get((*(*env).ast).exprs, argument).lo
+    map_put((*f).state.moved, key, owno_word(at, ow_move(), os_sure()))
+    map_put((*f).origins, key, argument)
+}
+
+/** Whether the root of a place is a borrowed handle that reaches storage a caller reads
+ *  after the call: a parameter, or a view whose roots are not this frame's alone
+ *  @params ctx - The body under judgment
+ *  @params place - The place's expression
+ *  @returns {bool} - true when it is */
+export func owno_borrowed_root(ctx: *OwnoCtx, place: int64) -> bool {
+    root: int64 = owno_root_ident(ctx, place)
+    if root < 0 { return false }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_tree_whole(owno_mode(ctx, root))
+    return m.kind == om_borrowed() && !frame_only(m)
+}
+
+// Whether a view reads only this frame's own storage, which no caller reads after it
+func frame_only(m: OwnMode) -> bool {
+    if vec_len(m.roots) == 0 { return false }
+    for i in 0..vec_len(m.roots) {
+        if !own_root_is_frame(vec_get(m.roots, i)) { return false }
+    }
+    return true
+}
+
+/** A store puts a value back into a member moved out through a borrowed handle, at the
+ *  member itself or at a place that holds it, *r = ... for (*r).b
+ *  @params f - The walk
+ *  @params target - The written place
+ *  @returns {void} - Clears the moved marks the store covers */
+export func owno_reseat(f: *OwnoFlow, target: int64) -> void {
+    ok, place := own_env_place((*(*f).ctx).env, target)
+    if !ok { return }
+    text: string = reseat_key(place)
+    keys: *Vector<string> = moved_members(f)
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        if str_eq(key, text) || starts_with(key, text + ".") || starts_with(key, text + "[") {
+            map_remove((*f).state.moved, key)
+        }
+    }
+}
+
+// The members the walk holds as moved out through a borrowed handle
+func moved_members(f: *OwnoFlow) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    moved: *Map<string, int64> = (*f).state.moved
+    for key in moved {
+        if starts_with(key, "#") { vec_push(out, key) }
+    }
+    return out
+}
+
+/** Refuses an exit that leaves a member moved out through a borrowed handle with no
+ *  value put back, since the caller reads the place after the call returns
+ *  @params f - The walk
+ *  @params at - The returned value's offset, -1 for a return with none or the body's end
+ *  @params is_end - true at the end of the body, false at a return
+ *  @returns {void} - Reports each move once, at the move */
+export func owno_check_reseated(f: *OwnoFlow, at: int64, is_end: bool) -> void {
+    if (*f).state.is_dead { return }
+    ctx: *OwnoCtx = (*f).ctx
+    keys: *Vector<string> = moved_members(f)
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        argument: int64 = unwrap_or(map_get((*f).origins, key), -1)
+        if argument >= 0 {
+            report_unreseated(f, argument, exit_text(ctx, argument, at, is_end))
+            map_remove((*f).origins, key)
+        }
+    }
+}
+
+func exit_text(ctx: *OwnoCtx, argument: int64, at: int64, is_end: bool) -> string {
+    if is_end { return "its body can run to the end" }
+    if at < 0 { return "it can return" }
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, argument).lo
+    return "it can return at " + owno_line((*ctx).files, lo, at)
+}
+
+func report_unreseated(f: *OwnoFlow, argument: int64, exit: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    text: string = owno_src(ctx, argument)
+    root: string = owno_src(ctx, owno_root_ident(ctx, argument))
+    owno_at(ctx, argument, f"moving {text} takes a member out of storage '{root}' borrows from the caller, who reads it again after this call, and {exit} without putting one back; store a new value into {text} before then, or leave the member in place")
+}
