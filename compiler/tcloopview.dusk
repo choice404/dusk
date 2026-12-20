@@ -5,8 +5,9 @@
  *  marks the scope it starts in with a record no name spells, and a binding the loop
  *  declares that holds such a view is marked beside its own record, keyed by the name
  *  and '#pass'. A range over a temporary array, or over an array the loop body declares,
- *  views a slot every pass writes again too. Surface only, like every ownership
- *  record. */
+ *  views a slot every pass writes again too, and so does a struct boxed into an
+ *  interface, whose box is one slot of the frame as well. Surface only, like every
+ *  ownership record. */
 
 @paradigm procedural
 
@@ -28,6 +29,7 @@
 @import tcesc2
 @import tchofslot
 @import summary
+@import tcboxview
 
 // The key the scope a loop starts in carries, which no name spells
 func loop_key() -> string { return "#loop" }
@@ -84,94 +86,127 @@ func outside_loop(tc: *TypeChecker, name: string) -> bool {
     return start >= 0 && index >= 0 && index <= start
 }
 
-// Whether a value holds a view of a slot this pass writes: a binding that holds one, a
-// range over one or over an array the loop body declares, a field that carries a view
-// read off one, a branch with one in a tail, a literal with one among its members or
-// with an array a member converts, or a call that hands one back
+// Whether a value holds a view of a slot this pass writes
 func names_pass_view(tc: *TypeChecker, value_id: int64) -> bool {
-    if value_id < 0 { return false }
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
-    if e.kind == xk_index() {
-        if vec_get((*a).exprs, e.b).kind != xk_range() { return false }
-        return slices_pass_array(tc, value_id, e) || names_pass_view(tc, e.a)
-    }
-    if e.kind == xk_field() { return may_carry_view(tc, chain_ty(tc, value_id)) && names_pass_view(tc, e.a) }
-    // A try the peel kept yields members of its operand, a projection as a field is
-    if e.kind == xk_try() { return may_carry_view(tc, chain_ty(tc, value_id)) && names_pass_view(tc, e.a) }
-    if e.kind == xk_ifexpr() || e.kind == xk_match() {
-        for i in 0..branch_count(a, e) {
-            if names_pass_view(tc, branch_tail_at(a, e, i)) { return true }
-        }
-        return false
-    }
-    if e.kind == xk_tuple() || e.kind == xk_array() { return members_pass_view(tc, e.a, e.b, 1) }
-    if e.kind == xk_struct_lit() { return (!converts_fresh(tc) && literal_converts(tc, value_id)) || members_pass_view(tc, e.b + 1, e.c, 2) }
-    if e.kind == xk_call() {
-        if !converts_fresh(tc) && literal_converts(tc, value_id) { return true }
-        return call_hands_pass_view(tc, value_id, e)
-    }
-    if e.kind != xk_ident() { return false }
-    name: string = ast_name(a, e.a)
-    index: int64 = name_scope_index(tc, name)
-    if index < 0 || index >= vec_len((*tc).owns) { return false }
-    return map_has(vec_get((*tc).owns, index), pass_key(name))
+    return pass_view_kind(tc, value_id) != view_none()
 }
 
-// Whether a call hands back a view of a slot this pass writes: an operand its result may
+/** How a value holds a view of a slot this pass writes: a binding that holds one, a
+ *  range over one or over an array the loop body declares, an element or a field read
+ *  off one, a branch with one in a tail, a literal with one among its members, with an
+ *  array a member converts, or with a struct a field or a payload boxes, or a call that
+ *  hands one back
+ *  @params tc - The surface checker
+ *  @params value_id - The value
+ *  @returns {int64} - view_box when what it holds is a box, another view kind for an
+ *  array, or view_none */
+export func pass_view_kind(tc: *TypeChecker, value_id: int64) -> int64 {
+    if value_id < 0 { return view_none() }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
+    if e.kind == xk_index() && vec_get((*a).exprs, e.b).kind == xk_range() {
+        if slices_pass_array(tc, value_id, e) { return view_array() }
+        return pass_view_kind(tc, e.a)
+    }
+    // An element, a field, or a try the peel kept yields part of what its base holds
+    if e.kind == xk_index() || e.kind == xk_field() || e.kind == xk_try() {
+        if !may_carry_view(tc, chain_ty(tc, value_id)) { return view_none() }
+        return pass_view_kind(tc, e.a)
+    }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for i in 0..branch_count(a, e) {
+            kind: int64 = pass_view_kind(tc, branch_tail_at(a, e, i))
+            if kind != view_none() { return kind }
+        }
+        return view_none()
+    }
+    if e.kind == xk_tuple() || e.kind == xk_array() { return members_pass_kind(tc, e.a, e.b, 1) }
+    if e.kind == xk_struct_lit() || e.kind == xk_call() {
+        built: int64 = built_pass_kind(tc, value_id)
+        if built != view_none() { return built }
+        if e.kind == xk_struct_lit() { return members_pass_kind(tc, e.b + 1, e.c, 2) }
+        return call_pass_kind(tc, value_id, e)
+    }
+    if e.kind != xk_ident() { return view_none() }
+    name: string = ast_name(a, e.a)
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) { return view_none() }
+    return unwrap_or(map_get(vec_get((*tc).owns, index), pass_key(name)), view_none())
+}
+
+// What a struct literal or an enum constructor makes in a slot this pass writes: an
+// array a field or a payload converts, or a struct one boxes
+func built_pass_kind(tc: *TypeChecker, value_id: int64) -> int64 {
+    if converts_fresh(tc) { return view_none() }
+    if literal_converts(tc, value_id) { return view_array() }
+    if literal_boxes(tc, value_id) { return view_box() }
+    return view_none()
+}
+
+// How a call hands back a view of a slot this pass writes: an operand its result may
 // hand back, one the callee's summary returns or reads back through or any operand of a
 // callee no summary describes, that holds such a view or is an array the call converts
 // where its parameter expects a slice. Of the higher order builtins only fold hands back
 // what it is handed, its seed, through a callback that returns its accumulator; the rest
 // build a fresh result, and the one slot they convert each element into is
 // check_element_slot's to judge
-func call_hands_pass_view(tc: *TypeChecker, value_id: int64, e: ExprNode) -> bool {
-    if !may_carry_view(tc, chain_ty(tc, value_id)) { return false }
+func call_pass_kind(tc: *TypeChecker, value_id: int64, e: ExprNode) -> int64 {
+    if !may_carry_view(tc, chain_ty(tc, value_id)) { return view_none() }
     builtin: string = hof_builtin_name(tc, e.a, e.c)
-    if str_len(builtin) > 0 { return str_eq(builtin, "fold") && seed_pass_view(tc, e) }
+    if str_len(builtin) > 0 {
+        if str_eq(builtin, "fold") { return seed_pass_kind(tc, e) }
+        return view_none()
+    }
     operands: int64 = call_result_operands(tc, e.a, e.b, e.c)
     receiver: int64 = result_receiver(tc, e.a)
     mut count: int64 = e.c
     if receiver >= 0 { count++ }
     for index in 0..count {
-        if ps_has(operands, index) && operand_pass_view(tc, e, index, receiver) { return true }
+        if ps_has(operands, index) {
+            kind: int64 = operand_pass_kind(tc, e, index, receiver)
+            if kind != view_none() { return kind }
+        }
     }
-    return false
+    return view_none()
 }
 
-// Whether one operand of a call holds a view of a slot this pass writes, a method's
+// How one operand of a call holds a view of a slot this pass writes, a method's
 // receiver at position 0 and the written arguments after it
-func operand_pass_view(tc: *TypeChecker, e: ExprNode, index: int64, receiver: int64) -> bool {
-    if receiver >= 0 && index == 0 { return names_pass_view(tc, receiver) }
+func operand_pass_kind(tc: *TypeChecker, e: ExprNode, index: int64, receiver: int64) -> int64 {
+    if receiver >= 0 && index == 0 { return pass_view_kind(tc, receiver) }
     mut written: int64 = index
     if receiver >= 0 { written-- }
     arg_id: int64 = vec_get((*(*tc).ast).kids, e.b + written)
-    if lands_on_pass_slot(tc, arg_view_kind(tc, e.a, e.b, e.c, written)) { return true }
-    return names_pass_view(tc, arg_id)
+    mut landed: int64 = arg_view_kind(tc, e.a, e.b, e.c, written)
+    if landed == view_none() { landed = arg_box_kind(tc, e.a, e.b, e.c, written) }
+    if lands_on_pass_slot(tc, landed) { return landed }
+    return pass_view_kind(tc, arg_id)
 }
 
-// Whether a fold hands back a seed that views a slot this pass writes, the seed an array
-// the accumulator takes as a slice or a value that holds such a view, through a callback
-// that may return its accumulator
-func seed_pass_view(tc: *TypeChecker, e: ExprNode) -> bool {
+// How a fold hands back a seed that views a slot this pass writes, the seed an array the
+// accumulator takes as a slice or a value that holds such a view, through a callback that
+// may return its accumulator
+func seed_pass_kind(tc: *TypeChecker, e: ExprNode) -> int64 {
     a: *Ast = (*tc).ast
     seed: int64 = vec_get((*a).kids, e.b + 1)
     callback: int64 = vec_get((*a).kids, e.b + 2)
-    if !mapper_aliases(tc, callback, 0) { return false }
+    if !mapper_aliases(tc, callback, 0) { return view_none() }
     accumulator: int64 = callback_param_ty(tc, callback, 0)
-    if lands_on_pass_slot(tc, array_view_kind(tc, seed, ty_unknown((*tc).ty), accumulator)) { return true }
-    return names_pass_view(tc, seed)
+    landed: int64 = array_view_kind(tc, seed, ty_unknown((*tc).ty), accumulator)
+    if lands_on_pass_slot(tc, landed) { return landed }
+    return pass_view_kind(tc, seed)
 }
 
-// Whether any member of a literal holds a view of a slot this pass writes, the members
-// read every step kids apart from the first
-func members_pass_view(tc: *TypeChecker, off: int64, len: int64, step: int64) -> bool {
+// How the first member of a literal that holds a view of a slot this pass writes holds
+// it, the members read every step kids apart from the first
+func members_pass_kind(tc: *TypeChecker, off: int64, len: int64, step: int64) -> int64 {
     mut i: int64 = 0
     while i < len {
-        if names_pass_view(tc, vec_get((*(*tc).ast).kids, off + i)) { return true }
+        kind: int64 = pass_view_kind(tc, vec_get((*(*tc).ast).kids, off + i))
+        if kind != view_none() { return kind }
         i += step
     }
-    return false
+    return view_none()
 }
 
 // Whether a value of a type may carry a view, a type the surface cannot read among them
@@ -238,11 +273,30 @@ export func note_pass_view(tc: *TypeChecker, name: string, value_id: int64, view
     index: int64 = name_scope_index(tc, name)
     if index < 0 || index >= vec_len((*tc).owns) || index <= loop_start(tc) { return }
     scope: *Map<string, int64> = vec_get((*tc).owns, index)
-    if lands_on_pass_slot(tc, view_kind) || names_pass_view(tc, value_id) {
-        map_put(scope, pass_key(name), 1)
+    mut kind: int64 = view_kind
+    if !lands_on_pass_slot(tc, kind) { kind = pass_view_kind(tc, value_id) }
+    if kind != view_none() {
+        map_put(scope, pass_key(name), kind)
         return
     }
     if map_has(scope, pass_key(name)) { map_remove(scope, pass_key(name)) }
+}
+
+/** Marks a binding the loop declares as holding a box the pass made, as a call that
+ *  stores the box into what the binding reaches leaves it, so keeping the binding past
+ *  the pass is refused like keeping the box
+ *  @params tc - The surface checker
+ *  @params name - The binding
+ *  @params value_id - The value the call stores
+ *  @params view_kind - How the value lands, view_box when it boxes a struct there */
+export func mark_pass_box(tc: *TypeChecker, name: string, value_id: int64, view_kind: int64) -> void {
+    if (*tc).types_only || (*tc).loop_depth == 0 { return }
+    mut kind: int64 = view_kind
+    if !lands_on_pass_slot(tc, kind) { kind = pass_view_kind(tc, value_id) }
+    if kind != view_box() { return }
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) || index <= loop_start(tc) { return }
+    map_put(vec_get((*tc).owns, index), pass_key(name), kind)
 }
 
 /** Whether a value keeps a view of a slot this pass of the loop writes in a place the
@@ -267,6 +321,23 @@ export func carries_past_pass(tc: *TypeChecker, value_id: int64, view_kind: int6
  *  @params hi - The span end */
 export func refuse_loop_carry(tc: *TypeChecker, lo: int64, hi: int64) -> void {
     tc_emit(tc, "a slice of an array this loop makes views one slot of the frame that every pass writes again, so what is declared outside the loop would keep the last pass's elements; keep the slice inside the loop, or copy the elements to the heap", lo, hi)
+}
+
+/** Refuses a view of a slot a loop pass writes kept past the pass, in the voice of what
+ *  the slot holds: a struct boxed into an interface, or an array a slice views
+ *  @params tc - The surface checker
+ *  @params value_id - The kept value
+ *  @params view_kind - How the value lands where it is kept
+ *  @params lo - The span start of the store, the assignment, or the call
+ *  @params hi - The span end */
+export func refuse_loop_carry_of(tc: *TypeChecker, value_id: int64, view_kind: int64, lo: int64, hi: int64) -> void {
+    mut kind: int64 = view_kind
+    if !lands_on_pass_slot(tc, kind) { kind = pass_view_kind(tc, value_id) }
+    if kind != view_box() {
+        refuse_loop_carry(tc, lo, hi)
+        return
+    }
+    tc_emit(tc, "a struct this loop boxes into an interface is copied into one slot of the frame that every pass writes again, so what is declared outside the loop would keep the last pass's value; keep the interface value inside the loop, or keep the structs themselves and box each one where it is used", lo, hi)
 }
 
 /** Whether a value lands in its target as a view of a slot this pass writes, the reading
