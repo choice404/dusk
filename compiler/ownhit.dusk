@@ -29,8 +29,11 @@ export struct OwnKeyPart { kind: int64, holder: int64, anchor: OwnAnchor, root_t
  *  view's root, whose reach stands in for an unknown holder. A key joined from several
  *  (MD7) keeps each key it was joined from in parts and is hit when any of them is; its
  *  own fields then read holder unknown, anchor ?, every root type and holder standing in
- *  (root_ty, then alts), for text and for a reach meet. */
-export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64, alts: *Vector<int64>, parts: *Vector<OwnKeyPart> }
+ *  (root_ty, then alts), for text and for a reach meet. A key joined with one that names
+ *  nothing is open: that side adds no part, and the key stays open until the type of
+ *  the value it reads stands in for the side (own_key_named); an open key is hit by
+ *  every release. */
+export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64, alts: *Vector<int64>, parts: *Vector<OwnKeyPart>, is_open: bool }
 
 /** A view key with no further stand in types.
  *  @params kind - bk_content or bk_buffer
@@ -41,7 +44,7 @@ export struct OwnViewKey { kind: int64, holder: int64, anchor: OwnAnchor, root_t
 export func own_key(kind: int64, holder: int64, anchor: OwnAnchor, root_ty: int64) -> OwnViewKey {
     alts: *Vector<int64> = alloc(vec_new())
     parts: *Vector<OwnKeyPart> = alloc(vec_new())
-    return OwnViewKey { kind: kind, holder: holder, anchor: anchor, root_ty: root_ty, alts: alts, parts: parts }
+    return OwnViewKey { kind: kind, holder: holder, anchor: anchor, root_ty: root_ty, alts: alts, parts: parts, is_open: false }
 }
 
 /** The keys a key was joined from: its parts, or the key itself when it was not joined.
@@ -117,6 +120,7 @@ func push_type(out: *Vector<int64>, ty: int64) -> void {
 // keys they were joined from agree
 export func own_keys_equal(a: OwnViewKey, b: OwnViewKey) -> bool {
     if a.kind != b.kind || a.holder != b.holder || !own_anchor_eq(a.anchor, b.anchor) { return false }
+    if a.is_open != b.is_open { return false }
     if !same_parts(a, b) { return false }
     ta: *Vector<int64> = own_key_types(a)
     tb: *Vector<int64> = own_key_types(b)
@@ -140,7 +144,8 @@ func same_parts(a: OwnViewKey, b: OwnViewKey) -> bool {
 /** The join of two keys (MD7 with 1.7): equal keys are themselves; otherwise a key that
  *  keeps every key either side was joined from, so the hit test hits it when it hits any
  *  of them, with the holder unknown, the anchor ?, the kind buffer when either side reads
- *  a buffer, and every root type and known holder of both sides standing in. The join is
+ *  a buffer, and every root type and known holder of both sides standing in. A side
+ *  that names nothing keeps no part: the join is the other side, open. The join is
  *  commutative and idempotent.
  *  @params a - One key
  *  @params b - The other
@@ -148,6 +153,9 @@ func same_parts(a: OwnViewKey, b: OwnViewKey) -> bool {
 export func own_key_join(a: OwnViewKey, b: OwnViewKey) -> OwnViewKey {
     if a.kind == bk_none() { return b }
     if b.kind == bk_none() || own_keys_equal(a, b) { return a }
+    if own_key_is_blank(a) && own_key_is_blank(b) { return with_kind(a, b.kind) }
+    if own_key_is_blank(a) { return opened(b, a.kind) }
+    if own_key_is_blank(b) { return opened(a, b.kind) }
     all: *Vector<int64> = own_key_types(a)
     push_type(all, a.holder)
     tb: *Vector<int64> = own_key_types(b)
@@ -164,7 +172,50 @@ export func own_key_join(a: OwnViewKey, b: OwnViewKey) -> OwnViewKey {
     }
     push_parts(out.parts, a)
     push_parts(out.parts, b)
+    out.is_open = a.is_open || b.is_open
     return out
+}
+
+// A key that also stands for a side that named nothing, a buffer when that side was one
+func opened(k: OwnViewKey, other_kind: int64) -> OwnViewKey {
+    mut out: OwnViewKey = with_kind(k, other_kind)
+    out.is_open = true
+    return out
+}
+
+// A key read as a buffer when the other side of a join reads one
+func with_kind(k: OwnViewKey, other_kind: int64) -> OwnViewKey {
+    mut out: OwnViewKey = k
+    if other_kind == bk_buffer() { out.kind = bk_buffer() }
+    return out
+}
+
+/** Whether a key names nothing: no holder, no type standing in, no part, and not open,
+ *  the default key of a leaf whose mode never read a backing.
+ *  @params k - The key
+ *  @returns {bool} - true for a key that names nothing */
+export func own_key_is_blank(k: OwnViewKey) -> bool {
+    if k.kind == bk_none() || k.is_open || k.holder >= 0 { return false }
+    return vec_len(k.parts) == 0 && vec_len(own_key_types(k)) == 0
+}
+
+/** A key with the type of the value it reads standing in for what it does not name: a
+ *  key that names nothing becomes that type's, and an open key gains a part of unknown
+ *  holder over that type for its unnamed side, keeping every part it names.
+ *  @params k - The key
+ *  @params ty - The type of the value the key reads, -1 when unknown
+ *  @returns {OwnViewKey} - The key, closed when the type is known */
+export func own_key_named(k: OwnViewKey, ty: int64) -> OwnViewKey {
+    if ty < 0 || k.kind == bk_none() { return k }
+    if own_key_is_blank(k) {
+        mut u: OwnViewKey = own_key_unknown(ty)
+        u.kind = k.kind
+        return u
+    }
+    if !k.is_open { return k }
+    mut closed: OwnViewKey = k
+    closed.is_open = false
+    return own_key_join(closed, own_key_unknown(ty))
 }
 
 /** A release class (1.7), the quadruple (kind, holder, anchor, σ): σ is the type of the
@@ -194,6 +245,8 @@ export func hit_closure() -> int64 { return 2 }
  *  @returns {int64} - hit_none, hit_direct, or hit_closure */
 export func own_hit(ot: *OwnTypes, w: OwnViewKey, c: OwnRelClass) -> int64 {
     if w.kind == bk_none() { return hit_none() }
+    // An open key stands for a side no release can be ruled out of
+    if w.is_open { return hit_direct() }
     if vec_len(w.parts) > 0 { return hit_of_parts(ot, w, c) }
     if hits_direct(ot, w, c) { return hit_direct() }
     if hits_closure(ot, w, c) { return hit_closure() }
