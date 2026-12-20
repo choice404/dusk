@@ -1,0 +1,182 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownmode
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoreseat
+@import ownomovedtext
+
+/** A member place a move or a free took the value out of holds none until a store puts
+ *  one back. Each such place is marked in the walk's state under the key the put back
+ *  rule keeps, so a store over it, or over a place that holds it, drops the mark, and two
+ *  paths join it as they join a binding's move. A later read of the place, of a place
+ *  inside it, or of a value that holds it with no pointer between is refused. An element
+ *  a computed index names may be any element, so it meets every element of its array. A
+ *  pointer read whole reads no storage it points to, so it is not judged here. */
+
+func any_key() -> string { return "__mvd@any" }
+
+// The move a marked place came from, for its place and its text
+func origin_key(key: string) -> string { return "__mvdat" + key }
+
+func base_key(id: int64) -> string { return "__mvdbase$@" + int_to_string(id) }
+
+// How a read meets a marked place: not at all, at or inside it, or holding it whole
+func reach_none() -> int64 { return 0 }
+func reach_at() -> int64 { return 1 }
+func reach_holds() -> int64 { return 2 }
+
+/** Marks a member place a move or a free took the value out of
+ *  @params f - The walk
+ *  @params argument - The place
+ *  @params at - The event's offset
+ *  @params how - ow_move or ow_free
+ *  @returns {void} - Updates the state */
+export func owno_member_taken(f: *OwnoFlow, argument: int64, at: int64, how: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    ok, place := own_env_place(env, argument)
+    if !ok || vec_len(place.steps) == 0 || has_raw(place) { return }
+    if !owno_typed(ctx, argument) || !own_has_mode((*env).ot, owno_ty(ctx, argument)) { return }
+    key: string = owno_member_key(place)
+    map_put((*f).state.moved, key, owno_word(at, how, os_sure()))
+    map_put((*f).origins, origin_key(key), argument)
+    map_put((*f).origins, any_key(), 1)
+}
+
+func has_raw(place: OwnPlace) -> bool {
+    for i in 0..vec_len(place.steps) {
+        if vec_get(place.steps, i).kind == pe_raw() { return true }
+    }
+    return false
+}
+
+/** Notes the base of a member read, an element read, or a dereference, which is read
+ *  only on the way to the place, so a value that holds a marked place is not read whole
+ *  @params f - The walk
+ *  @params id - The base
+ *  @returns {void} - Updates the walk's hidden keys */
+export func owno_member_base(f: *OwnoFlow, id: int64) -> void {
+    if map_has((*f).origins, any_key()) { map_put((*f).origins, base_key(id), 1) }
+}
+
+/** Judges a read of a place against the member places taken out: a marked place, a place
+ *  inside one, or a value that holds one read whole has no value there
+ *  @params f - The walk
+ *  @params id - The read
+ *  @returns {void} - Reports the first it meets, and drops that mark */
+export func owno_member_read(f: *OwnoFlow, id: int64) -> void {
+    if !map_has((*f).origins, any_key()) || (*f).state.is_dead { return }
+    env: *OwnModeEnv = (*(*f).ctx).env
+    ok, read := own_env_place(env, id)
+    if !ok || has_raw(read) { return }
+    is_base: bool = map_has((*f).origins, base_key(id))
+    keys: *Vector<string> = marked(f)
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        argument: int64 = unwrap_or(map_get((*f).origins, origin_key(key)), -1)
+        if argument < 0 { continue }
+        is_place, moved := own_env_place(env, argument)
+        reach: int64 = reach_of(read, moved, is_base)
+        if !is_place || reach == reach_none() { continue }
+        owno_member_refuse(f, id, argument, unwrap_or(map_get((*f).state.moved, key), 0), reach == reach_holds(), is_maybe(read, moved))
+        map_remove((*f).state.moved, key)
+        return
+    }
+}
+
+// The marked member places the state holds
+func marked(f: *OwnoFlow) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    moved: *Map<string, int64> = (*f).state.moved
+    for key in moved {
+        if starts_with(key, "#") { vec_push(out, key) }
+    }
+    return out
+}
+
+// How a read place meets a marked one: their shared steps must agree, a computed index
+// agreeing with any; a read at least as long is at or inside it, and a shorter one
+// holds it unless a pointer lies between, or the read only reaches a longer place
+func reach_of(read: OwnPlace, moved: OwnPlace, is_base: bool) -> int64 {
+    if !str_eq(read.root, moved.root) { return reach_none() }
+    shared: int64 = min_of(vec_len(read.steps), vec_len(moved.steps))
+    for i in 0..shared {
+        if !may_agree(vec_get(read.steps, i), vec_get(moved.steps, i)) { return reach_none() }
+    }
+    if vec_len(read.steps) >= vec_len(moved.steps) { return reach_at() }
+    if is_base { return reach_none() }
+    for j in shared..vec_len(moved.steps) {
+        if vec_get(moved.steps, j).kind == pe_deref() { return reach_none() }
+    }
+    return reach_holds()
+}
+
+func may_agree(a: OwnStep, b: OwnStep) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind == pe_field() { return str_eq(a.name, b.name) }
+    if a.kind != pe_elem() || a.idx < 0 || b.idx < 0 { return true }
+    return a.idx == b.idx
+}
+
+// Whether the two places agree only through a computed index
+func is_maybe(read: OwnPlace, moved: OwnPlace) -> bool {
+    shared: int64 = min_of(vec_len(read.steps), vec_len(moved.steps))
+    for i in 0..shared {
+        a: OwnStep = vec_get(read.steps, i)
+        if a.kind == pe_elem() && (a.idx < 0 || vec_get(moved.steps, i).idx < 0) { return true }
+    }
+    return false
+}
+
+func min_of(a: int64, b: int64) -> int64 {
+    if a < b { return a }
+    return b
+}
+
+/** Drops the marks of the member places of a binding that takes a new value whole: a
+ *  fresh binding drops them all, and an assignment keeps the ones the put back rule
+ *  still owes the caller
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params is_fresh - true for a binding bound afresh
+ *  @returns {void} - Updates the state */
+export func owno_member_forget(f: *OwnoFlow, key: string, is_fresh: bool) -> void {
+    if !map_has((*f).origins, any_key()) || str_len(key) == 0 { return }
+    keys: *Vector<string> = rooted_at(f, key)
+    for i in 0..vec_len(keys) {
+        mark: string = vec_get(keys, i)
+        if is_fresh || !map_has((*f).origins, mark) { map_remove((*f).state.moved, mark) }
+    }
+}
+
+/** The marked member places rooted at a binding
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {*Vector<string>} - Their state keys */
+export func owno_member_rooted(f: *OwnoFlow, key: string) -> *Vector<string> {
+    if !map_has((*f).origins, any_key()) { return alloc(vec_new()) }
+    return rooted_at(f, key)
+}
+
+func rooted_at(f: *OwnoFlow, key: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    keys: *Vector<string> = marked(f)
+    env: *OwnModeEnv = (*(*f).ctx).env
+    for i in 0..vec_len(keys) {
+        mark: string = vec_get(keys, i)
+        argument: int64 = unwrap_or(map_get((*f).origins, origin_key(mark)), -1)
+        if argument < 0 { continue }
+        ok, place := own_env_place(env, argument)
+        if ok && str_eq(place.root, key) { vec_push(out, mark) }
+    }
+    return out
+}

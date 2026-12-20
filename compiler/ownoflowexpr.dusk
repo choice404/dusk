@@ -30,6 +30,7 @@
 @import ownxheld
 @import ownxdisplay
 @import ownoreseat
+@import ownomoved
 
 /** Walks an expression in evaluation order: names are reads, move and free of a name
  *  are owner events after the read, an index runs before its base, the right operand
@@ -43,18 +44,31 @@ export func owno_flow_expr(f: *OwnoFlow, id: int64) -> void {
     module: *Ast = (*(*(*f).ctx).env).ast
     e: ExprNode = vec_get((*module).exprs, id)
     s: int64 = own_expr_shape(e.kind)
-    if s == xs_ident() { owno_use(f, id); ownx_freed_value(f, id); return }
+    if s == xs_ident() {
+        owno_use(f, id)
+        ownx_freed_value(f, id)
+        owno_member_read(f, id)
+        return
+    }
     if s == xs_literal() || s == xs_str() || s == xs_sizeof() || s == xs_zero() { return }
-    if s == xs_unary() { owno_flow_expr(f, e.b); return }
+    if s == xs_unary() { flow_unary(f, id, e); return }
     if s == xs_binary() { flow_binary(f, e); return }
     if s == xs_field() {
         ownx_freed_base(f, e.a)
+        owno_member_base(f, e.a)
         owno_flow_expr(f, e.a)
         ownx_freed_value(f, id)
+        owno_member_read(f, id)
         return
     }
     // An index runs before its base, as a range's bounds do
-    if s == xs_index() { owno_flow_expr(f, e.b); owno_flow_expr(f, e.a); return }
+    if s == xs_index() {
+        owno_flow_expr(f, e.b)
+        owno_member_base(f, e.a)
+        owno_flow_expr(f, e.a)
+        owno_member_read(f, id)
+        return
+    }
     if s == xs_range() { owno_flow_expr(f, e.a); owno_flow_expr(f, e.b); return }
     // A literal holds each member while the later ones run; a format string's holes are
     // each formatted as they run, so each is done with before the next
@@ -67,6 +81,14 @@ export func owno_flow_expr(f: *OwnoFlow, id: int64) -> void {
     if s == xs_struct() { owno_flow_members(f, e.b + 1, e.c / 2, 2, "__member$@"); return }
     if s == xs_call() { flow_call(f, id, e); return }
     flow_blocks(f, id, e)
+}
+
+// A dereference reads the pointee its operand points to, a place of its own
+func flow_unary(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
+    if e.a != uop_deref() { owno_flow_expr(f, e.b); return }
+    owno_member_base(f, e.b)
+    owno_flow_expr(f, e.b)
+    owno_member_read(f, id)
 }
 
 func flow_blocks(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
@@ -126,19 +148,14 @@ func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     a: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
     mut event: string = "moved"
     if is_free { event = "freed" }
-    // A place moved or freed is a write of that place
-    if own_expr_shape(a.kind) != xs_ident() {
-        if !owno_pinned_place(f, argument, event) && !owno_read_pinned_place(f, argument, event) { owno_write_events(f, argument, e.hi - 1, owno_src(ctx, id)) }
-        if !is_free { owno_borrowed_move(f, argument) }
-        return
-    }
+    if own_expr_shape(a.kind) != xs_ident() { place_taken(f, id, argument, is_free); return }
     if !owno_typed(ctx, argument) || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { return }
     key: string = unwrap_or(map_get((*(*ctx).env).idents, argument), "")
     if str_len(key) == 0 { return }
     // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
     m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
-    // A static binding copies on move, and a view's move or free is refused by itself
-    if m.kind == om_static() { return }
+    // A static binding's move zeroes it as an owner's does; its free is refused by itself
+    if m.kind == om_static() && is_free { return }
     if owno_pinned(f, key, argument, event) { return }
     // Freeing a value another handle may reach releases its type
     if is_free { owno_type_events(f, argument, e.hi - 1, owno_src(ctx, id)) }
@@ -146,4 +163,17 @@ func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     if is_free { how = ow_free() }
     // The event sits at the call's last byte, after the reads its operand makes
     owno_event(f, key, e.hi - 1, how, owno_src(ctx, id))
+}
+
+// A place moved or freed is a write of that place, and holds no value until a store
+func place_taken(f: *OwnoFlow, id: int64, argument: int64, is_free: bool) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    mut event: string = "moved"
+    if is_free { event = "freed" }
+    mut how: int64 = ow_move()
+    if is_free { how = ow_free() }
+    if !owno_pinned_place(f, argument, event) && !owno_read_pinned_place(f, argument, event) { owno_write_events(f, argument, e.hi - 1, owno_src(ctx, id)) }
+    owno_member_taken(f, argument, e.hi - 1, how)
+    if !is_free { owno_borrowed_move(f, argument) }
 }

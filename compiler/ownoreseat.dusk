@@ -14,19 +14,23 @@
 @import ownoflowdata
 @import ownodiag
 @import ownoread
+@import ownomoved
 
-// The walk state key of a member moved out through a borrowed handle; no binding key
-// starts with the mark, so a read or a release of a binding never meets one
-func reseat_key(place: OwnPlace) -> string {
+/** The walk state key of a member place taken out; no binding key starts with the
+ *  mark, so a read or a release of a binding never meets one
+ *  @params place - The place
+ *  @returns {string} - Its key */
+export func owno_member_key(place: OwnPlace) -> string {
     return "#" + own_place_text(place)
 }
 
-/** Holds a member moved out of storage a borrowed handle reaches, move((*r).b) with r a
- *  parameter or a view of the caller's storage: the caller still holds the place and
- *  reads it after the call, so the walk keeps it until a store puts a value back
+/** Holds a member moved out of storage a view reaches through a pointer, move((*r).b)
+ *  with r a parameter or a view: the caller, or the owner the view reads, still holds the
+ *  place and reads it after, so a store must put a value back before the view's binding
+ *  ends or the body exits
  *  @params f - The walk
  *  @params argument - The moved place
- *  @returns {void} - Marks the place moved in the walk state */
+ *  @returns {void} - Marks the place owed in the walk */
 export func owno_borrowed_move(f: *OwnoFlow, argument: int64) -> void {
     ctx: *OwnoCtx = (*f).ctx
     env: *OwnModeEnv = (*ctx).env
@@ -34,11 +38,19 @@ export func owno_borrowed_move(f: *OwnoFlow, argument: int64) -> void {
     if !ok || own_place_hops(place) == 0 { return }
     for i in 0..vec_len(place.steps) { if vec_get(place.steps, i).kind == pe_raw() { return } }
     if !owno_typed(ctx, argument) || !own_is_res((*env).ot, owno_ty(ctx, argument)) { return }
-    if !owno_borrowed_root(ctx, argument) { return }
-    key: string = reseat_key(place)
+    if !is_view_root(ctx, argument) { return }
+    key: string = owno_member_key(place)
     at: int64 = vec_get((*(*env).ast).exprs, argument).lo
-    map_put((*f).state.moved, key, owno_word(at, ow_move(), os_sure()))
+    if !map_has((*f).state.moved, key) { map_put((*f).state.moved, key, owno_word(at, ow_move(), os_sure())) }
     map_put((*f).origins, key, argument)
+}
+
+// Whether the root of a place is a view, of the caller's storage or this frame's
+func is_view_root(ctx: *OwnoCtx, place: int64) -> bool {
+    root: int64 = owno_root_ident(ctx, place)
+    if root < 0 { return false }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    return own_tree_whole(owno_mode(ctx, root)).kind == om_borrowed()
 }
 
 /** Whether the root of a place is a borrowed handle that reaches storage a caller reads
@@ -71,7 +83,7 @@ func frame_only(m: OwnMode) -> bool {
 export func owno_reseat(f: *OwnoFlow, target: int64) -> void {
     ok, place := own_env_place((*(*f).ctx).env, target)
     if !ok { return }
-    text: string = reseat_key(place)
+    text: string = owno_member_key(place)
     keys: *Vector<string> = moved_members(f)
     for i in 0..vec_len(keys) {
         key: string = vec_get(keys, i)
@@ -121,6 +133,54 @@ func exit_text(ctx: *OwnoCtx, argument: int64, at: int64, is_end: bool) -> strin
 func report_unreseated(f: *OwnoFlow, argument: int64, exit: string) -> void {
     ctx: *OwnoCtx = (*f).ctx
     text: string = owno_src(ctx, argument)
-    root: string = owno_src(ctx, owno_root_ident(ctx, argument))
-    owno_at(ctx, argument, f"moving {text} takes a member out of storage '{root}' borrows from the caller, who reads it again after this call, and {exit} without putting one back; store a new value into {text} before then, or leave the member in place")
+    root_id: int64 = owno_root_ident(ctx, argument)
+    root: string = owno_src(ctx, root_id)
+    fix: string = f"store a new value into {text} before then, or leave the member in place"
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_tree_whole(owno_mode(ctx, root_id))
+    if frame_only(m) {
+        owners: OwnMode = without_root(m, unwrap_or(map_get((*(*ctx).env).idents, root_id), ""))
+        owno_at(ctx, argument, f"moving {text} takes a member out of the storage '{root}' views, which stays in {owno_views_text(owners)} after '{root}' ends, and {exit} without putting one back; {fix}")
+        return
+    }
+    owno_at(ctx, argument, f"moving {text} takes a member out of storage '{root}' borrows from the caller, who reads it again after this call, and {exit} without putting one back; {fix}")
+}
+
+// A view's derivation without the view's own name, for naming what it reads
+func without_root(m: OwnMode, key: string) -> OwnMode {
+    d: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(m.d) {
+        if !str_eq(vec_get(m.d, i), key) { vec_push(d, vec_get(m.d, i)) }
+    }
+    mut out: OwnMode = m
+    out.d = d
+    return out
+}
+
+/** Ends the marks of the member places rooted at a binding that goes out of scope: a
+ *  member moved out through it that no store put back is refused, since what it views
+ *  still holds the place
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params at - The exit's offset, -1 at the end of the block
+ *  @returns {void} - Updates the state and reports each move once */
+export func owno_member_scope_end(f: *OwnoFlow, key: string, at: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    keys: *Vector<string> = owno_member_rooted(f, key)
+    for i in 0..vec_len(keys) {
+        mark: string = vec_get(keys, i)
+        argument: int64 = unwrap_or(map_get((*f).origins, mark), -1)
+        if argument >= 0 && !(*f).state.is_dead {
+            report_unreseated(f, argument, scope_text(ctx, argument, key, at))
+            map_remove((*f).origins, mark)
+        }
+        map_remove((*f).state.moved, mark)
+    }
+}
+
+func scope_text(ctx: *OwnoCtx, argument: int64, key: string, at: int64) -> string {
+    name: string = owno_name(key)
+    if at < 0 { return f"'{name}' goes out of scope at the end of its block" }
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, argument).lo
+    return f"'{name}' goes out of scope at {owno_line((*ctx).files, lo, at)}"
 }
