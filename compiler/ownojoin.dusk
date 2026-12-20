@@ -1,0 +1,126 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownleaf
+@import ownodiag
+@import ownoview
+@import ownsumkeys
+
+/** A binding is released at its end by the one mode it holds, so the values it holds
+ *  may not join an owned value with a view: on one path or turn it would release what
+ *  it only views, or keep what it owns. A tuple binding has one mode too, so a named
+ *  tuple whose members mix the two is refused where it is bound, and a binding that
+ *  takes an owned value on one path and a view on another where the two meet. */
+
+/** Refuses a tuple binding whose members join an owned value with a view
+ *  @params ctx - The body under judgment
+ *  @params target - The binding's name as written
+ *  @params value - The bound value
+ *  @returns {bool} - true when it refused */
+export func owno_mixed_tuple(ctx: *OwnoCtx, target: string, value: int64) -> bool {
+    if ty_get((*(*(*ctx).env).ot).ty, owno_ty(ctx, value)).kind != tyk_tuple() { return false }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    tree: OwnModeTree = owno_mode(ctx, value)
+    owned: int64 = leaf_of(tree, om_owned())
+    view: int64 = leaf_of(tree, om_borrowed())
+    if owned < 0 || view < 0 { return false }
+    members: string = member_text(ctx, value, owned, view)
+    owno_at(ctx, value, f"'{target}' would hold {members} in one tuple, and a named tuple keeps one mode, so nothing could tell at its end what to release; destructure the tuple where it is made, as in a, b := {owno_src(ctx, value)}, or copy the view first")
+    return true
+}
+
+// The first leaf of a kind, -1 for none
+func leaf_of(tree: OwnModeTree, kind: int64) -> int64 {
+    for i in 0..vec_len(tree.leaves) {
+        if vec_get(tree.leaves, i).kind == kind { return i }
+    }
+    return -1
+}
+
+// The two members as a tuple literal writes them, or the member numbers otherwise
+func member_text(ctx: *OwnoCtx, value: int64, owned: int64, view: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    if own_expr_shape(e.kind) != xs_tuple() || owned >= e.b || view >= e.b {
+        return f"an owned member {owned} and a view member {view}"
+    }
+    owned_text: string = owno_src(ctx, vec_get((*module).kids, e.a + owned))
+    view_text: string = owno_src(ctx, vec_get((*module).kids, e.a + view))
+    return f"the owned {owned_text} and the view {view_text}"
+}
+
+/** Refuses an assignment where a binding's values meet as an owned value and a view,
+ *  once per binding; a value refused by itself was reported where it is made
+ *  @params ctx - The body under judgment
+ *  @params target - The assigned name
+ *  @params value - The assigned value
+ *  @returns {void} - Reports it */
+export func owno_joined_binding(ctx: *OwnoCtx, target: int64, value: int64) -> void {
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+    mark: string = "joined@" + key
+    if str_len(key) == 0 || map_has((*ctx).seen, mark) { return }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if leaf_of(owno_mode(ctx, value), om_refused()) >= 0 { return }
+    map_put((*ctx).seen, mark, 1)
+    name: string = owno_src(ctx, target)
+    owned_id: int64 = taken_value(ctx, key, value, om_owned())
+    view_id: int64 = taken_value(ctx, key, value, om_borrowed())
+    mut copy: string = "str_dup(...)"
+    if view_id >= 0 { copy = owno_copy_fix(ctx, view_id) }
+    owno_at(ctx, value, f"'{name}' takes an owned value {where_text(ctx, value, owned_id)} and a view {where_text(ctx, value, view_id)}, so on one path or turn it would release what it only views, or keep what it owns; make every value '{name}' takes owned, as in {copy}, or give the owned one a binding of its own")
+}
+
+// The value an assignment to a name stores, -1 when no statement assigns it
+func assigned_value(ctx: *OwnoCtx, target: int64) -> int64 {
+    stmts: *Vector<StmtNode> = (*(*(*ctx).env).ast).stmts
+    for i in 0..vec_len(stmts) {
+        s: StmtNode = vec_get(stmts, i)
+        if s.kind == sk_assign() && s.a == target { return s.b }
+    }
+    return -1
+}
+
+// A value of one kind the binding takes: this one, or one an assignment of it stores,
+// -1 when none says
+func taken_value(ctx: *OwnoCtx, key: string, value: int64, kind: int64) -> int64 {
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if own_tree_whole(owno_mode(ctx, value)).kind == kind { return value }
+    targets: *Vector<int64> = unwrap_or(map_get((*ctx).assigns, key), alloc(vec_new()))
+    for i in 0..vec_len(targets) {
+        target: int64 = vec_get(targets, i)
+        // Reads the declared mode: each whole assignment's own mode names the value it stores, which is what is quoted
+        if unwrap_or(owno_assigned_mode(ctx, target), own_mode_none()).kind == kind { return assigned_value(ctx, target) }
+    }
+    bound: int64 = bound_value(ctx, key)
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if bound >= 0 && own_tree_whole(owno_mode(ctx, bound)).kind == kind { return bound }
+    return -1
+}
+
+// The value a let binds to a name, -1 when no let binds it
+func bound_value(ctx: *OwnoCtx, key: string) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len((*module).stmts) {
+        s: StmtNode = vec_get((*module).stmts, i)
+        if s.kind != sk_let() || s.b != 1 || s.c < 0 { continue }
+        decl: int64 = vec_get((*module).kids, s.a)
+        if str_eq(own_sum_bind_key(module, ast_name(module, vec_get((*module).binds, decl).name), 0, decl), key) { return s.c }
+    }
+    return -1
+}
+
+// Where a taken value sits, as the sentence names it
+func where_text(ctx: *OwnoCtx, value: int64, taken: int64) -> string {
+    if taken < 0 { return "on another path" }
+    text: string = owno_src(ctx, taken)
+    if taken == value { return f"here ({text})" }
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, value).lo
+    at: string = owno_line((*ctx).files, lo, vec_get((*(*(*ctx).env).ast).exprs, taken).lo)
+    return f"at {at} ({text})"
+}
