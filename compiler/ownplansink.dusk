@@ -168,7 +168,7 @@ func sink_statement(ctx: *PlanCtx, statement: StmtNode) -> void {
     kind: int64 = statement.kind
     if kind == sk_let() { sink_let(ctx, statement); return }
     if kind == sk_assign() { sink_store(ctx, statement.a, statement.b); return }
-    if kind == sk_assign_op() { own_plan_sink_place(ctx, statement.b); own_plan_sink_expr(ctx, statement.c, snk_lend()); return }
+    if kind == sk_assign_op() { own_plan_sink_place(ctx, statement.b); note_update(ctx, statement.b); own_plan_sink_expr(ctx, statement.c, snk_lend()); return }
     if kind == sk_dassign() { sink_dassign(ctx, statement); return }
     if kind == sk_return() { sink_return(ctx, statement.a); return }
     if kind == sk_defer() || kind == sk_expr() { own_plan_sink_expr(ctx, statement.a, snk_drop()); return }
@@ -321,14 +321,40 @@ func sink_store(ctx: *PlanCtx, target: int64, value: int64) -> void {
 }
 
 func store_sink(ctx: *PlanCtx, target: int64) -> int64 {
+    sink, why := store_class(ctx, target)
+    if str_len(why) > 0 { return fail_store(ctx, target, why) }
+    note_store(ctx, target, sink)
+    return sink
+}
+
+// What codegen reads of a store: its sink and its target's type
+func note_store(ctx: *PlanCtx, target: int64, sink: int64) -> void {
+    lowering: *RelLowering = (*(*ctx).plan).lowering
+    map_put((*lowering).stores, target, sink)
+    map_put((*lowering).expr_ty, target, own_plan_expr_type(ctx, target))
+}
+
+// The store an update such as += makes into its target, for codegen alone: the class a
+// store into the target takes, or -1 where the plan could not class it, which a build
+// that releases refuses. It records no failure, so the dump stays as it was
+func note_update(ctx: *PlanCtx, target: int64) -> void {
+    sink, why := store_class(ctx, target)
+    mut noted: int64 = sink
+    if str_len(why) > 0 { noted = -1 }
+    note_store(ctx, target, noted)
+}
+
+// The sink of a store into a target, with the reason it has none when the plan cannot
+// class it
+func store_class(ctx: *PlanCtx, target: int64) -> (int64, string) {
     env: *OwnModeEnv = (*ctx).env
     raw: int64 = own_place_crosses_raw((*env).ast, (*(*env).ot).ty, (*env).expr_ty, target)
-    if raw == raw_place_crosses() { return snk_raw_store() }
+    if raw == raw_place_crosses() { return (snk_raw_store(), "") }
     // Unknown counts as raw: a store across a raw pointer releases no old value
-    if raw == raw_place_untyped() { return fail_store(ctx, target, "a base on its path has no type") }
+    if raw == raw_place_untyped() { return (snk_raw_store(), "a base on its path has no type") }
     // A place whose type has no mode holds nothing a store could take or release
     declared: int64 = own_plan_expr_type(ctx, target)
-    if declared >= 0 && !own_sum_type_unknown((*env).ot, declared) && !own_has_mode((*env).ot, declared) { return snk_lend() }
+    if declared >= 0 && !own_sum_type_unknown((*env).ot, declared) && !own_has_mode((*env).ot, declared) { return (snk_lend(), "") }
     // A store into a binding, or inline into a member of one (no dereference on the
     // path), takes the sink of the binding's family, which MD7 joined the value into
     is_place, place := own_env_place(env, target)
@@ -336,18 +362,18 @@ func store_sink(ctx: *PlanCtx, target: int64) -> int64 {
         key: string = place.root
         if map_has((*ctx).families, key) {
             m: OwnMode = own_tree_whole(unwrap_or(map_get((*ctx).families, key), own_tree_empty()))
-            if m.kind == om_owned() || m.kind == om_static() { return snk_root_store() }
-            if m.kind == om_borrowed() { return snk_view_bind() }
-            return snk_lend()
+            if m.kind == om_owned() || m.kind == om_static() { return (snk_root_store(), "") }
+            if m.kind == om_borrowed() { return (snk_view_bind(), "") }
+            return (snk_lend(), "")
         }
     }
     ty: int64 = own_plan_expr_type(ctx, target)
-    if ty < 0 { return fail_store(ctx, target, "it has no type") }
+    if ty < 0 { return (snk_raw_store(), "it has no type") }
     c: int64 = own_class((*env).ot, ty)
-    if c == oc_owned() { return snk_root_store() }
-    if c == oc_view() || c == oc_func() { return snk_view_bind() }
-    if c == oc_unground() { return fail_store(ctx, target, "its type is not ground") }
-    return snk_lend()
+    if c == oc_owned() { return (snk_root_store(), "") }
+    if c == oc_view() || c == oc_func() { return (snk_view_bind(), "") }
+    if c == oc_unground() { return (snk_raw_store(), "its type is not ground") }
+    return (snk_lend(), "")
 }
 
 // A store the plan cannot class releases nothing, the side a missing fact may take

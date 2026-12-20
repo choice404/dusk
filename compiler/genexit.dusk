@@ -12,6 +12,7 @@
 @import genstate
 @import genscope
 @import genexpr
+@import genrel
 
 /** Identifies the function frame
  *  @returns {int64} - The function entry kind */
@@ -32,6 +33,10 @@ export func xe_construct() -> int64 { return 3 }
 /** Identifies an action that replays a deferred expression
  *  @returns {int64} - The defer action kind */
 export func xa_defer() -> int64 { return 1 }
+
+/** Identifies an action that releases an owned binding
+ *  @returns {int64} - The release action kind */
+export func xa_release() -> int64 { return 2 }
 
 /** The exit kinds --layout-exits names: a return, a break, a continue, a failing try,
  *  a block's natural end, and a body's natural end
@@ -89,7 +94,7 @@ export func gx_trace(s: *GenFuncState, kind: int64, depth: int64) -> void {
  *  @returns {*Vector<ExitEntry>} - A stack with one empty function entry */
 export func gx_new_exits() -> *Vector<ExitEntry> {
     exits: *Vector<ExitEntry> = alloc(vec_new())
-    vec_push(exits, ExitEntry { kind: xe_function(), actions: alloc(vec_new()) })
+    vec_push(exits, ExitEntry { kind: xe_function(), actions: alloc(vec_new()), site: -1 })
     return exits
 }
 
@@ -98,8 +103,17 @@ export func gx_new_exits() -> *Vector<ExitEntry> {
  *  @params kind - The kind of scope being entered
  *  @returns {void} - Pushes both frames at the same depth */
 export func gx_enter(s: *GenFuncState, kind: int64) -> void {
+    gx_enter_at(s, kind, -1)
+}
+
+/** Opens a scope that lowers a block, so its end can be named to the release plan
+ *  @params s - The function state
+ *  @params kind - The kind of scope being entered
+ *  @params site - The block, or -1 for a scope that is no block
+ *  @returns {void} - Pushes both frames at the same depth */
+export func gx_enter_at(s: *GenFuncState, kind: int64, site: int64) -> void {
     gs_scope_push(s)
-    vec_push((*s).exits, ExitEntry { kind: kind, actions: alloc(vec_new()) })
+    vec_push((*s).exits, ExitEntry { kind: kind, actions: alloc(vec_new()), site: site })
 }
 
 /** Runs the innermost scope's actions on fallthrough and closes the scope
@@ -110,9 +124,10 @@ export func gx_leave(s: *GenFuncState) -> void {
     entry: ExitEntry = vec_get((*s).exits, depth)
     if !(*s).terminated {
         gx_trace(s, xt_block(), depth)
+        gr_check_end(s, depth, entry.site)
     }
     if !(*s).terminated && vec_len(entry.actions) > 0 {
-        gx_walk(s, depth)
+        gx_walk(s, depth, xt_block())
     }
     vec_pop((*s).exits)
     vec_free(entry.actions)
@@ -126,9 +141,13 @@ export func gx_leave(s: *GenFuncState) -> void {
  *  @returns {void} - Appends one action to the function entry */
 export func gx_defer(s: *GenFuncState, expr: int64) -> void {
     depth: int64 = vec_len((*s).scopes) - 1
-    // TODO: Register a block-scoped defer on the innermost entry once per-block lists land
-    entry: ExitEntry = vec_get((*s).exits, 0)
-    vec_push(entry.actions, ExitAction { kind: xa_defer(), expr: expr, depth: depth })
+    // A body that lowers automatic releases registers a defer where it stands, so it
+    // interleaves with the releases of its block by position; the checker's top level
+    // only rule makes that entry zero in every body today
+    mut at: int64 = 0
+    if (*(*s).rel).is_on { at = vec_len((*s).exits) - 1 }
+    entry: ExitEntry = vec_get((*s).exits, at)
+    vec_push(entry.actions, ExitAction { kind: xa_defer(), expr: expr, depth: depth, key: "", leaf: -1, slot: "", ty: -1, name: "" })
 }
 
 func gx_has_actions(exits: *Vector<ExitEntry>, top: int64, depth: int64) -> bool {
@@ -141,7 +160,7 @@ func gx_has_actions(exits: *Vector<ExitEntry>, top: int64, depth: int64) -> bool
     return false
 }
 
-func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>) -> void {
+func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>, kind: int64, saved: int64) -> void {
     ast: *Ast = (*(*s).ctx).ast
     mut i: int64 = vec_len(actions) - 1
     while i >= 0 {
@@ -150,6 +169,10 @@ func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>) -> void {
             deferred: ExprNode = vec_get((*ast).exprs, action.expr)
             gs_set_lo(s, deferred.lo)
             gen_expr(s, action.expr)
+        }
+        if action.kind == xa_release() {
+            gs_set_lo(s, saved)
+            gr_release(s, action, kind)
         }
         i--
     }
@@ -163,11 +186,12 @@ func gx_replay(s: *GenFuncState, actions: *Vector<ExitAction>) -> void {
  *  @returns {void} - Emits the actions and leaves both stacks intact */
 export func gx_exit_to(s: *GenFuncState, depth: int64, kind: int64) -> void {
     gx_trace(s, kind, depth)
-    gx_walk(s, depth)
+    gr_check_exit(s, depth, kind)
+    gx_walk(s, depth, kind)
 }
 
 // Replays the actions from the innermost entry out to depth
-func gx_walk(s: *GenFuncState, depth: int64) -> void {
+func gx_walk(s: *GenFuncState, depth: int64, kind: int64) -> void {
     exits: *Vector<ExitEntry> = (*s).exits
     top: int64 = vec_len(exits) - 1
     // With --heap-sites even restoring the same location has a side effect
@@ -187,7 +211,7 @@ func gx_walk(s: *GenFuncState, depth: int64) -> void {
     mut i: int64 = top
     while i >= depth {
         entry: ExitEntry = vec_get(exits, i)
-        gx_replay(s, entry.actions)
+        gx_replay(s, entry.actions, kind, saved)
         i--
     }
     (*s).defer_replay = saved_replay

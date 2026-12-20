@@ -23,6 +23,7 @@
 @import genagg
 @import genenum
 @import genawait
+@import genrel
 
 // The data pointer, length, and element type of a non-array for source. A
 // string iterates its bytes as chars: the pointer is the data and the length is
@@ -105,7 +106,10 @@ func gen_for(s: *GenFuncState, st: StmtNode) -> void {
     len_slot: string = gen_alloca(s, cty_int(c, 64))
     gen_store_slot(s, cty_int(c, 64), len, len_slot)
     slot: string = gen_alloca(s, elem)
-    gx_enter(s, xe_loop_body())
+    // A body that releases its bindings gives the binder a scope of its own and the
+    // body a scope per turn, so the body's bindings are released at every turn's end
+    is_split: bool = gr_on(s)
+    if is_split { gx_enter_at(s, xe_construct(), -1) } else { gx_enter(s, xe_loop_body()) }
     gs_bind(s, gs_copy(ast_name(a, st.a)), LocalVal { ty: elem, op: slot })
     idx: string = gen_alloca(s, cty_int(c, 64))
     gen_store_slot(s, cty_int(c, 64), "0", idx)
@@ -144,8 +148,7 @@ func gen_for(s: *GenFuncState, st: StmtNode) -> void {
     free(gtx)
     ev: string = gen_load_slot(s, elem, ep)
     gen_store_slot(s, elem, ev, slot)
-    gx_loop_push(s, gs_copy(il), gs_copy(dl), vec_len((*s).exits) - 1)
-    gen_block(s, st.c)
+    gf_body(s, st.c, il, dl, is_split)
     gx_loop_pop(s)
     if !(*s).terminated {
         br((*s).fb, il)
@@ -161,6 +164,20 @@ func gen_for(s: *GenFuncState, st: StmtNode) -> void {
     br((*s).fb, cl)
     place_label((*s).fb, done)
     (*s).terminated = false
+    gx_leave(s)
+}
+
+// A for loop's body: inside the binder's scope as a block, or, when the body releases
+// its bindings, in a scope of its own each turn, which break and continue leave
+func gf_body(s: *GenFuncState, body: int64, il: string, dl: string, is_split: bool) -> void {
+    if !is_split {
+        gx_loop_push(s, gs_copy(il), gs_copy(dl), vec_len((*s).exits) - 1)
+        gen_block(s, body)
+        return
+    }
+    gx_loop_push(s, gs_copy(il), gs_copy(dl), vec_len((*s).exits))
+    gx_enter_at(s, xe_loop_body(), body)
+    gen_block(s, body)
     gx_leave(s)
 }
 
@@ -298,14 +315,14 @@ func gen_if(s: *GenFuncState, st: StmtNode) -> void {
     endl: string = branch_label(end_l)
     br_cond((*s).fb, cond, tl, el)
     place_label((*s).fb, then_l)
-    gx_enter(s, xe_block())
+    gx_enter_at(s, xe_block(), st.b)
     gen_block(s, st.b)
     gx_leave(s)
     if !(*s).terminated { br((*s).fb, endl) }
     if st.c >= 0 {
         place_label((*s).fb, else_l)
         (*s).terminated = false
-        gx_enter(s, xe_block())
+        gx_enter_at(s, xe_block(), st.c)
         gen_block(s, st.c)
         gx_leave(s)
         if !(*s).terminated { br((*s).fb, endl) }
@@ -325,7 +342,7 @@ func gen_while(s: *GenFuncState, st: StmtNode) -> void {
     if st.c != 0 {
         br((*s).fb, bl)
         place_label((*s).fb, body_l)
-        gx_enter(s, xe_loop_body())
+        gx_enter_at(s, xe_loop_body(), st.b)
         gen_block(s, st.b)
         gx_leave(s)
         if !(*s).terminated { br((*s).fb, cl) }
@@ -341,7 +358,7 @@ func gen_while(s: *GenFuncState, st: StmtNode) -> void {
         cond2: string = coerce(s, cv2.ty, cv2.op, cty_bool(genctx_ctys((*s).ctx)))
         br_cond((*s).fb, cond2, bl, el)
         place_label((*s).fb, body_l)
-        gx_enter(s, xe_loop_body())
+        gx_enter_at(s, xe_loop_body(), st.b)
         gen_block(s, st.b)
         gx_leave(s)
         if !(*s).terminated { br((*s).fb, cl) }
@@ -374,9 +391,23 @@ func gen_stmt_lo(a: *Ast, st: StmtNode) -> int64 {
     return -1
 }
 
+/** Lowers one statement. The statement is the one the release plan names a return's,
+ *  a break's, or a continue's list by, so it is held while the statement lowers and
+ *  put back after, since a statement lowers the statements of the blocks inside it
+ *  @params s - The function state
+ *  @params sid - The statement
+ *  @returns {void} - Emits the statement */
+export func gen_stmt(s: *GenFuncState, sid: int64) -> void {
+    rel: *RelState = (*s).rel
+    saved: int64 = (*rel).stmt
+    (*rel).stmt = sid
+    gen_stmt_at(s, sid)
+    (*rel).stmt = saved
+}
+
 // Dispatches one scalar statement and records clean faults for shapes owned by
 // later aggregate or async lowering.
-export func gen_stmt(s: *GenFuncState, sid: int64) -> void {
+func gen_stmt_at(s: *GenFuncState, sid: int64) -> void {
     a: *Ast = (*(*s).ctx).ast
     st: StmtNode = vec_get((*a).stmts, sid)
     lo: int64 = gen_stmt_lo(a, st)
@@ -385,6 +416,7 @@ export func gen_stmt(s: *GenFuncState, sid: int64) -> void {
         init: ExprNode = vec_get((*a).exprs, st.c)
         if init.kind == xk_await() { gen_await_let(s, sid) }
         else { gen_let(s, sid) }
+        gr_join_let(s, sid)
         return }
     if st.kind == sk_assign() { gen_assign(s, st.a, st.b)
         return }

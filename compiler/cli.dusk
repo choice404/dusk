@@ -38,6 +38,7 @@
 @import ownplan
 @import ownplanbuild
 @import ownplandump
+@import clirel
 
 /** The outcome of lowering a program to IR: ok gates codegen, text is the LLVM IR,
  *  and links, csources, and exports carry the linker directives the driver threads
@@ -132,6 +133,25 @@ func owner_pass_clean(files: *Vector<FileSrc>, ground: *Ast, m: *Mono) -> bool {
     refusals: *Vector<SpanDiagnostic> = own_pass(ground, typed, files)
     emit_span_errors(files, refusals)
     return vec_len(refusals) == 0
+}
+
+// The owner pass and the release plan for a build under --release-bindings: what the
+// owner pass refuses, a body that uses try, a totality failure of the plan, and a taker
+// codegen does not lower are each printed and stop the build
+func release_plan_clean(files: *Vector<FileSrc>, ground: *Ast, m: *Mono) -> (bool, *RelPlan) {
+    empty: *RelPlan = own_plan_new()
+    typed: OwnSumGround = own_sum_ground(ground, m_future_table(m), files)
+    if vec_len(typed.errors) > 0 { return (false, empty) }
+    refusals: *Vector<SpanDiagnostic> = own_pass(ground, typed, files)
+    emit_span_errors(files, refusals)
+    if vec_len(refusals) > 0 { return (false, empty) }
+    tries: *Vector<SpanDiagnostic> = release_try_refusals(ground, files)
+    emit_span_errors(files, tries)
+    if vec_len(tries) > 0 { return (false, empty) }
+    plan: *RelPlan = own_plan_build(ground, typed, files, false)
+    faults: *Vector<SpanDiagnostic> = release_plan_refusals(plan)
+    emit_span_errors(files, faults)
+    return (vec_len(faults) == 0, plan)
 }
 
 // The ground double pass over the module codegen will lower. With kinds asked for,
@@ -564,6 +584,14 @@ export func cmd_drops(path: string, prog: string, keep_std: bool) -> int32 {
     return 0
 }
 
+// The owner pass a build asked for, and the release plan it lowers under
+// --release-bindings; an empty plan and true when neither applies
+func release_plan_for(files: *Vector<FileSrc>, ground: *Ast, m: *Mono, opts: GenOpts) -> (bool, *RelPlan) {
+    if opts.release { return release_plan_clean(files, ground, m) }
+    if opts.own && !owner_pass_clean(files, ground, m) { return (false, own_plan_new()) }
+    return (true, own_plan_new())
+}
+
 /** Checks a source file through the same gated spine as mono, then lowers the
  *  ground module to LLVM IR. The build commands share this path so every front-end
  *  gate observes the same diagnostics before codegen runs. Under --layout-check the
@@ -605,10 +633,11 @@ export func compile_ir_text(path: string, prog: string, target: string, from_man
     if vec_len(mono_errs) > 0 || vec_len(ground_news) > 0 || warnings_denied(warns, deny) {
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
-    if opts.own && !owner_pass_clean(p.files, ground, m) {
+    is_clean, plan := release_plan_for(p.files, ground, m, opts)
+    if !is_clean {
         return CliIrResult { ok: false, text: "", links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }
-    res: GenResult = gen_compile_with(ground, p.files, target, opts, gc)
+    res: GenResult = gen_compile_rel(ground, p.files, target, opts, gc, plan)
     if !res.ok {
         return CliIrResult { ok: false, text: res.text, links: p.links, csources: p.csources, exports: no_exp, fn_names: no_exp }
     }

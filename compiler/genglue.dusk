@@ -1,0 +1,335 @@
+/** genglue: the glue functions an automatic release calls. A release of a value of a
+ *  type with a release (own_release_fn) calls the glue function of that type on the
+ *  value's address and the fault location, and the glue runs the release the type
+ *  takes: the string entry on a text pointer, the begin and end entries around the
+ *  pointee's glue for a managed pointer, each resource member of a struct, a tuple,
+ *  or the active variant of an enum, each element of a fixed array, and the element
+ *  walk and buffers of a std container (genwalk). Every leaf tests its own pointer, so
+ *  glue on a zero value does nothing. A glue function is internal, one per type of the
+ *  owner's arena, named for the type's id under a spelling no dusk name can take, and
+ *  written at the module's end in order of that id, so the module does not depend on
+ *  which release asked for a type first. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genground
+@import genenum
+@import genwalk
+@import ownclass
+@import ownrelfn
+@import ownplan
+
+/** The owner's class tables the glue reads
+ *  @params ctx - The codegen context
+ *  @returns {*OwnTypes} - The tables */
+export func gg_ot(ctx: *GenCtx) -> *OwnTypes {
+    return (*(*(*ctx).rel_plan).lowering).ot
+}
+
+/** The release a type of the owner's arena takes, an rf_ kind
+ *  @params ctx - The codegen context
+ *  @params t - The type
+ *  @returns {int64} - The kind */
+export func gg_kind(ctx: *GenCtx, t: int64) -> int64 {
+    if t < 0 { return rf_none() }
+    return own_release_fn(gg_ot(ctx), t)
+}
+
+/** The cty a type of the owner's arena lowers to, -1 for none
+ *  @params ctx - The codegen context
+ *  @params t - The type
+ *  @returns {int64} - The cty */
+export func gg_cty(ctx: *GenCtx, t: int64) -> int64 {
+    return ground_ty_cty(genctx_ctys(ctx), (*gg_ot(ctx)).ty, t)
+}
+
+/** The LLVM spelling of a type of the owner's arena
+ *  @params ctx - The codegen context
+ *  @params t - The type
+ *  @returns {string} - The spelling, i64 for one that does not lower */
+export func gg_ll(ctx: *GenCtx, t: int64) -> string {
+    c: int64 = gg_cty(ctx, t)
+    if c < 0 { return "i64" }
+    return cty_ll(genctx_ctys(ctx), c)
+}
+
+// The glue function's dusk side name, which emit_fn_ref turns into its symbol
+func gg_name(t: int64) -> string {
+    return "$glue." + int_to_string(t)
+}
+
+/** Asks for the glue function of a type and answers the symbol a call names
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params t - A type with a release
+ *  @returns {string} - The symbol, without the @ */
+export func gg_need(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
+    if !map_has((*ctx).glue_want, t) {
+        map_put((*ctx).glue_want, t, true)
+        vec_push((*ctx).glue_list, t)
+    }
+    return emit_fn_ref(m, gg_name(t))
+}
+
+/** The call of a type's glue on an address, or the empty string for a type with no
+ *  release
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params t - The type
+ *  @params ptr - The value's address
+ *  @params loc - The fault location operand
+ *  @returns {string} - The call instruction */
+export func gg_call_text(m: *EmitModule, ctx: *GenCtx, t: int64, ptr: string, loc: string) -> string {
+    if gg_kind(ctx, t) == rf_none() { return "" }
+    sym: string = gg_need(m, ctx, t)
+    return f"call void @{sym}(ptr {ptr}, ptr {loc})"
+}
+
+/** Writes every glue function the module asked for, including those a glue function
+ *  asks for in turn, in order of the type's id
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @returns {void} - Pushes the functions */
+export func gg_emit_all(m: *EmitModule, ctx: *GenCtx) -> void {
+    texts: *Map<int64, string> = alloc(map_new())
+    mut i: int64 = 0
+    while i < vec_len((*ctx).glue_list) {
+        t: int64 = vec_get((*ctx).glue_list, i)
+        map_put(texts, t, gg_body(m, ctx, t))
+        i++
+    }
+    ids: *Vector<int64> = gg_sorted((*ctx).glue_list)
+    for j in 0..vec_len(ids) {
+        emit_push_function(m, unwrap_or(map_get(texts, vec_get(ids, j)), ""))
+    }
+}
+
+// The ids in ascending order, by insertion
+func gg_sorted(list: *Vector<int64>) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(list) {
+        t: int64 = vec_get(list, i)
+        vec_push(out, t)
+        mut j: int64 = vec_len(out) - 1
+        while j > 0 && vec_get(out, j - 1) > t {
+            vec_set(out, j, vec_get(out, j - 1))
+            j--
+        }
+        vec_set(out, j, t)
+    }
+    return out
+}
+
+// One glue function: its head, the release its type takes on %p, and the return
+func gg_body(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
+    head: string = emit_fn_head(m, false, "void", gg_name(t), "ptr %p, ptr %loc")
+    fb: *FuncBuilder = func_new_head(head)
+    kind: int64 = gg_kind(ctx, t)
+    if kind == rf_text() { gg_text(m, fb, "%p") }
+    else if kind == rf_pointee() { gg_pointee(m, ctx, fb, t) }
+    else if kind == rf_fields() { gg_fields(m, ctx, fb, t) }
+    else if kind == rf_variant() { gg_variant(m, ctx, fb, t) }
+    else if kind == rf_elements() { gg_elements(m, ctx, fb, t) }
+    else if kind == rf_tuple() { gg_tuple(m, ctx, fb, t) }
+    else if kind == rf_table() { gw_table(m, ctx, fb, t) }
+    line(fb, "ret void")
+    return finish(fb)
+}
+
+/** Writes the release of a string or an error held at an address
+ *  @params m - The module
+ *  @params fb - The glue function
+ *  @params ptr - The value's address
+ *  @returns {void} - Emits a load and the string entry */
+export func gg_text(m: *EmitModule, fb: *FuncBuilder, ptr: string) -> void {
+    emit_declare(m, "void @cool_release_str_at(ptr, ptr)")
+    d: string = next_tmp(fb)
+    fb_load(fb, d, "ptr", ptr)
+    line(fb, f"call void @cool_release_str_at(ptr {d}, ptr %loc)")
+}
+
+/** Writes a call of a member's glue at an address, when the member has a release
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params fb - The glue function
+ *  @params t - The member's type
+ *  @params ptr - Its address
+ *  @returns {void} - Emits the call, or nothing */
+export func gg_apply(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64, ptr: string) -> void {
+    call: string = gg_call_text(m, ctx, t, ptr, "%loc")
+    if str_len(call) > 0 { line(fb, call) }
+}
+
+/** Writes a GEP to a member of an aggregate by its index path
+ *  @params fb - The function
+ *  @params ll - The aggregate's LLVM type
+ *  @params base - Its address
+ *  @params index - The member's index
+ *  @returns {string} - The member's address */
+export func gg_member(fb: *FuncBuilder, ll: string, base: string, index: int64) -> string {
+    d: string = next_tmp(fb)
+    line(fb, f"{d} = getelementptr {ll}, ptr {base}, i32 0, i32 {index}")
+    return d
+}
+
+// A managed pointer: the begin entry's checks, the pointee's glue, the end entry
+func gg_pointee(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    inner: int64 = ty_get((*gg_ot(ctx)).ty, t).a
+    gg_pointee_at(m, ctx, fb, "%p", inner)
+}
+
+/** Writes the release of a managed pointer held at an address: the begin entry, the
+ *  pointee's glue when the begin answers true, and the end entry
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params fb - The function
+ *  @params ptr - The pointer's address
+ *  @params inner - The pointee's type
+ *  @returns {void} - Emits the release */
+export func gg_pointee_at(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, ptr: string, inner: int64) -> void {
+    emit_declare(m, "zeroext i1 @cool_release_begin(ptr, i64, ptr)")
+    emit_declare(m, "void @cool_release_end(ptr, i64, ptr)")
+    v: string = next_tmp(fb)
+    fb_load(fb, v, "{ ptr, i64 }", ptr)
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", v, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", v, 1)
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_release_begin", f"ptr {data}, i64 {gen}, ptr %loc")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    gg_apply(m, ctx, fb, inner, data)
+    line(fb, f"call void @cool_release_end(ptr {data}, i64 {gen}, ptr %loc)")
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// A struct: each resource field in declaration order
+func gg_fields(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    ot: *OwnTypes = gg_ot(ctx)
+    name: string = ty_name((*ot).ty, t)
+    if !gg_refuse_drop(m, ot, name) { return }
+    members: *Vector<int64> = own_member_types(ot, name)
+    c: *CTyArena = genctx_ctys(ctx)
+    sc: int64 = gg_cty(ctx, t)
+    if sc < 0 || cty_struct_field_count(c, sc) != vec_len(members) {
+        emit_error(m, "internal: the glue of '" + name + "' finds another layout than the owner's")
+        return
+    }
+    ll: string = cty_ll(c, sc)
+    for i in 0..vec_len(members) {
+        mt: int64 = vec_get(members, i)
+        if gg_kind(ctx, mt) != rf_none() { gg_apply(m, ctx, fb, mt, gg_member(fb, ll, "%p", i)) }
+    }
+}
+
+// A type with a drop of its own is not released by structure, and its drop does not run
+func gg_refuse_drop(m: *EmitModule, ot: *OwnTypes, name: string) -> bool {
+    if !own_name_has_user_drop(ot, name) { return true }
+    emit_error(m, "automatic release does not run a user drop yet, and '" + source_spelling(name) + "' declares one")
+    return false
+}
+
+// A tuple inside an aggregate: each resource member in order
+func gg_tuple(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    tys: *TyArena = (*gg_ot(ctx)).ty
+    n: TyNode = ty_get(tys, t)
+    ll: string = gg_ll(ctx, t)
+    for i in 0..n.len {
+        mt: int64 = vec_get((*tys).kids, n.off + i)
+        if gg_kind(ctx, mt) != rf_none() { gg_apply(m, ctx, fb, mt, gg_member(fb, ll, "%p", i)) }
+    }
+}
+
+// A fixed array: each element in index order, by a counted loop
+func gg_elements(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    n: TyNode = ty_get((*gg_ot(ctx)).ty, t)
+    ll: string = gg_ll(ctx, t)
+    lp: GwLoop = gw_open(fb, int_to_string(n.w))
+    d: string = next_tmp(fb)
+    line(fb, f"{d} = getelementptr {ll}, ptr %p, i64 0, i64 {lp.iv}")
+    gg_apply(m, ctx, fb, n.a, d)
+    gw_close(fb, lp)
+}
+
+// An enum: a switch on the tag, then the active variant's resource payload members
+func gg_variant(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    ot: *OwnTypes = gg_ot(ctx)
+    name: string = ty_name((*ot).ty, t)
+    if !gg_refuse_drop(m, ot, name) { return }
+    c: *CTyArena = genctx_ctys(ctx)
+    a: *Ast = (*ctx).ast
+    eid: int64 = cty_enum_id(c, name)
+    if eid < 0 {
+        emit_error(m, "internal: the glue of '" + name + "' finds no enum of that name")
+        return
+    }
+    e: EnumNode = vec_get((*a).enums, eid)
+    ll: string = cty_ll(c, gg_cty(ctx, t))
+    tag_ll: string = "i" + int_to_string(cty_enum_tag_bits(c, name))
+    tp: string = gg_member(fb, ll, "%p", 0)
+    tag: string = next_tmp(fb)
+    fb_load(fb, tag, tag_ll, tp)
+    payload: string = gg_member(fb, ll, "%p", 1)
+    members: *Vector<int64> = own_member_types(ot, name)
+    done: int64 = fresh_label(fb)
+    labels: *Vector<int64> = alloc(vec_new())
+    cases: *StringBuilder = alloc(sb_new())
+    mut first: int64 = 0
+    for i in 0..e.variants_len {
+        v: VariantNode = vec_get((*a).variants, vec_get((*a).kids, e.variants_off + i))
+        if gg_variant_owns(ctx, members, first, v.fields_len) {
+            k: int64 = fresh_label(fb)
+            vec_push(labels, k)
+            sb_push(cases, f" {tag_ll} {i}, label {branch_label(k)}")
+        } else { vec_push(labels, -1) }
+        first = first + v.fields_len
+    }
+    line(fb, f"switch {tag_ll} {tag}, label {branch_label(done)} [{sb_cstr(cases)} ]")
+    first = 0
+    for j in 0..e.variants_len {
+        v2: VariantNode = vec_get((*a).variants, vec_get((*a).kids, e.variants_off + j))
+        if vec_get(labels, j) >= 0 {
+            place_label(fb, vec_get(labels, j))
+            gg_payload(m, ctx, fb, v2, members, first, payload)
+            br(fb, branch_label(done))
+        }
+        first = first + v2.fields_len
+    }
+    place_label(fb, done)
+}
+
+// Whether a variant's payload holds a member with a release
+func gg_variant_owns(ctx: *GenCtx, members: *Vector<int64>, first: int64, count: int64) -> bool {
+    for i in 0..count {
+        if first + i < vec_len(members) && gg_kind(ctx, vec_get(members, first + i)) != rf_none() { return true }
+    }
+    return false
+}
+
+// The resource members of one variant's payload, at their offsets in the lanes
+func gg_payload(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, v: VariantNode, members: *Vector<int64>, first: int64, payload: string) -> void {
+    offsets: *Vector<int64> = ge_field_offsets(genctx_ctys(ctx), v)
+    for i in 0..v.fields_len {
+        mt: int64 = vec_get(members, first + i)
+        if gg_kind(ctx, mt) != rf_none() {
+            d: string = next_tmp(fb)
+            line(fb, f"{d} = getelementptr i8, ptr {payload}, i64 {vec_get(offsets, i)}")
+            gg_apply(m, ctx, fb, mt, d)
+        }
+    }
+}

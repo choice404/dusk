@@ -1,0 +1,253 @@
+/** genwalk: the glue of a std container, from its row of the release table
+ *  (ownrelfn.dusk). A container holds its elements in raw buffers, which structural
+ *  glue never follows, so its glue tests the row's witness, walks the elements the row
+ *  names and releases each, and then frees the buffers as the container's own free
+ *  function does, leaving the witness zero: a Vector's data, a StringBuilder's data, a
+ *  Map's used, keys, vals, and the order vector, whose keys are a shadow of keys and
+ *  are not released twice, and a Set's map, released as the managed pointer it is.
+ *  The buffers are freed inline rather than by a call of the bound function, so a
+ *  release never asks for a generic instance the program did not make. The counted
+ *  loop the element walks and an array's glue share lives here too. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ty
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genglue
+@import ownclass
+@import ownhit
+@import ownrelfn
+
+/** A counted loop under construction: the index slot, the condition, body, and done
+ *  labels, and the index read at the top of the body */
+export struct GwLoop { slot: string, cond: int64, done: int64, iv: string }
+
+/** Opens a loop over i in 0..count, leaving the builder in the body with the index read
+ *  @params fb - The function
+ *  @params count - The bound, an i64 operand
+ *  @returns {GwLoop} - The loop */
+export func gw_open(fb: *FuncBuilder, count: string) -> GwLoop {
+    slot: string = next_tmp(fb)
+    push_entry_alloca(fb, f"{slot} = alloca i64")
+    store(fb, "i64", "0", slot)
+    cond: int64 = fresh_label(fb)
+    body: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br(fb, branch_label(cond))
+    place_label(fb, cond)
+    i: string = next_tmp(fb)
+    fb_load(fb, i, "i64", slot)
+    more: string = next_tmp(fb)
+    op2(fb, more, "icmp slt", "i64", i, count)
+    br_cond(fb, more, branch_label(body), branch_label(done))
+    place_label(fb, body)
+    iv: string = next_tmp(fb)
+    fb_load(fb, iv, "i64", slot)
+    return GwLoop { slot: slot, cond: cond, done: done, iv: iv }
+}
+
+/** Closes a loop gw_open opened: the step, the branch back, and the done label
+ *  @params fb - The function
+ *  @params lp - The loop
+ *  @returns {void} - Leaves the builder past the loop */
+export func gw_close(fb: *FuncBuilder, lp: GwLoop) -> void {
+    next: string = next_tmp(fb)
+    op2(fb, next, "add", "i64", lp.iv, "1")
+    store(fb, "i64", next, lp.slot)
+    br(fb, branch_label(lp.cond))
+    place_label(fb, lp.done)
+}
+
+/** Writes the glue of a bound std container held at %p
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params fb - The glue function
+ *  @params t - The container's type in the owner's arena
+ *  @returns {void} - Emits the walk and the buffers' frees */
+export func gw_table(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    ot: *OwnTypes = gg_ot(ctx)
+    name: string = ty_name((*ot).ty, t)
+    row: int64 = own_release_row(ot, name)
+    walked: *Vector<int64> = own_rel_walked(ot, name)
+    sc: int64 = gg_cty(ctx, t)
+    if row == rr_vector() { gw_buffer(m, ctx, fb, sc, "%p", gw_at(walked, 0)) }
+    else if row == rr_builder() { gw_buffer(m, ctx, fb, sc, "%p", -1) }
+    else if row == rr_map() { gw_map(m, ctx, fb, sc, "%p", walked) }
+    else if row == rr_set() { gw_set(m, ctx, fb, sc, name) }
+    else { emit_error(m, "internal: the glue of '" + name + "' finds no row of the release table") }
+}
+
+// A vector or a builder: the elements of data[0..len] when elem has a release, then the
+// data buffer, and the witness, the length, and the capacity left zero
+func gw_buffer(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, sc: int64, base: string, elem: int64) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    ll: string = cty_ll(c, sc)
+    dp: string = gg_member(fb, ll, base, gw_field(m, c, sc, "data"))
+    data: string = next_tmp(fb)
+    fb_load(fb, data, "ptr", dp)
+    done: int64 = gw_skip_null(fb, data)
+    if gg_kind(ctx, elem) != rf_none() {
+        lp_ptr: string = gg_member(fb, ll, base, gw_field(m, c, sc, "len"))
+        len: string = next_tmp(fb)
+        fb_load(fb, len, "i64", lp_ptr)
+        gw_walk(m, ctx, fb, data, len, elem)
+    }
+    gw_free_raw(m, fb, data)
+    store(fb, "ptr", "null", dp)
+    gw_zero_count(fb, c, ll, base, sc, "len")
+    gw_zero_count(fb, c, ll, base, sc, "cap")
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// The release of each of count elements of type elem in a raw buffer
+func gw_walk(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, buffer: string, count: string, elem: int64) -> void {
+    ell: string = gg_ll(ctx, elem)
+    lp: GwLoop = gw_open(fb, count)
+    ep: string = next_tmp(fb)
+    line(fb, f"{ep} = getelementptr {ell}, ptr {buffer}, i64 {lp.iv}")
+    gg_apply(m, ctx, fb, elem, ep)
+    gw_close(fb, lp)
+}
+
+// A map: for each slot in 0..cap that used marks, the key's and the value's release, then
+// the three buffers and the order vector, and the witness left zero
+func gw_map(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, sc: int64, base: string, walked: *Vector<int64>) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    ll: string = cty_ll(c, sc)
+    up: string = gg_member(fb, ll, base, gw_field(m, c, sc, "used"))
+    used: string = next_tmp(fb)
+    fb_load(fb, used, "ptr", up)
+    done: int64 = gw_skip_null(fb, used)
+    keys: string = gw_load_field(m, fb, c, sc, base, "keys")
+    vals: string = gw_load_field(m, fb, c, sc, base, "vals")
+    cp: string = gg_member(fb, ll, base, gw_field(m, c, sc, "cap"))
+    cap: string = next_tmp(fb)
+    fb_load(fb, cap, "i64", cp)
+    kt: int64 = gw_at(walked, 0)
+    vt: int64 = gw_at(walked, 1)
+    if gg_kind(ctx, kt) != rf_none() || gg_kind(ctx, vt) != rf_none() { gw_slots(m, ctx, fb, used, keys, vals, cap, kt, vt) }
+    gw_free_raw(m, fb, used)
+    gw_free_raw(m, fb, keys)
+    gw_free_raw(m, fb, vals)
+    store(fb, "ptr", "null", up)
+    gw_order(m, ctx, fb, sc, base)
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// The slots a map's used buffer marks: each key and value with a release
+func gw_slots(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, used: string, keys: string, vals: string, cap: string, kt: int64, vt: int64) -> void {
+    lp: GwLoop = gw_open(fb, cap)
+    bp: string = next_tmp(fb)
+    line(fb, f"{bp} = getelementptr i1, ptr {used}, i64 {lp.iv}")
+    on: string = next_tmp(fb)
+    fb_load(fb, on, "i1", bp)
+    take: int64 = fresh_label(fb)
+    skip: int64 = fresh_label(fb)
+    br_cond(fb, on, branch_label(take), branch_label(skip))
+    place_label(fb, take)
+    gw_slot(m, ctx, fb, keys, lp.iv, kt)
+    gw_slot(m, ctx, fb, vals, lp.iv, vt)
+    br(fb, branch_label(skip))
+    place_label(fb, skip)
+    gw_close(fb, lp)
+}
+
+// One slot of a buffer, released when its type has a release
+func gw_slot(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, buffer: string, index: string, t: int64) -> void {
+    if gg_kind(ctx, t) == rf_none() { return }
+    ell: string = gg_ll(ctx, t)
+    sp: string = next_tmp(fb)
+    line(fb, f"{sp} = getelementptr {ell}, ptr {buffer}, i64 {index}")
+    gg_apply(m, ctx, fb, t, sp)
+}
+
+// A map's order vector: a managed pointer to a Vector whose keys are a shadow of the
+// map's, so its buffer and its block are freed with no walk, and the field left zero
+func gw_order(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, sc: int64, base: string) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    op: string = gg_member(fb, cty_ll(c, sc), base, gw_field(m, c, sc, "order"))
+    inner: int64 = vec_get(cty_nodes(c), cty_struct_field_ty(c, sc, gw_field(m, c, sc, "order"))).a
+    emit_declare(m, "zeroext i1 @cool_release_begin(ptr, i64, ptr)")
+    emit_declare(m, "void @cool_release_end(ptr, i64, ptr)")
+    v: string = next_tmp(fb)
+    fb_load(fb, v, "{ ptr, i64 }", op)
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", v, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", v, 1)
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_release_begin", f"ptr {data}, i64 {gen}, ptr %loc")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    gw_buffer(m, ctx, fb, inner, data, -1)
+    line(fb, f"call void @cool_release_end(ptr {data}, i64 {gen}, ptr %loc)")
+    br(fb, branch_label(done))
+    place_label(fb, done)
+    store(fb, "{ ptr, i64 }", "zeroinitializer", op)
+}
+
+// A set: its map, released as the managed pointer the field holds, its walk included
+func gw_set(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, sc: int64, name: string) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    mp: string = gg_member(fb, cty_ll(c, sc), "%p", gw_field(m, c, sc, "m"))
+    mt: int64 = own_field_type(gg_ot(ctx), name, "m")
+    gg_pointee_at(m, ctx, fb, mp, ty_get((*gg_ot(ctx)).ty, mt).a)
+    store(fb, "{ ptr, i64 }", "zeroinitializer", mp)
+}
+
+// Branches past what follows when a buffer pointer is null; answers the label to place
+// after it
+func gw_skip_null(fb: *FuncBuilder, ptr: string) -> int64 {
+    none: string = next_tmp(fb)
+    op2(fb, none, "icmp eq", "ptr", ptr, "null")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, none, branch_label(done), branch_label(go))
+    place_label(fb, go)
+    return done
+}
+
+// The free a raw buffer takes, the explicit free's entry, which skips null
+func gw_free_raw(m: *EmitModule, fb: *FuncBuilder, ptr: string) -> void {
+    emit_declare(m, "void @cool_gen_free_at(ptr, ptr)")
+    line(fb, f"call void @cool_gen_free_at(ptr {ptr}, ptr %loc)")
+}
+
+// A raw buffer field's pointer, loaded
+func gw_load_field(m: *EmitModule, fb: *FuncBuilder, c: *CTyArena, sc: int64, base: string, field: string) -> string {
+    fp: string = gg_member(fb, cty_ll(c, sc), base, gw_field(m, c, sc, field))
+    v: string = next_tmp(fb)
+    fb_load(fb, v, "ptr", fp)
+    return v
+}
+
+// Writes 0 to a count field the container has, and nothing for one it lacks
+func gw_zero_count(fb: *FuncBuilder, c: *CTyArena, ll: string, base: string, sc: int64, field: string) -> void {
+    at: int64 = cty_struct_field(c, sc, field)
+    if at < 0 { return }
+    store(fb, "i64", "0", gg_member(fb, ll, base, at))
+}
+
+// An element type of the walk, -1 past its end
+func gw_at(walked: *Vector<int64>, i: int64) -> int64 {
+    if i >= vec_len(walked) { return -1 }
+    return vec_get(walked, i)
+}
+
+// The index of a field the row reads; a container without it is a layout the table
+// does not describe, which the owner pass already refused, so this is internal
+func gw_field(m: *EmitModule, c: *CTyArena, sc: int64, field: string) -> int64 {
+    at: int64 = cty_struct_field(c, sc, field)
+    if at >= 0 { return at }
+    emit_error(m, "internal: the glue of a std container finds no field '" + field + "'")
+    return 0
+}

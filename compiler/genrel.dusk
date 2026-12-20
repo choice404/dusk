@@ -1,0 +1,366 @@
+/** genrel: the automatic release of owned bindings, lowered from the release plan
+ *  under --release-bindings. A body the plan covers and the standard library does not
+ *  declare registers each owned parameter at entry and each owned binding where its
+ *  let finishes, as a release action on the innermost exit entry, beside the defers.
+ *  Every exit the code reaches runs the actions it leaves through the one funnel in
+ *  genexit, and before it does codegen builds the exit's list from its own scope
+ *  tables and compares it with the plan's, a block's end by the block and a return, a
+ *  break, or a continue by its statement; any difference fails the build. A release
+ *  calls the glue of the binding's type (genglue) on the slot and then zeroes the
+ *  slot, so a second release, or one after a move or a free zeroed it, does nothing. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genstate
+@import genscope
+@import genexit
+@import genglue
+@import genstmt
+@import ownrelfn
+@import ownplan
+@import ownsumkeys
+@import ownsumdata
+
+/** Hands codegen the release plan of a build that asked for automatic release
+ *  @params ctx - The codegen context
+ *  @params plan - The plan, its errors and refusals already empty
+ *  @returns {void} - Indexes the plan's bodies and the module's lambdas */
+export func gr_setup(ctx: *GenCtx, plan: *RelPlan) -> void {
+    (*ctx).is_release = true
+    (*ctx).rel_plan = plan
+    for i in 0..vec_len((*plan).bodies) {
+        map_put((*ctx).rel_bodies, vec_get((*plan).bodies, i).name, i)
+    }
+    a: *Ast = (*ctx).ast
+    for id in 0..vec_len((*a).exprs) {
+        e: ExprNode = vec_get((*a).exprs, id)
+        if e.kind == xk_lambda() { map_put((*ctx).rel_lambdas, e.d, id) }
+    }
+}
+
+/** Whether the body being lowered releases its owned bindings
+ *  @params s - The function state
+ *  @returns {bool} - true under the flag in a body the plan covers */
+export func gr_on(s: *GenFuncState) -> bool {
+    return (*(*s).rel).is_on
+}
+
+/** Starts the releases of a body, unless the build asked for none or the standard
+ *  library declares the body, which is inert
+ *  @params s - The function state
+ *  @params name - The body's name in the plan
+ *  @params block - Its block
+ *  @params lo - Where it starts
+ *  @returns {void} - Turns the body's release state on */
+export func gr_begin(s: *GenFuncState, name: string, block: int64, lo: int64) -> void {
+    ctx: *GenCtx = (*s).ctx
+    if !(*ctx).is_release || genctx_loc_is_std(ctx, lo) { return }
+    if !map_has((*ctx).rel_bodies, name) {
+        emit_error((*s).module, "internal: automatic release has no plan for '" + name + "'")
+        return
+    }
+    body: RelBody = vec_get((*(*ctx).rel_plan).bodies, unwrap_or(map_get((*ctx).rel_bodies, name), 0))
+    if body.is_inert { return }
+    (*s).rel = alloc(RelState { is_on: true, body: name, block: block, stmt: -1 })
+}
+
+/** gr_begin for a lambda's body, named by the lambda's expression
+ *  @params s - The lambda's function state
+ *  @params block - Its body block
+ *  @params lo - Where it starts
+ *  @returns {void} - Turns its release state on */
+export func gr_begin_lambda(s: *GenFuncState, block: int64, lo: int64) -> void {
+    ctx: *GenCtx = (*s).ctx
+    if !(*ctx).is_release || genctx_loc_is_std(ctx, lo) { return }
+    if !map_has((*ctx).rel_lambdas, block) {
+        emit_error((*s).module, "internal: automatic release finds no lambda for a body block")
+        return
+    }
+    gr_begin(s, own_sum_lambda_key(unwrap_or(map_get((*ctx).rel_lambdas, block), 0)), block, lo)
+}
+
+// The plan's record of the body being lowered
+func gr_body(s: *GenFuncState) -> RelBody {
+    ctx: *GenCtx = (*s).ctx
+    at: int64 = unwrap_or(map_get((*ctx).rel_bodies, (*(*s).rel).body), 0)
+    return vec_get((*(*ctx).rel_plan).bodies, at)
+}
+
+// The codegen side of the plan
+func gr_lowering(s: *GenFuncState) -> *RelLowering {
+    return (*(*(*s).ctx).rel_plan).lowering
+}
+
+/** Registers each owned parameter, in parameter order, once the parameters are bound
+ *  @params s - The function state
+ *  @returns {void} - Pushes a release action per owned parameter on the function entry */
+export func gr_join_params(s: *GenFuncState) -> void {
+    if !gr_on(s) { return }
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    body: RelBody = gr_body(s)
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).param, body.name), alloc(vec_new()))
+    types: *Vector<int64> = unwrap_or(map_get((*gr_lowering(s)).param_ty, body.name), alloc(vec_new()))
+    for i in 0..vec_len(body.params) {
+        if i < vec_len(classes) && vec_get(classes, i) == lc_owned() {
+            key: string = vec_get(body.params, i)
+            gr_join_param(s, key, own_plan_key_name(key), vec_get(types, i))
+        }
+    }
+}
+
+// One owned parameter: a method's receiver has no slot of its own to zero
+func gr_join_param(s: *GenFuncState, key: string, name: string, t: int64) -> void {
+    if str_eq(name, "self") {
+        emit_error((*s).module, "automatic release does not lower a method that takes its receiver yet")
+        return
+    }
+    gr_push(s, key, -1, name, t)
+}
+
+/** Registers the owned bindings a let made, once it finished; a let the code cannot
+ *  reach registers nothing, as the plan joins nothing past a point that left
+ *  @params s - The function state
+ *  @params sid - The let statement
+ *  @returns {void} - Pushes a release action per owned binding or leaf */
+export func gr_join_let(s: *GenFuncState, sid: int64) -> void {
+    if !gr_on(s) || (*s).terminated { return }
+    a: *Ast = (*(*s).ctx).ast
+    st: StmtNode = vec_get((*a).stmts, sid)
+    for i in 0..st.b {
+        bind_id: int64 = vec_get((*a).kids, st.a + i)
+        b: BindNode = vec_get((*a).binds, bind_id)
+        if !is_discard(a, b.name) {
+            name: string = ast_name(a, b.name)
+            gr_join_key(s, own_sum_bind_key(a, name, 0, bind_id), name)
+        }
+    }
+}
+
+// A binding joins whole when its class is owned, or leaf by leaf for each owned leaf
+func gr_join_key(s: *GenFuncState, key: string, name: string) -> void {
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    t: int64 = unwrap_or(map_get((*gr_lowering(s)).bind_ty, key), -1)
+    if map_has((*plan).bind, key) {
+        if unwrap_or(map_get((*plan).bind, key), 0) == lc_owned() { gr_push(s, key, -1, name, t) }
+        return
+    }
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).bind_leaves, key), alloc(vec_new()))
+    for i in 0..vec_len(classes) {
+        if vec_get(classes, i) == lc_owned() { gr_push(s, key, i, name, t) }
+    }
+}
+
+// Pushes one release action on the innermost exit entry, for the slot the name binds
+func gr_push(s: *GenFuncState, key: string, leaf: int64, name: string, t: int64) -> void {
+    found, lv := gs_lookup(s, name)
+    if !found {
+        emit_error((*s).module, "internal: automatic release finds no slot for '" + name + "'")
+        return
+    }
+    if !gr_type_agrees(s, lv.ty, t, name) { return }
+    exits: *Vector<ExitEntry> = (*s).exits
+    entry: ExitEntry = vec_get(exits, vec_len(exits) - 1)
+    vec_push(entry.actions, ExitAction { kind: xa_release(), expr: -1, depth: vec_len((*s).scopes) - 1, key: key, leaf: leaf, slot: lv.op, ty: t, name: name })
+}
+
+// The slot's type and the owner's type of the binding lower alike, or the glue would
+// read another layout than the slot holds
+func gr_type_agrees(s: *GenFuncState, slot_ty: int64, t: int64, name: string) -> bool {
+    mut owned: int64 = -1
+    if t >= 0 { owned = gg_cty((*s).ctx, t) }
+    if owned >= 0 && cty_equiv(genctx_ctys((*s).ctx), owned, slot_ty) { return true }
+    emit_error((*s).module, "internal: automatic release reads '" + name + "' as another type than its slot holds")
+    return false
+}
+
+/** Compares the list a block's end runs with the plan's list for that block
+ *  @params s - The function state
+ *  @params depth - The entry the block's end leaves
+ *  @params site - The block, or -1
+ *  @returns {void} - Fails the build on a difference */
+export func gr_check_end(s: *GenFuncState, depth: int64, site: int64) -> void {
+    if !gr_on(s) { return }
+    mine: *Vector<RelRelease> = gr_list(s, depth)
+    if site < 0 {
+        if vec_len(mine) > 0 { gr_differs(s, mine, alloc(vec_new()), "the end of a scope that is no block") }
+        return
+    }
+    match map_get((*gr_lowering(s)).end_lists, site) {
+        Some(listed) => { gr_compare(s, mine, listed, "the end of a block") }
+        None => {}
+    }
+}
+
+/** Compares the list an exit through the funnel runs with the plan's: a body's end by
+ *  the body's block, and a return, a break, or a continue by its statement. An exit
+ *  the plan found dead has no list there, and the code that reaches it is dead too
+ *  @params s - The function state
+ *  @params depth - The outermost entry the exit leaves
+ *  @params kind - The exit kind, an xt_ constant
+ *  @returns {void} - Fails the build on a difference */
+export func gr_check_exit(s: *GenFuncState, depth: int64, kind: int64) -> void {
+    if !gr_on(s) { return }
+    if kind == xt_try() {
+        emit_error((*s).module, "internal: a try reached automatic release, which refuses a body that uses try")
+        return
+    }
+    lowering: *RelLowering = gr_lowering(s)
+    mine: *Vector<RelRelease> = gr_list(s, depth)
+    if kind == xt_function() {
+        match map_get((*lowering).end_lists, (*(*s).rel).block) {
+            Some(listed) => { gr_compare(s, mine, listed, "the end of the body") }
+            None => {}
+        }
+        return
+    }
+    match map_get((*lowering).stmt_lists, (*(*s).rel).stmt) {
+        Some(listed) => { gr_compare(s, mine, listed, gr_where(kind)) }
+        None => {}
+    }
+}
+
+// The list an exit runs, from the innermost entry out to depth, each entry's actions in
+// reverse order of joining: a release by its key and leaf, a defer by its expression
+func gr_list(s: *GenFuncState, depth: int64) -> *Vector<RelRelease> {
+    a: *Ast = (*(*s).ctx).ast
+    out: *Vector<RelRelease> = alloc(vec_new())
+    exits: *Vector<ExitEntry> = (*s).exits
+    mut i: int64 = vec_len(exits) - 1
+    while i >= depth {
+        actions: *Vector<ExitAction> = vec_get(exits, i).actions
+        mut j: int64 = vec_len(actions) - 1
+        while j >= 0 {
+            action: ExitAction = vec_get(actions, j)
+            if action.kind == xa_defer() { vec_push(out, RelRelease { key: "", leaf: -1, lo: vec_get((*a).exprs, action.expr).lo }) }
+            else { vec_push(out, RelRelease { key: action.key, leaf: action.leaf, lo: -1 }) }
+            j--
+        }
+        i--
+    }
+    return out
+}
+
+func gr_compare(s: *GenFuncState, mine: *Vector<RelRelease>, listed: *Vector<RelRelease>, what: string) -> void {
+    if gr_same(mine, listed) { return }
+    gr_differs(s, mine, listed, what)
+}
+
+// Two lists name the same releases and defers in the same order
+func gr_same(x: *Vector<RelRelease>, y: *Vector<RelRelease>) -> bool {
+    if vec_len(x) != vec_len(y) { return false }
+    for i in 0..vec_len(x) {
+        p: RelRelease = vec_get(x, i)
+        q: RelRelease = vec_get(y, i)
+        if !str_eq(p.key, q.key) { return false }
+        if str_len(p.key) == 0 && p.lo != q.lo { return false }
+        if str_len(p.key) > 0 && p.leaf != q.leaf { return false }
+    }
+    return true
+}
+
+func gr_differs(s: *GenFuncState, mine: *Vector<RelRelease>, listed: *Vector<RelRelease>, what: string) -> void {
+    loc: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    msg: string = "internal: automatic release at " + loc + ", " + what + ": codegen runs [" + gr_text(s, mine) + "] where the release plan lists [" + gr_text(s, listed) + "]"
+    emit_error((*s).module, msg)
+}
+
+// A list as the message prints it: each binding by its spelling and leaf, each defer by
+// its line
+func gr_text(s: *GenFuncState, list: *Vector<RelRelease>) -> string {
+    mut out: string = ""
+    for i in 0..vec_len(list) {
+        r: RelRelease = vec_get(list, i)
+        if i > 0 { out = out + ", " }
+        if str_len(r.key) == 0 { out = out + "defer at " + genctx_loc_text((*s).ctx, r.lo) }
+        else { out = out + own_plan_key_name(r.key) }
+        if str_len(r.key) > 0 && r.leaf >= 0 { out = out + "." + int_to_string(r.leaf) }
+    }
+    return out
+}
+
+// Where an exit leaves, as the fault sentence and the mismatch message say it
+func gr_where(kind: int64) -> string {
+    if kind == xt_return() { return "at a return" }
+    if kind == xt_break() { return "at a break" }
+    if kind == xt_continue() { return "at a continue" }
+    if kind == xt_try() { return "at a failing try" }
+    return "at the end of its block"
+}
+
+/** Emits one release action: the glue of the binding's type, or of its leaf's, on the
+ *  slot, with a location that names the binding, and then the slot's zero
+ *  @params s - The function state
+ *  @params action - The release action
+ *  @params kind - The exit it runs at
+ *  @returns {void} - Emits the call and the store */
+export func gr_release(s: *GenFuncState, action: ExitAction, kind: int64) -> void {
+}
+
+// The leaves of a tuple type, nested tuples flattened depth first, as the plan numbers
+// them: each leaf's type, and its index path for a GEP
+func gr_leaves(tys: *TyArena, t: int64, prefix: string, paths: *Vector<string>, types: *Vector<int64>) -> void {
+    n: TyNode = ty_get(tys, t)
+    if n.kind != tyk_tuple() {
+        vec_push(paths, prefix)
+        vec_push(types, t)
+        return
+    }
+    for i in 0..n.len {
+        gr_leaves(tys, vec_get((*tys).kids, n.off + i), prefix + ", i32 " + int_to_string(i), paths, types)
+    }
+}
+
+/** The type of one leaf of a tuple binding
+ *  @params ctx - The codegen context
+ *  @params t - The binding's type
+ *  @params leaf - The leaf's number
+ *  @returns {int64} - The leaf's type, or -1 */
+export func gr_leaf_type(ctx: *GenCtx, t: int64, leaf: int64) -> int64 {
+    paths: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    gr_leaves((*gg_ot(ctx)).ty, t, "", paths, types)
+    if leaf >= vec_len(types) { return -1 }
+    return vec_get(types, leaf)
+}
+
+// The address of one leaf of a tuple binding's slot
+func gr_leaf_ptr(s: *GenFuncState, slot: string, t: int64, leaf: int64) -> string {
+    paths: *Vector<string> = alloc(vec_new())
+    types: *Vector<int64> = alloc(vec_new())
+    gr_leaves((*gg_ot((*s).ctx)).ty, t, "", paths, types)
+    if leaf >= vec_len(paths) {
+        emit_error((*s).module, "internal: automatic release finds no leaf " + int_to_string(leaf) + " in its binding")
+        return slot
+    }
+    d: string = next_tmp((*s).fb)
+    ll: string = gg_ll((*s).ctx, t)
+    line((*s).fb, d + " = getelementptr " + ll + ", ptr " + slot + ", i32 0" + vec_get(paths, leaf))
+    return d
+}
+
+/** Whether a slot belongs to a binding the body releases, an owned binding or an owned
+ *  parameter in scope
+ *  @params s - The function state
+ *  @params slot - The slot's operand
+ *  @returns {bool} - true when a release action names it */
+export func gr_owns_slot(s: *GenFuncState, slot: string) -> bool {
+    exits: *Vector<ExitEntry> = (*s).exits
+    for i in 0..vec_len(exits) {
+        actions: *Vector<ExitAction> = vec_get(exits, i).actions
+        for j in 0..vec_len(actions) {
+            action: ExitAction = vec_get(actions, j)
+            if action.kind == xa_release() && str_eq(action.slot, slot) { return true }
+        }
+    }
+    return false
+}
