@@ -167,7 +167,7 @@ never inspects stderr, and a check mode never inspects stdout.
 | `check_fail` | `<bin> check <flags> <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
 | `check_ok` | `<bin> check <flags> <file>` | exit is 0, every `err_has` is present, and no `err_absent` appears |
 | `build_fail` | `<bin> build <flags> <file>` | exit is non zero, every `err_has` is present, and no `err_absent` appears |
-| `tool` | `<bin> <argv>` | exit matches `code` when present and `out` matches when present |
+| `tool` | `<bin> <argv>` | exit matches `code` when present, `out` matches when present, every `err_has` is present, and no `err_absent` appears |
 | `special` | a builtin | the builtin reports success |
 
 `run` expects a clean exit, so a timeout, a signal death, or any non zero code
@@ -198,7 +198,7 @@ record holding an `env` field stays in the suite, and the differential leaves it
 out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
 the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
-`check_ok`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
+`check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
 `declsig_std`, `wasm_std_symbols`, `export_table_runtime`, and `plan_reads_no_flow` among them. Run it
