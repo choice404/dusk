@@ -1,19 +1,24 @@
 /** tcfieldcall: a call through a function typed field, `h.f(x)`, calls the function
- *  value the field holds, so its arguments meet the field's parameters by the rule a
- *  call of any function value meets them: the count, each argument's type, width, and
- *  sign, the range of a literal written for a narrow parameter, and the rule that a
- *  slice never stands for an array. Codegen calls such a field ahead of a method of the
- *  same name, so the field is what the call is judged against. The surface judges a
- *  field whose type it reads, and the ground pass judges a generic struct's field once
- *  monomorphization makes its parameters concrete. */
+ *  value the field holds, a collected one's included, so its arguments meet the field's
+ *  parameters by the rule a call of any function value meets them: the count, each
+ *  argument's type, width, and sign, the range of a literal written for a narrow
+ *  parameter, the struct an interface parameter takes, and the rule that a slice never
+ *  stands for an array. Codegen calls such a field ahead of a method of the same name, so
+ *  the field is what the call is judged against. A field read through a pointer needs a
+ *  dereference, so a call through one on a pointer receiver is refused unless a method
+ *  of the name answers it. The surface judges a field whose type it reads, and the
+ *  ground pass judges a generic struct's field once monomorphization makes its
+ *  parameters concrete. */
 
 @paradigm procedural
 
 @import std.string
 @import std.vector
+@import std.map
 @import ast
 @import ty
 @import tycompat
+@import tysigs
 @import tcstate
 @import tcscope
 @import tcfit
@@ -23,21 +28,19 @@
 @import tclitconv
 @import tcgroundcall
 
-// The function type of the field a call is made through, or -1 when the callee names
-// no function typed field of a struct value. A branch whose tail is an interface value
-// boxes every tail into it, so its call is the interface's method
-func field_fn_ty(tc: *TypeChecker, f: ExprNode, base_ty: int64) -> int64 {
-    if str_len(branch_iface_receiver(tc, f.a, 0)) > 0 { return -1 }
+// The field a call is made through when it holds a function, or a missing one when the
+// callee names no such field of a struct value. A branch whose tail is an interface
+// value boxes every tail into it, so its call is the interface's method
+func fn_field(tc: *TypeChecker, f: ExprNode, base_ty: int64) -> (bool, FieldSig) {
     has_field, field := struct_field(tc, base_ty, ast_name((*tc).ast, f.b))
-    if !has_field { return -1 }
-    if ty_get((*tc).ty, field.ty).kind != tyk_func() { return -1 }
-    return field.ty
+    if !has_field || str_len(branch_iface_receiver(tc, f.a, 0)) > 0 { return (false, field) }
+    return (field_fn_of(tc, field.ty) >= 0, field)
 }
 
-// One argument against the field's parameter: an error handed over is handled, a bare
-// lambda cannot mint a collector through a call no declared function receives, then
-// the type the parameter takes
-func check_field_fn_arg(tc: *TypeChecker, param: int64, index: int64, arg_id: int64, arg_ty: int64) -> void {
+// One argument against the field's parameter, erased and as written: an error handed
+// over is handled, a bare lambda cannot mint a collector through a call no declared
+// function receives, then the type the parameter takes and the struct an interface asks
+func check_field_fn_arg(tc: *TypeChecker, param: int64, written: int64, index: int64, arg_id: int64, arg_ty: int64) -> void {
     a: *Ast = (*tc).ast
     arg: ExprNode = vec_get((*a).exprs, arg_id)
     expected: int64 = unmangle((*tc).ty, param, (*tc).future_elems)
@@ -54,11 +57,36 @@ func check_field_fn_arg(tc: *TypeChecker, param: int64, index: int64, arg_id: in
         tc_emit(tc, mismatch_or_nested_view(tc, expected, actual, arg_id, arg_wrong_msg(index)), arg.lo, arg.hi)
     }
     check_int_fits(tc, arg_id, expected)
-    check_slice_covariance(tc, expected, actual, arg_id, arg.lo, arg.hi)
+    check_slice_covariance(tc, written, actual, arg_id, arg.lo, arg.hi)
+    check_conformance(tc, written, actual, arg.lo, arg.hi)
+    tuple_iface_mismatch(tc, written, actual, arg.lo, arg.hi)
+}
+
+// The parameter as written, an interface kept, where the written function lines up
+// with the erased one; the erased parameter otherwise
+func written_param(tc: *TypeChecker, written_fn: int64, fn: TyNode, index: int64) -> int64 {
+    erased: int64 = vec_get((*(*tc).ty).kids, fn.off + index)
+    if written_fn < 0 { return erased }
+    w: TyNode = ty_get((*tc).ty, written_fn)
+    if w.len != fn.len { return erased }
+    return vec_get((*(*tc).ty).kids, w.off + index)
+}
+
+// A call through a function typed field of a pointer's pointee with no method of the
+// name: the field read needs the dereference a method call does without
+func refuse_pointer_field_call(tc: *TypeChecker, f: ExprNode, base_ty: int64) -> bool {
+    bn: TyNode = ty_get((*tc).ty, base_ty)
+    if bn.kind != tyk_ptr() { return false }
+    has_field, field := fn_field(tc, f, bn.a)
+    if !has_field { return false }
+    if map_has((*tc).method_params, sig_pair_key(ty_name((*tc).ty, bn.a), field.name)) { return false }
+    tc_emit(tc, "a field read through a pointer needs an explicit dereference; write (*p)." + field.name + "(...)", f.lo, f.hi)
+    return true
 }
 
 /** Judges a call through a function typed field against the field's parameters, the
- *  count and then each argument, when the callee names such a field
+ *  count and then each argument, when the callee names such a field, and refuses one
+ *  through a pointer that no method of the name answers
  *  @params tc - The checker
  *  @params f - The callee, a field read off its receiver
  *  @params base_ty - The receiver's inferred type
@@ -67,16 +95,19 @@ func check_field_fn_arg(tc: *TypeChecker, param: int64, index: int64, arg_id: in
  *  @params arg_tys - Each argument's inferred type
  *  @returns {bool} - True when the callee is a function typed field and was judged */
 export func check_field_fn_call(tc: *TypeChecker, f: ExprNode, base_ty: int64, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> bool {
-    fn_ty: int64 = field_fn_ty(tc, f, base_ty)
-    if fn_ty < 0 { return false }
-    fn: TyNode = ty_get((*tc).ty, fn_ty)
+    if refuse_pointer_field_call(tc, f, base_ty) { return true }
+    has_field, field := fn_field(tc, f, base_ty)
+    if !has_field { return false }
+    fn: TyNode = ty_get((*tc).ty, field_fn_of(tc, field.ty))
     if fn.len != arg_len {
         tc_emit(tc, call_msg_count(fn.len, arg_len), f.lo, f.hi)
         return true
     }
     a: *Ast = (*tc).ast
+    written_fn: int64 = field_fn_of(tc, field.raw)
     for i in 0..arg_len {
-        check_field_fn_arg(tc, vec_get((*(*tc).ty).kids, fn.off + i), i, vec_get((*a).kids, arg_off + i), vec_get(arg_tys, i))
+        param: int64 = vec_get((*(*tc).ty).kids, fn.off + i)
+        check_field_fn_arg(tc, param, written_param(tc, written_fn, fn, i), i, vec_get((*a).kids, arg_off + i), vec_get(arg_tys, i))
     }
     return true
 }
