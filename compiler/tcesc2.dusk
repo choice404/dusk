@@ -30,6 +30,7 @@
 @import tcescquiet
 @import tcviewcap
 @import tcopennote
+@import tchofslot
 
 func esc_none() -> EscPair { return EscPair { slice: false, closure: false } }
 func esc_or(a: EscPair, b: EscPair) -> EscPair { return EscPair { slice: a.slice || b.slice, closure: a.closure || b.closure } }
@@ -134,6 +135,20 @@ export func call_result_escape(tc: *TypeChecker, callee_id: int64, arg_off: int6
     return out
 }
 
+/** The operands a call's result may hand back: those the callee's summary returns or
+ *  reads back through, or every one for a callee no summary describes. A method's
+ *  receiver is operand 0 and its written arguments follow
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first written argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @returns {int64} - A mask over operand positions, -1 for every one */
+export func call_result_operands(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64) -> int64 {
+    ce: CalleeEsc = result_callee(tc, callee_id, arg_off, arg_len)
+    if ce.opaque { return -1 }
+    return ce.sum.returns_alias | ce.sum.reads_through
+}
+
 func result_callee(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64) -> CalleeEsc {
     callee: ExprNode = vec_get((*(*tc).ast).exprs, callee_id)
     if callee.kind != xk_field() { return tc_call_esc(tc, callee_id, arg_off, arg_len) }
@@ -144,9 +159,12 @@ func result_callee(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: 
     return CalleeEsc { opaque: false, sum: unwrap_or(map_get(sums, key), empty_summary()) }
 }
 
-// A method call's receiver is summary index 0 whether or not the method resolves, so
-// an opaque method may return its receiver; an enum constructor's name is no receiver
-func result_receiver(tc: *TypeChecker, callee_id: int64) -> int64 {
+/** A method call's receiver, summary index 0 whether or not the method resolves, so an
+ *  opaque method may return its receiver; an enum constructor's name is no receiver
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @returns {int64} - The receiver expression, or -1 for a call with none */
+export func result_receiver(tc: *TypeChecker, callee_id: int64) -> int64 {
     callee: ExprNode = vec_get((*(*tc).ast).exprs, callee_id)
     if callee.kind == xk_field() && str_len(variant_name(tc, callee_id)) == 0 { return callee.a }
     return -1
@@ -227,39 +245,6 @@ func higher_order_taint(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_
         return TaintRes { has: true, esc: esc, idx: 0 }
     }
     return no_taint()
-}
-
-// Whether a higher-order builtin's function may hand parameter i (or its pointee)
-// back through its result: a lambda literal answered by the summary module's
-// per-span table, a named module function by its computed summary, an opaque
-// function value by its declared result type.
-func mapper_aliases(tc: *TypeChecker, fexpr_id: int64, i: int64) -> bool {
-    a: *Ast = (*tc).ast
-    f: ExprNode = vec_get((*a).exprs, fexpr_id)
-    if f.kind == xk_lambda() {
-        lr: *Map<string, int64> = (*tc).lambda_returns
-        key: string = span_key(f.lo, f.hi)
-        if map_has(lr, key) { return ps_has(unwrap_or(map_get(lr, key), 0), i) }
-        return true
-    }
-    if f.kind == xk_ident() {
-        name: string = ast_name(a, f.a)
-        if !is_local(tc, name) {
-            sums: *Map<string, SummaryHandle> = (*tc).summaries
-            if map_has(sums, name) {
-                sum: SummaryHandle = unwrap_or(map_get(sums, name), empty_summary())
-                return ps_has(sum.returns_alias, i) || ps_has(sum.reads_through, i)
-            }
-        }
-    }
-    return func_ret_viewy(tc, fexpr_id)
-}
-
-func func_ret_viewy(tc: *TypeChecker, fexpr_id: int64) -> bool {
-    ct: int64 = chain_ty(tc, fexpr_id)
-    n: TyNode = ty_get((*tc).ty, ct)
-    if n.kind == tyk_func() { return member_carries_view(tc, n.a) }
-    return false
 }
 
 // The store-edge provenance of a returned bare name, if a call stored a frame view
@@ -416,6 +401,7 @@ export func enforce_call_escape(tc: *TypeChecker, callee_id: int64, arg_off: int
     check_lambda_call_sinks(tc, callee_id, arg_off, arg_len, lo, hi)
     check_opaque_call_send(tc, callee_id, arg_off, arg_len, lo, hi)
     apply_lambda_capture_flows(tc, callee_id, arg_off, arg_len, lo, hi)
+    check_element_slot(tc, callee_id, arg_off, arg_len, lo, hi)
     apply_callback_capture_flows(tc, callee_id, arg_off, arg_len, lo, hi)
     apply_call_flows(tc, read, callee_id, arg_off, arg_len, lo, hi)
     check_method_call_escape(tc, callee_id, arg_off, arg_len, lo, hi)

@@ -25,6 +25,9 @@
 @import tciface
 @import tcplace
 @import tcesc
+@import tcesc2
+@import tchofslot
+@import summary
 
 // The key the scope a loop starts in carries, which no name spells
 func loop_key() -> string { return "#loop" }
@@ -58,11 +61,13 @@ func loop_start(tc: *TypeChecker) -> int64 {
     return -1
 }
 
-// Whether an array converted to a slice here is copied into a block of its own each time
-// the conversion runs: an async function's frame lives in its task, and the lowering
-// allocates each conversion's copy there anew, so no two passes share one. A range over
-// a temporary array still reads one slot of that frame
-func converts_fresh(tc: *TypeChecker) -> bool {
+/** Whether an array converted to a slice here is copied into a block of its own each
+ *  time the conversion runs: an async function's frame lives in its task, and the
+ *  lowering allocates each conversion's copy there anew, so no two passes share one. A
+ *  range over a temporary array still reads one slot of that frame
+ *  @params tc - The surface checker
+ *  @returns {bool} - True in an async function's own body, outside its lambdas */
+export func converts_fresh(tc: *TypeChecker) -> bool {
     return (*tc).in_async && (*tc).lambda_depth == 0
 }
 
@@ -81,8 +86,8 @@ func outside_loop(tc: *TypeChecker, name: string) -> bool {
 
 // Whether a value holds a view of a slot this pass writes: a binding that holds one, a
 // range over one or over an array the loop body declares, a field that carries a view
-// read off one, a branch with one in a tail, or a literal with one among its members or
-// with an array a member converts. A call's result is not followed
+// read off one, a branch with one in a tail, a literal with one among its members or
+// with an array a member converts, or a call that hands one back
 func names_pass_view(tc: *TypeChecker, value_id: int64) -> bool {
     if value_id < 0 { return false }
     a: *Ast = (*tc).ast
@@ -102,12 +107,60 @@ func names_pass_view(tc: *TypeChecker, value_id: int64) -> bool {
     }
     if e.kind == xk_tuple() || e.kind == xk_array() { return members_pass_view(tc, e.a, e.b, 1) }
     if e.kind == xk_struct_lit() { return (!converts_fresh(tc) && literal_converts(tc, value_id)) || members_pass_view(tc, e.b + 1, e.c, 2) }
-    if e.kind == xk_call() { return !converts_fresh(tc) && literal_converts(tc, value_id) }
+    if e.kind == xk_call() {
+        if !converts_fresh(tc) && literal_converts(tc, value_id) { return true }
+        return call_hands_pass_view(tc, value_id, e)
+    }
     if e.kind != xk_ident() { return false }
     name: string = ast_name(a, e.a)
     index: int64 = name_scope_index(tc, name)
     if index < 0 || index >= vec_len((*tc).owns) { return false }
     return map_has(vec_get((*tc).owns, index), pass_key(name))
+}
+
+// Whether a call hands back a view of a slot this pass writes: an operand its result may
+// hand back, one the callee's summary returns or reads back through or any operand of a
+// callee no summary describes, that holds such a view or is an array the call converts
+// where its parameter expects a slice. Of the higher order builtins only fold hands back
+// what it is handed, its seed, through a callback that returns its accumulator; the rest
+// build a fresh result, and the one slot they convert each element into is
+// check_element_slot's to judge
+func call_hands_pass_view(tc: *TypeChecker, value_id: int64, e: ExprNode) -> bool {
+    if !may_carry_view(tc, chain_ty(tc, value_id)) { return false }
+    builtin: string = hof_builtin_name(tc, e.a, e.c)
+    if str_len(builtin) > 0 { return str_eq(builtin, "fold") && seed_pass_view(tc, e) }
+    operands: int64 = call_result_operands(tc, e.a, e.b, e.c)
+    receiver: int64 = result_receiver(tc, e.a)
+    mut count: int64 = e.c
+    if receiver >= 0 { count++ }
+    for index in 0..count {
+        if ps_has(operands, index) && operand_pass_view(tc, e, index, receiver) { return true }
+    }
+    return false
+}
+
+// Whether one operand of a call holds a view of a slot this pass writes, a method's
+// receiver at position 0 and the written arguments after it
+func operand_pass_view(tc: *TypeChecker, e: ExprNode, index: int64, receiver: int64) -> bool {
+    if receiver >= 0 && index == 0 { return names_pass_view(tc, receiver) }
+    mut written: int64 = index
+    if receiver >= 0 { written-- }
+    arg_id: int64 = vec_get((*(*tc).ast).kids, e.b + written)
+    if lands_on_pass_slot(tc, arg_view_kind(tc, e.a, e.b, e.c, written)) { return true }
+    return names_pass_view(tc, arg_id)
+}
+
+// Whether a fold hands back a seed that views a slot this pass writes, the seed an array
+// the accumulator takes as a slice or a value that holds such a view, through a callback
+// that may return its accumulator
+func seed_pass_view(tc: *TypeChecker, e: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    seed: int64 = vec_get((*a).kids, e.b + 1)
+    callback: int64 = vec_get((*a).kids, e.b + 2)
+    if !mapper_aliases(tc, callback, 0) { return false }
+    accumulator: int64 = callback_param_ty(tc, callback, 0)
+    if lands_on_pass_slot(tc, array_view_kind(tc, seed, ty_unknown((*tc).ty), accumulator)) { return true }
+    return names_pass_view(tc, seed)
 }
 
 // Whether any member of a literal holds a view of a slot this pass writes, the members

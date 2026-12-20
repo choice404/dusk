@@ -1,0 +1,160 @@
+/** tchofslot: the one slot a higher order builtin converts each element into. map,
+ *  filter, fold, reduce, and foreach walk their collection in a loop of their own, and
+ *  where the callback takes as a slice an element the collection holds as an array, the
+ *  lowering copies each element into one slot of the frame and hands the callback a
+ *  slice of that slot, so every element writes it again. What keeps the slice past its
+ *  element, a result map or fold keeps or a place the callback captures, reads the last
+ *  element's values. An async function's own body copies each element into a block of
+ *  its own, as it does every conversion, so nothing there shares a slot. Surface only,
+ *  like every escape record. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcscope
+@import tciface
+@import tctemp
+@import tcesc
+@import tcarrview
+@import tcloopview
+@import summary
+
+/** The higher order builtin a call names, map, filter, foreach, or reduce with two
+ *  arguments and fold with three, or empty for any other call, a local or a module
+ *  function of the same name among them
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_len - How many arguments the call writes
+ *  @returns {string} - The builtin's name, or empty */
+export func hof_builtin_name(tc: *TypeChecker, callee_id: int64, arg_len: int64) -> string {
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    if callee.kind != xk_ident() { return "" }
+    name: string = ast_name(a, callee.a)
+    if is_local(tc, name) || map_has((*tc).summaries, name) { return "" }
+    if arg_len == 3 && str_eq(name, "fold") { return name }
+    if arg_len != 2 { return "" }
+    if str_eq(name, "map") || str_eq(name, "filter") || str_eq(name, "foreach") || str_eq(name, "reduce") { return name }
+    return ""
+}
+
+/** The type a callback declares for one of its parameters: a lambda's written type, or
+ *  the parameter of the function type its value holds, or unknown
+ *  @params tc - The surface checker
+ *  @params callback_id - The callback argument
+ *  @params index - The parameter's position
+ *  @returns {int64} - The parameter's type, or ty_unknown */
+export func callback_param_ty(tc: *TypeChecker, callback_id: int64, index: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    unknown: int64 = ty_unknown((*tc).ty)
+    e: ExprNode = vec_get((*a).exprs, callback_id)
+    if e.kind == xk_lambda() {
+        if index < 0 || index >= e.b { return unknown }
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + index))
+        return tc_type(tc, param.ty)
+    }
+    node: TyNode = ty_get((*tc).ty, temp_base_ty(tc, callback_id))
+    if node.kind != tyk_func() || index < 0 || index >= node.len { return unknown }
+    return vec_get((*(*tc).ty).kids, node.off + index)
+}
+
+/** Whether a higher order builtin's function may hand parameter i, or its pointee,
+ *  back through its result: a lambda literal answered by the summary module's per
+ *  span table, a named module function by its computed summary, an opaque function
+ *  value by its declared result type
+ *  @params tc - The surface checker
+ *  @params fexpr_id - The function argument
+ *  @params i - The parameter's position
+ *  @returns {bool} - True when the result may hand the parameter back */
+export func mapper_aliases(tc: *TypeChecker, fexpr_id: int64, i: int64) -> bool {
+    a: *Ast = (*tc).ast
+    f: ExprNode = vec_get((*a).exprs, fexpr_id)
+    if f.kind == xk_lambda() {
+        lr: *Map<string, int64> = (*tc).lambda_returns
+        key: string = span_key(f.lo, f.hi)
+        if map_has(lr, key) { return ps_has(unwrap_or(map_get(lr, key), 0), i) }
+        return true
+    }
+    if f.kind == xk_ident() {
+        name: string = ast_name(a, f.a)
+        if !is_local(tc, name) {
+            sums: *Map<string, SummaryHandle> = (*tc).summaries
+            if map_has(sums, name) {
+                sum: SummaryHandle = unwrap_or(map_get(sums, name), empty_summary())
+                return ps_has(sum.returns_alias, i) || ps_has(sum.reads_through, i)
+            }
+        }
+    }
+    return func_ret_viewy(tc, fexpr_id)
+}
+
+// Whether a function value's declared result may carry a view
+func func_ret_viewy(tc: *TypeChecker, fexpr_id: int64) -> bool {
+    ct: int64 = chain_ty(tc, fexpr_id)
+    n: TyNode = ty_get((*tc).ty, ct)
+    if n.kind == tyk_func() { return member_carries_view(tc, n.a) }
+    return false
+}
+
+/** Whether a builtin's callback takes one of its parameters as a slice of an element the
+ *  collection holds as an array, so the lowering converts each element into one slot:
+ *  the element is fold's second parameter, either of reduce's, and the first of the rest
+ *  @params tc - The surface checker
+ *  @params name - The builtin, from hof_builtin_name
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params index - The callback parameter's position
+ *  @returns {bool} - True when every element lands in one slot there */
+export func element_converts(tc: *TypeChecker, name: string, arg_off: int64, index: int64) -> bool {
+    if (*tc).types_only || converts_fresh(tc) || str_len(name) == 0 { return false }
+    a: *Ast = (*tc).ast
+    mut callback: int64 = vec_get((*a).kids, arg_off + 1)
+    mut is_element: bool = index == 0 || (index == 1 && str_eq(name, "reduce"))
+    if str_eq(name, "fold") {
+        callback = vec_get((*a).kids, arg_off + 2)
+        is_element = index == 1
+    }
+    if !is_element { return false }
+    element: int64 = elem_of((*tc).ty, chain_ty(tc, vec_get((*a).kids, arg_off)))
+    return typed_view_lands(tc, element, callback_param_ty(tc, callback, index))
+}
+
+/** Refuses a builtin call whose callback keeps the slice of the one slot each element
+ *  is converted into past its element
+ *  @params tc - The surface checker
+ *  @params name - The builtin
+ *  @params lo - The span start of the call
+ *  @params hi - The span end */
+export func refuse_element_slot(tc: *TypeChecker, name: string, lo: int64, hi: int64) -> void {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, name)
+    sb_push(b, " hands its callback each element as a slice of one slot of the frame that every element writes again, so what keeps that slice past its element would read the last element's values; take the element as an array, or copy the elements to the heap")
+    msg: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    tc_emit(tc, msg, lo, hi)
+}
+
+/** Refuses a map or a fold whose callback may return the slice of the one slot each
+ *  element is converted into: map keeps every result, and fold hands each result on as
+ *  the next accumulator and returns the last
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params lo - The span start of the call
+ *  @params hi - The span end */
+export func check_element_slot(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
+    name: string = hof_builtin_name(tc, callee_id, arg_len)
+    mut index: int64 = -1
+    if str_eq(name, "map") { index = 0 }
+    if str_eq(name, "fold") { index = 1 }
+    if index < 0 || !element_converts(tc, name, arg_off, index) { return }
+    callback: int64 = vec_get((*(*tc).ast).kids, arg_off + arg_len - 1)
+    if mapper_aliases(tc, callback, index) { refuse_element_slot(tc, name, lo, hi) }
+}
