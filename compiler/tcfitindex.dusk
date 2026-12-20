@@ -1,0 +1,234 @@
+/** tcfitindex: an open array literal read through an index or a range slice. A literal
+ *  whose elements are written with no width, `[1, 300]`, has no element width of its
+ *  own, so where a value read out of it lands in a typed place that place's type is the
+ *  element type: `x: uint8 = [1, 300][1]` holds every element to uint8, and `xs: uint8[]
+ *  = [1, 2][0..2]` builds the literal at uint8, so the slice views the bytes its type
+ *  says it holds rather than the int64 words a literal with no target defaults to. The
+ *  literal is reached through every form that hands a read on unchanged: an if, a
+ *  ternary, or a match whose tails are such literals, a row read out of a nested
+ *  literal, and a slice of a slice. Both passes range the elements; the ground pass also
+ *  records the narrowed type of each node on the way, the type codegen builds the
+ *  literal at. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import litclass
+@import tcstate
+@import tcown
+@import tcfit
+
+// Whether a value is a match or an if, whose branch tails are the value. A try yields a
+// member of its operand, never a literal's row, so it is neither
+func reads_through_branches(e: ExprNode) -> bool {
+    if e.kind == xk_try() { return false }
+    return e.kind == xk_match() || e.kind == xk_ifexpr()
+}
+
+// Whether an element is written with no width: an integer of the literal class, an
+// unsuffixed float literal or a negated one, a nested open literal, or a tuple holding
+// a member that is one
+func open_element(a: *Ast, id: int64) -> bool {
+    if literal_class(a, id) { return true }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_float() { return e.b < 0 }
+    if e.kind == xk_unary() && e.a == uop_neg() {
+        inner: ExprNode = vec_get((*a).exprs, e.b)
+        return inner.kind == xk_float() && inner.b < 0
+    }
+    if e.kind == xk_array() { return open_array(a, e) }
+    if e.kind != xk_tuple() { return false }
+    for i in 0..e.b {
+        if open_element(a, vec_get((*a).kids, e.a + i)) { return true }
+    }
+    return false
+}
+
+// Whether an array literal is open: it has elements and each one is written with no
+// width, so a read of it is what gives the elements their type
+func open_array(a: *Ast, e: ExprNode) -> bool {
+    if e.b == 0 { return false }
+    for i in 0..e.b {
+        if !open_element(a, vec_get((*a).kids, e.a + i)) { return false }
+    }
+    return true
+}
+
+/** Whether a value is a sequence an open literal builds: the literal itself, an if or a
+ *  match whose every value is one, or a row or a slice read out of one
+ *  @params a - The AST
+ *  @params id - The value
+ *  @returns {bool} - True when a read of the value decides the literal's element type */
+export func open_sequence(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_array() { return open_array(a, e) }
+    if e.kind == xk_index() { return open_sequence(a, e.a) }
+    if !reads_through_branches(e) { return false }
+    mut seen: bool = false
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 && !open_sequence(a, tail) { return false }
+        if tail >= 0 { seen = true }
+    }
+    return seen
+}
+
+/** Ranges the open literal an index or a range slice reads against the type the read
+ *  lands in, and on the ground pass records the type each node on the way is built at
+ *  @params tc - The checker
+ *  @params id - The index
+ *  @params e - Its node
+ *  @params target - The type the read value is held as */
+export func check_index_lit_fits(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> void {
+    if !open_sequence((*tc).ast, e.a) { return }
+    seq: int64 = index_base_target(tc, e, target)
+    if seq < 0 { return }
+    check_lit_fits_target(tc, e.a, seq)
+    if !(*tc).types_only || !narrows_to((*tc).ty, elem_of((*tc).ty, seq)) { return }
+    narrow_index(tc, id, e, target)
+}
+
+/** Ranges an open literal a higher order builtin's collection reads through an index or
+ *  a range slice against the callback parameter each element is handed to, and narrows
+ *  the literal to that parameter on the ground pass. A literal written as the collection
+ *  itself is left to the builtin's own callback rule
+ *  @params tc - The checker
+ *  @params name - The builtin
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count
+ *  @params arg_tys - The argument types */
+export func check_hof_index_fits(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> void {
+    a: *Ast = (*tc).ast
+    coll_id: int64 = vec_get((*a).kids, arg_off)
+    coll: ExprNode = vec_get((*a).exprs, coll_id)
+    if coll.kind != xk_index() { return }
+    param: int64 = hof_elem_param(tc, name, arg_len, arg_tys)
+    if param < 0 { return }
+    check_index_lit_fits(tc, coll_id, coll, ty_slice((*tc).ty, param))
+}
+
+// The callback parameter a builtin hands each element to, the second for fold and the
+// first for the others, or -1 when the last argument is no function that takes one
+func hof_elem_param(tc: *TypeChecker, name: string, arg_len: int64, arg_tys: *Vector<int64>) -> int64 {
+    if arg_len < 2 { return -1 }
+    t: *TyArena = (*tc).ty
+    fn: TyNode = ty_get(t, vec_get(arg_tys, arg_len - 1))
+    mut index: int64 = 0
+    if str_eq(name, "fold") { index = 1 }
+    if fn.kind != tyk_func() || fn.len <= index { return -1 }
+    return vec_get((*t).kids, fn.off + index)
+}
+
+// The sequence an index's base is ranged against: a slice of the read value's type for
+// an element read, a slice of the target's element for a range slice, or -1 when a range
+// slice lands in no sequence
+func index_base_target(tc: *TypeChecker, e: ExprNode, target: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    idx: ExprNode = vec_get((*(*tc).ast).exprs, e.b)
+    if idx.kind != xk_range() { return ty_slice(t, target) }
+    n: TyNode = ty_get(t, target)
+    if n.kind != tyk_slice() && n.kind != tyk_array() { return -1 }
+    return ty_slice(t, n.a)
+}
+
+// Whether a type fixes the layout of an element held as it: a sized integer or float, a
+// char, a rune, a bool, a string, or a tuple, an array, or a slice of such. The width a
+// lone literal takes, and a type the pass has not settled, narrow nothing
+func narrows_to(t: *TyArena, id: int64) -> bool {
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_int() || n.kind == tyk_float() { return n.w != 0 }
+    if n.kind == tyk_char() || n.kind == tyk_rune() || n.kind == tyk_bool() || n.kind == tyk_str() { return true }
+    if n.kind == tyk_array() || n.kind == tyk_slice() { return narrows_to(t, n.a) }
+    if n.kind != tyk_tuple() { return false }
+    for i in 0..n.len {
+        if !narrows_to(t, vec_get((*t).kids, n.off + i)) { return false }
+    }
+    return true
+}
+
+// The type an index of an open sequence reads when its value is held as target, with its
+// base narrowed to match: the base's element, or a slice of it for a range; -1 for none
+func narrow_index(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> int64 {
+    seq: int64 = index_base_target(tc, e, target)
+    if seq < 0 { return -1 }
+    base: int64 = narrow_sequence(tc, e.a, seq)
+    if base < 0 { return -1 }
+    return record_narrowed(tc, id, read_of(tc, e, base))
+}
+
+// What an index reads out of a base of the given type: an element, or a slice of them
+func read_of(tc: *TypeChecker, e: ExprNode, base: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    idx: ExprNode = vec_get((*(*tc).ast).exprs, e.b)
+    if idx.kind == xk_range() { return ty_slice(t, elem_of(t, base)) }
+    return elem_of(t, base)
+}
+
+// The type an open sequence is built at when each element is held as seq's element,
+// recorded for the node and every node under it; -1 for a node that is no such sequence.
+// An if or a match takes the type its first value narrows to, since its values agree
+func narrow_sequence(tc: *TypeChecker, id: int64, seq: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_array() { return narrow_array(tc, id, e, elem_of((*tc).ty, seq)) }
+    if e.kind == xk_index() { return narrow_index(tc, id, e, seq) }
+    if !reads_through_branches(e) { return -1 }
+    mut built: int64 = -1
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 {
+            tail_ty: int64 = narrow_sequence(tc, tail, seq)
+            if built < 0 { built = tail_ty }
+        }
+    }
+    return record_narrowed(tc, id, built)
+}
+
+// The type an open literal is built at when each element is held as elem, recorded and
+// marked so codegen builds the literal at it
+func narrow_array(tc: *TypeChecker, id: int64, e: ExprNode, elem: int64) -> int64 {
+    built: int64 = ty_array((*tc).ty, narrow_rows(tc, e, elem), e.b)
+    mark_narrowed(tc, id)
+    return record_narrowed(tc, id, built)
+}
+
+// The element type an open literal is built at: elem itself for a scalar or a tuple, and
+// for rows the one array type every nested row narrows to, elem again when they differ
+func narrow_rows(tc: *TypeChecker, e: ExprNode, elem: int64) -> int64 {
+    t: *TyArena = (*tc).ty
+    k: int64 = ty_get(t, elem).kind
+    if k != tyk_slice() && k != tyk_array() { return elem }
+    a: *Ast = (*tc).ast
+    row_seq: int64 = ty_slice(t, elem_of(t, elem))
+    mut row: int64 = -1
+    mut is_agreed: bool = true
+    for i in 0..e.b {
+        r: int64 = narrow_sequence(tc, vec_get((*a).kids, e.a + i), row_seq)
+        if r < 0 || (row >= 0 && r != row) { is_agreed = false }
+        if row < 0 { row = r }
+    }
+    if !is_agreed || row < 0 { return elem }
+    return row
+}
+
+// Records a narrowed type as a node's ground type and answers it; -1 records nothing
+func record_narrowed(tc: *TypeChecker, id: int64, ty: int64) -> int64 {
+    if ty < 0 { return -1 }
+    map_put((*tc).ground_tys, id, ty)
+    return ty
+}
+
+// Marks a literal for codegen to build at the ground type recorded for it. The node is
+// read again rather than taken from a caller's copy, so the write puts back no field the
+// walk changed in between
+func mark_narrowed(tc: *TypeChecker, id: int64) -> void {
+    a: *Ast = (*tc).ast
+    mut n: ExprNode = vec_get((*a).exprs, id)
+    if n.d == lit_narrowed() { return }
+    n.d = lit_narrowed()
+    vec_set((*a).exprs, id, n)
+}
