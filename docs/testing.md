@@ -620,9 +620,11 @@ runs it against `tests/selftest.manifest`, which carries one passing record and 
 deliberately failing record for every mode, plus a pair each for the `err_absent`
 assertion, the `flags` field, the `env` field, `code` on `run_raw`, and `flags` on a
 check, and for `check_ok` a passing `check_ok_err_has_selftest` beside a deliberate
-failure each for a missing `err_has` and a present `err_absent`. The script
-asserts that the failing set is exactly the deliberate one and that the tally is
-thirteen passed and fourteen failed, so
+failure each for a missing `err_has` and a present `err_absent`, and for `tool` a
+passing `toolerr_ok` that reads a refusal's stderr beside a deliberate failure
+naming a fragment the refusal never prints. The script asserts that the failing set
+is exactly the deliberate one and that the tally is fourteen passed and fifteen
+failed, so
 a green run means the runner accepts a correct expectation and rejects a wrong one
 across every mode.
 
