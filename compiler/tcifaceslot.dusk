@@ -1,0 +1,324 @@
+/** tcifaceslot: a value standing in a slot whose written type holds an interface. The
+ *  checker's own arena erases an interface to the wildcard, so the ordinary comparison
+ *  agrees with any value there, and the written type is what judges it: a struct that
+ *  implements the interface stands for it, an interface value stands only for its own
+ *  interface, since its table holds that interface's methods and no other, and a tuple
+ *  or an array literal is judged member by member against the written member type. The
+ *  written parameters of a call through a local function value, an annotated one, one
+ *  bound to a lambda, or one bound to a module function, are read here too, since the
+ *  call's own function type carries the erased ones. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import summary
+@import sumcall
+@import tcstate
+@import tcscope
+@import tciface
+@import tcbuiltinarg
+@import tcgroundcall
+@import tcown
+
+/** The interface a written type names, or the empty string
+ *  @params tc - The checker
+ *  @params raw - The written type, or -1
+ *  @returns {string} - The interface's name, or the empty string */
+export func raw_iface(tc: *TypeChecker, raw: int64) -> string {
+    if raw < 0 { return "" }
+    if ty_get((*tc).ty, raw).kind != tyk_named() { return "" }
+    name: string = ty_name((*tc).ty, raw)
+    if !tc_has_iface(tc, name) { return "" }
+    return name
+}
+
+/** The interface an interface typed value was declared with: its binding's, its
+ *  field's, or its call's, else the one the pass after monomorphization kept for it
+ *  @params tc - The checker
+ *  @params value_id - The value, or -1 for none
+ *  @returns {string} - The interface's name, or the empty string */
+export func held_iface_name(tc: *TypeChecker, value_id: int64) -> string {
+    if value_id < 0 { return "" }
+    named: string = iface_value_name(tc, value_id)
+    if str_len(named) > 0 { return named }
+    kept: string = unwrap_or(map_get((*tc).ground_ifaces, value_id), "")
+    if str_len(kept) > 0 { return kept }
+    return raw_iface(tc, unwrap_or(map_get((*tc).ground_raw, value_id), -1))
+}
+
+/** The refusal of an interface value where another interface is expected
+ *  @params held - The interface the value holds
+ *  @params want - The interface the slot expects
+ *  @returns {string} - The sentence */
+export func iface_mismatch_msg(held: string, want: string) -> string {
+    return "a '" + held + "' value cannot stand for interface '" + want + "'; an interface value carries only its own interface's methods, so hand it a struct that implements '" + want + "'"
+}
+
+// Whether a value's type is one an interface value has: the wildcard an interface
+// erases to, or the interface itself where the checker kept it, as a payload binder's
+func iface_shaped(tc: *TypeChecker, actual: int64) -> bool {
+    return ty_get((*tc).ty, actual).kind == tyk_unknown() || str_len(raw_iface(tc, actual)) > 0
+}
+
+/** Refuses an interface value of one interface standing where another is expected.
+ *  A value whose interface the checker cannot name is left alone
+ *  @params tc - The checker
+ *  @params raw - The slot's written type
+ *  @params value_id - The value, or -1 for none
+ *  @params actual - The value's type in the checker's arena
+ *  @params lo - The span start
+ *  @params hi - The span end */
+export func check_held_iface(tc: *TypeChecker, raw: int64, value_id: int64, actual: int64, lo: int64, hi: int64) -> void {
+    want: string = raw_iface(tc, raw)
+    if str_len(want) == 0 || !iface_shaped(tc, actual) { return }
+    mut held: string = raw_iface(tc, actual)
+    if str_len(held) == 0 { held = held_iface_name(tc, value_id) }
+    if str_len(held) == 0 || str_eq(held, want) { return }
+    tc_emit(tc, iface_mismatch_msg(held, want), lo, hi)
+}
+
+// Each member of a tuple or an array literal against the written member type, at the
+// member, with the type the literal's inference noted for it
+func check_literal_members(tc: *TypeChecker, raw: int64, v: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    rn: TyNode = ty_get((*tc).ty, raw)
+    if rn.kind == tyk_tuple() && v.kind == xk_tuple() && v.b == rn.len {
+        for i in 0..v.b {
+            member: int64 = vec_get((*a).kids, v.a + i)
+            mx: ExprNode = vec_get((*a).exprs, member)
+            check_iface_slot(tc, vec_get((*(*tc).ty).kids, rn.off + i), member, noted_member_ty(tc, member), mx.lo, mx.hi)
+        }
+        return true
+    }
+    if (rn.kind == tyk_array() || rn.kind == tyk_slice()) && v.kind == xk_array() {
+        for i in 0..v.b {
+            elem: int64 = vec_get((*a).kids, v.a + i)
+            ex: ExprNode = vec_get((*a).exprs, elem)
+            check_iface_slot(tc, elem_of((*tc).ty, raw), elem, noted_member_ty(tc, elem), ex.lo, ex.hi)
+        }
+        return true
+    }
+    return false
+}
+
+/** Judges a value against a slot's written type wherever that type holds an
+ *  interface: member by member through a tuple or an array literal and through a tuple
+ *  type, an interface value by the interface it holds, and any other value by the
+ *  conformance rule
+ *  @params tc - The checker
+ *  @params raw - The slot's written type, or -1 for none
+ *  @params value_id - The value, or -1 where no expression stands for it
+ *  @params actual - The value's type in the checker's arena
+ *  @params lo - The span start
+ *  @params hi - The span end */
+export func check_iface_slot(tc: *TypeChecker, raw: int64, value_id: int64, actual: int64, lo: int64, hi: int64) -> void {
+    if raw < 0 { return }
+    if value_id >= 0 && check_literal_members(tc, raw, vec_get((*(*tc).ast).exprs, value_id)) { return }
+    rn: TyNode = ty_get((*tc).ty, raw)
+    an: TyNode = ty_get((*tc).ty, actual)
+    if rn.kind == tyk_tuple() && an.kind == tyk_tuple() && rn.len == an.len {
+        for i in 0..rn.len {
+            check_iface_slot(tc, vec_get((*(*tc).ty).kids, rn.off + i), -1, vec_get((*(*tc).ty).kids, an.off + i), lo, hi)
+        }
+        return
+    }
+    if str_len(raw_iface(tc, raw)) > 0 && iface_shaped(tc, actual) {
+        check_held_iface(tc, raw, value_id, actual, lo, hi)
+        return
+    }
+    check_conformance(tc, raw, actual, lo, hi)
+}
+
+// The i-th written parameter of a function type an AST type spells, a collected one's
+// included, or -1
+func ast_fn_param(tc: *TypeChecker, ast_ty: int64, i: int64) -> int64 {
+    if ast_ty < 0 { return -1 }
+    a: *Ast = (*tc).ast
+    mut n: TypeNode = vec_get((*a).types, ast_ty)
+    if n.kind == tk_collector() { n = vec_get((*a).types, n.a) }
+    if n.kind != tk_func() || i >= n.b { return -1 }
+    return tc_raw_type(tc, vec_get((*a).kids, n.a + i))
+}
+
+// The i-th written parameter of a lambda literal, or -1
+func lambda_param(tc: *TypeChecker, lambda_id: int64, i: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, lambda_id)
+    if e.kind != xk_lambda() || i >= e.b { return -1 }
+    p: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + i))
+    if p.ty < 0 { return -1 }
+    return tc_raw_type(tc, p.ty)
+}
+
+// The i-th written parameter of a module function, or -1
+func module_fn_param(tc: *TypeChecker, name: string, i: int64) -> int64 {
+    raw_sigs: *Map<string, TyList> = (*tc).raw_sigs
+    if !map_has(raw_sigs, name) { return -1 }
+    params: TyList = unwrap_or(map_get(raw_sigs, name), TyList { off: 0, len: 0 })
+    if i >= params.len { return -1 }
+    return sig_ty_at((*tc).sigtab, params, i)
+}
+
+/** The i-th written parameter of a local function value: its annotation's, the
+ *  lambda the surface knows it is bound to, or the module function it is bound to
+ *  @params tc - The checker
+ *  @params name - The local
+ *  @params i - The parameter index
+ *  @returns {int64} - The written parameter type, or -1 where none is known */
+export func local_fn_param(tc: *TypeChecker, name: string, i: int64) -> int64 {
+    annotated: int64 = ast_fn_param(tc, binding_ast_of(tc, name), i)
+    if annotated >= 0 { return annotated }
+    t: *SumTables = (*tc).sum_tables
+    if !(*tc).types_only && (*t).checker_body >= 0 {
+        lambdas: *Map<string, int64> = sum_lambda_binds(t, (*t).checker_body)
+        if map_has(lambdas, name) { return lambda_param(tc, unwrap_or(map_get(lambdas, name), -1), i) }
+    }
+    binds: *Map<string, string> = (*tc).resolvable_fn_binds
+    if !map_has(binds, name) { return -1 }
+    return module_fn_param(tc, unwrap_or(map_get(binds, name), ""), i)
+}
+
+/** The i-th written parameter of a callback: a lambda's, a local function value's,
+ *  or a module function's
+ *  @params tc - The checker
+ *  @params cb_id - The callback expression
+ *  @params i - The parameter index
+ *  @returns {int64} - The written parameter type, or -1 where none is known */
+export func callback_param(tc: *TypeChecker, cb_id: int64, i: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    cb: ExprNode = vec_get((*a).exprs, cb_id)
+    if cb.kind == xk_lambda() { return lambda_param(tc, cb_id, i) }
+    if cb.kind != xk_ident() { return -1 }
+    name: string = ast_name(a, cb.a)
+    if is_local(tc, name) { return local_fn_param(tc, name, i) }
+    return module_fn_param(tc, name, i)
+}
+
+/** Judges each argument of a call through a local function value against the
+ *  parameter it was written with
+ *  @params tc - The checker
+ *  @params name - The local the call is made through
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count
+ *  @params arg_tys - The arguments' types */
+export func check_value_call_ifaces(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> void {
+    if !is_local(tc, name) { return }
+    a: *Ast = (*tc).ast
+    for i in 0..arg_len {
+        written: int64 = local_fn_param(tc, name, i)
+        if written >= 0 {
+            arg_id: int64 = vec_get((*a).kids, arg_off + i)
+            arg: ExprNode = vec_get((*a).exprs, arg_id)
+            check_iface_slot(tc, written, arg_id, vec_get(arg_tys, i), arg.lo, arg.hi)
+        }
+    }
+}
+
+// The interface a member of a tuple value holds, where the value is a tuple literal or
+// a place whose written type is a tuple
+func held_member_iface(tc: *TypeChecker, value_id: int64, m: int64) -> string {
+    a: *Ast = (*tc).ast
+    v: ExprNode = vec_get((*a).exprs, value_id)
+    if v.kind == xk_tuple() && m < v.b { return held_iface_name(tc, vec_get((*a).kids, v.a + m)) }
+    mut raw: int64 = unwrap_or(map_get((*tc).ground_raw, value_id), -1)
+    if raw < 0 { raw = written_place_ty(tc, value_id) }
+    rn: TyNode = ty_get((*tc).ty, raw)
+    if rn.kind != tyk_tuple() || m >= rn.len { return "" }
+    return raw_iface(tc, vec_get((*(*tc).ty).kids, rn.off + m))
+}
+
+/** Refuses an interface value a destructuring binder takes from a tuple member where
+ *  its annotation names another interface
+ *  @params tc - The checker
+ *  @params raw - The binder's written type
+ *  @params value_id - The destructured value
+ *  @params m - The member the binder takes
+ *  @params actual - The member's type in the checker's arena
+ *  @params lo - The span start
+ *  @params hi - The span end */
+export func check_held_member(tc: *TypeChecker, raw: int64, value_id: int64, m: int64, actual: int64, lo: int64, hi: int64) -> void {
+    want: string = raw_iface(tc, raw)
+    if str_len(want) == 0 || !iface_shaped(tc, actual) { return }
+    mut held: string = raw_iface(tc, actual)
+    if str_len(held) == 0 { held = held_member_iface(tc, value_id, m) }
+    if str_len(held) == 0 || str_eq(held, want) { return }
+    tc_emit(tc, iface_mismatch_msg(held, want), lo, hi)
+}
+
+/** Judges an assigned value against the target place's written type
+ *  @params tc - The checker
+ *  @params target_id - The place assigned to
+ *  @params value_id - The value
+ *  @params actual - The value's type */
+export func check_assign_iface(tc: *TypeChecker, target_id: int64, value_id: int64, actual: int64) -> void {
+    v: ExprNode = vec_get((*(*tc).ast).exprs, value_id)
+    check_iface_slot(tc, written_place_ty(tc, target_id), value_id, actual, v.lo, v.hi)
+}
+
+// The interface each element of a collection holds, where the collection's written
+// type is an array or a slice of one
+func held_elem_iface(tc: *TypeChecker, coll_id: int64) -> string {
+    mut raw: int64 = unwrap_or(map_get((*tc).ground_raw, coll_id), -1)
+    if raw < 0 { raw = written_place_ty(tc, coll_id) }
+    rn: TyNode = ty_get((*tc).ty, raw)
+    if rn.kind != tyk_array() && rn.kind != tyk_slice() { return "" }
+    return raw_iface(tc, rn.a)
+}
+
+// Each element a collection hands a callback parameter written as an interface: an
+// array literal's at the element, each tail of a branch value's, and any other
+// collection's at the callback
+func check_coll_into(tc: *TypeChecker, want_raw: int64, coll_id: int64, elem: int64, cb: ExprNode) -> void {
+    a: *Ast = (*tc).ast
+    coll: ExprNode = vec_get((*a).exprs, coll_id)
+    if coll.kind == xk_ifexpr() || coll.kind == xk_match() {
+        for b in 0..branch_count(a, coll) {
+            tail: int64 = branch_tail_at(a, coll, b)
+            if tail >= 0 { check_coll_into(tc, want_raw, tail, elem, cb) }
+        }
+        return
+    }
+    if coll.kind == xk_array() {
+        for i in 0..coll.b {
+            el: int64 = vec_get((*a).kids, coll.a + i)
+            ex: ExprNode = vec_get((*a).exprs, el)
+            check_iface_slot(tc, want_raw, el, noted_member_ty(tc, el), ex.lo, ex.hi)
+        }
+        return
+    }
+    if !iface_shaped(tc, elem) {
+        check_conformance(tc, want_raw, elem, cb.lo, cb.hi)
+        return
+    }
+    want: string = raw_iface(tc, want_raw)
+    mut held: string = raw_iface(tc, elem)
+    if str_len(held) == 0 { held = held_elem_iface(tc, coll_id) }
+    if str_len(held) == 0 || str_eq(held, want) { return }
+    tc_emit(tc, iface_mismatch_msg(held, want), cb.lo, cb.hi)
+}
+
+/** Judges the elements a higher order builtin hands its callback against each
+ *  callback parameter written as an interface, the one an element lands in: fold's
+ *  second, reduce's both, and the only one of the rest
+ *  @params tc - The checker
+ *  @params name - The builtin
+ *  @params coll_id - The collection argument
+ *  @params cb_id - The callback argument
+ *  @params elem - The collection's element type in the checker's arena */
+export func check_callback_ifaces(tc: *TypeChecker, name: string, coll_id: int64, cb_id: int64, elem: int64) -> void {
+    mut first: int64 = 0
+    if str_eq(name, "fold") { first = 1 }
+    mut stop: int64 = first + 1
+    if str_eq(name, "reduce") { stop = 2 }
+    cb: ExprNode = vec_get((*(*tc).ast).exprs, cb_id)
+    for index in first..stop {
+        want_raw: int64 = callback_param(tc, cb_id, index)
+        if str_len(raw_iface(tc, want_raw)) > 0 { check_coll_into(tc, want_raw, coll_id, elem, cb) }
+    }
+}
