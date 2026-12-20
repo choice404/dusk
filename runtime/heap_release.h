@@ -14,6 +14,8 @@
      *T       cool_release_begin(p, gen, loc), then the glue of T, then
               cool_release_end(p, gen, loc) when begin answered true
      free(*T) cool_free_begin(p, gen, loc), the explicit free's begin
+     glue     cool_release_defer(p, size, glue, loc), the drain a managed pointer's
+              and a std container's glue hands its value to, see below
 
    loc is the "path:line" the fault sentences name, or null. The tests run in this
    order, and a fault comes before any write:
@@ -238,6 +240,98 @@ void cool_release_end(void *p, int64_t gen, const char *loc) {
         }
     }
     cool_gen_free_at(p, loc);
+}
+
+/* The release drain, which keeps the stack of a release bounded whatever the shape of
+   the value. The glue of a managed pointer and of a std container, the two kinds whose
+   release reaches memory the value does not hold inline, hands the value's address to
+   cool_release_defer with the glue that releases it. The first hand over on a thread
+   opens the drain and runs that glue at once, on the value where it lies; a hand over
+   inside it runs at once too, one level deeper, until COOL_DRAIN_DEPTH levels are open,
+   and past that it copies the value into the drain's list and returns. The drain runs
+   the list, last in first out, until it is empty, each copy at the first level again,
+   and then closes. A list a million nodes long, or a tree a hundred thousand deep,
+   is released by turns of COOL_DRAIN_DEPTH levels with a list that stays short. A
+   copy outlives the block it was copied from, which its own release may free before
+   the copy runs, so a value the list holds is released after the block that held it;
+   no release runs program code, so the order is seen only in which fault names a
+   cycle. The list is the thread's own, and its storage is freed when the drain
+   closes. */
+#define COOL_DRAIN_DEPTH 64
+#define COOL_DRAIN_INLINE 56
+
+typedef void (*cool_glue_fn)(void *, const char *);
+
+typedef struct {
+    cool_glue_fn fn;
+    const char *loc;
+    void *heap;
+    uint64_t bytes[COOL_DRAIN_INLINE / 8];
+} cool_drain_job;
+
+typedef struct {
+    cool_drain_job *jobs;
+    int64_t n;
+    int64_t cap;
+    int64_t depth;
+} cool_drain;
+
+static __thread cool_drain *cool_drain_open = NULL;
+
+/* Copies a value into the drain's list, in the job itself when it fits and in a block
+   of its own otherwise. */
+static void cool_drain_push(cool_drain *d, const void *src, int64_t size, cool_glue_fn fn, const char *loc) {
+    if (d->n == d->cap) {
+        int64_t cap = d->cap > 0 ? d->cap * 2 : 64;
+        cool_drain_job *grown = (cool_drain_job *)realloc(d->jobs, (size_t)cap * sizeof(cool_drain_job));
+        if (!grown) {
+            cool_fault(COOL_F_OOM, loc, "out of memory");
+        }
+        d->jobs = grown;
+        d->cap = cap;
+    }
+    cool_drain_job *job = &d->jobs[d->n];
+    job->fn = fn;
+    job->loc = loc;
+    job->heap = NULL;
+    if (size > COOL_DRAIN_INLINE) {
+        job->heap = malloc((size_t)size);
+        if (!job->heap) {
+            cool_fault(COOL_F_OOM, loc, "out of memory");
+        }
+        memcpy(job->heap, src, (size_t)size);
+    } else {
+        memcpy(job->bytes, src, (size_t)size);
+    }
+    d->n++;
+}
+
+/* Releases the value of size bytes at src through fn, the glue of its type, now or,
+   past the drain's depth, once the levels open above it have closed. */
+void cool_release_defer(void *src, int64_t size, cool_glue_fn fn, const char *loc) {
+    cool_drain *d = cool_drain_open;
+    if (d && d->depth >= COOL_DRAIN_DEPTH) {
+        cool_drain_push(d, src, size, fn, loc);
+        return;
+    }
+    if (d) {
+        d->depth++;
+        fn(src, loc);
+        d->depth--;
+        return;
+    }
+    cool_drain own = { NULL, 0, 0, 1 };
+    cool_drain_open = &own;
+    fn(src, loc);
+    while (own.n > 0) {
+        // The job is copied out first, since the glue it runs may grow the list
+        own.n--;
+        cool_drain_job job = own.jobs[own.n];
+        job.fn(job.heap ? job.heap : (void *)job.bytes, job.loc);
+        free(job.heap);
+    }
+    cool_drain_open = NULL;
+    free(own.jobs);
 }
 
 /* A copy of a C library string as a static block, for a message the runtime hands

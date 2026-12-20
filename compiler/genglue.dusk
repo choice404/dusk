@@ -5,10 +5,13 @@
  *  pointee's glue for a managed pointer, each resource member of a struct, a tuple,
  *  or the active variant of an enum, each element of a fixed array, and the element
  *  walk and buffers of a std container (genwalk). Every leaf tests its own pointer, so
- *  glue on a zero value does nothing. A glue function is internal, one per type of the
- *  owner's arena, named for the type's id under a spelling no dusk name can take, and
- *  written at the module's end in order of that id, so the module does not depend on
- *  which release asked for a type first. */
+ *  glue on a zero value does nothing. The glue of a managed pointer and of a std
+ *  container hands the value to the runtime's release drain with a second function
+ *  that releases it, so a long list or a deep tree is released by turns rather than by
+ *  a call per node (cool_release_defer). A glue function is internal, one per type of
+ *  the owner's arena, named for the type's id under a spelling no dusk name can take,
+ *  and written at the module's end in order of that id, so the module does not depend
+ *  on which release asked for a type first. */
 
 @paradigm procedural
 
@@ -70,6 +73,17 @@ func gg_name(t: int64) -> string {
     return "$glue." + int_to_string(t)
 }
 
+// The name of the function the drain runs for a type whose glue hands its value over
+func gg_now_name(t: int64) -> string {
+    return "$glue." + int_to_string(t) + ".now"
+}
+
+// Whether a type's glue hands its value to the drain: a managed pointer and a std
+// container, whose release reaches memory the value does not hold inline
+func gg_is_handed(kind: int64) -> bool {
+    return kind == rf_pointee() || kind == rf_table()
+}
+
 /** Asks for the glue function of a type and answers the symbol a call names
  *  @params m - The module
  *  @params ctx - The codegen context
@@ -104,16 +118,35 @@ export func gg_call_text(m: *EmitModule, ctx: *GenCtx, t: int64, ptr: string, lo
  *  @returns {void} - Pushes the functions */
 export func gg_emit_all(m: *EmitModule, ctx: *GenCtx) -> void {
     texts: *Map<int64, string> = alloc(map_new())
+    nows: *Map<int64, string> = alloc(map_new())
     mut i: int64 = 0
     while i < vec_len((*ctx).glue_list) {
         t: int64 = vec_get((*ctx).glue_list, i)
-        map_put(texts, t, gg_body(m, ctx, t))
+        if gg_is_handed(gg_kind(ctx, t)) {
+            map_put(texts, t, gg_hand_over(m, ctx, t))
+            map_put(nows, t, gg_body(m, ctx, t, gg_now_name(t)))
+        } else { map_put(texts, t, gg_body(m, ctx, t, gg_name(t))) }
         i++
     }
     ids: *Vector<int64> = gg_sorted((*ctx).glue_list)
     for j in 0..vec_len(ids) {
-        emit_push_function(m, unwrap_or(map_get(texts, vec_get(ids, j)), ""))
+        id: int64 = vec_get(ids, j)
+        emit_push_function(m, unwrap_or(map_get(texts, id), ""))
+        if map_has(nows, id) { emit_push_function(m, unwrap_or(map_get(nows, id), "")) }
     }
+}
+
+// The glue of a managed pointer or a std container: the value at %p, its size, and the
+// function that releases it, handed to the drain
+func gg_hand_over(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
+    emit_declare(m, "void @cool_release_defer(ptr, i64, ptr, ptr)")
+    head: string = emit_fn_head(m, false, "void", gg_name(t), "ptr %p, ptr %loc")
+    fb: *FuncBuilder = func_new_head(head)
+    size: int64 = cty_size_align(genctx_ctys(ctx), gg_cty(ctx, t)).size
+    now: string = emit_fn_ref(m, gg_now_name(t))
+    line(fb, f"call void @cool_release_defer(ptr %p, i64 {size}, ptr @{now}, ptr %loc)")
+    line(fb, "ret void")
+    return finish(fb)
 }
 
 // The ids in ascending order, by insertion
@@ -132,9 +165,10 @@ func gg_sorted(list: *Vector<int64>) -> *Vector<int64> {
     return out
 }
 
-// One glue function: its head, the release its type takes on %p, and the return
-func gg_body(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
-    head: string = emit_fn_head(m, false, "void", gg_name(t), "ptr %p, ptr %loc")
+// One glue function under a name: its head, the release its type takes on %p, and the
+// return
+func gg_body(m: *EmitModule, ctx: *GenCtx, t: int64, name: string) -> string {
+    head: string = emit_fn_head(m, false, "void", name, "ptr %p, ptr %loc")
     fb: *FuncBuilder = func_new_head(head)
     kind: int64 = gg_kind(ctx, t)
     if kind == rf_text() { gg_text(m, fb, "%p") }
