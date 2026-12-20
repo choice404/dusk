@@ -1,0 +1,144 @@
+/** tchofcb: the callback a higher order builtin calls, judged against what the builtin
+ *  hands it and keeps from it. foreach, map, and filter call it with each element, and
+ *  filter keeps the elements it answers true for. fold calls it with the accumulator and
+ *  an element and keeps its result as the next accumulator, starting from the seed, and
+ *  reduce does the same with the first element as the seed. Each parameter meets what
+ *  it is handed by the rule an argument meets its parameter, and each result meets
+ *  where it lands by the same rule, so a width, a sign, a pointee, or a kind the
+ *  callback does not take is refused where the call is written rather than in codegen.
+ *  The surface judges what it can type and the ground pass judges a generic body's call
+ *  once monomorphization makes its element concrete. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import ty
+@import tycompat
+@import tcstate
+@import tcfit
+@import tccallshape
+@import tcbuiltinarg
+@import tclitconv
+
+// The function a callback argument holds, a collected one's included, or -1
+func hof_callback_fn(tc: *TypeChecker, cb_ty: int64) -> int64 {
+    n: TyNode = ty_get((*tc).ty, cb_ty)
+    if n.kind == tyk_func() { return cb_ty }
+    if n.kind == tyk_collector() && ty_get((*tc).ty, n.a).kind == tyk_func() { return n.a }
+    return -1
+}
+
+// The element a walk hands out, open where the collection is no array or slice
+func hof_walk_elem(tc: *TypeChecker, collection_ty: int64) -> int64 {
+    n: TyNode = ty_get((*tc).ty, collection_ty)
+    if n.kind == tyk_slice() || n.kind == tyk_array() { return n.a }
+    return ty_unknown((*tc).ty)
+}
+
+func not_callback_msg(tc: *TypeChecker, name: string, cb_ty: int64) -> string {
+    return name + " takes a function as its last argument, not " + arg_ty_text(tc, cb_ty)
+}
+
+func callback_arity_msg(name: string, want: int64, got: int64) -> string {
+    if want == 2 {
+        return name + " calls its callback with an accumulator and an element, so the callback takes 2 parameters, not " + int_to_string(got)
+    }
+    return name + " calls its callback with one element, so the callback takes 1 parameter, not " + int_to_string(got)
+}
+
+// What a builtin hands its callback and the parameter that takes it, named by where it
+// lands among the callback's parameters
+func handed_clause(tc: *TypeChecker, name: string, index: int64, handed: int64) -> string {
+    if str_eq(name, "reduce") {
+        mut which: string = "first"
+        if index == 1 { which = "second" }
+        return " hands its callback " + arg_ty_text(tc, handed) + " elements as both arguments, but the callback's " + which + " parameter is "
+    }
+    if str_eq(name, "fold") { return " hands its callback each " + arg_ty_text(tc, handed) + " element as the second argument, but the callback's second parameter is " }
+    return " hands its callback each " + arg_ty_text(tc, handed) + " element, but the callback's parameter is "
+}
+
+func callback_param_msg(tc: *TypeChecker, name: string, index: int64, handed: int64, param: int64) -> string {
+    return name + handed_clause(tc, name, index, handed) + arg_ty_text(tc, param) + "; declare the parameter " + arg_ty_text(tc, handed)
+}
+
+// One callback parameter against what the builtin hands it
+func check_callback_param(tc: *TypeChecker, name: string, fn: TyNode, index: int64, handed: int64, cb: ExprNode) -> void {
+    param: int64 = vec_get((*(*tc).ty).kids, fn.off + index)
+    if compat((*tc).ty, param, handed) { return }
+    tc_emit(tc, mismatch_or_nested_view(tc, param, handed, -1, callback_param_msg(tc, name, index, handed, param)), cb.lo, cb.hi)
+}
+
+// A callback's result where the builtin keeps it: filter's answer and reduce's next
+// accumulator, an element
+func check_callback_result(tc: *TypeChecker, name: string, fn: TyNode, elem: int64, cb: ExprNode) -> void {
+    mut want: int64 = elem
+    if str_eq(name, "filter") { want = ty_bool((*tc).ty) }
+    if compat((*tc).ty, want, fn.a) { return }
+    mut msg: string = "reduce keeps its callback's result as the next accumulator, an element, so the callback returns " + arg_ty_text(tc, elem) + ", not " + arg_ty_text(tc, fn.a)
+    if str_eq(name, "filter") { msg = "filter keeps each element its callback answers true for, so the callback returns bool, not " + arg_ty_text(tc, fn.a) }
+    tc_emit(tc, mismatch_or_nested_view(tc, want, fn.a, -1, msg), cb.lo, cb.hi)
+}
+
+// fold's callback takes the accumulator, its own result, first and an element second,
+// and the seed starts the accumulator
+func check_fold_callback(tc: *TypeChecker, arg_off: int64, arg_tys: *Vector<int64>, fn: TyNode, elem: int64, cb: ExprNode) -> void {
+    a: *Ast = (*tc).ast
+    acc: int64 = fn.a
+    first: int64 = vec_get((*(*tc).ty).kids, fn.off)
+    if !compat((*tc).ty, first, acc) {
+        sentence: string = "fold hands its callback's " + arg_ty_text(tc, acc) + " result back to it as the first argument, but the callback's first parameter is " + arg_ty_text(tc, first) + "; give the parameter and the result one type"
+        tc_emit(tc, mismatch_or_nested_view(tc, first, acc, -1, sentence), cb.lo, cb.hi)
+    }
+    check_callback_param(tc, "fold", fn, 1, elem, cb)
+    seed_id: int64 = vec_get((*a).kids, arg_off + 1)
+    seed: ExprNode = vec_get((*a).exprs, seed_id)
+    seed_ty: int64 = field_arg_ty(tc, seed_id, vec_get(arg_tys, 1))
+    if !compat((*tc).ty, acc, seed_ty) && !literal_takes(tc, acc, seed_id) {
+        seed_msg: string = "fold's seed is " + arg_ty_text(tc, seed_ty) + ", but the accumulator is " + arg_ty_text(tc, acc) + ", the type the callback returns; give the seed that type"
+        tc_emit(tc, mismatch_or_nested_view(tc, acc, seed_ty, seed_id, seed_msg), seed.lo, seed.hi)
+    }
+    check_int_fits(tc, seed_id, acc)
+}
+
+/** Judges the callback of a higher order builtin call: that it is a function, that it
+ *  takes as many parameters as the builtin hands it, that each parameter takes what it
+ *  is handed, and that its result fits where the builtin keeps it. A call of the wrong
+ *  argument count is left to the count's own refusal
+ *  @params tc - The checker
+ *  @params name - The builtin, map, filter, fold, reduce, or foreach
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count
+ *  @params arg_tys - Each argument's inferred type */
+export func check_hof_callback(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> void {
+    mut want_args: int64 = 2
+    if str_eq(name, "fold") { want_args = 3 }
+    if arg_len != want_args { return }
+    a: *Ast = (*tc).ast
+    cb_id: int64 = vec_get((*a).kids, arg_off + arg_len - 1)
+    cb: ExprNode = vec_get((*a).exprs, cb_id)
+    cb_ty: int64 = field_arg_ty(tc, cb_id, vec_get(arg_tys, arg_len - 1))
+    if ty_get((*tc).ty, cb_ty).kind == tyk_unknown() { return }
+    fn_ty: int64 = hof_callback_fn(tc, cb_ty)
+    if fn_ty < 0 {
+        tc_emit(tc, not_callback_msg(tc, name, cb_ty), cb.lo, cb.hi)
+        return
+    }
+    fn: TyNode = ty_get((*tc).ty, fn_ty)
+    mut arity: int64 = 1
+    if str_eq(name, "fold") || str_eq(name, "reduce") { arity = 2 }
+    if fn.len != arity {
+        tc_emit(tc, callback_arity_msg(name, arity, fn.len), cb.lo, cb.hi)
+        return
+    }
+    elem: int64 = hof_walk_elem(tc, field_arg_ty(tc, vec_get((*a).kids, arg_off), vec_get(arg_tys, 0)))
+    if str_eq(name, "fold") {
+        check_fold_callback(tc, arg_off, arg_tys, fn, elem, cb)
+        return
+    }
+    check_callback_param(tc, name, fn, 0, elem, cb)
+    if str_eq(name, "reduce") { check_callback_param(tc, name, fn, 1, elem, cb) }
+    if str_eq(name, "filter") || str_eq(name, "reduce") { check_callback_result(tc, name, fn, elem, cb) }
+}
