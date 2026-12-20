@@ -15,6 +15,7 @@
 @import ownsumunknown
 @import ownsumprecision
 @import ownsumidentity
+@import owncall
 
 /** Identifies builtin conversions whose result keeps its operand's storage
  *  @params name - Verified builtin identity, never a user function spelling
@@ -35,7 +36,7 @@ export func own_sum_remember_raw_store(flow: *SumFlow, target: int64, source: in
     is_place, place := own_env_place(env, target)
     if is_place && vec_len(place.steps) == 0 { return }
     // A zero constant names no storage, so leaving it out of this body's union of raw stores
-    // hides no alias the union would hold; a store a callee makes is never in the union
+    // hides no alias the union would hold; a callee's store of one is left out the same way
     if is_zero_constant(flow, source) { return }
     state: *OwnSumEffects = (*flow).effects
     mut value: OwnSumValue = own_sum_value_at(state, source)
@@ -60,6 +61,86 @@ func is_zero_spelling(flow: *SumFlow, id: int64, expression: ExprNode) -> bool {
     if shape == xs_zero() { return true }
     if shape != xs_call() { return false }
     return str_eq(own_sum_builtin_name((*flow).node.builtin_names, own_callee_name((*flow).env, id)), "zero")
+}
+
+/** Joins what a call may store into raw memory, as a store in this body would: each
+ *  raw argument the callee's own body stores into a raw slot, as set_a(x, p) stores p
+ *  into (*x).a, and, for a callee with no body to read, each raw argument of a call
+ *  that writes through any parameter
+ *  @params flow - Current function transfer
+ *  @params call - The completed call
+ *  @params record - The callee's record
+ *  @returns {void} - Weakly joins raw memory provenance */
+export func own_sum_remember_call_store(flow: *SumFlow, call: int64, record: *OwnRec) -> void {
+    env: *OwnModeEnv = (*flow).env
+    stored: *OwnRec = unwrap_or(map_get((*flow).node.raw_writes, (*record).name), record)
+    has_body: bool = map_has((*flow).node.raw_writes, (*record).name) && !(*record).bodyless
+    if !has_body && !has_mutating_parameter(record) { return }
+    for i in 0..own_rec_param_count(record) {
+        argument: int64 = own_arg_for_param(env, call, i)
+        if argument < 0 || (has_body && !own_rec_param(stored, i).raw) { continue }
+        remember_raw_value(flow, argument)
+    }
+}
+
+/** A body's raw write record with each parameter its raw memory holds marked raw: the
+ *  parameters the body may store into a raw slot, which a caller reads at the call
+ *  @params flow - The finished transfer
+ *  @returns {*OwnRec} - The raw write record, marked */
+export func own_sum_stored_record(flow: *SumFlow) -> *OwnRec {
+    state: *OwnSumEffects = (*flow).effects
+    memory: OwnSumValue = (*state).raw_memory
+    for i in 0..vec_len(memory.params) { own_rec_set_raw((*state).raw_record, vec_get(memory.params, i)) }
+    if memory.has_unknown || memory.has_untracked_owner {
+        for j in 0..own_rec_param_count((*state).raw_record) { own_rec_set_raw((*state).raw_record, j) }
+    }
+    return (*state).raw_record
+}
+
+func has_mutating_parameter(record: *OwnRec) -> bool {
+    for i in 0..own_rec_param_count(record) {
+        if own_rec_param(record, i).mutates { return true }
+    }
+    return false
+}
+
+func remember_raw_value(flow: *SumFlow, argument: int64) -> void {
+    if is_zero_constant(flow, argument) { return }
+    env: *OwnModeEnv = (*flow).env
+    actual: int64 = own_sum_expr_type(env, argument)
+    if !own_sum_type_unknown((*env).ot, actual) && own_class((*env).ot, actual) != oc_raw() { return }
+    state: *OwnSumEffects = (*flow).effects
+    mut value: OwnSumValue = own_sum_value_at(state, argument)
+    value.has_stored_raw = true
+    (*state).raw_memory = own_sum_value_join((*state).raw_memory, value)
+}
+
+/** Covers a release a defer runs where the body ends: it reads its operand then, after
+ *  any store the body makes past the defer, defer free((*x).a) followed by (*x).a = p,
+ *  so a deferred release of a raw or untyped value may release whatever any storage
+ *  bearing parameter reaches
+ *  @params flow - Current function transfer
+ *  @params statement - The completed statement, judged only when it is a defer
+ *  @returns {void} - Widens every storage bearing parameter to mutates and top */
+export func own_sum_deferred_release(flow: *SumFlow, statement: StmtNode) -> void {
+    if statement.kind != sk_defer() || statement.a < 0 || !releases_raw(flow, statement.a) { return }
+    for i in 0..own_rec_param_count((*flow).record) { widen_possible_release(flow, i) }
+}
+
+// Whether a call hands a raw or untyped argument to a parameter that may release it
+func releases_raw(flow: *SumFlow, call: int64) -> bool {
+    env: *OwnModeEnv = (*flow).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, call).kind) != xs_call() { return false }
+    name: string = own_callee_name(env, call)
+    if !map_has((*env).recs, name) { return true }
+    record: *OwnRec = unwrap_or(map_get((*env).recs, name), (*flow).record)
+    for i in 0..own_rec_param_count(record) {
+        argument: int64 = own_arg_for_param(env, call, i)
+        if argument < 0 || !has_release(own_rec_param(record, i)) { continue }
+        actual: int64 = own_sum_expr_type(env, argument)
+        if own_sum_type_unknown((*env).ot, actual) || own_class((*env).ot, actual) == oc_raw() { return true }
+    }
+    return false
 }
 
 /** Records a proved local owner for releases with no parameter provenance
