@@ -22,10 +22,11 @@
  *  the place it was handed, a binding or a member path out of one, as freed in the
  *  walk's state, so the mark travels with the binding's value as a spawn's does: where
  *  two paths meet with the free on one only, it is only maybe there. Any later read of a
- *  freed binding, a capture of it, and a call handed a freed member or the value that
- *  holds it is refused; an assignment to the place, or a store over it, gives it a new
- *  value and drops the mark. A copy taken before the free names the same runtime object
- *  and is not followed. */
+ *  freed binding, a capture of it, a read of a freed member anywhere it is not handed to
+ *  a call, the value that holds one read whole as a value, and a call handed a freed
+ *  member or the value that holds it is refused; an assignment to the place, or a store
+ *  over it, gives it a new value and drops the mark. A copy taken before the free names
+ *  the same runtime object and is not followed. */
 
 func marker() -> string { return "__freed@any" }
 
@@ -33,6 +34,80 @@ func marker() -> string { return "__freed@any" }
 func freed_key(key: string, path: string) -> string { return "__freed@" + key + "#" + path }
 
 func freed_prefix(key: string) -> string { return "__freed@" + key + "#" }
+
+// The hidden keys of an operand a call is handed and of a member read's base
+func operand_key(id: int64) -> string { return "__freedop$@" + int_to_string(id) }
+
+func base_key(id: int64) -> string { return "__freedbase$@" + int_to_string(id) }
+
+/** Notes the operands a call is handed before they are read: the call judges each one
+ *  against what was freed, with the value it is handed, so a read of one leaves it to
+ *  the call, as does the callee, a method's receiver read through it
+ *  @params f - The walk
+ *  @params id - The call
+ *  @returns {void} - Updates the walk's hidden keys */
+export func ownx_freed_operands(f: *OwnoFlow, id: int64) -> void {
+    if !map_has((*f).origins, marker()) { return }
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    map_put((*f).origins, operand_key(e.a), id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param((*ctx).env, id, i)
+        if argument >= 0 { map_put((*f).origins, operand_key(argument), id) }
+    }
+}
+
+/** Notes the base of a member read, which is read only for that member
+ *  @params f - The walk
+ *  @params id - The base
+ *  @returns {void} - Updates the walk's hidden keys */
+export func ownx_freed_base(f: *OwnoFlow, id: int64) -> void {
+    if map_has((*f).origins, marker()) { map_put((*f).origins, base_key(id), 1) }
+}
+
+/** Judges a read of a place as a value, a binding or a member path out of one, anywhere
+ *  but as an operand a call is handed: a freed member, or a place inside one, is used
+ *  after its free, and so is the value that holds one when it is read whole, which
+ *  carries the freed handle on in a copy no mark follows
+ *  @params f - The walk
+ *  @params id - The read
+ *  @returns {void} - Reports what it refuses */
+export func ownx_freed_value(f: *OwnoFlow, id: int64) -> void {
+    if !map_has((*f).origins, marker()) || map_has((*f).origins, operand_key(id)) { return }
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = owno_root_key(ctx, id)
+    path: string = place_path(ctx, id)
+    if str_len(key) == 0 || str_eq(path, "?") { return }
+    is_base: bool = map_has((*f).origins, base_key(id))
+    prefix: string = freed_prefix(key)
+    moved: *Map<string, int64> = (*f).state.moved
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, prefix) { continue }
+        freed: string = substring(entry, str_len(prefix), str_len(entry))
+        if !is_value_overlap(path, freed, is_base) { continue }
+        refuse_as(f, id, key, freed, map_val_at(moved, i), value_subject(ctx, id, key, path, freed))
+        map_remove(moved, entry)
+        return
+    }
+}
+
+// A freed member read itself or through, or held by the value read whole; a binding
+// freed whole is judged at its read
+func is_value_overlap(path: string, freed: string, is_base: bool) -> bool {
+    if str_len(freed) == 0 { return false }
+    if str_eq(path, freed) || starts_with(path, freed + ".") { return true }
+    return !is_base && starts_with(freed, path + ".")
+}
+
+// The freed place as a read names it: the member itself, a part of it, or the value
+// that holds it
+func value_subject(ctx: *OwnoCtx, id: int64, key: string, path: string, freed: string) -> string {
+    name: string = owno_name(key) + freed
+    if str_eq(path, freed) { return f"'{name}'" }
+    if starts_with(path, freed + ".") { return f"{owno_subject(ctx, id)} is a part of '{name}', which" }
+    return f"{owno_subject(ctx, id)} holds '{name}', which"
+}
 
 /** Judges a read of a binding: one its free released is refused, and a lambda that
  *  captures a binding with a freed member is refused as well
@@ -183,20 +258,23 @@ func is_release_name(name: string) -> bool {
 
 // One sentence per read, as the base read rule keeps one
 func refuse(f: *OwnoFlow, id: int64, key: string, path: string, freed: string, word: int64) -> void {
+    refuse_as(f, id, key, freed, word, subject_text((*f).ctx, id, key, path, freed))
+}
+
+func refuse_as(f: *OwnoFlow, id: int64, key: string, freed: string, word: int64, subject: string) -> void {
     ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     mark: string = "freed@" + int_to_string(e.lo) + ":" + int_to_string(e.hi) + ":" + key + "#" + freed
     if map_has((*ctx).seen, mark) { return }
     map_put((*ctx).seen, mark, 1)
-    owno_at(ctx, id, freed_text(f, id, key, path, freed, word))
+    owno_at(ctx, id, freed_text(f, id, key, freed, word, subject))
 }
 
-func freed_text(f: *OwnoFlow, id: int64, key: string, path: string, freed: string, word: int64) -> string {
+func freed_text(f: *OwnoFlow, id: int64, key: string, freed: string, word: int64, subject: string) -> string {
     ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     line: string = owno_line((*ctx).files, e.lo, owno_word_at(word))
     kind: string = kind_of(f, key, freed)
-    subject: string = subject_text(ctx, id, key, path, freed)
     if owno_word_at(word) > e.lo && vec_len((*f).loops) > 0 {
         return f"{subject} is used after its free at {line} in the previous turn of this loop, and the {kind} it names is released; free it after the loop, or give it a new {kind} in each turn"
     }
