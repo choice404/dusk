@@ -335,8 +335,8 @@ method call whose receiver's type names no method the summaries could find, with
 argument that holds a resource, other than the builtin `x.ignore()`, which takes
 nothing, a view of a parameter or capture the body owns that leaves the body as its
 result or through a store or a capture that outlives it, a `move` whose result is no
-moved value on a leaf it takes from an owner, a `*void` consumed as a managed pointer
-at any edge, a `return`, `break`, or `continue` the code reaches
+moved value on a leaf it takes from an owner, a `*void` standing for a managed
+pointer anywhere the type pass let it, a `return`, `break`, or `continue` the code reaches
 that has no exit, an exit for one no code reaches, an owned binding or parameter no
 exit lists, and an exit list, at a block end, a terminator, or a `try`, that differs
 from the owned bindings and `defer`s live there. Which code runs is read off the tree
@@ -346,6 +346,24 @@ with no dump:
 ```text
 error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check should have refused
 ```
+
+The `*void` refusal does not depend on the plan finding the consumer. The type pass
+lets a `*void` stand for a managed pointer as a whole value, as itself, a tuple
+member, an array element, or a struct field, and under the owner check its ground
+pass notes every value it accepts that way, wherever the rule is applied: an
+argument, a binding, a destructured member, an `await`, a store, a result, a branch,
+or the value `alloc` takes into an annotated binding. The plan refuses each note at
+its value. Its own edge table finds the same conversions where it reaches, and the
+two prove each other: a note no edge sits inside gains the clause `the release
+plan's edges do not reach this consumer`, and an edge no note covers is an internal
+error of its own.
+
+Two cases stand as they are. A store through a pointer member of a struct copied
+out of a raw pointer, `b := *r; (*b.p).name = mk(1)`, releases the old name on the
+raw layer's word that the struct behind `r` holds valid values. A conditional
+value that picks between a taken parameter and a borrowed one, `x := d ? p : o`, is
+refused as a view of an owned parameter leaving the body even where `x` stays in
+it; the refusal is on the safe side.
 
 Bodies print in source order, a function as `func {name}` and a lambda as `lambda
 {line}:{col}`, an inert one with ` inert` after it. Each body's lines come in this
