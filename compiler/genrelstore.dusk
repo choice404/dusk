@@ -1,0 +1,336 @@
+/** genrelstore: what a body that releases its bindings does where a value leaves a
+ *  place or a place is overwritten. move and free zero their operand's place after the
+ *  value is read, whatever the place is, a binding, a member through its own address
+ *  chain after the generation checks, or a raw slot; a return zeroes each owned binding
+ *  it hands back bare or inside a tuple literal, after the whole value is built and
+ *  before the exit lists run; and a store into an owning place releases the old value
+ *  after the right side is computed and before the store, while a store across a raw
+ *  pointer releases nothing. A value the code reads out of a zeroed place is the zero
+ *  of its type, so the release that follows finds nothing to do. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genstate
+@import genscope
+@import genplace
+@import genlet
+@import genexpr
+@import genptr
+@import genstr
+@import genglue
+@import genrel
+@import genstmt
+@import ownrelfn
+@import ownplan
+@import ownplansink
+
+/** Whether an expression names a place codegen addresses without evaluating anything
+ *  twice: a bound name, a dereference, a field of a place, or an element
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {bool} - true for a place */
+export func gr_is_place(s: *GenFuncState, id: int64) -> bool {
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_ident() { return gs_has(s, ast_name(a, e.a)) }
+    if e.kind == xk_unary() { return e.a == uop_deref() }
+    if e.kind == xk_field() { return gr_is_place(s, e.a) }
+    if e.kind != xk_index() { return false }
+    index: ExprNode = vec_get((*a).exprs, e.b)
+    return index.kind != xk_range()
+}
+
+// Whether the operand of a move has a type with a release; an operand the plan gives
+// no type is taken to have one, so its place is zeroed
+func gr_has_release(s: *GenFuncState, arg: int64) -> bool {
+    t: int64 = unwrap_or(map_get((*(*(*(*s).ctx).rel_plan).lowering).expr_ty, arg), -1)
+    if t < 0 { return true }
+    return gg_kind((*s).ctx, t) != rf_none()
+}
+
+// The place of an operand gr_is_place accepted; codegen that cannot address it fails
+// the build rather than evaluate the operand a second time
+func gr_place(s: *GenFuncState, id: int64) -> Place {
+    p: Place = gen_place(s, id)
+    if !p.ok { gr_fail(s, "internal: automatic release cannot address the place it zeroes") }
+    return p
+}
+
+// Writes the zero of a place's type over it
+func gr_zero(s: *GenFuncState, ty: int64, ptr: string) -> void {
+    ll: string = cty_ll(genctx_ctys((*s).ctx), ty)
+    store((*s).fb, ll, gen_zero_text(ll), ptr)
+}
+
+/** Lowers move(arg) in a body that releases its bindings: the value is read out of its
+ *  place and the place zeroed, so the binding's own release finds nothing. A value
+ *  whose type has no release, a plain one among them, is copied and its place kept, as
+ *  a move of a plain value always has
+ *  @params s - The function state
+ *  @params arg - The operand
+ *  @returns {Val} - The value moved */
+export func gr_move(s: *GenFuncState, arg: int64) -> Val {
+    if !gr_is_place(s, arg) || !gr_has_release(s, arg) { return gen_expr(s, arg) }
+    p: Place = gr_place(s, arg)
+    if !p.ok { return Val { ty: p.ty, op: "undef" } }
+    v: string = gen_load_slot(s, p.ty, p.ptr)
+    gr_zero(s, p.ty, p.ptr)
+    return Val { ty: p.ty, op: v }
+}
+
+/** Lowers free(arg) in a body that releases its bindings: a string through the string
+ *  release entry, a managed pointer through the explicit free's begin entry, the
+ *  pointee's glue, and the end entry, unless a using allocator made it, and then the
+ *  operand's place zeroed
+ *  @params s - The function state
+ *  @params arg - The operand
+ *  @returns {Val} - The void value free answers */
+export func gr_free_call(s: *GenFuncState, arg: int64) -> Val {
+    gr_free(s, arg)
+    return Val { ty: cty_void(genctx_ctys((*s).ctx)), op: "" }
+}
+
+// The free and the zero gr_free_call lowers
+func gr_free(s: *GenFuncState, arg: int64) -> void {
+    is_place: bool = gr_is_place(s, arg)
+    mut p: Place = Place { ok: false, ty: -1, ptr: "", temp: false }
+    mut v: Val = Val { ty: -1, op: "" }
+    if is_place {
+        p = gr_place(s, arg)
+        if !p.ok { return }
+        v = Val { ty: p.ty, op: gen_load_slot(s, p.ty, p.ptr) }
+    } else { v = gen_expr(s, arg) }
+    gr_free_value(s, arg, v)
+    if is_place { gr_zero(s, p.ty, p.ptr) }
+}
+
+// The free of one value by its type: a string always by the string entry, a managed
+// pointer by glue outside a using function, and anything else as free always went
+func gr_free_value(s: *GenFuncState, arg: int64, v: Val) -> void {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), v.ty)
+    loc: string = gr_loc(s, "")
+    if n.kind == ctyk_string() {
+        emit_declare((*s).module, "void @cool_release_str_at(ptr, ptr)")
+        data: string = str_data(s, v)
+        line((*s).fb, f"call void @cool_release_str_at(ptr {data}, ptr {loc})")
+        return
+    }
+    if n.kind != ctyk_ptr() || (*s).allocator_ty != cty_void(c) {
+        gen_free_val(s, v)
+        return
+    }
+    t: int64 = unwrap_or(map_get((*(*(*(*s).ctx).rel_plan).lowering).expr_ty, arg), -1)
+    if t < 0 || ty_get((*gg_ot((*s).ctx)).ty, t).kind != tyk_ptr() {
+        gr_fail(s, "internal: automatic release has no pointer type for the operand of free")
+        return
+    }
+    gr_free_pointee(s, v.op, ty_get((*gg_ot((*s).ctx)).ty, t).a, loc)
+}
+
+// The explicit free of a managed pointer: the begin entry, which lets generation 0
+// through, the pointee's glue when it answers true, and the end entry
+func gr_free_pointee(s: *GenFuncState, fat: string, inner: int64, loc: string) -> void {
+    emit_declare((*s).module, "zeroext i1 @cool_free_begin(ptr, i64, ptr)")
+    emit_declare((*s).module, "void @cool_release_end(ptr, i64, ptr)")
+    fb: *FuncBuilder = (*s).fb
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", fat, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", fat, 1)
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_free_begin", f"ptr {data}, i64 {gen}, ptr {loc}")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    call: string = gg_call_text((*s).module, (*s).ctx, inner, data, loc)
+    if str_len(call) > 0 { line(fb, call) }
+    line(fb, f"call void @cool_release_end(ptr {data}, i64 {gen}, ptr {loc})")
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// The location operand of the statement being lowered, with a note when one is given
+func gr_loc(s: *GenFuncState, note: string) -> string {
+    text: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
+    if str_len(note) == 0 { return emit_loc((*s).module, text) }
+    return emit_loc((*s).module, text + " (" + note + ")")
+}
+
+/** Zeroes each owned binding a return hands back bare or as a member of a tuple literal
+ *  at any depth, the implicit move, after the value is built and before the exit lists.
+ *  The binding's class decides, by the release the body registered for its slot, and
+ *  the plan's mark on the read must agree
+ *  @params s - The function state
+ *  @params expr - The returned expression
+ *  @returns {void} - Emits the zeros */
+export func gr_implicit_moves(s: *GenFuncState, expr: int64) -> void {
+    if !gr_on(s) || expr < 0 { return }
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, expr)
+    if e.kind == xk_tuple() {
+        for i in 0..e.b { gr_implicit_moves(s, vec_get((*a).kids, e.a + i)) }
+        return
+    }
+    if e.kind != xk_ident() { return }
+    found, lv := gs_lookup(s, ast_name(a, e.a))
+    is_owned: bool = found && gr_owns_slot(s, lv.op)
+    if is_owned != gr_marked_move(s, expr) {
+        gr_fail(s, "internal: automatic release and the release plan disagree on the implicit move of '" + ast_name(a, e.a) + "'")
+        return
+    }
+    if is_owned { gr_zero(s, lv.ty, lv.op) }
+}
+
+// Whether the plan marks a read as an implicit move: the read's class, or for a tuple
+// typed read whose classes are per leaf, any leaf's
+func gr_marked_move(s: *GenFuncState, expr: int64) -> bool {
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    marked: int64 = unwrap_or(map_get((*plan).expr, expr), rc_none())
+    if marked == rc_implicit_move() { return true }
+    if marked != rc_leaves() { return false }
+    leaves: *Vector<int64> = unwrap_or(map_get((*plan).expr_leaves, expr), alloc(vec_new()))
+    for i in 0..vec_len(leaves) {
+        if vec_get(leaves, i) == rc_implicit_move() { return true }
+    }
+    return false
+}
+
+/** Whether a store into a target releases the old value, as the plan classes the
+ *  target: an owning place does, and a place across a raw pointer, a lent place, or a
+ *  view does not. A target the plan could not class refuses the build
+ *  @params s - The function state
+ *  @params target - The store's target
+ *  @returns {bool} - true for a store that releases */
+export func gr_store_releases(s: *GenFuncState, target: int64) -> bool {
+    if !gr_on(s) { return false }
+    stores: *Map<int64, int64> = (*(*(*(*s).ctx).rel_plan).lowering).stores
+    if !map_has(stores, target) {
+        gr_fail(s, "internal: automatic release finds no class for a store's target")
+        return false
+    }
+    sink: int64 = unwrap_or(map_get(stores, target), -1)
+    if sink < 0 {
+        gr_fail(s, "automatic release does not lower an update of a place the release plan cannot class yet")
+        return false
+    }
+    return sink == snk_root_store()
+}
+
+/** Lowers `target = value` into an owning place: the place first, then the value into a
+ *  slot of the place's type, then the release of the old value, then the store
+ *  @params s - The function state
+ *  @params lhs - The target
+ *  @params rhs - The value
+ *  @returns {void} - Emits the store */
+export func gr_assign(s: *GenFuncState, lhs: int64, rhs: int64) -> void {
+    p: Place = gen_place(s, lhs)
+    if !p.ok || p.temp {
+        gr_fail(s, "unsupported assignment target")
+        return
+    }
+    temp: string = gen_alloca(s, p.ty)
+    gen_value_into_slot(s, rhs, p.ty, temp)
+    if (*s).terminated { return }
+    gr_release_old(s, lhs, p)
+    gen_store_slot(s, p.ty, gen_load_slot(s, p.ty, temp), p.ptr)
+}
+
+/** The release of the value a store is about to overwrite, by the type the plan gives
+ *  the target; a target inside a binding whose members differ in class is refused, as
+ *  the glue of the whole would release a member the binding does not own
+ *  @params s - The function state
+ *  @params lhs - The target
+ *  @params p - Its place
+ *  @returns {void} - Emits the glue call */
+export func gr_release_old(s: *GenFuncState, lhs: int64, p: Place) -> void {
+    if gr_root_has_leaves(s, lhs) {
+        gr_fail(s, "automatic release does not lower a store into a tuple binding whose members differ in class yet")
+        return
+    }
+    t: int64 = unwrap_or(map_get((*(*(*(*s).ctx).rel_plan).lowering).expr_ty, lhs), -1)
+    owned: int64 = gr_owned_cty(s, t)
+    if owned < 0 || !cty_equiv(genctx_ctys((*s).ctx), owned, p.ty) {
+        gr_fail(s, "internal: automatic release reads a store's target as another type than its place holds")
+        return
+    }
+    call: string = gg_call_text((*s).module, (*s).ctx, t, p.ptr, gr_loc(s, gr_store_note(s, lhs)))
+    if str_len(call) > 0 { line((*s).fb, call) }
+}
+
+// The codegen type of an owner type, or -1 for none
+func gr_owned_cty(s: *GenFuncState, t: int64) -> int64 {
+    if t < 0 { return -1 }
+    return gg_cty((*s).ctx, t)
+}
+
+// The fault note of a store's release: the binding a bare name stores into, or the
+// old value of a place
+func gr_store_note(s: *GenFuncState, lhs: int64) -> string {
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, lhs)
+    if e.kind == xk_ident() { return "the release of '" + ast_name(a, e.a) + "' at a store" }
+    return "the release of the old value at a store"
+}
+
+// Whether a target's root binding, reached through fields and elements with no
+// dereference, is released leaf by leaf
+func gr_root_has_leaves(s: *GenFuncState, lhs: int64) -> bool {
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, lhs)
+    if e.kind == xk_field() || e.kind == xk_index() { return gr_root_has_leaves(s, e.a) }
+    if e.kind != xk_ident() { return false }
+    found, lv := gs_lookup(s, ast_name(a, e.a))
+    if !found { return false }
+    exits: *Vector<ExitEntry> = (*s).exits
+    for i in 0..vec_len(exits) {
+        actions: *Vector<ExitAction> = vec_get(exits, i).actions
+        for j in 0..vec_len(actions) {
+            action: ExitAction = vec_get(actions, j)
+            if action.kind == xa_release() && str_eq(action.slot, lv.op) && action.leaf >= 0 { return true }
+        }
+    }
+    return false
+}
+
+/** Releases the old value of a compound assignment's owning target, after the new
+ *  value is computed from it and before it is stored: `s += t` on an owned string
+ *  @params s - The function state
+ *  @params lhs - The target
+ *  @params p - Its place
+ *  @returns {void} - Emits the glue call when the store releases */
+export func gr_update_old(s: *GenFuncState, lhs: int64, p: Place) -> void {
+    if !gr_store_releases(s, lhs) { return }
+    gr_release_old(s, lhs, p)
+}
+
+/** Refuses a destructuring assignment with a target in an owning place, whose old
+ *  values are not released yet
+ *  @params s - The function state
+ *  @params sid - The statement
+ *  @returns {bool} - true when it refused */
+export func gr_refuse_dassign(s: *GenFuncState, sid: int64) -> bool {
+    if !gr_on(s) { return false }
+    a: *Ast = (*(*s).ctx).ast
+    st: StmtNode = vec_get((*a).stmts, sid)
+    stores: *Map<int64, int64> = (*(*(*(*s).ctx).rel_plan).lowering).stores
+    for i in 0..st.c {
+        target: int64 = vec_get((*a).kids, st.b + i)
+        if unwrap_or(map_get(stores, target), snk_lend()) == snk_root_store() {
+            gr_fail(s, "automatic release does not lower a destructuring assignment into an owning place yet")
+            return true
+        }
+    }
+    return false
+}

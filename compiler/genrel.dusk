@@ -31,6 +31,14 @@
 @import ownsumkeys
 @import ownsumdata
 
+/** Fails the build at the statement being lowered, its location first
+ *  @params s - The function state
+ *  @params msg - What is refused, or the internal error
+ *  @returns {void} - Records the fault */
+export func gr_fail(s: *GenFuncState, msg: string) -> void {
+    emit_error((*s).module, genctx_loc_text((*s).ctx, (*s).cur_lo) + ": " + msg)
+}
+
 /** Hands codegen the release plan of a build that asked for automatic release
  *  @params ctx - The codegen context
  *  @params plan - The plan, its errors and refusals already empty
@@ -66,7 +74,7 @@ export func gr_begin(s: *GenFuncState, name: string, block: int64, lo: int64) ->
     ctx: *GenCtx = (*s).ctx
     if !(*ctx).is_release || genctx_loc_is_std(ctx, lo) { return }
     if !map_has((*ctx).rel_bodies, name) {
-        emit_error((*s).module, "internal: automatic release has no plan for '" + name + "'")
+        gr_fail(s, "internal: automatic release has no plan for '" + name + "'")
         return
     }
     body: RelBody = vec_get((*(*ctx).rel_plan).bodies, unwrap_or(map_get((*ctx).rel_bodies, name), 0))
@@ -83,7 +91,7 @@ export func gr_begin_lambda(s: *GenFuncState, block: int64, lo: int64) -> void {
     ctx: *GenCtx = (*s).ctx
     if !(*ctx).is_release || genctx_loc_is_std(ctx, lo) { return }
     if !map_has((*ctx).rel_lambdas, block) {
-        emit_error((*s).module, "internal: automatic release finds no lambda for a body block")
+        gr_fail(s, "internal: automatic release finds no lambda for a body block")
         return
     }
     gr_begin(s, own_sum_lambda_key(unwrap_or(map_get((*ctx).rel_lambdas, block), 0)), block, lo)
@@ -121,7 +129,7 @@ export func gr_join_params(s: *GenFuncState) -> void {
 // One owned parameter: a method's receiver has no slot of its own to zero
 func gr_join_param(s: *GenFuncState, key: string, name: string, t: int64) -> void {
     if str_eq(name, "self") {
-        emit_error((*s).module, "automatic release does not lower a method that takes its receiver yet")
+        gr_fail(s, "automatic release does not lower a method that takes its receiver yet")
         return
     }
     gr_push(s, key, -1, name, t)
@@ -164,7 +172,7 @@ func gr_join_key(s: *GenFuncState, key: string, name: string) -> void {
 func gr_push(s: *GenFuncState, key: string, leaf: int64, name: string, t: int64) -> void {
     found, lv := gs_lookup(s, name)
     if !found {
-        emit_error((*s).module, "internal: automatic release finds no slot for '" + name + "'")
+        gr_fail(s, "internal: automatic release finds no slot for '" + name + "'")
         return
     }
     if !gr_type_agrees(s, lv.ty, t, name) { return }
@@ -179,7 +187,7 @@ func gr_type_agrees(s: *GenFuncState, slot_ty: int64, t: int64, name: string) ->
     mut owned: int64 = -1
     if t >= 0 { owned = gg_cty((*s).ctx, t) }
     if owned >= 0 && cty_equiv(genctx_ctys((*s).ctx), owned, slot_ty) { return true }
-    emit_error((*s).module, "internal: automatic release reads '" + name + "' as another type than its slot holds")
+    gr_fail(s, "internal: automatic release reads '" + name + "' as another type than its slot holds")
     return false
 }
 
@@ -211,7 +219,7 @@ export func gr_check_end(s: *GenFuncState, depth: int64, site: int64) -> void {
 export func gr_check_exit(s: *GenFuncState, depth: int64, kind: int64) -> void {
     if !gr_on(s) { return }
     if kind == xt_try() {
-        emit_error((*s).module, "internal: a try reached automatic release, which refuses a body that uses try")
+        gr_fail(s, "internal: a try reached automatic release, which refuses a body that uses try")
         return
     }
     lowering: *RelLowering = gr_lowering(s)
@@ -269,9 +277,7 @@ func gr_same(x: *Vector<RelRelease>, y: *Vector<RelRelease>) -> bool {
 }
 
 func gr_differs(s: *GenFuncState, mine: *Vector<RelRelease>, listed: *Vector<RelRelease>, what: string) -> void {
-    loc: string = genctx_loc_text((*s).ctx, (*s).cur_lo)
-    msg: string = "internal: automatic release at " + loc + ", " + what + ": codegen runs [" + gr_text(s, mine) + "] where the release plan lists [" + gr_text(s, listed) + "]"
-    emit_error((*s).module, msg)
+    gr_fail(s, "internal: automatic release at " + what + " runs [" + gr_text(s, mine) + "] where the release plan lists [" + gr_text(s, listed) + "]")
 }
 
 // A list as the message prints it: each binding by its spelling and leaf, each defer by
@@ -316,12 +322,37 @@ export func gr_release(s: *GenFuncState, action: ExitAction, kind: int64) -> voi
     }
     call: string = gg_call_text((*s).module, ctx, t, ptr, loc)
     if str_len(call) == 0 {
-        emit_error((*s).module, "internal: '" + action.name + "' is owned and its type has no release")
+        gr_fail(s, "internal: '" + action.name + "' is owned and its type has no release")
         return
     }
+    kind: int64 = gg_kind(ctx, t)
+    is_tested: bool = kind == rf_text() || kind == rf_pointee()
+    mut done: int64 = -1
+    if is_tested { done = gr_null_open(s, ptr) }
     line((*s).fb, call)
+    if is_tested { gr_null_close(s, done) }
     ll: string = gg_ll(ctx, t)
     store((*s).fb, ll, gen_zero_text(ll), ptr)
+}
+
+// The inline test in front of a string's or a managed pointer's release: a zero data
+// word, a moved or freed slot, skips the call. The word sits first in both layouts
+func gr_null_open(s: *GenFuncState, ptr: string) -> int64 {
+    fb: *FuncBuilder = (*s).fb
+    word: string = next_tmp(fb)
+    fb_load(fb, word, "ptr", ptr)
+    is_null: string = next_tmp(fb)
+    op2(fb, is_null, "icmp eq", "ptr", word, "null")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, is_null, branch_label(done), branch_label(go))
+    place_label(fb, go)
+    return done
+}
+
+func gr_null_close(s: *GenFuncState, done: int64) -> void {
+    br((*s).fb, branch_label(done))
+    place_label((*s).fb, done)
 }
 
 // The leaves of a tuple type, nested tuples flattened depth first, as the plan numbers
@@ -357,7 +388,7 @@ func gr_leaf_ptr(s: *GenFuncState, slot: string, t: int64, leaf: int64) -> strin
     types: *Vector<int64> = alloc(vec_new())
     gr_leaves((*gg_ot((*s).ctx)).ty, t, "", paths, types)
     if leaf >= vec_len(paths) {
-        emit_error((*s).module, "internal: automatic release finds no leaf " + int_to_string(leaf) + " in its binding")
+        gr_fail(s, "internal: automatic release finds no leaf " + int_to_string(leaf) + " in its binding")
         return slot
     }
     d: string = next_tmp((*s).fb)
