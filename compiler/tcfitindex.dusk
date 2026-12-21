@@ -42,8 +42,9 @@ func open_element(a: *Ast, id: int64) -> bool {
     if e.kind == xk_float() { return e.b < 0 }
     if e.kind == xk_unary() && e.a == uop_neg() {
         inner: ExprNode = vec_get((*a).exprs, e.b)
-        return inner.kind == xk_float() && inner.b < 0
+        if inner.kind == xk_float() && inner.b < 0 { return true }
     }
+    if e.kind == xk_unary() || e.kind == xk_binary() { return open_arith_read(a, id) }
     if e.kind == xk_array() { return open_array(a, e) }
     if e.kind == xk_index() { return open_sequence(a, id) }
     if e.kind != xk_tuple() { return false }
@@ -180,8 +181,9 @@ export func index_base_target(tc: *TypeChecker, e: ExprNode, target: int64) -> i
 }
 
 /** Whether a type fixes the layout of an element held as it: a sized integer or float, a
- *  char, a rune, a bool, a string, or a tuple, an array, or a slice of such. The width a
- *  lone literal takes, and a type the pass has not settled, narrow nothing
+ *  char, a rune, a bool, a string, an array or a slice of such, or a tuple whose members
+ *  each fix their layout. The width a lone literal takes, and a type the pass has not
+ *  settled, narrow nothing
  *  @params t - The type arena
  *  @params id - The type
  *  @returns {bool} - True when the type fixes the layout */
@@ -192,7 +194,23 @@ export func narrows_to(t: *TyArena, id: int64) -> bool {
     if n.kind == tyk_array() || n.kind == tyk_slice() { return narrows_to(t, n.a) }
     if n.kind != tyk_tuple() { return false }
     for i in 0..n.len {
-        if !narrows_to(t, vec_get((*t).kids, n.off + i)) { return false }
+        if !member_fixed(t, vec_get((*t).kids, n.off + i)) { return false }
+    }
+    return true
+}
+
+// Whether a tuple member fixes its layout. A struct, an enum, a pointer, a function, and
+// every other type no literal is written at is held as it is, so a tuple pairing one
+// with an open number is still built at the target, the number narrowed and the rest
+// copied; only an open width and an unsettled type leave the member undecided
+func member_fixed(t: *TyArena, id: int64) -> bool {
+    n: TyNode = ty_get(t, id)
+    if n.kind == tyk_int() || n.kind == tyk_float() { return n.w != 0 }
+    if n.kind == tyk_unknown() { return false }
+    if n.kind == tyk_array() || n.kind == tyk_slice() { return member_fixed(t, n.a) }
+    if n.kind != tyk_tuple() { return true }
+    for i in 0..n.len {
+        if !member_fixed(t, vec_get((*t).kids, n.off + i)) { return false }
     }
     return true
 }
@@ -232,6 +250,47 @@ export func narrow_branch_value(tc: *TypeChecker, id: int64, target: int64) -> v
     if k != tyk_slice() && k != tyk_array() { return }
     if !narrows_to(t, elem_of(t, target)) { return }
     narrow_sequence(tc, id, target)
+}
+
+/** Whether an arithmetic expression has no width of its own and holds a read out of an
+ *  open literal: a negation of such an operand, or an operator of the literal class over
+ *  operands that are literals, reads of open literals, or such expressions, the left
+ *  alone deciding for a shift and a power
+ *  @params a - The AST
+ *  @params id - The expression
+ *  @returns {bool} - True when the expression's operands land where its value does */
+export func open_arith_read(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_unary() && e.a == uop_neg() { return open_operand(a, e.b) && reads_operand(a, e.b) }
+    if e.kind != xk_binary() || !literal_class_binop(e.a) { return false }
+    if !open_operand(a, e.b) { return false }
+    if !keeps_right(e.a) { return reads_operand(a, e.b) }
+    if !open_operand(a, e.c) { return false }
+    return reads_operand(a, e.b) || reads_operand(a, e.c)
+}
+
+/** Whether an operator's right operand is a value of its result, as it is for every
+ *  operator of the class but a shift's amount and a power's exponent
+ *  @params op - The binary operator
+ *  @returns {bool} - True when the right operand computes at the result's type */
+export func keeps_right(op: int64) -> bool {
+    return op != bop_shl() && op != bop_shr() && op != bop_pow()
+}
+
+// Whether an operand carries no width: a literal of the class, a read out of an open
+// literal, or an arithmetic expression over such operands
+func open_operand(a: *Ast, id: int64) -> bool {
+    if literal_class(a, id) { return true }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() { return open_sequence(a, e.a) }
+    return open_arith_read(a, id)
+}
+
+// Whether an operand is or holds a read out of an open literal
+func reads_operand(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() { return open_sequence(a, e.a) }
+    return open_arith_read(a, id)
 }
 
 /** Whether an open sequence reads out of a literal: it is an index or a range slice, or
