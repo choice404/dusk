@@ -61,10 +61,11 @@ export func owno_flow_expr(f: *OwnoFlow, id: int64) -> void {
         owno_member_read(f, id)
         return
     }
-    // An index runs before its base, as a range's bounds do
+    // An index runs before its base, as a range's bounds do; a range slices the base
+    // whole, so the base is read as a value rather than on the way to one element
     if s == xs_index() {
         owno_flow_expr(f, e.b)
-        owno_member_base(f, e.a)
+        if own_expr_shape(vec_get((*module).exprs, e.b).kind) != xs_range() { owno_member_base(f, e.a) }
         owno_flow_expr(f, e.a)
         owno_member_read(f, id)
         return
@@ -112,7 +113,10 @@ func flow_blocks(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
 // keeps the value each capture holds there, which the walk notes
 func flow_captures(f: *OwnoFlow, id: int64) -> void {
     captured: *Vector<string> = unwrap_or(map_get((*(*(*f).ctx).env).captures, id), own_dset_empty())
-    for i in 0..vec_len(captured) { owno_use_key(f, id, vec_get(captured, i)) }
+    for i in 0..vec_len(captured) {
+        owno_use_key(f, id, vec_get(captured, i))
+        owno_member_captured(f, id, vec_get(captured, i))
+    }
     owno_note_captures(f, id, captured)
 }
 
@@ -133,7 +137,8 @@ func flow_list(f: *OwnoFlow, offset: int64, count: int64, stride: int64) -> void
 // the name without a value, and every view derived from it ends
 func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     ownx_freed_operands(f, id)
-    owno_flow_expr(f, e.a)
+    flow_callee(f, id, e)
+    free_operand(f, id)
     // A variant's payloads make one value, held as a literal's members are
     if owno_is_constructor((*f).ctx, id) { owno_flow_members(f, e.b, e.c, 1, "__payload$@") }
     else { flow_list(f, e.b, e.c, 1) }
@@ -163,6 +168,36 @@ func flow_call(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
     if is_free { how = ow_free() }
     // The event sits at the call's last byte, after the reads its operand makes
     owno_event(f, key, e.hi - 1, how, owno_src(ctx, id))
+}
+
+// A method is handed its receiver whole, so the receiver is read as a value is, not only
+// on the way to a member; any other callee is walked as the expression it is
+func flow_callee(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    callee: ExprNode = vec_get((*module).exprs, e.a)
+    if own_expr_shape(callee.kind) != xs_field() || own_arg_for_param((*(*f).ctx).env, id, 0) != callee.a {
+        owno_flow_expr(f, e.a)
+        return
+    }
+    ownx_freed_base(f, callee.a)
+    owno_flow_expr(f, callee.a)
+    ownx_freed_value(f, e.a)
+}
+
+// A free of a pointer whole, free(p) or free(move(p)), reads none of the storage it points
+// to, so a member taken out of that storage is not read through it
+func free_operand(f: *OwnoFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*(*f).ctx).env
+    names: *Map<string, string> = (*(*f).ctx).node.builtin_names
+    base: string = own_sum_builtin_name(names, own_callee_name(env, id))
+    if !str_eq(base, "free") && !str_eq(base, "debug_free") { return }
+    argument: int64 = own_arg_for_param(env, id, 0)
+    if argument < 0 { return }
+    owno_member_base(f, argument)
+    if own_expr_shape(vec_get((*(*env).ast).exprs, argument).kind) != xs_call() { return }
+    if !str_eq(own_sum_builtin_name(names, own_callee_name(env, argument)), "move") { return }
+    moved: int64 = own_arg_for_param(env, argument, 0)
+    if moved >= 0 { owno_member_base(f, moved) }
 }
 
 // A place moved or freed is a write of that place, and holds no value until a store

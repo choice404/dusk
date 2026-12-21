@@ -27,7 +27,7 @@ export func owno_member_key(place: OwnPlace) -> string {
 /** Holds a member moved out of storage a view reaches through a pointer, move((*r).b)
  *  with r a parameter or a view: the caller, or the owner the view reads, still holds the
  *  place and reads it after, so a store must put a value back before the view's binding
- *  ends or the body exits
+ *  ends, the view takes another value, or the body exits
  *  @params f - The walk
  *  @params argument - The moved place
  *  @returns {void} - Marks the place owed in the walk */
@@ -75,22 +75,46 @@ func frame_only(m: OwnMode) -> bool {
     return true
 }
 
-/** A store puts a value back into a member moved out through a borrowed handle, at the
- *  member itself or at a place that holds it, *r = ... for (*r).b
+/** A store puts a value back into a member taken out, at the member itself or at a
+ *  place that holds it, *r = ... for (*r).b, or (*o).inner = ... for (*(*o).inner).name,
+ *  whose old storage the place no longer reaches
  *  @params f - The walk
  *  @params target - The written place
  *  @returns {void} - Clears the moved marks the store covers */
 export func owno_reseat(f: *OwnoFlow, target: int64) -> void {
-    ok, place := own_env_place((*(*f).ctx).env, target)
+    env: *OwnModeEnv = (*(*f).ctx).env
+    ok, place := own_env_place(env, target)
     if !ok { return }
     text: string = owno_member_key(place)
     keys: *Vector<string> = moved_members(f)
     for i in 0..vec_len(keys) {
         key: string = vec_get(keys, i)
-        if str_eq(key, text) || starts_with(key, text + ".") || starts_with(key, text + "[") {
+        if str_eq(key, text) || starts_with(key, text + ".") || starts_with(key, text + "[") || covers(env, place, owno_member_place_of(f, key)) {
             map_remove((*f).state.moved, key)
         }
     }
+}
+
+// Whether a written place is the start of a marked one, step for step. A computed index
+// may name another element than the mark's, so a place with one covers nothing here
+func covers(env: *OwnModeEnv, written: OwnPlace, marked: int64) -> bool {
+    if marked < 0 || vec_len(written.steps) == 0 || has_computed(written) { return false }
+    ok, place := own_env_place(env, marked)
+    if !ok || !str_eq(place.root, written.root) || vec_len(written.steps) > vec_len(place.steps) { return false }
+    for i in 0..vec_len(written.steps) {
+        a: OwnStep = vec_get(written.steps, i)
+        b: OwnStep = vec_get(place.steps, i)
+        if a.kind != b.kind || a.idx != b.idx || !str_eq(a.name, b.name) { return false }
+    }
+    return true
+}
+
+func has_computed(place: OwnPlace) -> bool {
+    for i in 0..vec_len(place.steps) {
+        step: OwnStep = vec_get(place.steps, i)
+        if step.kind == pe_elem() && step.idx < 0 { return true }
+    }
+    return false
 }
 
 // The members the walk holds as moved out through a borrowed handle
@@ -144,6 +168,22 @@ func report_unreseated(f: *OwnoFlow, argument: int64, exit: string) -> void {
         return
     }
     owno_at(ctx, argument, f"moving {text} takes a member out of storage '{root}' borrows from the caller, who reads it again after this call, and {exit} without putting one back; {fix}")
+}
+
+/** Ends the put back a view owes when the view takes another value: no store through
+ *  it reaches the storage it took the member from after that
+ *  @params f - The walk
+ *  @params mark - The member's mark
+ *  @params key - The view's binding
+ *  @params at - The assignment's offset
+ *  @returns {void} - Reports the owed put back once */
+export func owno_member_reassigned(f: *OwnoFlow, mark: string, key: string, at: int64) -> void {
+    argument: int64 = unwrap_or(map_get((*f).origins, mark), -1)
+    if argument < 0 || (*f).state.is_dead { return }
+    ctx: *OwnoCtx = (*f).ctx
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, argument).lo
+    report_unreseated(f, argument, f"'{owno_name(key)}' is given another value at {owno_line((*ctx).files, lo, at)}")
+    map_remove((*f).origins, mark)
 }
 
 // A view's derivation without the view's own name, for naming what it reads
