@@ -16,6 +16,7 @@
 @import std.string
 @import std.vector
 @import std.map
+@import std.functional.maybe
 @import ast
 @import ty
 @import litclass
@@ -23,16 +24,18 @@
 @import tcown
 @import tcfit
 
-// Whether a value is a match or an if, whose branch tails are the value. A try yields a
-// member of its operand, never a literal's row, so it is neither
-func reads_through_branches(e: ExprNode) -> bool {
+/** Whether a value is a match or an if, whose branch tails are the value. A try yields a
+ *  member of its operand, never a literal's row, so it is neither
+ *  @params e - The value's node
+ *  @returns {bool} - True for a branch value */
+export func reads_through_branches(e: ExprNode) -> bool {
     if e.kind == xk_try() { return false }
     return e.kind == xk_match() || e.kind == xk_ifexpr()
 }
 
 // Whether an element is written with no width: an integer of the literal class, an
-// unsuffixed float literal or a negated one, a nested open literal, or a tuple holding
-// a member that is one
+// unsuffixed float literal or a negated one, a nested open literal or a read out of one,
+// or a tuple holding a member that is one
 func open_element(a: *Ast, id: int64) -> bool {
     if literal_class(a, id) { return true }
     e: ExprNode = vec_get((*a).exprs, id)
@@ -42,6 +45,7 @@ func open_element(a: *Ast, id: int64) -> bool {
         return inner.kind == xk_float() && inner.b < 0
     }
     if e.kind == xk_array() { return open_array(a, e) }
+    if e.kind == xk_index() { return open_sequence(a, id) }
     if e.kind != xk_tuple() { return false }
     for i in 0..e.b {
         if open_element(a, vec_get((*a).kids, e.a + i)) { return true }
@@ -78,58 +82,95 @@ export func open_sequence(a: *Ast, id: int64) -> bool {
     return seen
 }
 
+/** Whether a value holds a read out of an open literal: an open sequence that reads one,
+ *  or a branch with such a tail beside typed ones
+ *  @params a - The AST
+ *  @params id - The value
+ *  @returns {bool} - True when one of the value's tails reads an open literal */
+export func holds_open_read(a: *Ast, id: int64) -> bool {
+    if open_sequence(a, id) { return reads_open_literal(a, id) }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if !reads_through_branches(e) { return false }
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 && holds_open_read(a, tail) { return true }
+    }
+    return false
+}
+
+// Whether a base an index reads holds an open literal: one built of open literals and
+// reads alone, or a branch with an open tail beside typed ones
+func holds_open_tail(a: *Ast, id: int64) -> bool {
+    if open_sequence(a, id) { return true }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if !reads_through_branches(e) { return false }
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 && holds_open_tail(a, tail) { return true }
+    }
+    return false
+}
+
 /** Ranges the open literal an index or a range slice reads against the type the read
- *  lands in, and on the ground pass records the type each node on the way is built at
+ *  lands in, and on the ground pass records the type each node on the way is built at.
+ *  A branch base with typed tails beside the open ones is built at the read's type only
+ *  where every typed tail already holds that element; elsewhere its slot converts each
+ *  element as a value, and the ranging is what keeps the literal's elements whole
  *  @params tc - The checker
  *  @params id - The index
  *  @params e - Its node
  *  @params target - The type the read value is held as */
 export func check_index_lit_fits(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> void {
-    if !open_sequence((*tc).ast, e.a) { return }
+    a: *Ast = (*tc).ast
+    if !holds_open_tail(a, e.a) { return }
     seq: int64 = index_base_target(tc, e, target)
     if seq < 0 { return }
     check_lit_fits_target(tc, e.a, seq)
     if !(*tc).types_only || !narrows_to((*tc).ty, elem_of((*tc).ty, seq)) { return }
+    if !open_sequence(a, e.a) && !typed_tails_hold(tc, e.a, seq) { return }
     narrow_index(tc, id, e, target)
 }
 
-/** Ranges the literals a higher order builtin's collection holds against the callback
- *  parameter each element is handed to: through an index or a range slice, which the
- *  ground pass then narrows to that parameter, and through the tails of an if or a match.
- *  A literal written as the collection itself is left to the builtin's own callback rule,
- *  and a collection whose own type fixes its elements, a typed branch beside the read
- *  among them, is read at that type, so it hands no target on
+/** Whether every typed tail of a branch, at any depth of branches, already holds the
+ *  element seq holds, so building the open tails at it leaves the slot one layout. Ground
+ *  pass only, where a typed tail has the type the pass recorded
  *  @params tc - The checker
- *  @params name - The builtin
- *  @params arg_off - The argument slice offset
- *  @params arg_len - The argument count
- *  @params arg_tys - The argument types */
-export func check_hof_index_fits(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> void {
+ *  @params id - The branch
+ *  @params seq - The sequence the branch is read as
+ *  @returns {bool} - True when the open tails can be built at seq's element */
+export func typed_tails_hold(tc: *TypeChecker, id: int64, seq: int64) -> bool {
     a: *Ast = (*tc).ast
-    coll_id: int64 = vec_get((*a).kids, arg_off)
-    if vec_get((*a).exprs, coll_id).kind == xk_array() { return }
-    if narrows_to((*tc).ty, vec_get(arg_tys, 0)) { return }
-    param: int64 = hof_elem_param(tc, name, arg_len, arg_tys)
-    if param < 0 { return }
-    check_lit_fits_target(tc, coll_id, ty_slice((*tc).ty, param))
+    e: ExprNode = vec_get((*a).exprs, id)
+    if !reads_through_branches(e) { return false }
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 && !tail_holds(tc, tail, seq) { return false }
+    }
+    return true
 }
 
-// The callback parameter a builtin hands each element to, the second for fold and the
-// first for the others, or -1 when the last argument is no function that takes one
-func hof_elem_param(tc: *TypeChecker, name: string, arg_len: int64, arg_tys: *Vector<int64>) -> int64 {
-    if arg_len < 2 { return -1 }
+// Whether one tail is open, a branch whose typed tails hold seq's element, or typed as a
+// sequence of that element
+func tail_holds(tc: *TypeChecker, id: int64, seq: int64) -> bool {
+    a: *Ast = (*tc).ast
+    if open_sequence(a, id) { return true }
+    if reads_through_branches(vec_get((*a).exprs, id)) { return typed_tails_hold(tc, id, seq) }
     t: *TyArena = (*tc).ty
-    fn: TyNode = ty_get(t, vec_get(arg_tys, arg_len - 1))
-    mut index: int64 = 0
-    if str_eq(name, "fold") { index = 1 }
-    if fn.kind != tyk_func() || fn.len <= index { return -1 }
-    return vec_get((*t).kids, fn.off + index)
+    held: int64 = unwrap_or(map_get((*tc).ground_tys, id), -1)
+    if held < 0 { return false }
+    k: int64 = ty_get(t, held).kind
+    if k != tyk_slice() && k != tyk_array() { return false }
+    return elem_of(t, held) == elem_of(t, seq)
 }
 
-// The sequence an index's base is ranged against: a slice of the read value's type for
-// an element read, a slice of the target's element for a range slice, or -1 when a range
-// slice lands in no sequence
-func index_base_target(tc: *TypeChecker, e: ExprNode, target: int64) -> int64 {
+/** The sequence an index's base is ranged against: a slice of the read value's type for
+ *  an element read, a slice of the target's element for a range slice, or -1 when a range
+ *  slice lands in no sequence
+ *  @params tc - The checker
+ *  @params e - The index node
+ *  @params target - The type the read value is held as
+ *  @returns {int64} - The sequence type, or -1 */
+export func index_base_target(tc: *TypeChecker, e: ExprNode, target: int64) -> int64 {
     t: *TyArena = (*tc).ty
     idx: ExprNode = vec_get((*(*tc).ast).exprs, e.b)
     if idx.kind != xk_range() { return ty_slice(t, target) }
@@ -138,10 +179,13 @@ func index_base_target(tc: *TypeChecker, e: ExprNode, target: int64) -> int64 {
     return ty_slice(t, n.a)
 }
 
-// Whether a type fixes the layout of an element held as it: a sized integer or float, a
-// char, a rune, a bool, a string, or a tuple, an array, or a slice of such. The width a
-// lone literal takes, and a type the pass has not settled, narrow nothing
-func narrows_to(t: *TyArena, id: int64) -> bool {
+/** Whether a type fixes the layout of an element held as it: a sized integer or float, a
+ *  char, a rune, a bool, a string, or a tuple, an array, or a slice of such. The width a
+ *  lone literal takes, and a type the pass has not settled, narrow nothing
+ *  @params t - The type arena
+ *  @params id - The type
+ *  @returns {bool} - True when the type fixes the layout */
+export func narrows_to(t: *TyArena, id: int64) -> bool {
     n: TyNode = ty_get(t, id)
     if n.kind == tyk_int() || n.kind == tyk_float() { return n.w != 0 }
     if n.kind == tyk_char() || n.kind == tyk_rune() || n.kind == tyk_bool() || n.kind == tyk_str() { return true }
@@ -190,9 +234,12 @@ export func narrow_branch_value(tc: *TypeChecker, id: int64, target: int64) -> v
     narrow_sequence(tc, id, target)
 }
 
-// Whether an open sequence reads out of a literal: it is an index or a range slice, or
-// a branch with a tail that is
-func reads_open_literal(a: *Ast, id: int64) -> bool {
+/** Whether an open sequence reads out of a literal: it is an index or a range slice, or
+ *  a branch with a tail that is
+ *  @params a - The AST
+ *  @params id - An open sequence
+ *  @returns {bool} - True when it reads */
+export func reads_open_literal(a: *Ast, id: int64) -> bool {
     e: ExprNode = vec_get((*a).exprs, id)
     if e.kind == xk_index() { return true }
     if !reads_through_branches(e) { return false }
@@ -203,9 +250,14 @@ func reads_open_literal(a: *Ast, id: int64) -> bool {
     return false
 }
 
-// The type an open sequence is built at when each element is held as seq's element,
-// recorded for the node and every node under it; -1 for a node that is no such sequence
-func narrow_sequence(tc: *TypeChecker, id: int64, seq: int64) -> int64 {
+/** The type an open sequence is built at when each element is held as seq's element,
+ *  recorded on the ground pass for the node and every node under it; the surface pass
+ *  answers the type and records nothing
+ *  @params tc - The checker
+ *  @params id - The sequence
+ *  @params seq - The sequence type it is held as
+ *  @returns {int64} - The built type, or -1 for a node that is no such sequence */
+export func narrow_sequence(tc: *TypeChecker, id: int64, seq: int64) -> int64 {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, id)
     if e.kind == xk_array() { return narrow_array(tc, id, e, elem_of((*tc).ty, seq)) }
@@ -214,9 +266,9 @@ func narrow_sequence(tc: *TypeChecker, id: int64, seq: int64) -> int64 {
     return narrow_branches(tc, id, e, seq)
 }
 
-// An if or a match narrowed tail by tail. Its values agree, so it takes the type its
-// first one narrows to, as a slice when any tail is one, since an array converts into a
-// slice slot and a slice into no array slot
+// An if or a match narrowed tail by tail, a typed tail keeping the type the pass gave
+// it. Its values agree, so it takes the type its first one is built at, as a slice when
+// any tail is one, since an array converts into a slice slot and a slice into no array
 func narrow_branches(tc: *TypeChecker, id: int64, e: ExprNode, seq: int64) -> int64 {
     a: *Ast = (*tc).ast
     t: *TyArena = (*tc).ty
@@ -225,7 +277,8 @@ func narrow_branches(tc: *TypeChecker, id: int64, e: ExprNode, seq: int64) -> in
     for i in 0..branch_count(a, e) {
         tail: int64 = branch_tail_at(a, e, i)
         if tail >= 0 {
-            tail_ty: int64 = narrow_sequence(tc, tail, seq)
+            mut tail_ty: int64 = narrow_sequence(tc, tail, seq)
+            if tail_ty < 0 && (*tc).types_only { tail_ty = unwrap_or(map_get((*tc).ground_tys, tail), -1) }
             if built < 0 { built = tail_ty }
             if tail_ty >= 0 && ty_get(t, tail_ty).kind == tyk_slice() { is_view = true }
         }
@@ -261,10 +314,11 @@ func narrow_rows(tc: *TypeChecker, e: ExprNode, elem: int64) -> int64 {
     return row
 }
 
-// Records a narrowed type as a node's ground type and answers it; -1 records nothing
+// Records a narrowed type as a node's ground type on the ground pass and answers it; -1
+// records nothing
 func record_narrowed(tc: *TypeChecker, id: int64, ty: int64) -> int64 {
     if ty < 0 { return -1 }
-    map_put((*tc).ground_tys, id, ty)
+    if (*tc).types_only { map_put((*tc).ground_tys, id, ty) }
     return ty
 }
 
@@ -272,6 +326,7 @@ func record_narrowed(tc: *TypeChecker, id: int64, ty: int64) -> int64 {
 // read again rather than taken from a caller's copy, so the write puts back no field the
 // walk changed in between
 func mark_narrowed(tc: *TypeChecker, id: int64) -> void {
+    if !(*tc).types_only { return }
     a: *Ast = (*tc).ast
     mut n: ExprNode = vec_get((*a).exprs, id)
     if n.d == lit_narrowed() { return }

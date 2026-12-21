@@ -1,0 +1,147 @@
+/** tcfitread: the reads out of an open array literal that land somewhere other than a
+ *  typed place directly. A higher order builtin hands each element of its collection to
+ *  the callback, so the callback's parameter is where an element lands, and filter and
+ *  reduce yield the collection's own elements, so their result is read at the type the
+ *  collection is built at. An arithmetic operation whose operands carry no width computes
+ *  at the type of the place its value lands in, so a read among its operands lands there
+ *  too. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import ty
+@import litclass
+@import tcstate
+@import tcown
+@import tcfit
+@import tcfitindex
+
+/** Ranges the reads out of open literals a higher order builtin's collection holds
+ *  against the callback parameter each element is handed to, through the tails of an if
+ *  or a match, and answers the argument types with the collection's replaced by the type
+ *  the builtin reads it at, so filter and reduce, which yield its elements, yield that
+ *  type. A literal written as the collection or as a branch's tail is the builtin's own
+ *  callback rule's, and a collection whose own type fixes its elements, a typed branch
+ *  beside the read among them, is read at that type and hands no target on
+ *  @params tc - The checker
+ *  @params name - The builtin
+ *  @params arg_off - The argument slice offset
+ *  @params arg_len - The argument count
+ *  @params arg_tys - The argument types
+ *  @returns {int64} - The type the builtin reads the collection at, or -1 for its own */
+export func check_hof_index_fits(tc: *TypeChecker, name: string, arg_off: int64, arg_len: int64, arg_tys: *Vector<int64>) -> int64 {
+    a: *Ast = (*tc).ast
+    coll_id: int64 = vec_get((*a).kids, arg_off)
+    if vec_get((*a).exprs, coll_id).kind == xk_array() { return -1 }
+    if narrows_to((*tc).ty, vec_get(arg_tys, 0)) { return -1 }
+    param: int64 = hof_elem_param(tc, name, arg_len, arg_tys)
+    if param < 0 { return -1 }
+    target: int64 = ty_slice((*tc).ty, param)
+    check_hof_reads(tc, coll_id, target)
+    return read_collection(tc, coll_id, target)
+}
+
+// The callback parameter a builtin hands each element to, the second for fold and the
+// first for the others, or -1 when the last argument is no function that takes one
+func hof_elem_param(tc: *TypeChecker, name: string, arg_len: int64, arg_tys: *Vector<int64>) -> int64 {
+    if arg_len < 2 { return -1 }
+    t: *TyArena = (*tc).ty
+    fn: TyNode = ty_get(t, vec_get(arg_tys, arg_len - 1))
+    mut index: int64 = 0
+    if str_eq(name, "fold") { index = 1 }
+    if fn.kind != tyk_func() || fn.len <= index { return -1 }
+    return vec_get((*t).kids, fn.off + index)
+}
+
+// Ranges each read a collection holds, through the tails of an if or a match. A literal
+// written as a tail is ranged by the builtin's callback rule, so it is passed over here
+// and every element is refused once
+func check_hof_reads(tc: *TypeChecker, id: int64, target: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_array() { return }
+    if !reads_through_branches(e) {
+        check_lit_fits_target(tc, id, target)
+        return
+    }
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 { check_hof_reads(tc, tail, target) }
+    }
+}
+
+// The type a collection holding a read out of an open literal is built at once each
+// element is held as target's element, recorded on the ground pass; -1 for a collection
+// that holds no such read, or one whose typed tails hold another element
+func read_collection(tc: *TypeChecker, id: int64, target: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    if !holds_open_read(a, id) { return -1 }
+    if !narrows_to((*tc).ty, elem_of((*tc).ty, target)) { return -1 }
+    if !open_sequence(a, id) && !typed_tails_hold(tc, id, target) { return -1 }
+    return narrow_sequence(tc, id, target)
+}
+
+/** A copy of a higher order builtin's argument types with the collection's replaced by
+ *  the type it is read at, or kept where that is -1
+ *  @params tys - The argument types
+ *  @params read_ty - The type check_hof_index_fits answered
+ *  @returns {*Vector<int64>} - A fresh vector of the types the builtin reads */
+export func read_arg_tys(tys: *Vector<int64>, read_ty: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(tys) {
+        if i == 0 && read_ty >= 0 { vec_push(out, read_ty) } else { vec_push(out, vec_get(tys, i)) }
+    }
+    return out
+}
+
+/** Whether an arithmetic expression has no width of its own and holds a read out of an
+ *  open literal: an operator of the literal class over operands that are literals, reads
+ *  of open literals, or such expressions, the left alone deciding for a shift and a power
+ *  @params a - The AST
+ *  @params id - The expression
+ *  @returns {bool} - True when the expression's operands land where its value does */
+export func open_arith_read(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind != xk_binary() || !literal_class_binop(e.a) { return false }
+    if !open_operand(a, e.b) { return false }
+    if !keeps_right(e.a) { return reads_operand(a, e.b) }
+    if !open_operand(a, e.c) { return false }
+    return reads_operand(a, e.b) || reads_operand(a, e.c)
+}
+
+// Whether an operator's right operand is a value of its result, as it is for every
+// operator of the class but a shift's amount and a power's exponent
+func keeps_right(op: int64) -> bool {
+    return op != bop_shl() && op != bop_shr() && op != bop_pow()
+}
+
+// Whether an operand carries no width: a literal of the class, a read out of an open
+// literal, or an arithmetic expression over such operands
+func open_operand(a: *Ast, id: int64) -> bool {
+    if literal_class(a, id) { return true }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() { return open_sequence(a, e.a) }
+    return open_arith_read(a, id)
+}
+
+// Whether an operand is or holds a read out of an open literal
+func reads_operand(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_index() { return open_sequence(a, e.a) }
+    return open_arith_read(a, id)
+}
+
+/** Ranges the operands of an arithmetic expression open_arith_read accepts against the
+ *  place its value lands in, the operation computing at that type: each literal, and each
+ *  read, whose literal the ground pass builds at it, the way `k8 + 300` ranges 300 at the
+ *  uint8 beside it. A shift's amount and a power's exponent are no value of the result
+ *  @params tc - The checker
+ *  @params e - The expression's node
+ *  @params target - The type its value lands in */
+export func check_arith_reads(tc: *TypeChecker, e: ExprNode, target: int64) -> void {
+    check_lit_fits_target(tc, e.b, target)
+    if !keeps_right(e.a) { return }
+    check_lit_fits_target(tc, e.c, target)
+}
