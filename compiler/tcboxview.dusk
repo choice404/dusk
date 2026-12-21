@@ -69,7 +69,8 @@ func names_struct(tc: *TypeChecker, type_id: int64) -> bool {
 
 /** How a value lands in a slot whose written type is or holds an interface: a struct
  *  where the slot expects the interface, at the value, in a branch's tail, or in an
- *  element of an array literal or of an array the slot holds as interfaces
+ *  element of an array literal, a member of a tuple literal, or an element or a member
+ *  of a value the slot holds as interfaces
  *  @params tc - The surface checker
  *  @params value_id - The value expression
  *  @params value_ty - The value's inferred type, or ty_unknown to read its declarations
@@ -97,10 +98,17 @@ func box_lands(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int
         return false
     }
     slot: TyNode = ty_get((*tc).ty, slot_raw)
-    if !names_iface(tc, slot_raw) && slot.kind != tyk_array() { return false }
+    if !names_iface(tc, slot_raw) && slot.kind != tyk_array() && slot.kind != tyk_tuple() { return false }
     if slot.kind == tyk_array() && e.kind == xk_array() {
         for j in 0..e.b {
             if box_lands(tc, vec_get((*a).kids, e.a + j), unknown, slot.a) { return true }
+        }
+        return false
+    }
+    // A tuple literal lands each member in the member of the slot at its position
+    if slot.kind == tyk_tuple() && e.kind == xk_tuple() {
+        for k in 0..e.b {
+            if k < slot.len && box_lands(tc, vec_get((*a).kids, e.a + k), unknown, vec_get((*(*tc).ty).kids, slot.off + k)) { return true }
         }
         return false
     }
@@ -115,13 +123,19 @@ func landed_ty(tc: *TypeChecker, value_id: int64, value_ty: int64) -> int64 {
 }
 
 // Whether a value of one type is boxed in a slot of another: a struct where the slot is
-// an interface, or an array of them where the slot is an array of interfaces
+// an interface, an array of them where the slot is an array of interfaces, or a tuple
+// one of whose members is boxed in the slot's member at its position
 func typed_box_lands(tc: *TypeChecker, held: int64, slot_raw: int64) -> bool {
     if names_iface(tc, slot_raw) { return names_struct(tc, held) }
     if held < 0 { return false }
     value: TyNode = ty_get((*tc).ty, held)
     slot: TyNode = ty_get((*tc).ty, slot_raw)
     if slot.kind == tyk_array() && value.kind == tyk_array() { return typed_box_lands(tc, value.a, slot.a) }
+    if slot.kind != tyk_tuple() || value.kind != tyk_tuple() || slot.len != value.len { return false }
+    kids: *Vector<int64> = (*(*tc).ty).kids
+    for k in 0..slot.len {
+        if typed_box_lands(tc, vec_get(kids, value.off + k), vec_get(kids, slot.off + k)) { return true }
+    }
     return false
 }
 
@@ -301,58 +315,106 @@ func variant_node(tc: *TypeChecker, ename: string, vname: string) -> int64 {
     return -1
 }
 
-/** Whether a written type holds an interface, at the type, an element, a member, a
- *  field, a payload, or behind a pointer, at any depth
+/** Whether a type as written holds an interface, at the type, an element, a member, a
+ *  field, a payload, a type argument, or behind a pointer, at any depth. A generic
+ *  instance is read with its type arguments, which the lowered type no longer keeps
  *  @params tc - The surface checker
- *  @params raw - The type, lowered with its interfaces kept, or -1
+ *  @params written - The AST type, or -1
  *  @returns {bool} - True when a value of it may hold a box */
-export func raw_holds_iface(tc: *TypeChecker, raw: int64) -> bool {
-    return holds_iface_at(tc, raw, alloc(map_new()))
+export func written_holds_iface(tc: *TypeChecker, written: int64) -> bool {
+    return written_holds_at(tc, written, alloc(map_new()), alloc(map_new()))
 }
 
-// Each struct and enum is opened once, so a type that reaches itself through a pointer
-// ends the walk, and a type opened before answers nothing new
-func holds_iface_at(tc: *TypeChecker, raw: int64, seen: *Map<string, int64>) -> bool {
-    if raw < 0 { return false }
-    if names_iface(tc, raw) { return true }
-    arena: *TyArena = (*tc).ty
-    node: TyNode = ty_get(arena, raw)
-    if node.kind == tyk_array() || node.kind == tyk_slice() || node.kind == tyk_ptr() || node.kind == tyk_rawptr() { return holds_iface_at(tc, node.a, seen) }
-    if node.kind == tyk_tuple() {
-        for i in 0..node.len {
-            if holds_iface_at(tc, vec_get((*arena).kids, node.off + i), seen) { return true }
+// The walk over one written type, the names in gens the type parameters of the
+// declaration it was written in, which hold nothing past what the instance's own type
+// arguments hold
+func written_holds_at(tc: *TypeChecker, written: int64, gens: *Map<string, int64>, seen: *Map<string, int64>) -> bool {
+    if written < 0 { return false }
+    a: *Ast = (*tc).ast
+    node: TypeNode = vec_get((*a).types, written)
+    if node.kind == tk_ptr() || node.kind == tk_rawptr() || node.kind == tk_slice() || node.kind == tk_array() || node.kind == tk_collector() { return written_holds_at(tc, node.a, gens, seen) }
+    if node.kind == tk_tuple() {
+        for i in 0..node.b {
+            if written_holds_at(tc, vec_get((*a).kids, node.a + i), gens, seen) { return true }
         }
         return false
     }
-    if node.kind != tyk_named() { return false }
-    name: string = ty_name(arena, raw)
+    if node.kind != tk_named() { return false }
+    for j in 0..node.c {
+        if written_holds_at(tc, vec_get((*a).kids, node.b + j), gens, seen) { return true }
+    }
+    name: string = ast_name(a, node.a)
+    if map_has(gens, name) { return false }
+    // A generic instance a literal wrote without its type arguments may take any of them
+    if node.c == 0 && declares_generics(tc, name) { return true }
+    return named_holds_iface(tc, name, seen)
+}
+
+// Whether a struct or an enum declares type parameters
+func declares_generics(tc: *TypeChecker, name: string) -> bool {
+    a: *Ast = (*tc).ast
+    tables: *SumTables = (*tc).sum_tables
+    struct_id: int64 = unwrap_or(map_get((*tables).struct_idx, name), -1)
+    if struct_id >= 0 { return vec_get((*a).structs, struct_id).generics_len > 0 }
+    enum_id: int64 = unwrap_or(map_get((*tables).enum_idx, name), -1)
+    return enum_id >= 0 && vec_get((*a).enums, enum_id).generics_len > 0
+}
+
+// Whether a value of a named type may hold an interface through what its declaration
+// writes, its type arguments aside. Each declaration is opened once a walk, so a type
+// that reaches itself ends there. A walk that finds none found none in any declaration
+// it opened, so those answers are kept for the next walk, as is every name found to hold one
+func named_holds_iface(tc: *TypeChecker, name: string, seen: *Map<string, int64>) -> bool {
+    if tc_has_iface(tc, name) { return true }
+    known: *Map<string, int64> = (*tc).iface_holders
+    if map_has(known, name) { return unwrap_or(map_get(known, name), 0) == 1 }
     if map_has(seen, name) { return false }
+    isFirst: bool = map_len(seen) == 0
     map_put(seen, name, 1)
-    if tc_has_enum(tc, name) { return payloads_hold_iface(tc, name, seen) }
-    if !tc_has_struct(tc, name) { return false }
-    sigs: *TypeSigs = (*tc).sigtab
-    shape: StructSig = sig_struct(sigs, name)
-    for j in 0..shape.len {
-        field: FieldSig = vec_get((*sigs).fields, shape.off + j)
-        if holds_iface_at(tc, field.raw, seen) { return true }
+    if declared_holds_iface(tc, name, seen) {
+        map_put(known, name, 1)
+        return true
+    }
+    if isFirst {
+        for opened in map_keys(seen) { map_put(known, opened, 0) }
     }
     return false
 }
 
-// Whether a payload of any variant an enum declares holds an interface
-func payloads_hold_iface(tc: *TypeChecker, ename: string, seen: *Map<string, int64>) -> bool {
+// Whether a field of a struct or a payload of an enum's variant holds an interface as
+// written, the declaration's own type parameters holding nothing
+func declared_holds_iface(tc: *TypeChecker, name: string, seen: *Map<string, int64>) -> bool {
     a: *Ast = (*tc).ast
-    enum_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, ename), -1)
+    tables: *SumTables = (*tc).sum_tables
+    struct_id: int64 = unwrap_or(map_get((*tables).struct_idx, name), -1)
+    if struct_id >= 0 {
+        record: StructNode = vec_get((*a).structs, struct_id)
+        gens: *Map<string, int64> = name_set(a, record.generics_off, record.generics_len)
+        for i in 0..record.fields_len {
+            field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, record.fields_off + i))
+            if written_holds_at(tc, field.ty, gens, seen) { return true }
+        }
+        return false
+    }
+    enum_id: int64 = unwrap_or(map_get((*tables).enum_idx, name), -1)
     if enum_id < 0 { return false }
     declared: EnumNode = vec_get((*a).enums, enum_id)
-    for i in 0..declared.variants_len {
-        variant: VariantNode = vec_get((*a).variants, vec_get((*a).kids, declared.variants_off + i))
-        for j in 0..variant.fields_len {
-            field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, variant.fields_off + j))
-            if holds_iface_at(tc, tc_raw_type(tc, field.ty), seen) { return true }
+    enum_gens: *Map<string, int64> = name_set(a, declared.generics_off, declared.generics_len)
+    for j in 0..declared.variants_len {
+        variant: VariantNode = vec_get((*a).variants, vec_get((*a).kids, declared.variants_off + j))
+        for k in 0..variant.fields_len {
+            payload: FieldNode = vec_get((*a).fields, vec_get((*a).kids, variant.fields_off + k))
+            if written_holds_at(tc, payload.ty, enum_gens, seen) { return true }
         }
     }
     return false
+}
+
+// The names a declaration's type parameter list spells
+func name_set(a: *Ast, off: int64, len: int64) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..len { map_put(out, ast_name(a, vec_get((*a).kids, off + i)), 1) }
+    return out
 }
 
 /** Whether a store keeps a box this frame made in a place whose written type may hold
@@ -360,11 +422,12 @@ func payloads_hold_iface(tc: *TypeChecker, ename: string, seen: *Map<string, int
  *  @params tc - The surface checker
  *  @params value_id - The stored value
  *  @params view - How the value lands, view_box when it boxes a struct there
- *  @params slot_raw - The place's written type, lowered with its interfaces kept
+ *  @params place_id - The place stored to
  *  @returns {bool} - True when the place would keep a box of this frame */
-export func store_keeps_box(tc: *TypeChecker, value_id: int64, view: int64, slot_raw: int64) -> bool {
+export func store_keeps_box(tc: *TypeChecker, value_id: int64, view: int64, place_id: int64) -> bool {
     if view == view_box() { return true }
-    return raw_holds_iface(tc, slot_raw) && holds_frame_box(tc, value_id)
+    if (*tc).types_only || !declares_iface(tc) { return false }
+    return written_holds_iface(tc, written_place_ast(tc, place_id)) && holds_frame_box(tc, value_id)
 }
 
 /** Records whether a binding holds a box of this frame: its value boxes a struct as it
@@ -487,7 +550,7 @@ func box_flow_refused(tc: *TypeChecker, source: int64, landed: int64, is_frame: 
 func destination_keeps_box(tc: *TypeChecker, destination: int64) -> bool {
     written: int64 = written_place_ast(tc, destination)
     if written < 0 { return true }
-    return raw_holds_iface(tc, tc_raw_type(tc, written))
+    return written_holds_iface(tc, written)
 }
 
 /** Judges a box a call keeps in a binding: refused past the pass that boxed it, refused
