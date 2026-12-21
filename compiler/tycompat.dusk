@@ -4,12 +4,16 @@
  *  whole value is copied: the value itself, a member of a tuple, and an element of an
  *  array. Nothing converts what is only referred to, a slice's elements, a pointee,
  *  what a collector or a future holds, or a function's parameters and result, and a
- *  slice never stands for an array, since an array's length is part of its type. */
+ *  slice never stands for an array, since an array's length is part of its type.
+ *  Where the arena keeps interfaces by name, a struct stands for an interface it
+ *  implements only as the whole value written at a site, which the lowering boxes
+ *  there; never inside a tuple, an array, a slice, a pointer, or a function type. */
 
 @paradigm procedural
 
 @import std.vector
 @import ty
+@import tynominal
 
 /** Whether a value of type b stands where type a is expected
  *  @params t - The type arena
@@ -17,7 +21,7 @@
  *  @params b - The actual type
  *  @returns {bool} - True when the value converts or already agrees */
 export func compat(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert())
+    return compat_in(t, a, b, true, views_site())
 }
 
 /** Whether two types would agree if an array and a slice stood for each other anywhere
@@ -28,7 +32,7 @@ export func compat(t: *TyArena, a: int64, b: int64) -> bool {
  *  @params b - The actual type
  *  @returns {bool} - True when only an array and a slice keep them apart */
 export func compat_views_anywhere(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert() + views_any_array() + views_any_slice())
+    return compat_in(t, a, b, true, views_site() + views_any_array() + views_any_slice())
 }
 
 /** Whether two types would agree if a slice stood for an array where a whole value is
@@ -39,7 +43,7 @@ export func compat_views_anywhere(t: *TyArena, a: int64, b: int64) -> bool {
  *  @params b - The actual type
  *  @returns {bool} - True when only such a slice keeps them apart */
 export func compat_slice_for_array(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert() + views_top_slice())
+    return compat_in(t, a, b, true, views_site() + views_top_slice())
 }
 
 /** Whether two types would agree if an integer narrowed to a char or a rune where a
@@ -49,7 +53,7 @@ export func compat_slice_for_array(t: *TyArena, a: int64, b: int64) -> bool {
  *  @params b - The actual type
  *  @returns {bool} - True when only such a narrowing keeps them apart */
 export func compat_char_narrow(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert() + views_char_narrow())
+    return compat_in(t, a, b, true, views_site() + views_char_narrow())
 }
 
 /** Whether two types would agree if a *void stood for a pointer below a pointer, a
@@ -59,7 +63,7 @@ export func compat_char_narrow(t: *TyArena, a: int64, b: int64) -> bool {
  *  @params b - The actual type
  *  @returns {bool} - True when only such a *void keeps them apart */
 export func compat_void_inside(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert() + views_void_inside())
+    return compat_in(t, a, b, true, views_site() + views_void_inside())
 }
 
 /** Whether two types would agree if arrays of different lengths stood for each other,
@@ -69,7 +73,7 @@ export func compat_void_inside(t: *TyArena, a: int64, b: int64) -> bool {
  *  @params b - The actual type
  *  @returns {bool} - True when only an array's length keeps them apart */
 export func compat_any_length(t: *TyArena, a: int64, b: int64) -> bool {
-    return compat_in(t, a, b, true, views_convert() + views_any_length())
+    return compat_in(t, a, b, true, views_site() + views_any_length())
 }
 
 /** Whether a value of type b stands where type a is expected, as compat answers, with
@@ -110,7 +114,8 @@ export func compat_unnoted(t: *TyArena, a: int64, b: int64) -> bool {
     voids: *VoidNotes = (*t).voids
     was_on: bool = (*voids).is_on
     (*voids).is_on = false
-    is_ok: bool = compat(t, a, b)
+    // An operand is no site, so nothing boxes a struct beside an interface
+    is_ok: bool = compat_in(t, a, b, true, views_convert())
     (*voids).is_on = was_on
     return is_ok
 }
@@ -152,6 +157,19 @@ func views_top_slice() -> int64 { return 8 }
 func views_any_length() -> int64 { return 16 }
 func views_char_narrow() -> int64 { return 32 }
 func views_void_inside() -> int64 { return 64 }
+// A struct stands for an interface it implements, which the lowering boxes into the
+// interface's two words: set only at the top of a site, where the whole value is written
+func views_box() -> int64 { return 128 }
+
+// The rule at the top of a site: the whole value is copied, and a struct may be boxed
+func views_site() -> int64 { return views_convert() + views_box() }
+
+// The rule one level down inside a value that already exists, a tuple's member and an
+// array's element: copied whole and converted as values, but never boxed, since the
+// box is made where a value is written and an existing aggregate holds its own layout
+func views_member(views: int64) -> int64 {
+    return views & (views_convert() + views_any_array() + views_any_slice() + views_top_slice() + views_any_length() + views_char_narrow() + views_void_inside())
+}
 
 func views_has(views: int64, bit: int64) -> bool {
     return (views & bit) != 0
@@ -179,7 +197,8 @@ func scalar_char_compat(na: TyNode, nb: TyNode, is_value: bool) -> bool {
 
 // An array and a slice of either side: a slice takes an array only where the position
 // converts, and an array takes a slice nowhere. Two arrays agree at one length, their
-// elements under the same rule, since each element of an array is copied whole
+// elements under the same rule, since each element of an array is copied whole, save
+// the box, which no element of an existing array takes
 func seq_compat(t: *TyArena, na: TyNode, nb: TyNode, views: int64) -> bool {
     if na.kind == tyk_slice() && nb.kind == tyk_array() {
         if !views_has(views, views_convert() + views_any_array()) { return false }
@@ -221,7 +240,8 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) ->
     if na.kind == tyk_int() && nb.kind == tyk_char() { return scalar_char_compat(na, nb, is_value) }
     if na.kind == tyk_rune() && nb.kind == tyk_int() { return nb.w == 0 || (is_value && views_has(views, views_char_narrow())) }
     if na.kind == tyk_int() && nb.kind == tyk_rune() { return scalar_char_compat(na, nb, is_value) }
-    if is_seq(na) && is_seq(nb) { return seq_compat(t, na, nb, views) }
+    if na.kind == tyk_named() && nb.kind == tyk_named() { return named_compat(t, a, b, views) }
+    if is_seq(na) && is_seq(nb) { return seq_compat(t, na, nb, views_member(views)) }
     // A *void stands for a pointer, and a pointer for a *void, only as a whole value:
     // the conversion rewrites the one value as it moves. Under a pointer, a slice, a
     // function type, or anything else read in place, a *void is one word where a
@@ -254,7 +274,7 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) ->
     }
     if na.kind == tyk_tuple() && nb.kind == tyk_tuple() && na.len == nb.len {
         for i in 0..na.len {
-            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value, views) { return false }
+            if !compat_in(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i), is_value, views_member(views)) { return false }
         }
         return true
     }
@@ -265,4 +285,13 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) ->
         return compat_in(t, na.a, nb.a, false, views_inside(views))
     }
     return false
+}
+
+// Two different named types. A struct stands for an interface only where the arena keeps
+// interfaces by name, the position boxes, and an impl joins the two. Two interfaces of
+// different declarations never agree, and nothing unboxes an interface into a struct
+func named_compat(t: *TyArena, a: int64, b: int64, views: int64) -> bool {
+    if !(*t).is_nominal || !views_has(views, views_box()) { return false }
+    if !ty_is_iface(t, a) || ty_is_iface(t, b) { return false }
+    return ty_has_impl(t, a, b)
 }
