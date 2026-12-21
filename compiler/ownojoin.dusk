@@ -9,8 +9,9 @@
 @import ownclass
 @import ownleaf
 @import ownodiag
+@import ownojoinsite
+@import ownoread
 @import ownoview
-@import ownsumkeys
 
 /** A binding is released at its end by the one mode it holds, so the values it holds
  *  may not join an owned value with a view: on one path or turn it would release what
@@ -68,59 +69,61 @@ export func owno_joined_binding(ctx: *OwnoCtx, target: int64, value: int64) -> v
     // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
     if leaf_of(owno_mode(ctx, value), om_refused()) >= 0 { return }
     map_put((*ctx).seen, mark, 1)
-    name: string = owno_src(ctx, target)
-    owned_id: int64 = taken_value(ctx, key, value, om_owned())
-    view_id: int64 = taken_value(ctx, key, value, om_borrowed())
-    mut copy: string = "str_dup(...)"
-    if view_id >= 0 { copy = owno_copy_fix(ctx, view_id) }
-    owno_at(ctx, value, f"'{name}' takes an owned value {where_text(ctx, value, owned_id)} and a view {where_text(ctx, value, view_id)}, so on one path or turn it would release what it only views, or keep what it owns; make every value '{name}' takes owned, as in {copy}, or give the owned one a binding of its own")
+    owned: JoinSite = either(owno_join_value(ctx, value, om_owned()), ctx, key, om_owned())
+    view: JoinSite = either(owno_join_value(ctx, value, om_borrowed()), ctx, key, om_borrowed())
+    report_join(ctx, value, owno_src(ctx, target), value, owned, view)
 }
 
-// The value an assignment to a name stores, -1 when no statement assigns it
-func assigned_value(ctx: *OwnoCtx, target: int64) -> int64 {
-    stmts: *Vector<StmtNode> = (*(*(*ctx).env).ast).stmts
-    for i in 0..vec_len(stmts) {
-        s: StmtNode = vec_get(stmts, i)
-        if s.kind == sk_assign() && s.a == target { return s.b }
-    }
-    return -1
+/** Refuses a name a destructuring assignment hands a member when the binding takes an
+ *  owned value in one place and a view in another, once per binding
+ *  @params ctx - The body under judgment
+ *  @params target - The assigned name
+ *  @params value - The destructured value
+ *  @params member - The member the name takes
+ *  @returns {void} - Reports it */
+export func owno_joined_member(ctx: *OwnoCtx, target: int64, value: int64, member: int64) -> void {
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+    mark: string = "joined@" + key
+    if str_len(key) == 0 || map_has((*ctx).seen, mark) || owno_is_param(ctx, target) { return }
+    kind: int64 = owno_join_part_kind(ctx, value, member)
+    if kind != om_owned() && kind != om_borrowed() { return }
+    here: JoinSite = owno_join_part(ctx, value, member, kind)
+    mut other: int64 = om_owned()
+    if kind == om_owned() { other = om_borrowed() }
+    there: JoinSite = owno_join_taken(ctx, key, other)
+    if there.id < 0 { return }
+    map_put((*ctx).seen, mark, 1)
+    if kind == om_owned() { report_join(ctx, target, owno_src(ctx, target), here.id, here, there); return }
+    report_join(ctx, target, owno_src(ctx, target), here.id, there, here)
 }
 
-// A value of one kind the binding takes: this one, or one an assignment of it stores,
-// -1 when none says
-func taken_value(ctx: *OwnoCtx, key: string, value: int64, kind: int64) -> int64 {
-    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
-    if own_tree_whole(owno_mode(ctx, value)).kind == kind { return value }
-    targets: *Vector<int64> = unwrap_or(map_get((*ctx).assigns, key), alloc(vec_new()))
-    for i in 0..vec_len(targets) {
-        target: int64 = vec_get(targets, i)
-        // Reads the declared mode: each whole assignment's own mode names the value it stores, which is what is quoted
-        if unwrap_or(owno_assigned_mode(ctx, target), own_mode_none()).kind == kind { return assigned_value(ctx, target) }
-    }
-    bound: int64 = bound_value(ctx, key)
-    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
-    if bound >= 0 && own_tree_whole(owno_mode(ctx, bound)).kind == kind { return bound }
-    return -1
+// The site the value gives, or the first other place the binding takes that kind
+func either(site: JoinSite, ctx: *OwnoCtx, key: string, kind: int64) -> JoinSite {
+    if site.id >= 0 { return site }
+    return owno_join_taken(ctx, key, kind)
 }
 
-// The value a let binds to a name, -1 when no let binds it
-func bound_value(ctx: *OwnoCtx, key: string) -> int64 {
-    module: *Ast = (*(*ctx).env).ast
-    for i in 0..vec_len((*module).stmts) {
-        s: StmtNode = vec_get((*module).stmts, i)
-        if s.kind != sk_let() || s.b != 1 || s.c < 0 { continue }
-        decl: int64 = vec_get((*module).kids, s.a)
-        if str_eq(own_sum_bind_key(module, ast_name(module, vec_get((*module).binds, decl).name), 0, decl), key) { return s.c }
-    }
-    return -1
+// Reports the join where the binding takes a value, naming the owned value and the view
+// where each is taken; the site the statement itself hands over reads as here
+func report_join(ctx: *OwnoCtx, at: int64, name: string, here: int64, owned: JoinSite, view: JoinSite) -> void {
+    owned_at: string = where_text(ctx, at, here, owned)
+    view_at: string = where_text(ctx, at, here, view)
+    owno_at(ctx, at, f"'{name}' takes an owned value {owned_at} and a view {view_at}, so on one path or turn it would release what it only views, or keep what it owns; make every value '{name}' takes owned, {copy_text(ctx, view)}, or give the owned one a binding of its own")
 }
 
-// Where a taken value sits, as the sentence names it
-func where_text(ctx: *OwnoCtx, value: int64, taken: int64) -> string {
-    if taken < 0 { return "on another path" }
-    text: string = owno_src(ctx, taken)
-    if taken == value { return f"here ({text})" }
-    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, value).lo
-    at: string = owno_line((*ctx).files, lo, vec_get((*(*(*ctx).env).ast).exprs, taken).lo)
-    return f"at {at} ({text})"
+// How the view becomes owned, as the sentence suggests it
+func copy_text(ctx: *OwnoCtx, view: JoinSite) -> string {
+    if view.id < 0 { return "as in str_dup(...)" }
+    if !view.is_whole { return f"by binding {view.text} to a name of its own and assigning a copy of that" }
+    return f"as in {owno_copy_fix(ctx, view.id)}"
+}
+
+// Where a taken value sits, as the sentence names it, with its line read against the
+// report's position
+func where_text(ctx: *OwnoCtx, at: int64, here: int64, site: JoinSite) -> string {
+    if site.id < 0 { return "on another path" }
+    if site.id == here { return f"here ({site.text})" }
+    exprs: *Vector<ExprNode> = (*(*(*ctx).env).ast).exprs
+    line: string = owno_line((*ctx).files, vec_get(exprs, at).lo, vec_get(exprs, site.id).lo)
+    return f"at {line} ({site.text})"
 }

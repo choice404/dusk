@@ -1,0 +1,145 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownleaf
+@import ownodiag
+@import ownoview
+@import ownsumkeys
+
+/** Finds where a binding takes a value of one kind, an owned value or a view, so the
+ *  sentence that refuses a binding joining the two can name both: the value a let binds,
+ *  one a whole assignment stores, or a member a destructuring assignment hands it. */
+
+/** Where a binding takes a value: the expression the sentence reads its line from, the
+ *  text it quotes, and whether that text is a whole expression a copy can wrap */
+export struct JoinSite { id: int64, text: string, is_whole: bool }
+
+/** No site
+ *  @returns {JoinSite} - A site with no expression */
+export func owno_join_none() -> JoinSite {
+    return JoinSite { id: -1, text: "", is_whole: false }
+}
+
+/** The value itself as a site, when its mode is of the kind
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @params kind - The mode kind
+ *  @returns {JoinSite} - The site, or none */
+export func owno_join_value(ctx: *OwnoCtx, value: int64, kind: int64) -> JoinSite {
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if value < 0 || own_tree_whole(owno_mode(ctx, value)).kind != kind { return owno_join_none() }
+    return JoinSite { id: value, text: owno_src(ctx, value), is_whole: true }
+}
+
+/** A member a destructuring assignment hands a name, as a site when its mode is of the kind
+ *  @params ctx - The body under judgment
+ *  @params value - The destructured value
+ *  @params member - The member's number
+ *  @params kind - The mode kind
+ *  @returns {JoinSite} - The site, or none */
+export func owno_join_part(ctx: *OwnoCtx, value: int64, member: int64, kind: int64) -> JoinSite {
+    if owno_join_part_kind(ctx, value, member) != kind { return owno_join_none() }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    if own_expr_shape(e.kind) == xs_tuple() && member < e.b {
+        kid: int64 = vec_get((*module).kids, e.a + member)
+        return JoinSite { id: kid, text: owno_src(ctx, kid), is_whole: true }
+    }
+    return JoinSite { id: value, text: f"member {member} of {owno_src(ctx, value)}", is_whole: false }
+}
+
+/** The mode kind of one member of a value: owned, borrowed, the refused kind when its
+ *  leaves mix the two, and none when no leaf says
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @params member - The member's number
+ *  @returns {int64} - The kind */
+export func owno_join_part_kind(ctx: *OwnoCtx, value: int64, member: int64) -> int64 {
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    tree: OwnModeTree = owno_mode(ctx, value)
+    prefix: string = int_to_string(member)
+    mut has_owned: bool = false
+    mut has_view: bool = false
+    for i in 0..vec_len(tree.leaves) {
+        path: string = vec_get(tree.paths, i)
+        if str_len(path) > 0 && !str_eq(path, prefix) && !starts_with(path, prefix + ".") { continue }
+        kind: int64 = vec_get(tree.leaves, i).kind
+        if kind == om_owned() { has_owned = true }
+        if kind == om_borrowed() { has_view = true }
+    }
+    if has_owned && has_view { return om_refused() }
+    if has_owned { return om_owned() }
+    if has_view { return om_borrowed() }
+    return om_none()
+}
+
+/** The first place a binding takes a value of the kind, other than the one being judged:
+ *  its let, a whole assignment, or a destructuring assignment
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @params kind - The mode kind
+ *  @returns {JoinSite} - The site, or none */
+export func owno_join_taken(ctx: *OwnoCtx, key: string, kind: int64) -> JoinSite {
+    targets: *Vector<int64> = unwrap_or(map_get((*ctx).assigns, key), alloc(vec_new()))
+    for i in 0..vec_len(targets) {
+        target: int64 = vec_get(targets, i)
+        // Reads the declared mode: each whole assignment's own mode names the value it stores, which is what is quoted
+        if unwrap_or(owno_assigned_mode(ctx, target), own_mode_none()).kind == kind { return owno_join_value(ctx, assigned_value(ctx, target), kind) }
+    }
+    bound: JoinSite = owno_join_value(ctx, bound_value(ctx, key), kind)
+    if bound.id >= 0 { return bound }
+    return destructured(ctx, key, kind)
+}
+
+// The value an assignment to a name stores, the whole destructured value for a member of
+// a destructuring assignment, -1 when no statement assigns it
+func assigned_value(ctx: *OwnoCtx, target: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len((*module).stmts) {
+        s: StmtNode = vec_get((*module).stmts, i)
+        if s.kind == sk_assign() && s.a == target { return s.b }
+        if s.kind == sk_dassign() && names_target(module, s, target) { return s.a }
+    }
+    return -1
+}
+
+// Whether a destructuring assignment writes the target among its names
+func names_target(module: *Ast, s: StmtNode, target: int64) -> bool {
+    for i in 0..s.c {
+        if vec_get((*module).kids, s.b + i) == target { return true }
+    }
+    return false
+}
+
+// The value a let binds to a name, -1 when no let binds it
+func bound_value(ctx: *OwnoCtx, key: string) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len((*module).stmts) {
+        s: StmtNode = vec_get((*module).stmts, i)
+        if s.kind != sk_let() || s.b != 1 || s.c < 0 { continue }
+        decl: int64 = vec_get((*module).kids, s.a)
+        if str_eq(own_sum_bind_key(module, ast_name(module, vec_get((*module).binds, decl).name), 0, decl), key) { return s.c }
+    }
+    return -1
+}
+
+// The first member of the kind a destructuring assignment hands the binding
+func destructured(ctx: *OwnoCtx, key: string, kind: int64) -> JoinSite {
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len((*module).stmts) {
+        s: StmtNode = vec_get((*module).stmts, i)
+        if s.kind != sk_dassign() { continue }
+        for j in 0..s.c {
+            name: string = unwrap_or(map_get((*(*ctx).env).idents, vec_get((*module).kids, s.b + j)), "")
+            if !str_eq(name, key) { continue }
+            site: JoinSite = owno_join_part(ctx, s.a, j, kind)
+            if site.id >= 0 { return site }
+        }
+    }
+    return owno_join_none()
+}
