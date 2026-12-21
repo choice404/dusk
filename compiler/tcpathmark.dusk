@@ -1,0 +1,150 @@
+/** tcpathmark: the marks a path through a branch leaves on the bindings the code after it
+ *  still sees, a view of a slot a loop pass writes and a box of this frame. Each path
+ *  starts from the marks the branch started with, so a mark one path leaves or clears
+ *  never reaches a sibling path. After the branch a binding holds a mark when a path that
+ *  reaches the code after it left one, or, past a branch that may not run, when it held
+ *  one before. A path that breaks out of or continues its loop reaches the loop's end and
+ *  its next pass instead, so it carries only its marks on bindings declared outside the
+ *  loop, and a path that returns carries none. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tcstate
+@import tcrun
+@import tctuplepath
+@import tcloopview
+
+/** The marks the paths of a branch left and whether any of them reaches the code after
+ *  the branch */
+export struct PathMarks { reaches: bool, marks: *Vector<*Map<string, int64>> }
+
+/** The record key of a binding that holds a box this frame made
+ *  @params name - The binding
+ *  @returns {string} - The key */
+export func frame_mark_key(name: string) -> string { return name + "#frame" }
+
+// Whether a record key is a mark a path carries past its branch
+func is_path_mark(key: string) -> bool {
+    return ends_with(key, "#pass") || ends_with(key, "#frame")
+}
+
+/** A join no path has reached yet, the start of a branch
+ *  @returns {*PathMarks} - The empty join */
+export func no_path_marks() -> *PathMarks {
+    return alloc(PathMarks { reaches: false, marks: alloc(vec_new()) })
+}
+
+/** The marks every scope holds as a branch starts, so each path can start from them
+ *  @params tc - The surface checker
+ *  @returns {*Vector<*Map<string, int64>>} - One map per scope, the marks alone */
+export func entry_marks(tc: *TypeChecker) -> *Vector<*Map<string, int64>> {
+    out: *Vector<*Map<string, int64>> = alloc(vec_new())
+    if (*tc).types_only { return out }
+    for scope in (*tc).owns { vec_push(out, marks_in(scope)) }
+    return out
+}
+
+// The marks one scope holds
+func marks_in(scope: *Map<string, int64>) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for j in 0..map_len(scope) {
+        key: string = map_key_at(scope, j)
+        if is_path_mark(key) { map_put(out, key, map_val_at(scope, j)) }
+    }
+    return out
+}
+
+/** Puts back the marks a branch started with, for the next path to start from them
+ *  @params tc - The surface checker, back in the scopes the branch started in
+ *  @params entry - The marks from entry_marks */
+export func reset_marks(tc: *TypeChecker, entry: *Vector<*Map<string, int64>>) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    for i in 0..vec_len(owns) {
+        scope: *Map<string, int64> = vec_get(owns, i)
+        drop_marks(scope, alloc(map_new()))
+        if i < vec_len(entry) { put_marks(scope, vec_get(entry, i)) }
+    }
+}
+
+/** Joins the marks one path left into the join of the paths before it: every mark when
+ *  the path falls through to the code after the branch, the marks on bindings declared
+ *  outside the innermost loop when it breaks or continues, and none when it returns
+ *  @params tc - The surface checker, its records as the path left them
+ *  @params into - The join so far
+ *  @params block_id - The path's block
+ *  @params depth - How many scopes the branch started with */
+export func join_path_marks(tc: *TypeChecker, into: *PathMarks, block_id: int64, depth: int64) -> void {
+    a: *Ast = (*tc).ast
+    if (*tc).types_only || block_returns(a, block_id) { return }
+    isJump: bool = block_breaks(a, block_id) || block_continues(a, block_id)
+    mut limit: int64 = depth
+    if isJump { limit = loop_start(tc) + 1 }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    if vec_len(owns) < limit { limit = vec_len(owns) }
+    marks: *Vector<*Map<string, int64>> = (*into).marks
+    for i in 0..limit {
+        while vec_len(marks) <= i { vec_push(marks, alloc(map_new())) }
+        put_marks(vec_get(marks, i), marks_in(vec_get(owns, i)))
+    }
+    if !isJump { (*into).reaches = true }
+}
+
+/** Settles the marks after a branch, the records back where the branch started: the
+ *  joined marks are added, and when the paths cover every way through the branch and one
+ *  reaches past it, a mark no path kept is dropped
+ *  @params tc - The surface checker, its records back where the branch started
+ *  @params join - The paths' joined marks
+ *  @params isEveryWay - True when the paths cover every way through, an if with an else */
+export func settle_path_marks(tc: *TypeChecker, join: *PathMarks, isEveryWay: bool) -> void {
+    if (*tc).types_only { return }
+    owns: *Vector<*Map<string, int64>> = (*tc).owns
+    marks: *Vector<*Map<string, int64>> = (*join).marks
+    for i in 0..vec_len(owns) {
+        while vec_len(marks) <= i { vec_push(marks, alloc(map_new())) }
+        kept: *Map<string, int64> = vec_get(marks, i)
+        if isEveryWay && (*join).reaches { drop_marks(vec_get(owns, i), kept) }
+        put_marks(vec_get(owns, i), kept)
+    }
+}
+
+/** How many marks every scope holds, which only grows as a loop body is walked again,
+ *  so the walk can stop once a mark one pass leaves has reached the passes after it
+ *  @params tc - The surface checker
+ *  @returns {int64} - The count */
+export func path_mark_count(tc: *TypeChecker) -> int64 {
+    mut n: int64 = 0
+    for scope in (*tc).owns { n += map_len(marks_in(scope)) }
+    return n
+}
+
+// Drops from a scope's records every mark a map does not hold
+func drop_marks(records: *Map<string, int64>, kept: *Map<string, int64>) -> void {
+    stale: *Vector<string> = alloc(vec_new())
+    for j in 0..map_len(records) {
+        key: string = map_key_at(records, j)
+        if is_path_mark(key) && !map_has(kept, key) { vec_push(stale, key) }
+    }
+    for key in stale { map_remove(records, key) }
+}
+
+// Adds every mark of one map to a scope's records
+func put_marks(records: *Map<string, int64>, from: *Map<string, int64>) -> void {
+    for j in 0..map_len(from) { map_put(records, map_key_at(from, j), map_val_at(from, j)) }
+}
+
+// Whether a block's own statements continue its loop before any break or return
+func block_continues(a: *Ast, block_id: int64) -> bool {
+    b: BlockNode = vec_get((*a).blocks, block_id)
+    for i in 0..b.len {
+        kind: int64 = vec_get((*a).stmts, vec_get((*a).kids, b.off + i)).kind
+        if kind == sk_continue() { return true }
+        if kind == sk_return() || kind == sk_break() { return false }
+    }
+    return false
+}

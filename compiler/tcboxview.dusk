@@ -25,6 +25,7 @@
 @import tcesc
 @import tcesc2
 @import tcloopview
+@import tcpathmark
 @import summary
 @import sumflow
 
@@ -76,13 +77,14 @@ func names_struct(tc: *TypeChecker, type_id: int64) -> bool {
  *  @returns {int64} - view_box when a struct is boxed, else view_none */
 export func box_view_kind(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int64) -> int64 {
     if (*tc).types_only || value_id < 0 || slot_raw < 0 || !declares_iface(tc) { return view_none() }
-    if box_lands(tc, value_id, value_ty, slot_raw, 0) { return view_box() }
+    if box_lands(tc, value_id, value_ty, slot_raw) { return view_box() }
     return view_none()
 }
 
-// Whether a struct is boxed where a value lands, a few levels of literals deep
-func box_lands(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int64, depth: int64) -> bool {
-    if value_id < 0 || slot_raw < 0 || depth > 6 { return false }
+// Whether a struct is boxed where a value lands, through every branch tail and literal
+// element the value nests, each a smaller expression, so the walk ends
+func box_lands(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int64) -> bool {
+    if value_id < 0 || slot_raw < 0 { return false }
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
     unknown: int64 = ty_unknown((*tc).ty)
@@ -90,7 +92,7 @@ func box_lands(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int
     if e.kind == xk_try() { return typed_box_lands(tc, landed_ty(tc, value_id, value_ty), slot_raw) }
     if e.kind == xk_ifexpr() || e.kind == xk_match() {
         for i in 0..branch_count(a, e) {
-            if box_lands(tc, branch_tail_at(a, e, i), unknown, slot_raw, depth + 1) { return true }
+            if box_lands(tc, branch_tail_at(a, e, i), unknown, slot_raw) { return true }
         }
         return false
     }
@@ -98,7 +100,7 @@ func box_lands(tc: *TypeChecker, value_id: int64, value_ty: int64, slot_raw: int
     if !names_iface(tc, slot_raw) && slot.kind != tyk_array() { return false }
     if slot.kind == tyk_array() && e.kind == xk_array() {
         for j in 0..e.b {
-            if box_lands(tc, vec_get((*a).kids, e.a + j), unknown, slot.a, depth + 1) { return true }
+            if box_lands(tc, vec_get((*a).kids, e.a + j), unknown, slot.a) { return true }
         }
         return false
     }
@@ -129,9 +131,20 @@ func typed_box_lands(tc: *TypeChecker, held: int64, slot_raw: int64) -> bool {
  *  @returns {int64} - The type, or -1 when no declaration writes it */
 export func place_raw_ty(tc: *TypeChecker, place_id: int64) -> int64 {
     if (*tc).types_only || !declares_iface(tc) { return -1 }
-    written: int64 = escape_receiver_ast(tc, place_id)
+    written: int64 = written_place_ast(tc, place_id)
     if written < 0 { return -1 }
     return tc_raw_type(tc, written)
+}
+
+// The written type of a place, a place the receiver of a method reaches read through the
+// struct the method is declared on, since the receiver has no declaration of its own
+func written_place_ast(tc: *TypeChecker, place_id: int64) -> int64 {
+    written: int64 = escape_receiver_ast(tc, place_id)
+    if written >= 0 || !(*tc).in_method || !str_eq(store_root(tc, place_id), "self") { return written }
+    self_name: string = ty_name((*tc).ty, lookup(tc, "self"))
+    if str_len(self_name) == 0 { return -1 }
+    a: *Ast = (*tc).ast
+    return expression_ast_with(tc, place_id, "self", ast_type(a, tk_named(), ast_intern(a, self_name), 0, 0))
 }
 
 /** The written type of a binding, lowered with its interfaces kept
@@ -243,7 +256,7 @@ export func literal_boxes(tc: *TypeChecker, value_id: int64) -> bool {
         sname: string = ast_name(a, e.a)
         for j in 0..e.c by 2 {
             raw: int64 = field_raw_ty(tc, sname, ast_name(a, vec_get((*a).kids, e.b + j)))
-            if box_lands(tc, vec_get((*a).kids, e.b + j + 1), unknown, raw, 0) { return true }
+            if box_lands(tc, vec_get((*a).kids, e.b + j + 1), unknown, raw) { return true }
         }
         return false
     }
@@ -256,7 +269,7 @@ export func literal_boxes(tc: *TypeChecker, value_id: int64) -> bool {
     for i in 0..e.c {
         if i >= node.fields_len { break }
         field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, node.fields_off + i))
-        if box_lands(tc, vec_get((*a).kids, e.b + i), unknown, tc_raw_type(tc, field.ty), 0) { return true }
+        if box_lands(tc, vec_get((*a).kids, e.b + i), unknown, tc_raw_type(tc, field.ty)) { return true }
     }
     return false
 }
@@ -285,26 +298,56 @@ func variant_node(tc: *TypeChecker, ename: string, vname: string) -> int64 {
     return -1
 }
 
-/** Whether a written type holds an interface, at the type, an element, a field, or behind
- *  a pointer, a few levels deep
+/** Whether a written type holds an interface, at the type, an element, a member, a
+ *  field, a payload, or behind a pointer, at any depth
  *  @params tc - The surface checker
  *  @params raw - The type, lowered with its interfaces kept, or -1
  *  @returns {bool} - True when a value of it may hold a box */
 export func raw_holds_iface(tc: *TypeChecker, raw: int64) -> bool {
-    return holds_iface_at(tc, raw, 0)
+    return holds_iface_at(tc, raw, alloc(map_new()))
 }
 
-func holds_iface_at(tc: *TypeChecker, raw: int64, depth: int64) -> bool {
-    if raw < 0 || depth > 4 { return false }
+// Each struct and enum is opened once, so a type that reaches itself through a pointer
+// ends the walk, and a type opened before answers nothing new
+func holds_iface_at(tc: *TypeChecker, raw: int64, seen: *Map<string, int64>) -> bool {
+    if raw < 0 { return false }
     if names_iface(tc, raw) { return true }
-    node: TyNode = ty_get((*tc).ty, raw)
-    if node.kind == tyk_array() || node.kind == tyk_ptr() { return holds_iface_at(tc, node.a, depth + 1) }
-    if node.kind != tyk_named() || !tc_has_struct(tc, ty_name((*tc).ty, raw)) { return false }
+    arena: *TyArena = (*tc).ty
+    node: TyNode = ty_get(arena, raw)
+    if node.kind == tyk_array() || node.kind == tyk_slice() || node.kind == tyk_ptr() || node.kind == tyk_rawptr() { return holds_iface_at(tc, node.a, seen) }
+    if node.kind == tyk_tuple() {
+        for i in 0..node.len {
+            if holds_iface_at(tc, vec_get((*arena).kids, node.off + i), seen) { return true }
+        }
+        return false
+    }
+    if node.kind != tyk_named() { return false }
+    name: string = ty_name(arena, raw)
+    if map_has(seen, name) { return false }
+    map_put(seen, name, 1)
+    if tc_has_enum(tc, name) { return payloads_hold_iface(tc, name, seen) }
+    if !tc_has_struct(tc, name) { return false }
     sigs: *TypeSigs = (*tc).sigtab
-    shape: StructSig = sig_struct(sigs, ty_name((*tc).ty, raw))
+    shape: StructSig = sig_struct(sigs, name)
     for j in 0..shape.len {
         field: FieldSig = vec_get((*sigs).fields, shape.off + j)
-        if holds_iface_at(tc, field.raw, depth + 1) { return true }
+        if holds_iface_at(tc, field.raw, seen) { return true }
+    }
+    return false
+}
+
+// Whether a payload of any variant an enum declares holds an interface
+func payloads_hold_iface(tc: *TypeChecker, ename: string, seen: *Map<string, int64>) -> bool {
+    a: *Ast = (*tc).ast
+    enum_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).enum_idx, ename), -1)
+    if enum_id < 0 { return false }
+    declared: EnumNode = vec_get((*a).enums, enum_id)
+    for i in 0..declared.variants_len {
+        variant: VariantNode = vec_get((*a).variants, vec_get((*a).kids, declared.variants_off + i))
+        for j in 0..variant.fields_len {
+            field: FieldNode = vec_get((*a).fields, vec_get((*a).kids, variant.fields_off + j))
+            if holds_iface_at(tc, tc_raw_type(tc, field.ty), seen) { return true }
+        }
     }
     return false
 }
@@ -321,14 +364,9 @@ export func store_keeps_box(tc: *TypeChecker, value_id: int64, view: int64, slot
     return raw_holds_iface(tc, slot_raw) && holds_frame_box(tc, value_id)
 }
 
-// The record of a binding that holds a box of this frame. It sits beside the binding's
-// written type, which a branch does not roll back, so a box a branch stores is still
-// seen after it
-func frame_key(name: string) -> string { return sig_pair_key("frame-box", name) }
-
 /** Records whether a binding holds a box of this frame: its value boxes a struct as it
- *  lands, or holds such a box. Only a store outside every branch and loop clears it, so
- *  a box any path stores is kept
+ *  lands, or holds such a box. The record is a mark a path through a branch carries, so
+ *  a store on one path clears it there alone
  *  @params tc - The surface checker
  *  @params name - The binding
  *  @params value_id - Its value
@@ -339,10 +377,9 @@ export func note_frame_box(tc: *TypeChecker, name: string, value_id: int64, view
         mark_frame_box(tc, name)
         return
     }
-    if (*tc).branch_depth > 0 || (*tc).loop_depth > 0 { return }
     index: int64 = name_scope_index(tc, name)
-    if index < 0 || index >= vec_len((*tc).binding_ast_ty) { return }
-    map_remove(vec_get((*tc).binding_ast_ty, index), frame_key(name))
+    if index < 0 || index >= vec_len((*tc).owns) { return }
+    map_remove(vec_get((*tc).owns, index), frame_mark_key(name))
 }
 
 /** Marks a binding as holding a box of this frame
@@ -350,8 +387,8 @@ export func note_frame_box(tc: *TypeChecker, name: string, value_id: int64, view
  *  @params name - The binding */
 export func mark_frame_box(tc: *TypeChecker, name: string) -> void {
     index: int64 = name_scope_index(tc, name)
-    if index < 0 || index >= vec_len((*tc).binding_ast_ty) { return }
-    map_put(vec_get((*tc).binding_ast_ty, index), frame_key(name), 1)
+    if (*tc).types_only || index < 0 || index >= vec_len((*tc).owns) { return }
+    map_put(vec_get((*tc).owns, index), frame_mark_key(name), view_box())
 }
 
 /** Whether a value holds a struct this frame boxed into an interface: a binding that
@@ -363,43 +400,44 @@ export func mark_frame_box(tc: *TypeChecker, name: string) -> void {
  *  @returns {bool} - True when the value holds a box of this frame */
 export func holds_frame_box(tc: *TypeChecker, value_id: int64) -> bool {
     if (*tc).types_only || !declares_iface(tc) { return false }
-    return frame_box_at(tc, value_id, 0)
+    return frame_box_at(tc, value_id)
 }
 
-func frame_box_at(tc: *TypeChecker, value_id: int64, depth: int64) -> bool {
-    if value_id < 0 || depth > 8 { return false }
+// Each step reads a smaller expression or a binding's record, so the walk ends
+func frame_box_at(tc: *TypeChecker, value_id: int64) -> bool {
+    if value_id < 0 { return false }
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
     if e.kind == xk_ident() {
         name: string = ast_name(a, e.a)
         index: int64 = name_scope_index(tc, name)
-        if index < 0 || index >= vec_len((*tc).binding_ast_ty) { return false }
-        return map_has(vec_get((*tc).binding_ast_ty, index), frame_key(name))
+        if index < 0 || index >= vec_len((*tc).owns) { return false }
+        return map_has(vec_get((*tc).owns, index), frame_mark_key(name))
     }
-    if e.kind == xk_field() || e.kind == xk_index() || e.kind == xk_try() { return frame_box_at(tc, e.a, depth + 1) }
-    if e.kind == xk_unary() && e.a == uop_deref() { return frame_box_at(tc, e.b, depth + 1) }
+    if e.kind == xk_field() || e.kind == xk_index() || e.kind == xk_try() { return frame_box_at(tc, e.a) }
+    if e.kind == xk_unary() && e.a == uop_deref() { return frame_box_at(tc, e.b) }
     if e.kind == xk_ifexpr() || e.kind == xk_match() {
         for i in 0..branch_count(a, e) {
-            if frame_box_at(tc, branch_tail_at(a, e, i), depth + 1) { return true }
+            if frame_box_at(tc, branch_tail_at(a, e, i)) { return true }
         }
         return false
     }
-    if e.kind == xk_tuple() || e.kind == xk_array() { return members_box_at(tc, e.a, e.b, 1, depth) }
-    if e.kind == xk_struct_lit() { return literal_boxes(tc, value_id) || members_box_at(tc, e.b + 1, e.c, 2, depth) }
+    if e.kind == xk_tuple() || e.kind == xk_array() { return members_box_at(tc, e.a, e.b, 1) }
+    if e.kind == xk_struct_lit() { return literal_boxes(tc, value_id) || members_box_at(tc, e.b + 1, e.c, 2) }
     if e.kind != xk_call() { return false }
     if literal_boxes(tc, value_id) { return true }
     // A constructor's payloads and the value an alloc copies to the heap are held whole
     callee: ExprNode = vec_get((*a).exprs, e.a)
     is_alloc: bool = callee.kind == xk_ident() && e.c == 1 && str_eq(ast_name(a, callee.a), "alloc") && !is_local(tc, "alloc")
     if !is_alloc && str_len(variant_name(tc, e.a)) == 0 { return false }
-    return members_box_at(tc, e.b, e.c, 1, depth)
+    return members_box_at(tc, e.b, e.c, 1)
 }
 
 // Whether a member of a literal holds a box of this frame, every step kids from off
-func members_box_at(tc: *TypeChecker, off: int64, len: int64, step: int64, depth: int64) -> bool {
+func members_box_at(tc: *TypeChecker, off: int64, len: int64, step: int64) -> bool {
     mut i: int64 = 0
     while i < len {
-        if frame_box_at(tc, vec_get((*(*tc).ast).kids, off + i), depth + 1) { return true }
+        if frame_box_at(tc, vec_get((*(*tc).ast).kids, off + i)) { return true }
         i += step
     }
     return false
@@ -443,7 +481,7 @@ func box_flow_refused(tc: *TypeChecker, source: int64, landed: int64, is_frame: 
 // receiver among them, whose concrete struct may hold anything. A destination with no
 // written type may hold anything
 func destination_keeps_box(tc: *TypeChecker, destination: int64) -> bool {
-    written: int64 = escape_receiver_ast(tc, destination)
+    written: int64 = written_place_ast(tc, destination)
     if written < 0 { return true }
     return raw_holds_iface(tc, tc_raw_type(tc, written))
 }
@@ -466,8 +504,8 @@ export func box_kept_at(tc: *TypeChecker, source: int64, landed: int64, is_frame
     }
     mark_pass_box(tc, root, source, landed)
     if !is_frame { return false }
-    j: int64 = store_param_index(tc, root)
-    if j >= 0 {
+    j: int64 = box_place_index(tc, root)
+    if j != local_place() {
         tc_emit(tc, call_box_store_msg(j), lo, hi)
         return true
     }
@@ -500,24 +538,49 @@ export func judge_call_box_flows(tc: *TypeChecker, callee_id: int64, arg_off: in
     judge_box_flows(tc, operands, boxes, flows, lo, hi)
 }
 
-/** The refusal for a box of this frame stored where a parameter reaches
- *  @params j - The parameter's position, from 0
- *  @returns {string} - The diagnostic text */
-export func param_box_store_msg(j: int64) -> string {
-    return box_store_msg("an interface value boxed in this frame is stored into a place reachable through parameter ", j)
+/** Where a store's root reaches past the frame: a parameter's position from 0, the
+ *  receiver of the method under check, or local_place() for a local of this frame. The
+ *  receiver is the caller's own value, so a box a method stores in it outlives the call
+ *  @params tc - The surface checker
+ *  @params root - The store's root name
+ *  @returns {int64} - The parameter's position, receiver_place(), or local_place() */
+export func box_place_index(tc: *TypeChecker, root: string) -> int64 {
+    j: int64 = store_param_index(tc, root)
+    if j >= 0 { return j }
+    if (*tc).in_method && str_eq(root, "self") { return receiver_place() }
+    return local_place()
 }
 
-/** The refusal for a call that stores a box of this frame where a parameter reaches
- *  @params j - The parameter's position, from 0
+/** The place a store's root names when it is a local of this frame */
+export func local_place() -> int64 { return -1 }
+
+// The place a store's root names when it is the method's receiver
+func receiver_place() -> int64 { return -2 }
+
+/** The refusal for a box of this frame stored where a parameter or the receiver reaches
+ *  @params j - The parameter's position from 0, or the receiver's place
+ *  @returns {string} - The diagnostic text */
+export func param_box_store_msg(j: int64) -> string {
+    return box_store_msg("an interface value boxed in this frame is stored into a place reachable through ", j)
+}
+
+/** The refusal for a call that stores a box of this frame where a parameter or the
+ *  receiver reaches
+ *  @params j - The parameter's position from 0, or the receiver's place
  *  @returns {string} - The diagnostic text */
 export func call_box_store_msg(j: int64) -> string {
-    return box_store_msg("this call stores an interface value boxed in this frame into a place reachable through parameter ", j)
+    return box_store_msg("this call stores an interface value boxed in this frame into a place reachable through ", j)
 }
 
 func box_store_msg(head: string, j: int64) -> string {
     b: *StringBuilder = alloc(sb_new())
     sb_push(b, head)
-    sb_push_int(b, j + 1)
+    if j == receiver_place() {
+        sb_push(b, "the receiver")
+    } else {
+        sb_push(b, "parameter ")
+        sb_push_int(b, j + 1)
+    }
     sb_push(b, ", which outlives it; keep the struct itself in that place, and box it where it is used")
     out: string = substring(sb_cstr(b), 0, sb_size(b))
     sb_free(b)

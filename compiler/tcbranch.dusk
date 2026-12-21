@@ -36,66 +36,80 @@
 @import tctuple
 @import tctuplepath
 @import tcloopview
+@import tcpathmark
 @import tcstmt
 
 /** Checks a block as one path the walk may take, restoring the ownership records it
  *  started from after it. A body that ends by returning never reaches what follows it,
  *  so its borrows stay inside; one that breaks or continues reaches the code after the
  *  loop and carries them. A tuple it takes is taken after it, except a take on a path
- *  that breaks, which waits for the loop's end
+ *  that breaks, which waits for the loop's end. The marks it leaves are added to those
+ *  it started from, since the path may not run
  *  @params tc - The surface checker
  *  @params block_id - The block */
 export func branch_block(tc: *TypeChecker, block_id: int64) -> void {
+    joined: *PathMarks = no_path_marks()
+    walk_branch(tc, block_id, joined)
+    settle_path_marks(tc, joined, false)
+}
+
+// Checks a block as one path from the records the branch started with, restores them,
+// and joins the marks the path leaves into those of the paths before it
+func walk_branch(tc: *TypeChecker, block_id: int64, joined: *PathMarks) -> void {
     saved: *Vector<*Map<string, int64>> = clone_owns(tc)
     (*tc).branch_depth++
     check_block(tc, block_id)
     (*tc).branch_depth--
     a: *Ast = (*tc).ast
     keep_exit_takes(tc, saved)
+    join_path_marks(tc, joined, block_id, vec_len(saved))
     if !block_returns(a, block_id) {
         keep_str_borrows(tc, saved)
-        keep_pass_marks(tc, saved)
         if block_breaks(a, block_id) { stash_exit_takes(tc, saved, saved) } else { keep_tuple_takes(tc, saved) }
     }
     restore_owns(tc, saved)
 }
 
 // Checks one path of an if and its else from the records the branch started with, and
-// joins the tuple records it leaves into those of the paths before it
-func branch_path(tc: *TypeChecker, block_id: int64, join: PathJoin) -> PathJoin {
+// joins the tuple records and the marks it leaves into those of the paths before it
+func branch_path(tc: *TypeChecker, block_id: int64, join: PathJoin, joined: *PathMarks) -> PathJoin {
     saved: *Vector<*Map<string, int64>> = clone_owns(tc)
     (*tc).branch_depth++
     check_block(tc, block_id)
     (*tc).branch_depth--
     a: *Ast = (*tc).ast
     keep_exit_takes(tc, saved)
+    join_path_marks(tc, joined, block_id, vec_len(saved))
     mut out: PathJoin = join
     if !block_returns(a, block_id) {
         keep_str_borrows(tc, saved)
-        keep_pass_marks(tc, saved)
         if block_breaks(a, block_id) { stash_exit_takes(tc, saved, saved) } else { out = join_path(tc, join) }
     }
     restore_owns(tc, saved)
     return out
 }
 
-/** Checks an if statement's branches: with an else and a tuple record to keep, each
- *  branch starts where the if did and the records after it are the join of the branches
- *  that reach past it
+/** Checks an if statement's branches, each from the records the if started with. The
+ *  marks after it are the join of the paths that reach past it, and the marks it started
+ *  with too when it has no else; with an else and a tuple record to keep, the tuple
+ *  records after it are the join of the branches that reach past it
  *  @params tc - The surface checker
  *  @params then_id - The then block
  *  @params else_id - The else block, or -1 */
 export func check_if_paths(tc: *TypeChecker, then_id: int64, else_id: int64) -> void {
+    joined: *PathMarks = no_path_marks()
     if else_id < 0 || !has_tuple_records(tc) {
-        branch_block(tc, then_id)
-        if else_id >= 0 { branch_block(tc, else_id) }
+        walk_branch(tc, then_id, joined)
+        if else_id >= 0 { walk_branch(tc, else_id, joined) }
+        settle_path_marks(tc, joined, else_id >= 0)
         return
     }
     entry: *Vector<*Map<string, int64>> = tuple_records(tc)
     mut join: PathJoin = no_paths(entry)
-    join = branch_path(tc, then_id, join)
-    join = branch_path(tc, else_id, join)
+    join = branch_path(tc, then_id, join, joined)
+    join = branch_path(tc, else_id, join, joined)
     settle_paths(tc, entry, join)
+    settle_path_marks(tc, joined, true)
 }
 
 /** Checks a loop body to a fixpoint: the body is walked until the escape snapshot and the
@@ -112,17 +126,20 @@ export func loop_body_fixpoint(tc: *TypeChecker, block_id: int64) -> void {
     (*tc).suppress++
     mut prev: string = esc_snapshot(tc)
     mut prevBorrows: int64 = borrow_record_count(tc)
+    mut prevMarks: int64 = path_mark_count(tc)
     mut i: int64 = 0
     mut done: bool = false
     while i < 64 && !done {
         branch_block(tc, block_id)
         now: string = esc_snapshot(tc)
         nowBorrows: int64 = borrow_record_count(tc)
-        if str_eq(now, prev) && nowBorrows == prevBorrows {
+        nowMarks: int64 = path_mark_count(tc)
+        if str_eq(now, prev) && nowBorrows == prevBorrows && nowMarks == prevMarks {
             done = true
         } else {
             prev = now
             prevBorrows = nowBorrows
+            prevMarks = nowMarks
         }
         i++
     }
@@ -152,22 +169,32 @@ export func check_match_stmt(tc: *TypeChecker, scrut: int64, off: int64, len: in
     scrut_esc: EscPair = value_escape(tc, scrut)
     a: *Ast = (*tc).ast
     (*tc).branch_depth++
+    // Each arm starts from the marks the match did, and the marks after it are the join
+    marks: *Vector<*Map<string, int64>> = entry_marks(tc)
+    joined: *PathMarks = no_path_marks()
     if has_tuple_records(tc) {
         // Each arm starts from the tuple records the match did, and a tuple an arm took is taken
         entry: *Vector<*Map<string, int64>> = tuple_records(tc)
         mut join: PathJoin = no_paths(entry)
         for i in 0..len {
             reset_tuple_records(tc, entry)
+            reset_marks(tc, marks)
             arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
             check_match_arm(tc, arm, st, scrut, scrut_esc)
+            join_path_marks(tc, joined, arm.body, vec_len(marks))
             join = arm_path(tc, arm.body, entry, join)
         }
         settle_paths(tc, entry, join)
     } else {
         for j in 0..len {
-            check_match_arm(tc, vec_get((*a).arms, vec_get((*a).kids, off + j)), st, scrut, scrut_esc)
+            reset_marks(tc, marks)
+            arm2: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + j))
+            check_match_arm(tc, arm2, st, scrut, scrut_esc)
+            join_path_marks(tc, joined, arm2.body, vec_len(marks))
         }
     }
+    reset_marks(tc, marks)
+    settle_path_marks(tc, joined, true)
     (*tc).branch_depth--
     check_match_scrutinee(tc, st, scrut, off, len)
 }
