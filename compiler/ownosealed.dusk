@@ -1,0 +1,202 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownleaf
+@import ownmode
+@import ownreach
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownsumwalk
+@import ownoexit
+
+/** Whether a type holds only storage its value owns outright: every type its reach
+ *  meets is a scalar, a string, an error, a managed pointer, or a declared struct or
+ *  enum of those, so no raw pointer, slice, function, interface, Ref, future, thread,
+ *  or collector lies anywhere below it, and a release of a value of it ends no storage
+ *  but the value's own
+ *  @params ot - The class tables
+ *  @params ty - The type, -1 for none
+ *  @returns {bool} - true for a sealed type */
+export func owno_sealed_type(ot: *OwnTypes, ty: int64) -> bool {
+    if ty < 0 { return false }
+    r: OwnReach = own_reach(ot, ty)
+    if r.all { return false }
+    for i in 0..map_len(r.ids) {
+        if !is_sealed_node(ot, map_key_at(r.ids, i)) { return false }
+    }
+    return true
+}
+
+// One type of the reach: a raw pointer, a slice, a function, a handle the runtime keeps,
+// or a type the program does not declare may reach storage the value does not own
+func is_sealed_node(ot: *OwnTypes, id: int64) -> bool {
+    k: int64 = ty_get((*ot).ty, id).kind
+    if k == tyk_rawptr() || k == tyk_slice() || k == tyk_func() || k == tyk_unknown() { return false }
+    if k == tyk_future() || k == tyk_thread() || k == tyk_collector() { return false }
+    if k != tyk_named() { return true }
+    if !own_declares_type(ot, ty_name((*ot).ty, id)) { return false }
+    c: int64 = own_class(ot, id)
+    return c != oc_view() && c != oc_unground()
+}
+
+/** Whether a call's argument holds only storage no view of this frame reads, so a
+ *  parameter that releases it ends none: an unnamed temporary every leaf of which is a
+ *  fresh owner, or move of a name, either of a sealed type and neither deriving from
+ *  what the view reads. A fresh owner was made by the expression itself, and a moved
+ *  name's storage is reached only through that name and what derives from it
+ *  @params ctx - The body under judgment
+ *  @params argument - The argument a releasing parameter receives
+ *  @params view - The mode of the view another argument passes
+ *  @returns {bool} - true when releasing the argument ends no view */
+export func owno_sealed_argument(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    holder: int64 = sealed_holder(ctx, argument)
+    if holder == no_holder() { return false }
+    if holder >= 0 { return !owno_derives(ctx, holder, view) }
+    return !owno_derives(ctx, argument, view)
+}
+
+func no_holder() -> int64 { return -2 }
+
+// What an argument's storage is reached through when it holds only storage it owns:
+// the moved name, -1 for a fresh temporary, or no_holder for any other argument, kept
+// for the body since every view at the call asks it again
+func sealed_holder(ctx: *OwnoCtx, argument: int64) -> int64 {
+    match map_get((*ctx).sealed_args, argument) {
+        Some(holder) => { return holder }
+        None => {}
+    }
+    mut holder: int64 = no_holder()
+    if is_sealed_ty(ctx, owno_ty(ctx, argument)) {
+        moved: int64 = moved_name(ctx, argument)
+        if moved >= 0 { holder = moved }
+        else if is_fresh_temporary(ctx, argument) { holder = -1 }
+    }
+    map_put((*ctx).sealed_args, argument, holder)
+    return holder
+}
+
+// The sealed test of a type, kept for the module since a type's reach does not change
+func is_sealed_ty(ctx: *OwnoCtx, ty: int64) -> bool {
+    match map_get((*ctx).sealed, ty) {
+        Some(is_sealed) => { return is_sealed }
+        None => {}
+    }
+    is_sealed: bool = owno_sealed_type((*(*ctx).env).ot, ty)
+    map_put((*ctx).sealed, ty, is_sealed)
+    return is_sealed
+}
+
+// The name a move(x) argument hands over, -1 for any other argument
+func moved_name(ctx: *OwnoCtx, argument: int64) -> int64 {
+    operand: int64 = moved_operand(ctx, argument)
+    if operand < 0 || own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, operand).kind) != xs_ident() { return -1 }
+    return operand
+}
+
+// An expression that is no place and no move, whose every leaf is an owner the
+// expression made, never one it shares with or took from anything else
+func is_fresh_temporary(ctx: *OwnoCtx, argument: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    shape: int64 = own_expr_shape(vec_get((*(*env).ast).exprs, argument).kind)
+    if shape != xs_call() && shape != xs_binary() && shape != xs_fstr() && shape != xs_struct() { return false }
+    is_place, place := own_env_place(env, argument)
+    if is_place && str_len(place.root) > 0 { return false }
+    // Reads the declared mode: the argument is a temporary, no name, so no assignment can make its mode stale
+    tree: OwnModeTree = owno_mode(ctx, argument)
+    if vec_len(tree.leaves) == 0 { return false }
+    for i in 0..vec_len(tree.leaves) {
+        leaf: OwnMode = vec_get(tree.leaves, i)
+        if leaf.kind != om_owned() || leaf.share != sh_fresh() || str_len(leaf.named) > 0 { return false }
+    }
+    return true
+}
+
+/** Whether an argument derives from what a view reads: it names, views, or shares a
+ *  root with it, or it is built from a value moved out of a place that does, since the
+ *  moved storage is the storage the view reads, whatever literal or call now holds it
+ *  @params ctx - The body under judgment
+ *  @params argument - The argument
+ *  @params view - The view's mode
+ *  @returns {bool} - true when the argument reaches the view's roots */
+export func owno_derives(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    if mode_derives(ctx, argument, view) { return true }
+    return moved_part_derives(ctx, argument, view)
+}
+
+func mode_derives(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    if str_len(m.named) > 0 && own_dset_has(view.d, m.named) { return true }
+    for i in 0..vec_len(m.d) { if own_dset_has(view.d, vec_get(m.d, i)) { return true } }
+    for j in 0..vec_len(m.roots) {
+        for k in 0..vec_len(view.roots) { if own_root_eq(vec_get(m.roots, j), vec_get(view.roots, k)) { return true } }
+    }
+    return false
+}
+
+// A move inside the argument, at any depth and in any lambda it holds, hands over what
+// its operand holds, and vec_take, map_take, and from_raw hand over what their container
+// held: a mode joined with a literal's other members, or a call result that keeps it,
+// names no longer where it came from, so each operand is asked
+func moved_part_derives(ctx: *OwnoCtx, argument: int64, view: OwnMode) -> bool {
+    operands: *Vector<int64> = handed_operands(ctx, argument)
+    for i in 0..vec_len(operands) {
+        operand: int64 = vec_get(operands, i)
+        if own_dset_has(view.d, owno_root_key(ctx, operand)) { return true }
+        if mode_derives(ctx, operand, view) { return true }
+    }
+    return false
+}
+
+// Each place the argument's moves and removals hand over storage from, kept for the body
+func handed_operands(ctx: *OwnoCtx, argument: int64) -> *Vector<int64> {
+    match map_get((*ctx).handed, argument) {
+        Some(operands) => { return operands }
+        None => {}
+    }
+    operands: *Vector<int64> = alloc(vec_new())
+    module: *Ast = (*(*ctx).env).ast
+    if own_expr_shape(vec_get((*module).exprs, argument).kind) != xs_ident() {
+        events: *Vector<OwnSumEvent> = own_sum_expression_events(module, argument)
+        for i in 0..vec_len(events) {
+            event: OwnSumEvent = vec_get(events, i)
+            if event.kind != ev_enter_expr() { continue }
+            operand: int64 = handed_operand(ctx, event.id)
+            if operand >= 0 { vec_push(operands, operand) }
+        }
+    }
+    map_put((*ctx).handed, argument, operands)
+    return operands
+}
+
+// The operand of a move(e) call, -1 for any other expression
+func moved_operand(ctx: *OwnoCtx, id: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, id).kind) != xs_call() { return -1 }
+    if !str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id)), "move") { return -1 }
+    return own_arg_for_param(env, id, 0)
+}
+
+// The place a call hands over storage from: a move's operand, or the container a
+// vec_take, map_take, or from_raw removes it from, -1 for any other expression
+func handed_operand(ctx: *OwnoCtx, id: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, id).kind) != xs_call() { return -1 }
+    name: string = own_callee_name(env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    // The std removals are generic, so their ground names carry a type suffix
+    stem: string = base_type_name(name)
+    is_handing: bool = str_eq(base, "move") || str_eq(base, "from_raw") || str_eq(stem, "vec_take") || str_eq(stem, "map_take")
+    if !is_handing { return -1 }
+    return own_arg_for_param(env, id, 0)
+}
