@@ -105,7 +105,9 @@ export func names_pass_view(tc: *TypeChecker, value_id: int64) -> int64 {
         if slices_pass_array(tc, value_id, e) { return view_array() }
         return names_pass_view(tc, e.a)
     }
-    // An element, a field, or a try the peel kept yields part of what its base holds
+    // An element, a field, or a try the peel kept yields part of what its base holds,
+    // except a length, which is a number
+    if e.kind == xk_field() && reads_length(tc, e) { return view_none() }
     if e.kind == xk_index() || e.kind == xk_field() || e.kind == xk_try() {
         if !may_carry_view(tc, chain_ty(tc, value_id)) { return view_none() }
         return names_pass_view(tc, e.a)
@@ -135,6 +137,19 @@ export func names_pass_view(tc: *TypeChecker, value_id: int64) -> int64 {
     return unwrap_or(map_get(vec_get((*tc).owns, index), pass_key(name)), view_none())
 }
 
+// Whether a field read is the length of a slice, an array, or a string, or of the slice
+// a filter or a map builds, whose type the surface does not read
+func reads_length(tc: *TypeChecker, e: ExprNode) -> bool {
+    a: *Ast = (*tc).ast
+    if !str_eq(ast_name(a, e.b), "len") { return false }
+    base: TyNode = ty_get((*tc).ty, chain_ty(tc, e.a))
+    if base.kind == tyk_slice() || base.kind == tyk_array() || base.kind == tyk_str() { return true }
+    inner: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, e.a))
+    if inner.kind != xk_call() { return false }
+    builtin: string = hof_builtin_name(tc, inner.a, inner.c)
+    return str_eq(builtin, "filter") || str_eq(builtin, "map")
+}
+
 // What a struct literal or an enum constructor makes in a slot this pass writes: an
 // array a field or a payload converts, or a struct one boxes
 func built_pass_kind(tc: *TypeChecker, value_id: int64) -> int64 {
@@ -147,17 +162,13 @@ func built_pass_kind(tc: *TypeChecker, value_id: int64) -> int64 {
 // How a call hands back a view of a slot this pass writes: an operand its result may
 // hand back, one the callee's summary returns or reads back through or any operand of a
 // callee no summary describes, that holds such a view or is an array the call converts
-// where its parameter expects a slice. Of the higher order builtins only fold hands back
-// what it is handed, its seed, through a callback that returns its accumulator; the rest
-// build a fresh result, and the one slot they convert each element into is
-// check_element_slot's to judge
+// where its parameter expects a slice. A higher order builtin hands back what its
+// collection holds, and a fold its seed as well; the one slot they convert each element
+// into is check_element_slot's to judge
 func call_pass_kind(tc: *TypeChecker, value_id: int64, e: ExprNode) -> int64 {
     if !may_carry_view(tc, chain_ty(tc, value_id)) { return view_none() }
     builtin: string = hof_builtin_name(tc, e.a, e.c)
-    if str_len(builtin) > 0 {
-        if str_eq(builtin, "fold") { return seed_pass_kind(tc, e) }
-        return view_none()
-    }
+    if str_len(builtin) > 0 { return builtin_pass_kind(tc, builtin, e) }
     operands: int64 = call_result_operands(tc, e.a, e.b, e.c)
     receiver: int64 = result_receiver(tc, e.a)
     mut count: int64 = e.c
@@ -182,6 +193,24 @@ func operand_pass_kind(tc: *TypeChecker, e: ExprNode, index: int64, receiver: in
     if landed == view_none() { landed = arg_box_kind(tc, e.a, e.b, e.c, written) }
     if lands_on_pass_slot(tc, landed) { return landed }
     return names_pass_view(tc, arg_id)
+}
+
+// How a higher order builtin hands back an element of its collection that holds a view
+// of a slot this pass writes: filter and reduce hand back elements whatever their
+// callback does, map and fold when their callback may return the element it is handed,
+// and a fold its seed as well
+func builtin_pass_kind(tc: *TypeChecker, builtin: string, e: ExprNode) -> int64 {
+    kids: *Vector<int64> = (*(*tc).ast).kids
+    callback: int64 = vec_get(kids, e.b + e.c - 1)
+    mut is_handed: bool = str_eq(builtin, "filter") || str_eq(builtin, "reduce")
+    if str_eq(builtin, "map") { is_handed = mapper_aliases(tc, callback, 0) }
+    if str_eq(builtin, "fold") { is_handed = mapper_aliases(tc, callback, 1) }
+    if is_handed {
+        kind: int64 = names_pass_view(tc, vec_get(kids, e.b))
+        if kind != view_none() { return kind }
+    }
+    if str_eq(builtin, "fold") { return seed_pass_kind(tc, e) }
+    return view_none()
 }
 
 // How a fold hands back a seed that views a slot this pass writes, the seed an array the
