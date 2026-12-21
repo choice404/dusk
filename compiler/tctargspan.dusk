@@ -1,0 +1,135 @@
+// tctargspan: where a written type's name sits in the source. The AST keeps no span for
+// a type, so a refusal of a type's arguments finds the name again by its spelling: the
+// nth whole word occurrence after the name of the declaration that writes it, up to the
+// byte that closes the signature, or the nth before a binding's value on the value's
+// line, counted from the value. An occurrence counts only when `<` follows it exactly as
+// the type was written with arguments, so a value or a field of the same spelling is
+// passed over. A name not found leaves the span of what holds the type.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import diag
+@import tcstate
+
+// Whether a byte can sit inside an identifier
+func ts_ident_byte(c: int64) -> bool {
+    if c >= 97 && c <= 122 { return true }
+    if c >= 65 && c <= 90 { return true }
+    if c >= 48 && c <= 57 { return true }
+    return c == 95
+}
+
+// Whether src holds the word at pos, with no identifier byte on either side
+func ts_word_at(src: string, n: int64, pos: int64, word: string) -> bool {
+    wl: int64 = str_len(word)
+    if pos < 0 || pos + wl > n { return false }
+    if pos > 0 && ts_ident_byte(src[pos - 1]) { return false }
+    if pos + wl < n && ts_ident_byte(src[pos + wl]) { return false }
+    for k in 0..wl {
+        if src[pos + k] != word[k] { return false }
+    }
+    return true
+}
+
+// Whether the first byte past pos that is no space or tab opens a list of type arguments
+func ts_opens_args(src: string, n: int64, pos: int64) -> bool {
+    mut p: int64 = pos
+    while p < n && (src[p] == 32 || src[p] == 9) { p++ }
+    return p < n && src[p] == 60
+}
+
+// Whether the word at pos is spelled the way the type was, with arguments or without
+func ts_matches(src: string, n: int64, pos: int64, word: string, hasArgs: bool) -> bool {
+    if !ts_word_at(src, n, pos, word) { return false }
+    return ts_opens_args(src, n, pos + str_len(word)) == hasArgs
+}
+
+// The first position past a comment or a string or char literal that starts at pos, or
+// pos itself, so a scan for a name never lands inside text that is not code
+func ts_skip_inert(src: string, n: int64, pos: int64) -> int64 {
+    if pos + 1 < n && src[pos] == 47 && src[pos + 1] == 47 {
+        mut p: int64 = pos
+        while p < n && src[p] != 10 { p++ }
+        return p
+    }
+    if pos + 1 < n && src[pos] == 47 && src[pos + 1] == 42 {
+        mut q: int64 = pos + 2
+        while q + 1 < n && !(src[q] == 42 && src[q + 1] == 47) { q++ }
+        return q + 2
+    }
+    if pos >= n || (src[pos] != 34 && src[pos] != 39) { return pos }
+    quote: char = src[pos]
+    mut r: int64 = pos + 1
+    while r < n && src[r] != quote {
+        if src[r] == 92 { r++ }
+        r++
+    }
+    return r + 1
+}
+
+// Whether a byte is one of the bytes in stops
+func ts_is_stop(c: char, stops: string) -> bool {
+    for i in 0..str_len(stops) {
+        if stops[i] == c { return true }
+    }
+    return false
+}
+
+/** Where the nth occurrence of a type's name sits after a position, stopping at the
+ *  first of the stop bytes outside a comment or a literal, or the fallback span.
+ *  @params tc - The checker, whose sources are read
+ *  @params from - Where the search starts, the end of the declaration's own name
+ *  @params stops - The bytes that close the region the type is written in
+ *  @params word - The type's name as the source spells it
+ *  @params nth - Which occurrence, counting from one
+ *  @params hasArgs - Whether the type was written with a list of type arguments
+ *  @params lo - The fallback span start
+ *  @params hi - The fallback span end
+ *  @returns {(int64, int64)} - The name's span */
+export func targ_span_after(tc: *TypeChecker, from: int64, stops: string, word: string, nth: int64, hasArgs: bool, lo: int64, hi: int64) -> (int64, int64) {
+    files: *Vector<FileSrc> = (*tc).files
+    fi: int64 = file_for_span(files, from)
+    if fi < 0 { return (lo, hi) }
+    f: FileSrc = vec_get(files, fi)
+    mut seen: int64 = 0
+    mut pos: int64 = from - f.base
+    while pos < f.len {
+        pos = ts_skip_inert(f.src, f.len, pos)
+        if pos >= f.len || ts_is_stop(f.src[pos], stops) { return (lo, hi) }
+        if ts_matches(f.src, f.len, pos, word, hasArgs) {
+            seen++
+            if seen == nth { return (f.base + pos, f.base + pos + str_len(word)) }
+        }
+        pos++
+    }
+    return (lo, hi)
+}
+
+/** Where the nth occurrence of a type's name sits before a binding's value, counted
+ *  back from the value and kept to the value's line, or the fallback span.
+ *  @params tc - The checker, whose sources are read
+ *  @params until - The value's span start
+ *  @params word - The type's name as the source spells it
+ *  @params nth - Which occurrence, counting back from the value from one
+ *  @params hasArgs - Whether the type was written with a list of type arguments
+ *  @params lo - The fallback span start
+ *  @params hi - The fallback span end
+ *  @returns {(int64, int64)} - The name's span */
+export func targ_span_before(tc: *TypeChecker, until: int64, word: string, nth: int64, hasArgs: bool, lo: int64, hi: int64) -> (int64, int64) {
+    files: *Vector<FileSrc> = (*tc).files
+    fi: int64 = file_for_span(files, until)
+    if fi < 0 { return (lo, hi) }
+    f: FileSrc = vec_get(files, fi)
+    mut seen: int64 = 0
+    mut pos: int64 = until - f.base - 1
+    while pos >= 0 && f.src[pos] != 10 {
+        if ts_matches(f.src, f.len, pos, word, hasArgs) {
+            seen++
+            if seen == nth { return (f.base + pos, f.base + pos + str_len(word)) }
+        }
+        pos--
+    }
+    return (lo, hi)
+}

@@ -1,0 +1,167 @@
+// tctargbody: the walk of a body for the types written inside it, a binding's
+// annotation, a lambda's signature, and a collector mint, each judged by the count of
+// type arguments its names take, under the type parameters of the function the body
+// belongs to. A lambda's body is walked with the rest, since a lambda brings no type
+// parameters of its own. A `sizeof` spelling is left to tcsizeof.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ast
+@import walkfault
+@import tcstate
+@import tctargcount
+
+// The types a binding statement's names are annotated with, in order
+func targ_bind_types(a: *Ast, s: StmtNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..s.b {
+        b: BindNode = vec_get((*a).binds, vec_get((*a).kids, s.a + i))
+        if b.ty >= 0 { vec_push(out, b.ty) }
+    }
+    return out
+}
+
+// A binding statement: its annotations, found back from its value, then the value
+func targ_let(w: TargWalk, s: StmtNode) -> void {
+    a: *Ast = (*w.tc).ast
+    value: ExprNode = vec_get((*a).exprs, s.c)
+    targ_judge(w, targ_bind_types(a, s), TargSite { from: value.lo, isBack: true, stops: "", lo: value.lo, hi: value.hi })
+    targ_expr(w, s.c)
+}
+
+// A lambda literal: its signature, written after the keyword, then its body
+func targ_lambda(w: TargWalk, e: ExprNode) -> void {
+    a: *Ast = (*w.tc).ast
+    targ_judge(w, targ_param_types(a, e.a, e.b, e.c), TargSite { from: e.lo, isBack: false, stops: "{", lo: e.lo, hi: e.hi })
+    targ_block(w, e.d)
+}
+
+// A collector mint: the element type, written after the keyword, then the value
+func targ_collector(w: TargWalk, e: ExprNode) -> void {
+    one: *Vector<int64> = alloc(vec_new())
+    vec_push(one, e.a)
+    targ_judge(w, one, TargSite { from: e.lo, isBack: false, stops: "{", lo: e.lo, hi: e.hi })
+    targ_expr(w, e.b)
+}
+
+// Each expression of a kids run; a step of 2 reads the value of each name and value
+// pair a struct literal lays out
+func targ_exprs(w: TargWalk, off: int64, len: int64, step: int64) -> void {
+    a: *Ast = (*w.tc).ast
+    mut i: int64 = step - 1
+    while i < len {
+        targ_expr(w, vec_get((*a).kids, off + i))
+        i = i + step
+    }
+}
+
+// The subject and each arm of a match
+func targ_match(w: TargWalk, scrut: int64, off: int64, len: int64) -> void {
+    a: *Ast = (*w.tc).ast
+    targ_expr(w, scrut)
+    for i in 0..len {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, off + i))
+        targ_block(w, arm.body)
+    }
+}
+
+// An operator expression, whose one or two operands hold whatever types it writes
+func targ_operands(w: TargWalk, e: ExprNode) -> void {
+    if e.kind == xk_unary() {
+        targ_expr(w, e.b)
+    } else if e.kind == xk_binary() {
+        targ_expr(w, e.b)
+        targ_expr(w, e.c)
+    } else if e.kind == xk_index() || e.kind == xk_range() {
+        targ_expr(w, e.a)
+        targ_expr(w, e.b)
+    } else {
+        walker_unknown_expr("targ_operands", e.kind)
+    }
+}
+
+/** Walks an expression for the types written inside it.
+ *  @params w - The judgment, with the body's type parameters in scope
+ *  @params id - The expression */
+export func targ_expr(w: TargWalk, id: int64) -> void {
+    if id < 0 { return }
+    a: *Ast = (*w.tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    k: int64 = e.kind
+    if is_leaf_literal(k) || k == xk_ident() || k == xk_sizeof_type() || k == xk_zero_type() { return }
+    if k == xk_call() {
+        targ_expr(w, e.a)
+        targ_exprs(w, e.b, e.c, 1)
+    } else if k == xk_field() || k == xk_incdec() || k == xk_await() || k == xk_try() {
+        targ_expr(w, e.a)
+    } else if k == xk_tuple() || k == xk_array() || k == xk_fstr() {
+        targ_exprs(w, e.a, e.b, 1)
+    } else if k == xk_struct_lit() {
+        targ_exprs(w, e.b, e.c, 2)
+    } else if k == xk_lambda() {
+        targ_lambda(w, e)
+    } else if k == xk_collect() {
+        targ_collector(w, e)
+    } else if k == xk_match() {
+        targ_match(w, e.a, e.b, e.c)
+    } else if k == xk_ifexpr() {
+        targ_expr(w, e.a)
+        targ_block(w, e.b)
+        targ_block(w, e.c)
+    } else if k == xk_do() {
+        for i in 0..e.c {
+            d: DoBindNode = vec_get((*a).do_binds, vec_get((*a).kids, e.b + i))
+            targ_expr(w, d.expr)
+        }
+    } else {
+        targ_operands(w, e)
+    }
+}
+
+// Walks a statement for the types written inside it
+func targ_stmt(w: TargWalk, id: int64) -> void {
+    a: *Ast = (*w.tc).ast
+    s: StmtNode = vec_get((*a).stmts, id)
+    if s.kind == sk_let() {
+        targ_let(w, s)
+    } else if s.kind == sk_assign() {
+        targ_expr(w, s.a)
+        targ_expr(w, s.b)
+    } else if s.kind == sk_dassign() {
+        targ_expr(w, s.a)
+        targ_exprs(w, s.b, s.c, 1)
+    } else if s.kind == sk_assign_op() {
+        targ_expr(w, s.b)
+        targ_expr(w, s.c)
+    } else if s.kind == sk_if() {
+        targ_expr(w, s.a)
+        targ_block(w, s.b)
+        if s.c >= 0 { targ_block(w, s.c) }
+    } else if s.kind == sk_while() {
+        targ_expr(w, s.a)
+        targ_block(w, s.b)
+    } else if s.kind == sk_for() {
+        targ_expr(w, s.b)
+        targ_block(w, s.c)
+    } else if s.kind == sk_match() {
+        targ_match(w, s.a, s.b, s.c)
+    } else if s.kind == sk_return() || s.kind == sk_defer() || s.kind == sk_expr() {
+        targ_expr(w, s.a)
+    } else if s.kind != sk_break() && s.kind != sk_continue() {
+        walker_unknown_stmt("targ_stmt", s.kind)
+    }
+}
+
+/** Walks each statement of a block for the types written inside it.
+ *  @params w - The judgment, with the body's type parameters in scope
+ *  @params id - The block */
+export func targ_block(w: TargWalk, id: int64) -> void {
+    if id < 0 { return }
+    a: *Ast = (*w.tc).ast
+    b: BlockNode = vec_get((*a).blocks, id)
+    for i in 0..b.len {
+        targ_stmt(w, vec_get((*a).kids, b.off + i))
+    }
+}

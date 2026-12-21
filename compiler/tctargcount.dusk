@@ -1,0 +1,272 @@
+// tctargcount: every written type gives a generic type the count of type arguments its
+// declaration takes, and a type that takes none, none. The surface lowering keeps a named
+// type's name and drops its arguments, so a wrong count passed check: monomorphization
+// then built an instance over a parameter nothing bound, and `Result<int64>` stopped the
+// build in an internal layout error. Judged once over the module before the type pass
+// walks it, at every place a type is written: the signature of a function, a method, an
+// interface method, and a foreign function, a struct field, an enum payload, a binding's
+// annotation, a lambda's signature, and a collector mint, at any depth of the spelling.
+// A `sizeof` spelling is judged where tcsizeof settles it.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tcstate
+@import tcbinder
+@import sizeofspell
+@import targmsg
+@import tctargspan
+@import tctargbody
+
+// A declared struct, enum, or interface: its type parameter names in the kids, and
+// where it is declared, which names it the way its source spells it
+export struct TargDecl { off: int64, len: int64, lo: int64 }
+
+// What the judgment carries: the checker, every declaration by name, and the type
+// parameters in scope where the types being judged are written
+export struct TargWalk { tc: *TypeChecker, decls: *Map<string, TargDecl>, gens: *Map<string, int64> }
+
+// Where one holder's types are written. A refusal finds the type's name forward from
+// from up to a byte of stops, or, for a binding, back from from on its line, and
+// falls back to lo and hi, the holder's own span
+export struct TargSite { from: int64, isBack: bool, stops: string, lo: int64, hi: int64 }
+
+// Every struct, enum, and interface of the module by its name. A generic interface is
+// left out: monomorphization refuses its declaration, the one cause to name, so no
+// count written against it is judged here
+func targ_decls(a: *Ast) -> *Map<string, TargDecl> {
+    out: *Map<string, TargDecl> = alloc(map_new())
+    items: *Vector<ItemNode> = (*a).items
+    for it in items {
+        if it.kind == ik_struct() {
+            sd: StructNode = vec_get((*a).structs, it.id)
+            map_put(out, ast_name(a, sd.name), TargDecl { off: sd.generics_off, len: sd.generics_len, lo: sd.lo })
+        } else if it.kind == ik_enum() {
+            ed: EnumNode = vec_get((*a).enums, it.id)
+            map_put(out, ast_name(a, ed.name), TargDecl { off: ed.generics_off, len: ed.generics_len, lo: ed.lo })
+        } else if it.kind == ik_interface() {
+            fc: InterfaceNode = vec_get((*a).interfaces, it.id)
+            if fc.generics_len == 0 { map_put(out, ast_name(a, fc.name), TargDecl { off: 0, len: 0, lo: fc.lo }) }
+        }
+    }
+    return out
+}
+
+/** The type parameter names a declaration brings into scope.
+ *  @params a - The module
+ *  @params off - The names' offset in the kids
+ *  @params len - How many there are
+ *  @returns {*Map<string, int64>} - The names */
+export func targ_gens(a: *Ast, off: int64, len: int64) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..len {
+        map_put(out, ast_name(a, vec_get((*a).kids, off + i)), 1)
+    }
+    return out
+}
+
+// Collects every named type a written type holds, in the order its source writes them
+func targ_collect(a: *Ast, id: int64, out: *Vector<int64>) -> void {
+    if id < 0 { return }
+    n: TypeNode = vec_get((*a).types, id)
+    if n.kind == tk_named() {
+        vec_push(out, id)
+        for i in 0..n.c { targ_collect(a, vec_get((*a).kids, n.b + i), out) }
+        return
+    }
+    if n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector() {
+        targ_collect(a, n.a, out)
+        return
+    }
+    if n.kind == tk_tuple() || n.kind == tk_func() {
+        for j in 0..n.b { targ_collect(a, vec_get((*a).kids, n.a + j), out) }
+    }
+    if n.kind == tk_func() { targ_collect(a, n.c, out) }
+}
+
+// How many type arguments a name takes where it is written, or -1 for a name no
+// declaration, builtin, or type parameter in scope supplies, which no count can judge
+func targ_want(w: TargWalk, name: string) -> int64 {
+    if map_has(w.gens, name) || sizeof_type_word(name) { return 0 }
+    if !map_has(w.decls, name) { return -1 }
+    return unwrap_or(map_get(w.decls, name), TargDecl { off: 0, len: 0, lo: -1 }).len
+}
+
+// The name as its source spells it: a declaration's by where it is declared
+func targ_shown(w: TargWalk, name: string) -> string {
+    if map_has(w.gens, name) || !map_has(w.decls, name) { return source_spelling(name) }
+    d: TargDecl = unwrap_or(map_get(w.decls, name), TargDecl { off: 0, len: 0, lo: -1 })
+    return spelling_at(w.tc, name, d.lo)
+}
+
+// The type parameter names a name's declaration takes, none for a type parameter
+func targ_params(w: TargWalk, name: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    if map_has(w.gens, name) || !map_has(w.decls, name) { return out }
+    a: *Ast = (*w.tc).ast
+    d: TargDecl = unwrap_or(map_get(w.decls, name), TargDecl { off: 0, len: 0, lo: -1 })
+    for i in 0..d.len {
+        vec_push(out, ast_name(a, vec_get((*a).kids, d.off + i)))
+    }
+    return out
+}
+
+// Which occurrence of its spelling the k-th named type is, counted in source order from
+// the start of the holder, or from its end for a search back from a binding's value
+func targ_nth(a: *Ast, refs: *Vector<int64>, k: int64, isBack: bool) -> int64 {
+    me: TypeNode = vec_get((*a).types, vec_get(refs, k))
+    mut nth: int64 = 0
+    for j in 0..vec_len(refs) {
+        o: TypeNode = vec_get((*a).types, vec_get(refs, j))
+        isSame: bool = o.a == me.a && (o.c > 0) == (me.c > 0)
+        isCounted: bool = isBack ? j >= k : j <= k
+        if isSame && isCounted { nth++ }
+    }
+    return nth
+}
+
+// Refuses the k-th named type of a holder, at its name where the source writes it
+func targ_refuse(w: TargWalk, refs: *Vector<int64>, k: int64, site: TargSite) -> void {
+    a: *Ast = (*w.tc).ast
+    n: TypeNode = vec_get((*a).types, vec_get(refs, k))
+    name: string = ast_name(a, n.a)
+    shown: string = targ_shown(w, name)
+    nth: int64 = targ_nth(a, refs, k, site.isBack)
+    mut lo: int64 = site.lo
+    mut hi: int64 = site.hi
+    if site.isBack {
+        blo, bhi := targ_span_before(w.tc, site.from, shown, nth, n.c > 0, site.lo, site.hi)
+        lo = blo
+        hi = bhi
+    } else {
+        flo, fhi := targ_span_after(w.tc, site.from, site.stops, shown, nth, n.c > 0, site.lo, site.hi)
+        lo = flo
+        hi = fhi
+    }
+    tc_emit(w.tc, type_args_count_msg(shown, targ_params(w, name), n.c, map_has(w.gens, name)), lo, hi)
+}
+
+/** Refuses each named type a holder writes with a count of type arguments its name
+ *  does not take, the types read in the order the holder writes them.
+ *  @params w - The judgment, with the holder's type parameters in scope
+ *  @params types - The holder's written types, in source order
+ *  @params site - Where the holder writes them */
+export func targ_judge(w: TargWalk, types: *Vector<int64>, site: TargSite) -> void {
+    a: *Ast = (*w.tc).ast
+    refs: *Vector<int64> = alloc(vec_new())
+    for t in types { targ_collect(a, t, refs) }
+    for k in 0..vec_len(refs) {
+        n: TypeNode = vec_get((*a).types, vec_get(refs, k))
+        want: int64 = targ_want(w, ast_name(a, n.a))
+        if want >= 0 && want != n.c { targ_refuse(w, refs, k, site) }
+    }
+}
+
+/** The types a parameter list writes, in order, with a result type after them when
+ *  ret is one.
+ *  @params a - The module
+ *  @params off - The parameters' offset in the kids
+ *  @params len - How many there are
+ *  @params ret - The written result type, or -1
+ *  @returns {*Vector<int64>} - The type ids */
+export func targ_param_types(a: *Ast, off: int64, len: int64, ret: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..len {
+        p: ParamNode = vec_get((*a).params, vec_get((*a).kids, off + i))
+        vec_push(out, p.ty)
+    }
+    if ret >= 0 { vec_push(out, ret) }
+    return out
+}
+
+// A function's or a method's signature, then its body
+func targ_func(w: TargWalk, f: FuncNode) -> void {
+    a: *Ast = (*w.tc).ast
+    fw: TargWalk = TargWalk { tc: w.tc, decls: w.decls, gens: targ_gens(a, f.generics_off, f.generics_len) }
+    targ_judge(fw, targ_param_types(a, f.params_off, f.params_len, f.ret), TargSite { from: f.hi, isBack: false, stops: "{", lo: f.lo, hi: f.hi })
+    targ_block(fw, f.body)
+}
+
+// The types of a run of fields, a struct's or one variant's payload
+func targ_field_types(a: *Ast, off: int64, len: int64, out: *Vector<int64>) -> void {
+    for i in 0..len {
+        fl: FieldNode = vec_get((*a).fields, vec_get((*a).kids, off + i))
+        vec_push(out, fl.ty)
+    }
+}
+
+// A struct's fields or an enum's payloads, under the declaration's type parameters
+func targ_fields(w: TargWalk, it: ItemNode) -> void {
+    a: *Ast = (*w.tc).ast
+    types: *Vector<int64> = alloc(vec_new())
+    if it.kind == ik_struct() {
+        sd: StructNode = vec_get((*a).structs, it.id)
+        targ_field_types(a, sd.fields_off, sd.fields_len, types)
+        sw: TargWalk = TargWalk { tc: w.tc, decls: w.decls, gens: targ_gens(a, sd.generics_off, sd.generics_len) }
+        targ_judge(sw, types, TargSite { from: sd.hi, isBack: false, stops: "}", lo: sd.lo, hi: sd.hi })
+        return
+    }
+    ed: EnumNode = vec_get((*a).enums, it.id)
+    for v in 0..ed.variants_len {
+        va: VariantNode = vec_get((*a).variants, vec_get((*a).kids, ed.variants_off + v))
+        targ_field_types(a, va.fields_off, va.fields_len, types)
+    }
+    ew: TargWalk = TargWalk { tc: w.tc, decls: w.decls, gens: targ_gens(a, ed.generics_off, ed.generics_len) }
+    targ_judge(ew, types, TargSite { from: ed.hi, isBack: false, stops: "}", lo: ed.lo, hi: ed.hi })
+}
+
+// Each method signature of an interface, under the interface's type parameters
+func targ_iface(w: TargWalk, fc: InterfaceNode) -> void {
+    a: *Ast = (*w.tc).ast
+    iw: TargWalk = TargWalk { tc: w.tc, decls: w.decls, gens: targ_gens(a, fc.generics_off, fc.generics_len) }
+    for i in 0..fc.methods_len {
+        ms: MethodSigNode = vec_get((*a).method_sigs, vec_get((*a).kids, fc.methods_off + i))
+        targ_judge(iw, targ_param_types(a, ms.params_off, ms.params_len, ms.ret), TargSite { from: ms.hi, isBack: false, stops: "{}", lo: ms.lo, hi: ms.hi })
+    }
+}
+
+// Each function of a foreign block, which declares no type parameters
+func targ_foreign(w: TargWalk, fb: ForeignNode) -> void {
+    a: *Ast = (*w.tc).ast
+    for i in 0..fb.funcs_len {
+        ff: ForeignFuncNode = vec_get((*a).foreign_funcs, vec_get((*a).kids, fb.funcs_off + i))
+        targ_judge(w, targ_param_types(a, ff.params_off, ff.params_len, ff.ret), TargSite { from: ff.hi, isBack: false, stops: "{}", lo: ff.lo, hi: ff.hi })
+    }
+}
+
+// One item of the module, its signatures and the bodies under them
+func targ_item(w: TargWalk, it: ItemNode) -> void {
+    a: *Ast = (*w.tc).ast
+    if it.kind == ik_func() {
+        targ_func(w, vec_get((*a).funcs, it.id))
+    } else if it.kind == ik_struct() || it.kind == ik_enum() {
+        targ_fields(w, it)
+    } else if it.kind == ik_impl() {
+        im: ImplNode = vec_get((*a).impls, it.id)
+        for j in 0..im.methods_len {
+            targ_func(w, vec_get((*a).funcs, vec_get((*a).kids, im.methods_off + j)))
+        }
+    } else if it.kind == ik_interface() {
+        targ_iface(w, vec_get((*a).interfaces, it.id))
+    } else if it.kind == ik_foreign() {
+        targ_foreign(w, vec_get((*a).foreigns, it.id))
+    }
+}
+
+/** Refuses every written type of the module that gives a name a count of type arguments
+ *  its declaration does not take. Surface pass only: monomorphization has made every
+ *  instance a name of its own by the ground pass.
+ *  @params tc - The checker, whose module is judged */
+export func check_written_type_args(tc: *TypeChecker) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    none: *Map<string, int64> = alloc(map_new())
+    w: TargWalk = TargWalk { tc: tc, decls: targ_decls(a), gens: none }
+    items: *Vector<ItemNode> = (*a).items
+    for it in items { targ_item(w, it) }
+}
