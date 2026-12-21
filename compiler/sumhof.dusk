@@ -19,6 +19,7 @@
 @import sumquiet
 @import sumplace
 @import sumfnbind
+@import sumcall
 
 struct SavedParam { name: string, had_env: bool, env_val: SumVal, had_ty: bool, ty_val: int64 }
 
@@ -361,42 +362,62 @@ export func higher_order_val(c: *SumCtx, name: string, arg_off: int64, arg_len: 
 }
 
 // The callback's own value, fval, carries the view mark of a function value that may
-// return one, however the callback is reached: a local, a field, an element, or a call
+// return one, however the callback is reached: a local, a field, an element, or a call.
+// A local bound once to a lambda literal is that literal, and one bound once to a module
+// function is that function, each walked or applied with what the builtin hands it as the
+// callback written in place is. Any other local may hold a lambda that stores what it is
+// handed through a capture, so what the builtin hands it lands where any parameter
+// reaches; a parameter, a field,
+// an element, or a call result holds a function value judged where it was made
 func mapper_result(c: *SumCtx, fexpr_id: int64, fval: SumVal, seeds: *Vector<SumVal>) -> SumVal {
     a: *Ast = (*(*c).t).ast
     f: ExprNode = vec_get((*a).exprs, fexpr_id)
     if f.kind == xk_lambda() { return walk_lambda_inline(c, f, seeds) }
-    if f.kind == xk_ident() {
-        sums: *Map<string, SummaryHandle> = (*c).summaries
-        n: string = ast_name(a, f.a)
-        // A local in scope, a parameter, or a capture of the name is the callback; a
-        // binding a closed block declared is not
-        if !sum_name_bound(c, n) {
-            if map_has(sums, n) {
-                sum: SummaryHandle = unwrap_or(map_get(sums, n), empty_summary())
-                // A function that may return a view makes each result it hands back one
-                mut r: SumVal = val_none()
-                r.view = sum.view_always
-                m: int64 = sum.returns_alias | sum.reads_through
-                mut i: int64 = 0
-                while i < vec_len(seeds) && i < 64 {
-                    if ps_has(m, i) { r = val_join(r, vec_get(seeds, i)) }
-                    i++
-                }
-                mut x: int64 = 0
-                while x < vec_len(seeds) && x < 64 {
-                    // A seed whose row holds any edge reaches some argument's place,
-                    // and the join is idempotent, so one test per row says the same
-                    // thing the scan of that row's 64 destinations said.
-                    if flow_row_any(sum.flows, x) { r = val_join(r, vec_get(seeds, x)) }
-                    x++
-                }
-                return r
-            }
-            return opaque_mapper(c, fexpr_id, fval, seeds)
-        }
-    }
+    if f.kind != xk_ident() { return opaque_mapper(c, fexpr_id, fval, seeds) }
+    sums: *Map<string, SummaryHandle> = (*c).summaries
+    n: string = ast_name(a, f.a)
+    isBound: bool = sum_name_bound(c, n)
+    mut target: string = n
+    if isBound { target = sum_bound_target(c, n) }
+    if str_len(target) > 0 && map_has(sums, target) { return named_mapper(c, unwrap_or(map_get(sums, target), empty_summary()), seeds) }
+    if !isBound { return opaque_mapper(c, fexpr_id, fval, seeds) }
+    literal: int64 = bound_lambda_literal(c, n)
+    if literal >= 0 { return walk_lambda_inline(c, vec_get((*a).exprs, literal), seeds) }
+    if !sum_names_parameter(c, n) { flow_into_every_parameter(c, seeds) }
     return opaque_mapper(c, fexpr_id, fval, seeds)
+}
+
+// What a module function the builtin calls hands back over the seeds, and the seeds it
+// keeps beyond the call
+func named_mapper(c: *SumCtx, sum: SummaryHandle, seeds: *Vector<SumVal>) -> SumVal {
+    // A function that may return a view makes each result it hands back one
+    mut r: SumVal = val_none()
+    r.view = sum.view_always
+    m: int64 = sum.returns_alias | sum.reads_through
+    mut i: int64 = 0
+    while i < vec_len(seeds) && i < 64 {
+        if ps_has(m, i) { r = val_join(r, vec_get(seeds, i)) }
+        if ps_has(sum.sinks, i) { (*c).sinks = (*c).sinks | vec_get(seeds, i).origins | vec_get(seeds, i).reads }
+        i++
+    }
+    mut x: int64 = 0
+    while x < vec_len(seeds) && x < 64 {
+        // A seed whose row holds any edge reaches some argument's place, and the join is
+        // idempotent, so one test per row says the same thing the scan of that row's 64
+        // destinations said
+        if flow_row_any(sum.flows, x) { r = val_join(r, vec_get(seeds, x)) }
+        x++
+    }
+    return r
+}
+
+/** The lambda literal a local of the walked body is bound to once, or -1
+ *  @params c - The current walk
+ *  @params name - The local
+ *  @returns {int64} - The literal's expression id */
+export func bound_lambda_literal(c: *SumCtx, name: string) -> int64 {
+    if (*c).body < 0 || sum_names_parameter(c, name) { return -1 }
+    return unwrap_or(map_get(sum_lambda_binds((*c).t, (*c).body), name), -1)
 }
 
 func opaque_mapper(c: *SumCtx, fexpr_id: int64, fval: SumVal, seeds: *Vector<SumVal>) -> SumVal {
