@@ -115,31 +115,65 @@ func remember_raw_value(flow: *SumFlow, argument: int64) -> void {
     (*state).raw_memory = own_sum_value_join((*state).raw_memory, value)
 }
 
-/** Covers a release a defer runs where the body ends: it reads its operand then, after
+/** Notes a release a defer runs where the body ends: it reads its operand then, after
  *  any store the body makes past the defer, defer free((*x).a) or defer free_a(x)
- *  followed by (*x).a = p, so a deferred call that may release through any argument may
- *  release whatever any storage bearing parameter reaches
+ *  followed by (*x).a = p, so a deferred call that may release a raw value is judged
+ *  once the body's raw stores are known
  *  @params flow - Current function transfer
  *  @params statement - The completed statement, judged only when it is a defer
- *  @returns {void} - Widens every storage bearing parameter to mutates and top */
+ *  @returns {void} - Marks the body as holding such a defer */
 export func own_sum_deferred_release(flow: *SumFlow, statement: StmtNode) -> void {
     if statement.kind != sk_defer() || statement.a < 0 || !deferred_releases(flow, statement.a) { return }
+    (*(*flow).effects).deferred_raw = true
+}
+
+/** Widens a body whose deferred call may release a raw value once a value other than a
+ *  zero reached a raw slot anywhere in it: the call runs after that store, so it may
+ *  release whatever any storage bearing parameter reaches. A body that stores no raw
+ *  value leaves the deferred call releasing what its record names
+ *  @params flow - The finished transfer
+ *  @returns {void} - Widens every storage bearing parameter to mutates and top */
+export func own_sum_deferred_finish(flow: *SumFlow) -> void {
+    state: *OwnSumEffects = (*flow).effects
+    if !(*state).deferred_raw || !(*state).raw_memory.has_stored_raw { return }
     for i in 0..own_rec_param_count((*flow).record) { widen_possible_release(flow, i) }
 }
 
-// Whether a call may release through an argument it is handed: a callee nothing records,
-// or one whose record releases through any parameter, whatever the argument's type, since
-// a pointer handed to it may reach a raw slot the body fills after the defer
+// Whether a deferred call may release a raw value a store past the defer put in place: a
+// callee nothing records, a program's callee that releases anything or a raw or untyped
+// value through a parameter, or a raw or untyped argument handed to a releasing parameter,
+// the only test for a builtin, which releases what it is handed. A store of any other
+// value is held to the owner rules where it is written, so a typed release reads only what
+// those rules let reach it
 func deferred_releases(flow: *SumFlow, call: int64) -> bool {
     env: *OwnModeEnv = (*flow).env
     if own_expr_shape(vec_get((*(*env).ast).exprs, call).kind) != xs_call() { return false }
     name: string = own_callee_name(env, call)
     if !map_has((*env).recs, name) { return true }
     record: *OwnRec = unwrap_or(map_get((*env).recs, name), (*flow).record)
+    is_builtin: bool = str_len(own_sum_builtin_name((*flow).node.builtin_names, name)) > 0
     for i in 0..own_rec_param_count(record) {
-        if own_arg_for_param(env, call, i) >= 0 && has_release(own_rec_param(record, i)) { return true }
+        argument: int64 = own_arg_for_param(env, call, i)
+        parameter: OwnParamRec = own_rec_param(record, i)
+        if argument < 0 || !has_release(parameter) { continue }
+        if is_raw_value(env, argument) || (!is_builtin && releases_raw(env, parameter)) { return true }
     }
     return false
+}
+
+// Whether a parameter's releases may reach a raw or untyped value
+func releases_raw(env: *OwnModeEnv, parameter: OwnParamRec) -> bool {
+    if parameter.releases_top || vec_len(parameter.releases_reach) > 0 { return true }
+    for j in 0..vec_len(parameter.releases) {
+        sigma: int64 = vec_get(parameter.releases, j).sigma
+        if own_sum_type_unknown((*env).ot, sigma) || own_class((*env).ot, sigma) == oc_raw() { return true }
+    }
+    return false
+}
+
+func is_raw_value(env: *OwnModeEnv, argument: int64) -> bool {
+    actual: int64 = own_sum_expr_type(env, argument)
+    return own_sum_type_unknown((*env).ot, actual) || own_class((*env).ot, actual) == oc_raw()
 }
 
 /** Records a proved local owner for releases with no parameter provenance
