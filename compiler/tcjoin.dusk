@@ -1,0 +1,140 @@
+/** tcjoin: the type the branches of an if, a ternary, or a match used as a value agree on,
+ *  judged by the pass after monomorphization, which types every tail. The branches fold
+ *  in the order they are written, each converting to the type the ones before it hold,
+ *  as join_branch_type rules. Where a tail disagrees and no site declares a type, the
+ *  interface a tail holds may still lead, in whatever order the tails are written: the
+ *  tails' types merged, an interface winning over a struct at each position, are the
+ *  join when every tail is writable there the way a binding of that type takes it, a
+ *  struct boxed whole, an array or a tuple literal member by member. Two different
+ *  structs never join without a declared type, and neither do two interfaces. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ty
+@import tynominal
+@import tycompat
+@import tcstate
+@import tclitconv
+@import tcgroundmerge
+@import tctrywide
+@import tcifacepos
+@import tciface
+@import tcbinder
+
+/** The tails one branching value folds so far: the type its site declares, or -1, the
+ *  type the tails agree on, and the first tail that disagreed, with the type held before
+ *  it and its own, kept until every tail is typed */
+export struct BranchJoin {
+    declared: int64,
+    held: int64,
+    bad_tail: int64,
+    bad_held: int64,
+    bad_ty: int64,
+    tys: *Vector<int64>,
+    ids: *Vector<int64>,
+}
+
+/** Starts the join of one branching value
+ *  @params declared - The type the value's site declares, or -1
+ *  @returns {*BranchJoin} - The empty join */
+export func branch_join_new(declared: int64) -> *BranchJoin {
+    tys: *Vector<int64> = alloc(vec_new())
+    ids: *Vector<int64> = alloc(vec_new())
+    return alloc(BranchJoin { declared: declared, held: -1, bad_tail: -1, bad_held: -1, bad_ty: -1, tys: tys, ids: ids })
+}
+
+/** Folds one more typed tail into the join, keeping the first tail that disagrees rather
+ *  than refusing it, since a later tail's interface may still lead
+ *  @params tc - The ground checker
+ *  @params j - The join
+ *  @params tail_ty - The tail's type
+ *  @params tail_id - The tail
+ *  @returns {void} - Updates the join */
+export func branch_join_add(tc: *TypeChecker, j: *BranchJoin, tail_ty: int64, tail_id: int64) -> void {
+    vec_push((*j).tys, tail_ty)
+    vec_push((*j).ids, tail_id)
+    if (*j).bad_tail >= 0 { return }
+    agreed: int64 = join_branch_type(tc, (*j).declared, (*j).held, tail_ty, tail_id)
+    if agreed >= 0 {
+        (*j).held = agreed
+        return
+    }
+    (*j).bad_tail = tail_id
+    (*j).bad_held = (*j).held
+    (*j).bad_ty = tail_ty
+}
+
+/** Settles the join: the type the tails agree on, else the interface their merged types
+ *  lead with, else the refusal at the first tail that disagreed
+ *  @params tc - The ground checker
+ *  @params j - The join, every tail added
+ *  @params base - The site's own sentence
+ *  @params noun - What a branch is called, a branch or an arm
+ *  @returns {int64} - The agreed type, or -1 when there is none or the tails disagree */
+export func branch_join_end(tc: *TypeChecker, j: *BranchJoin, base: string, noun: string) -> int64 {
+    if (*j).bad_tail < 0 { return (*j).held }
+    lead: int64 = iface_lead(tc, j)
+    if lead >= 0 { return lead }
+    tail: ExprNode = vec_get((*(*tc).ast).exprs, (*j).bad_tail)
+    msg: string = branch_disagree_msg(tc, base, noun, (*j).declared, (*j).bad_held, (*j).bad_ty)
+    tc_emit(tc, iface_join_note(tc, msg, j) + widened_try_note(tc, (*j).bad_tail), tail.lo, tail.hi)
+    return -1
+}
+
+// The tails' types merged, an interface winning at each position, when no site declares
+// a type, the merge holds an interface, and every tail is writable at it; else -1
+func iface_lead(tc: *TypeChecker, j: *BranchJoin) -> int64 {
+    if (*j).declared >= 0 { return -1 }
+    mut merged: int64 = -1
+    for ty in (*j).tys { merged = merge_written(tc, merged, ty) }
+    if merged < 0 || !ty_holds_iface(tc, merged) { return -1 }
+    for i in 0..vec_len((*j).ids) {
+        if !tail_writable(tc, merged, vec_get((*j).tys, i), vec_get((*j).ids, i)) { return -1 }
+    }
+    return merged
+}
+
+// Whether a tail is writable into a slot of the given type as a binding of that type
+// takes it: by the site relation, or, for an array or a tuple literal, member by member,
+// each member a value written at its own position and boxed there
+func tail_writable(tc: *TypeChecker, slot: int64, tail_ty: int64, tail_id: int64) -> bool {
+    if compat_at((*tc).ty, slot, tail_ty, tail_id) { return true }
+    return literal_members_convert(tc, slot, tail_id)
+}
+
+// The disagreement's sentence, with the interface position that keeps the two tails
+// apart named where one does, or the interface two struct tails share
+func iface_join_note(tc: *TypeChecker, msg: string, j: *BranchJoin) -> string {
+    if (*j).bad_held < 0 { return msg }
+    held: int64 = merge_written(tc, (*j).bad_held, (*j).bad_ty)
+    mut note: string = iface_position_msg(tc, held, (*j).bad_ty)
+    if str_len(note) == 0 { note = iface_position_msg(tc, held, (*j).bad_held) }
+    if str_len(note) == 0 { note = shared_iface_note(tc, (*j).bad_held, (*j).bad_ty) }
+    if str_len(note) == 0 { return msg }
+    return msg + "; " + note
+}
+
+// Two different structs both implementing one interface, which they agree on only where
+// the value's site declares it
+func shared_iface_note(tc: *TypeChecker, first: int64, second: int64) -> string {
+    t: *TyArena = (*tc).ty
+    if !(*t).is_nominal || !is_struct_ty(tc, first) || !is_struct_ty(tc, second) { return "" }
+    names: *Vector<string> = map_keys((*tc).ifaces)
+    for name in names {
+        iface: int64 = ty_named(t, name)
+        if ty_has_impl(t, iface, first) && ty_has_impl(t, iface, second) {
+            shown: string = decl_spelling(tc, name)
+            return "'" + decl_spelling(tc, ty_name(t, first)) + "' and '" + decl_spelling(tc, ty_name(t, second)) + "' are different structs, which agree only where the value's site declares a type that takes both, as in v: " + shown + " = ..."
+        }
+    }
+    return ""
+}
+
+func is_struct_ty(tc: *TypeChecker, id: int64) -> bool {
+    if ty_get((*tc).ty, id).kind != tyk_named() { return false }
+    return tc_has_struct(tc, ty_name((*tc).ty, id))
+}

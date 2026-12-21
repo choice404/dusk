@@ -1,0 +1,194 @@
+/** tcifacepos: the sentence for a value whose type differs from the one its site expects
+ *  only where an interface stands, in a pass that judges each interface as the type its
+ *  declaration names. A struct stands for an interface only as a value written whole at
+ *  a site, or as a member of a literal written there, which the lowering boxes into the
+ *  interface's two words where it is written. So each refusal names the two types and
+ *  what keeps them apart: a struct without the impl, a value of another interface, a
+ *  value no struct is, an interface where a struct is expected, or a struct inside a
+ *  value that already exists or behind a slice, a pointer, or a function type, where
+ *  nothing can box it. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import ty
+@import tynominal
+@import tycompat
+@import tcstate
+@import tciface
+@import tcifaceslot
+@import tcbinder
+
+// Where a position sits: the whole value, a member or an element of an aggregate that
+// already exists, or behind a slice, a pointer, a collector, a future, or a function type
+func pos_whole() -> int64 { return 0 }
+func pos_member() -> int64 { return 1 }
+func pos_behind() -> int64 { return 2 }
+
+// The first interface position at which two types differ: the type expected there, the
+// type found, where it sits, the kind of the type just above it, and whether it is a
+// function's result; want is -1 when no such position exists
+struct IfacePos { want: int64, got: int64, pos: int64, carrier: int64, is_result: bool }
+
+func no_pos() -> IfacePos {
+    return IfacePos { want: -1, got: -1, pos: 0, carrier: -1, is_result: false }
+}
+
+/** The sentence for a value whose type differs from the expected one only at interface
+ *  positions, or empty where another difference stands or the pass erases interfaces
+ *  @params tc - The checker
+ *  @params expected - The type the site expects
+ *  @params actual - The value's type
+ *  @returns {string} - The sentence, or empty */
+export func iface_position_msg(tc: *TypeChecker, expected: int64, actual: int64) -> string {
+    t: *TyArena = (*tc).ty
+    if !(*t).is_nominal || !compat_iface_anywhere(t, expected, actual) { return "" }
+    p: IfacePos = find_iface_pos(t, expected, actual, pos_whole(), -1, false)
+    if p.want < 0 { return "" }
+    if p.carrier == tyk_func() { return fn_pos_msg(tc, p) }
+    if ty_is_iface(t, p.want) && ty_is_iface(t, p.got) { return iface_for_iface_msg(tc, p) }
+    if ty_is_iface(t, p.want) { return struct_for_iface_msg(tc, p) }
+    return unbox_msg(tc, p)
+}
+
+// A value of one interface where another is expected: whole or as a tuple's member, the
+// sentence a site gives for one value; inside an array or behind a pointer, the sentence
+// names the element or the pointee, which keeps the interface it was built with
+func iface_for_iface_msg(tc: *TypeChecker, p: IfacePos) -> string {
+    t: *TyArena = (*tc).ty
+    in_elems: bool = p.carrier == tyk_array() || p.carrier == tyk_slice()
+    behind_ptr: bool = p.carrier == tyk_ptr() || p.carrier == tyk_rawptr()
+    if p.pos == pos_whole() || !(in_elems || behind_ptr) { return iface_mismatch_msg(tc, ty_name(t, p.got), ty_name(t, p.want)) }
+    want: string = pos_ty_text(tc, p.want)
+    mut other: string = ""
+    if str_eq(pos_ty_text(tc, p.got), want) { other = ", another interface of that name" }
+    shown: string = "'" + decl_spelling(tc, ty_name(t, p.want)) + "'"
+    methods: string = "; an interface value carries only its own interface's methods, so "
+    if in_elems {
+        return "an element of " + pos_ty_text(tc, p.got) + " cannot stand for an element of " + want + other + methods + "build the elements from structs that implement " + shown
+    }
+    return "a pointer to " + pos_ty_text(tc, p.got) + " cannot stand for a pointer to " + want + other + methods + "point at a value of " + want
+}
+
+// The walk compat takes, stopping at the first interface position that does not agree;
+// a struct boxed whole at the top of the site agrees
+func find_iface_pos(t: *TyArena, want: int64, got: int64, pos: int64, carrier: int64, is_result: bool) -> IfacePos {
+    if want == got { return no_pos() }
+    nw: TyNode = ty_get(t, want)
+    ng: TyNode = ty_get(t, got)
+    if nw.kind == tyk_unknown() || ng.kind == tyk_unknown() { return no_pos() }
+    if ty_is_iface(t, want) || ty_is_iface(t, got) {
+        if pos == pos_whole() && compat(t, want, got) { return no_pos() }
+        return IfacePos { want: want, got: got, pos: pos, carrier: carrier, is_result: is_result }
+    }
+    if is_sequence_kind(nw.kind) && is_sequence_kind(ng.kind) { return find_iface_pos(t, nw.a, ng.a, seq_pos(ng, pos), seq_carrier(nw), false) }
+    if is_ref_kind(nw.kind) && nw.kind == ng.kind { return find_iface_pos(t, nw.a, ng.a, pos_behind(), nw.kind, false) }
+    if nw.kind == tyk_tuple() && ng.kind == tyk_tuple() && nw.len == ng.len { return find_in_kids(t, nw, ng, max_pos(pos, pos_member())) }
+    if nw.kind != tyk_func() || ng.kind != tyk_func() || nw.len != ng.len { return no_pos() }
+    found: IfacePos = find_in_kids(t, nw, ng, pos_behind())
+    if found.want >= 0 { return found }
+    return find_iface_pos(t, nw.a, ng.a, pos_behind(), tyk_func(), true)
+}
+
+// The first interface position among a tuple's members or a function's parameters
+func find_in_kids(t: *TyArena, nw: TyNode, ng: TyNode, pos: int64) -> IfacePos {
+    for i in 0..nw.len {
+        found: IfacePos = find_iface_pos(t, vec_get((*t).kids, nw.off + i), vec_get((*t).kids, ng.off + i), pos, nw.kind, false)
+        if found.want >= 0 { return found }
+    }
+    return no_pos()
+}
+
+func is_sequence_kind(k: int64) -> bool { return k == tyk_array() || k == tyk_slice() }
+
+func is_ref_kind(k: int64) -> bool {
+    return k == tyk_ptr() || k == tyk_rawptr() || k == tyk_collector() || k == tyk_future()
+}
+
+func max_pos(a: int64, b: int64) -> int64 {
+    if a > b { return a }
+    return b
+}
+
+// An array's elements, an array copied into a slice among them, are members of a value
+// that already exists; a slice's elements lie behind it
+func seq_pos(ng: TyNode, pos: int64) -> int64 {
+    if ng.kind == tyk_slice() { return pos_behind() }
+    return max_pos(pos, pos_member())
+}
+
+// The carrier a sentence names: a slice where a slice is expected, else an array
+func seq_carrier(nw: TyNode) -> int64 {
+    if nw.kind == tyk_slice() { return tyk_slice() }
+    return tyk_array()
+}
+
+// A type as a function sentence names it: an interface or a struct by its spelling, any
+// other type in source syntax
+func pos_ty_text(tc: *TypeChecker, id: int64) -> string {
+    t: *TyArena = (*tc).ty
+    if ty_get(t, id).kind != tyk_named() { return ty_src(t, id) }
+    shown: string = "'" + decl_spelling(tc, ty_name(t, id)) + "'"
+    if ty_is_iface(t, id) { return "interface " + shown }
+    return shown
+}
+
+// A function type whose parameter or result holds an interface where the value's holds
+// something else: a function value runs code compiled for the types it declares, so
+// nothing at the site can box or check what the call hands it
+func fn_pos_msg(tc: *TypeChecker, p: IfacePos) -> string {
+    t: *TyArena = (*tc).ty
+    want: string = pos_ty_text(tc, p.want)
+    mut other: string = ""
+    if ty_is_iface(t, p.want) && ty_is_iface(t, p.got) && str_eq(pos_ty_text(tc, p.got), want) { other = ", another interface of that name" }
+    if p.is_result {
+        return "a function that returns " + pos_ty_text(tc, p.got) + " cannot stand for a function that returns " + want + other + "; a function value is compiled for the types it declares, so pass a function whose result is " + want
+    }
+    return "a function that takes " + pos_ty_text(tc, p.got) + " cannot stand for a function that takes " + want + other + "; a function value is compiled for the types it declares, so pass a function, or write a lambda, that takes " + want
+}
+
+// A value at an interface position that is no interface value: a number, a pointer, or
+// another value no struct is, an enum, a struct without the impl, or a struct an impl
+// joins that sits where nothing boxes it
+func struct_for_iface_msg(tc: *TypeChecker, p: IfacePos) -> string {
+    t: *TyArena = (*tc).ty
+    iface: string = ty_name(t, p.want)
+    shown_iface: string = decl_spelling(tc, iface)
+    if ty_get(t, p.got).kind != tyk_named() { return iface_non_struct_msg(tc, p.got, shown_iface) }
+    concrete: string = ty_name(t, p.got)
+    if tc_has_enum(tc, concrete) { return iface_enum_msg(decl_spelling(tc, concrete), shown_iface) }
+    if !tc_has_struct(tc, concrete) { return iface_non_struct_msg(tc, p.got, shown_iface) }
+    if !ty_has_impl(t, p.want, p.got) { return no_impl_msg(tc, concrete, iface) }
+    return boxed_position_msg(p, decl_spelling(tc, concrete), shown_iface)
+}
+
+// A struct an impl joins to the interface, at a position where nothing boxes it
+func boxed_position_msg(p: IfacePos, concrete: string, iface: string) -> string {
+    if p.pos == pos_member() { return member_box_msg(p, concrete, iface) }
+    if p.carrier == tyk_slice() { return slice_cov_msg(concrete, iface) }
+    if p.carrier == tyk_ptr() || p.carrier == tyk_rawptr() {
+        return "a pointer to '" + concrete + "' cannot stand for a pointer to interface '" + iface + "'; it points at a value laid out as '" + concrete + "', and a struct is boxed into an interface only where it is written whole, so point at a value of type '" + iface + "'"
+    }
+    return "a '" + concrete + "' held inside another value cannot stand for interface '" + iface + "'; a struct is boxed into an interface only where it is written whole, so make the inner types match"
+}
+
+// A struct inside an array or a tuple that already exists, which keeps its own layout
+func member_box_msg(p: IfacePos, concrete: string, iface: string) -> string {
+    if p.carrier == tyk_tuple() {
+        return "a tuple whose member is '" + concrete + "' does not convert to one whose member is interface '" + iface + "'; a struct is boxed into an interface only where it is written, whole or as a member of a tuple literal written here, so destructure the tuple and write its members into a tuple literal here"
+    }
+    mut target: string = "an array"
+    if p.carrier == tyk_slice() { target = "a slice" }
+    return "an array of '" + concrete + "' does not convert to " + target + " of interface '" + iface + "'; a struct is boxed into an interface only where it is written, whole or as an element of an array literal written here, so write the array literal here, or store its elements into an array of '" + iface + "' one by one"
+}
+
+// An interface value where a struct is expected, which nothing unboxes; any other type
+// expected keeps the site's own sentence
+func unbox_msg(tc: *TypeChecker, p: IfacePos) -> string {
+    t: *TyArena = (*tc).ty
+    if ty_get(t, p.want).kind != tyk_named() || !tc_has_struct(tc, ty_name(t, p.want)) { return "" }
+    iface: string = decl_spelling(tc, ty_name(t, p.got))
+    concrete: string = decl_spelling(tc, ty_name(t, p.want))
+    return "a '" + iface + "' value cannot stand for the struct '" + concrete + "'; an interface value may hold any struct that implements '" + iface + "', and nothing unboxes it, so keep the type '" + iface + "' here and call its methods"
+}

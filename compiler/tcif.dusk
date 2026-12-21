@@ -13,6 +13,7 @@
 @import ast
 @import ty
 @import tcstate
+@import tcjoin
 @import tclends
 @import tcscope
 @import tcown
@@ -115,8 +116,9 @@ func check_branch_lambdas(tc: *TypeChecker, e: ExprNode) -> void {
  *
  *  The type agreement runs on the ground pass only, the same trade the match arms make: a
  *  surface branch over a generic hole cannot be width-checked, and once mono grounds it
- *  the tails are compared pairwise so codegen's take-first result slot rests on a checker
- *  guarantee rather than on whichever branch resolved first.
+ *  the tails are joined, in order and then by the interface any of them yields, so
+ *  codegen's result slot rests on a checker guarantee rather than on whichever branch
+ *  resolved first.
  *
  *  The ownership verdict runs on the surface pass only, where the scopes and the ownership
  *  records are live. It is collected per branch with the branch scope open, then finalized
@@ -143,9 +145,8 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     copy_faults: *Vector<int64> = alloc(vec_new())
     own_tails: *Vector<int64> = alloc(vec_new())
     mut any_managed: bool = false
-    mut ref_ty: int64 = -1
-    mut disagreed: bool = false
     declared: int64 = site_type(tc, id)
+    tails: *BranchJoin = branch_join_new(declared)
     hint_branch_tails(tc, id, e)
     // Each branch starts from the tuple records the if did, and a tuple a path took is taken
     is_tracked: bool = has_tuple_records(tc)
@@ -200,16 +201,7 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
             if nest_hint { (*tc).match_ctx = 0 }
             if (*tc).types_only {
                 atn: TyNode = ty_get((*tc).ty, at)
-                if atn.kind != tyk_unknown() && !disagreed {
-                    agreed: int64 = join_branch_type(tc, declared, ref_ty, at, tail_id)
-                    if agreed < 0 {
-                        tailx: ExprNode = vec_get((*a).exprs, tail_id)
-                        tc_emit(tc, branch_disagree_msg(tc, "the branches of an if expression must agree on type", "branch", declared, ref_ty, at) + widened_try_note(tc, tail_id), tailx.lo, tailx.hi)
-                        disagreed = true
-                    } else {
-                        ref_ty = agreed
-                    }
-                }
+                if atn.kind != tyk_unknown() { branch_join_add(tc, tails, at, tail_id) }
             } else {
                 if branch_tail_managed(tc, tail_id, at) { any_managed = true }
                 vec_push(own_vals, branch_own_value(tc, tail_id, at))
@@ -223,6 +215,10 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
         if is_tracked { join = arm_path(tc, blk, entry, join) }
         i++
     }
+    // The ground pass settles the tails once each is typed, so an interface a later tail
+    // yields may lead over a struct an earlier one yields
+    mut ref_ty: int64 = -1
+    if (*tc).types_only { ref_ty = branch_join_end(tc, tails, "the branches of an if expression must agree on type", "branch") }
     if is_tracked { settle_paths(tc, entry, join) }
     reset_marks(tc, marks)
     settle_path_marks(tc, joined, branch_count(a, e) > 1)
@@ -231,7 +227,7 @@ export func walk_ifexpr(tc: *TypeChecker, id: int64, e: ExprNode) -> int64 {
     if !(*tc).types_only && (ctx == 1 || any_managed) {
         finalize_result_own(tc, id, own_vals, copy_faults, own_tails, "the branches of an if expression must agree on ownership of its result")
     }
-    if (*tc).types_only && !disagreed && ref_ty >= 0 {
+    if (*tc).types_only && ref_ty >= 0 {
         // A literal branch adapts to whatever width the branches agreed on, so the
         // agreement alone would let `y := if c { a } else { 300 }` over an int8 a store a
         // truncated 44 through the slot the first branch sized. Ranging the literal tails
