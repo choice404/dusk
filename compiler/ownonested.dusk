@@ -1,0 +1,178 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownroot
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownsumwalk
+@import ownclass
+@import ownohit
+@import ownoevent
+@import ownodiag
+@import ownocall
+@import ownoexit
+@import ownosealed
+
+// A call reads its arguments only once every one is evaluated, so a view one argument
+// passes is still in use while a later argument runs its own calls. A call inside that
+// later argument which may release what the view reaches leaves the callee a view of
+// freed storage, though no read of the view's name follows the release in the text
+
+/** Whether every root of a view lies in this frame
+ *  @params view - The view's mode
+ *  @returns {bool} - true when the view has roots and each is a frame root */
+export func owno_is_frame_view(view: OwnMode) -> bool {
+    if vec_len(view.roots) == 0 { return false }
+    for i in 0..vec_len(view.roots) { if !own_root_is_frame(vec_get(view.roots, i)) { return false } }
+    return true
+}
+
+/** The nested release check for a call no record describes: each view argument against
+ *  the calls every later argument makes
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @returns {void} - Reports each view argument a later argument's call may end */
+export func owno_nested_overlap_all(ctx: *OwnoCtx, id: int64) -> void {
+    count: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).c + 1
+    for j in 0..count {
+        view_arg: int64 = own_arg_for_param((*ctx).env, id, j)
+        if view_arg < 0 { continue }
+        // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+        view: OwnMode = own_tree_whole(owno_mode(ctx, view_arg))
+        if view.kind != om_borrowed() { continue }
+        start: int64 = j + 1
+        for i in start..count {
+            if owno_nested_overlaps(ctx, id, i, view, j) { break }
+        }
+    }
+}
+
+/** Whether a call inside argument i, which runs after argument j is evaluated and before
+ *  the callee reads it, may release what the view argument j passes reaches, reported
+ *  when it may
+ *  @params ctx - The body under judgment
+ *  @params id - The outer call
+ *  @params i - The later argument's parameter index
+ *  @params view - The view argument's mode
+ *  @params j - The view argument's parameter index
+ *  @returns {bool} - true when it reported */
+export func owno_nested_overlaps(ctx: *OwnoCtx, id: int64, i: int64, view: OwnMode, j: int64) -> bool {
+    other: int64 = own_arg_for_param((*ctx).env, id, i)
+    if other < 0 { return false }
+    call: int64 = first_release(ctx, other, view)
+    if call < 0 { return false }
+    exprs: *Vector<ExprNode> = (*(*(*ctx).env).ast).exprs
+    view_arg: int64 = own_arg_for_param((*ctx).env, id, j)
+    callee: string = owno_src(ctx, vec_get(exprs, id).a)
+    nested: string = owno_src(ctx, vec_get(exprs, call).a)
+    through: string = through_text(ctx, nested_release(ctx, call, view))
+    owno_at(ctx, view_arg, f"{owno_subject(ctx, view_arg)} is a view passed as {owno_arg_position(ctx, id, j)}, and {nested} in {owno_arg_position(ctx, id, i)} runs before {callee} reads it and may release what it views{through}; pass {owno_copy_fix(ctx, view_arg)} instead, or call {nested} before the view is taken")
+    return true
+}
+
+/** The nested release check for a string operator: the left operand's text is read once
+ *  the right operand has run, so a view there is in use while the right operand's calls
+ *  run, as a call's earlier argument is
+ *  @params ctx - The body under judgment
+ *  @params id - The binary expression
+ *  @returns {void} - Reports the left operand when a call on the right may end it */
+export func owno_operand_overlap(ctx: *OwnoCtx, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if e.a == bop_and() || e.a == bop_or() { return }
+    if !owno_is_string(ctx, e.b) { return }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    view: OwnMode = own_tree_whole(owno_mode(ctx, e.b))
+    if view.kind != om_borrowed() { return }
+    call: int64 = first_release(ctx, e.c, view)
+    if call < 0 { return }
+    nested: string = owno_src(ctx, vec_get((*(*(*ctx).env).ast).exprs, call).a)
+    through: string = through_text(ctx, nested_release(ctx, call, view))
+    owno_at(ctx, e.b, f"{owno_subject(ctx, e.b)} is a view that {owno_src(ctx, id)} reads after its right operand runs, and {nested} there may release what it views{through}; use {owno_copy_fix(ctx, e.b)} instead, or call {nested} before the view is taken")
+}
+
+// The first call an expression runs where it is evaluated that may release what a view
+// reaches, -1 for none. A lambda it only builds runs none of its calls there, one it
+// calls on the spot runs them
+func first_release(ctx: *OwnoCtx, other: int64, view: OwnMode) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    if own_expr_shape(vec_get((*module).exprs, other).kind) == xs_ident() { return -1 }
+    events: *Vector<OwnSumEvent> = own_sum_expression_events(module, other)
+    callees: *Map<int64, int64> = alloc(map_new())
+    mut skipped: int64 = 0
+    for k in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_enter_lambda() && (skipped > 0 || !map_has(callees, event.id)) { skipped = skipped + 1 }
+        if event.kind == ev_leave_lambda() && skipped > 0 { skipped = skipped - 1 }
+        if skipped > 0 || event.kind != ev_enter_expr() { continue }
+        nested: ExprNode = vec_get((*module).exprs, event.id)
+        if own_expr_shape(nested.kind) != xs_call() { continue }
+        map_put(callees, nested.a, 1)
+        if nested_release(ctx, event.id, view) != -2 { return event.id }
+    }
+    return -1
+}
+
+// The argument a release goes through, as a sentence closes on it
+func through_text(ctx: *OwnoCtx, released: int64) -> string {
+    if released < 0 { return "" }
+    return " through " + owno_subject(ctx, released)
+}
+
+// The argument through which a call may release what a view reaches, -1 when a pumping
+// callee may release anything outside this frame, -2 when it releases none of it. A
+// move or a free changes names the walk tracks, which their own rules judge
+func nested_release(ctx: *OwnoCtx, call: int64, view: OwnMode) -> int64 {
+    name: string = own_callee_name((*ctx).env, call)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "free") || str_eq(base, "debug_free") || str_eq(base, "move") { return -2 }
+    match map_get((*(*ctx).env).recs, name) {
+        Some(record) => {
+            if (*record).pumps && !owno_is_frame_view(view) { return -1 }
+            return released_through(ctx, call, record, view)
+        }
+        None => {}
+    }
+    return -2
+}
+
+// The first argument whose parameter may release what the view reaches, as the walk's
+// end test at a call decides it, -2 for none. An argument of a type that holds no
+// storage, a number or a struct of numbers, hands the callee nothing to release
+func released_through(ctx: *OwnoCtx, call: int64, record: *OwnRec, view: OwnMode) -> int64 {
+    site: OwnSumSite = owno_site(ctx, call)
+    for k in 0..own_rec_param_count(record) {
+        argument: int64 = own_arg_for_param((*ctx).env, call, k)
+        p: OwnParamRec = own_rec_param(record, k)
+        if argument < 0 { continue }
+        if owno_typed(ctx, argument) && !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { continue }
+        if !p.releases_top && vec_len(p.releases) == 0 && vec_len(p.releases_reach) == 0 { continue }
+        is_hit: bool = owno_hits(ctx, view.key, OwnoRelease.ReleaseParam(record, k, site.anchors, site.holders))
+        if !is_hit && !(owno_key_vague(view.key) && owno_derives(ctx, argument, view)) { continue }
+        if owno_is_frame_view(view) && !owno_derives(ctx, argument, view) { continue }
+        if owno_sealed_argument(ctx, argument, view) { continue }
+        return argument
+    }
+    return -2
+}
+
+/** The parameter as the call writes it: a method call's receiver is index 0 and its
+ *  written arguments count from 1, any other call's from index 0
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params index - The parameter's index in the callee's record
+ *  @returns {string} - "the receiver", or "argument n" */
+export func owno_arg_position(ctx: *OwnoCtx, id: int64, index: int64) -> string {
+    callee: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, vec_get((*(*(*ctx).env).ast).exprs, id).a)
+    is_method: bool = own_expr_shape(callee.kind) == xs_field() && own_arg_for_param((*ctx).env, id, 0) == callee.a
+    if is_method && index == 0 { return "the receiver" }
+    if is_method { return "argument " + int_to_string(index) }
+    return "argument " + int_to_string(index + 1)
+}
