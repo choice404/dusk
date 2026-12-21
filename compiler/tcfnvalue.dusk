@@ -1,0 +1,306 @@
+/** tcfnvalue: a function or a lambda judged where it becomes a value. A call through a
+ *  function value hands it interface values its caller may have boxed in the caller's
+ *  own frame, and the checker cannot see which function the value is. So a function or
+ *  a lambda that stores a parameter whose type holds an interface, into another of its
+ *  parameters, through a capture, into memory that outlives the call, or into its
+ *  result, cannot become a value: a function typed argument, a field, an element, or a
+ *  returned value. A local may still hold one and call it, so a local records what it
+ *  holds, is judged where it flows on as a value, and a call of it is judged by what the
+ *  function it holds does. Every value a parameter, a field, or an element holds came
+ *  through one of these places, so a call through one stores none of the interface
+ *  values it is handed. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcstrown
+@import tcesc2
+@import tcesc3
+@import tcesccb
+@import tcboxview
+@import tcpathmark
+@import summary
+@import sumflow
+@import sumfnvalue
+
+/** Where a function value stores a parameter whose type holds an interface: the
+ *  parameter's position, or -1 when it stores none, how it stores it, the parameter it
+ *  stores into, and the captured binding it stores through */
+struct FnKeep { param: int64, kind: int64, dest: int64, capture: string }
+
+func keeps_none() -> FnKeep { return FnKeep { param: -1, kind: 0, dest: -1, capture: "" } }
+func into_parameter() -> int64 { return 1 }
+func into_capture() -> int64 { return 2 }
+func into_outside() -> int64 { return 3 }
+func into_result() -> int64 { return 4 }
+
+/** Marks an expression that names a function or a lambda without making a value a call
+ *  may take blind: the callee of a call, the value a local is bound or assigned, or a
+ *  builtin's callback
+ *  @params tc - The surface checker
+ *  @params id - The expression */
+export func exempt_fn_value(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only || id < 0 { return }
+    map_put((*tc).fn_value_exempt, id, 1)
+}
+
+/** Marks the callback a higher order builtin takes, which the builtin calls in place
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes */
+export func exempt_builtin_callback(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64) -> void {
+    if (*tc).types_only { return }
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    if callee.kind != xk_ident() { return }
+    name: string = ast_name(a, callee.a)
+    position: int64 = builtin_callback_position(name, arg_len)
+    if position < 0 || is_local(tc, name) || map_has((*tc).summaries, name) { return }
+    exempt_fn_value(tc, vec_get((*a).kids, arg_off + position))
+}
+
+/** Judges a function name, a local, or a lambda literal where it becomes a value, and
+ *  refuses one that keeps a parameter whose type holds an interface
+ *  @params tc - The surface checker
+ *  @params id - The expression */
+export func judge_fn_value(tc: *TypeChecker, id: int64) -> void {
+    if (*tc).types_only || map_len((*tc).ifaces) == 0 || map_has((*tc).fn_value_exempt, id) { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_lambda() {
+        kept: FnKeep = lambda_keeps(tc, e, true)
+        if kept.param >= 0 { tc_emit(tc, value_msg("this lambda", "it", kept, "bind the lambda to a name and call that"), e.lo, e.hi) }
+        return
+    }
+    if e.kind != xk_ident() { return }
+    name: string = ast_name(a, e.a)
+    if !is_local(tc, name) {
+        kept: FnKeep = function_keeps(tc, name)
+        if kept.param >= 0 { tc_emit(tc, value_msg(quoted(name), "it", kept, "call " + quoted(name) + " directly"), e.lo, e.hi) }
+        return
+    }
+    source: int64 = local_source(tc, name, keeps_mark_key(name))
+    if source < 0 { return }
+    tc_emit(tc, value_msg(quoted(name), "it " + held_clause(tc, source), source_keeps(tc, source, true), "call " + quoted(name) + " directly"), e.lo, e.hi)
+}
+
+/** Records the function value a local is bound or assigned when it keeps an interface
+ *  parameter, so the local is refused where it flows on as a value and a call of it is
+ *  judged by what it holds. A local keeps the record once it has held such a value on
+ *  any path, whatever it is assigned after
+ *  @params tc - The surface checker
+ *  @params name - The local
+ *  @params value_id - Its new value */
+export func note_fn_value_local(tc: *TypeChecker, name: string, value_id: int64) -> void {
+    if (*tc).types_only || value_id < 0 || map_len((*tc).ifaces) == 0 { return }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) { return }
+    records: *Map<string, int64> = vec_get((*tc).owns, index)
+    if e.kind == xk_ident() && is_local(tc, ast_name(a, e.a)) {
+        held: string = ast_name(a, e.a)
+        keeps: int64 = local_source(tc, held, keeps_mark_key(held))
+        stores: int64 = local_source(tc, held, stores_mark_key(held))
+        if keeps >= 0 { map_put(records, keeps_mark_key(name), keeps) }
+        if stores >= 0 { map_put(records, stores_mark_key(name), stores) }
+        return
+    }
+    if e.kind != xk_lambda() && e.kind != xk_ident() { return }
+    if source_keeps(tc, value_id, true).param >= 0 { map_put(records, keeps_mark_key(name), value_id) }
+    if source_keeps(tc, value_id, false).param >= 0 { map_put(records, stores_mark_key(name), value_id) }
+}
+
+/** Judges a call of a local of function type that may hold a function keeping an
+ *  interface parameter. A lambda bound once is judged by its own store edges, its
+ *  captures by the capture rule. Any other local is refused a box of this frame when it
+ *  may hold a function that keeps one: past its captures for a lambda the capture rule
+ *  follows, at all for a local the checker cannot see into
+ *  @params tc - The surface checker
+ *  @params callee_id - The callee expression
+ *  @params arg_off - The first argument's slot in the kid list
+ *  @params arg_len - How many arguments the call writes
+ *  @params lo - The span start of the call
+ *  @params hi - The span end */
+export func judge_local_call_boxes(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, lo: int64, hi: int64) -> void {
+    if (*tc).types_only || map_len((*tc).ifaces) == 0 { return }
+    a: *Ast = (*tc).ast
+    callee: ExprNode = vec_get((*a).exprs, callee_id)
+    if callee.kind != xk_ident() { return }
+    name: string = ast_name(a, callee.a)
+    if !is_local(tc, name) || map_has((*tc).resolvable_fn_binds, name) { return }
+    literal: int64 = lambda_of_local(tc, name)
+    if literal >= 0 && !is_mutable(tc, name) {
+        judge_bound_lambda_call(tc, callee_id, arg_off, arg_len, literal, lo, hi)
+        return
+    }
+    mut key: string = stores_mark_key(name)
+    if callee_is_opaque(tc, callee_id) { key = keeps_mark_key(name) }
+    source: int64 = local_source(tc, name, key)
+    if source < 0 { return }
+    for k in 0..arg_len {
+        if arg_carries_box(tc, callee_id, arg_off, arg_len, k) || lands_box(tc, source, vec_get((*a).kids, arg_off + k), k) {
+            tc_emit(tc, call_msg(quoted(name) + " " + held_clause(tc, source), source_keeps(tc, source, true)), lo, hi)
+            return
+        }
+    }
+}
+
+// Whether an argument boxes a struct where the function or lambda a local holds takes
+// it, for a local whose own type the checker does not keep written
+func lands_box(tc: *TypeChecker, source: int64, arg_id: int64, k: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, source)
+    mut written: int64 = -1
+    if e.kind == xk_lambda() && k < e.b {
+        written = vec_get((*a).params, vec_get((*a).kids, e.a + k)).ty
+    } else if e.kind == xk_ident() {
+        function_id: int64 = unwrap_or(map_get((*(*tc).sum_tables).module_fns, ast_name(a, e.a)), -1)
+        if function_id >= 0 {
+            function: FuncNode = vec_get((*a).funcs, function_id)
+            if k < function.params_len { written = vec_get((*a).params, vec_get((*a).kids, function.params_off + k)).ty }
+        }
+    }
+    if written < 0 { return false }
+    return box_view_kind(tc, arg_id, ty_unknown((*tc).ty), tc_raw_type(tc, written)) == view_box()
+}
+
+// A lambda bound once to a local, called through it: its store edges are judged as a
+// function's are, and a box it may keep any other way than through a capture is refused
+func judge_bound_lambda_call(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, literal: int64, lo: int64, hi: int64) -> void {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, literal)
+    summary: SummaryHandle = unwrap_or(map_get((*tc).lambda_summaries, span_key(e.lo, e.hi)), empty_summary())
+    name: string = ast_name((*tc).ast, vec_get((*(*tc).ast).exprs, callee_id).a)
+    first: int64 = vec_len((*tc).errors)
+    judge_call_box_flows(tc, callee_id, arg_off, arg_len, -1, summary.flows, lo, hi)
+    if vec_len((*tc).errors) > first { return }
+    for k in 0..arg_len {
+        if k < 64 && ps_has(summary.sinks | summary.returns_alias | summary.reads_through, k) && arg_carries_box(tc, callee_id, arg_off, arg_len, k) {
+            tc_emit(tc, call_msg(quoted(name), summary_keeps(summary, k)), lo, hi)
+            return
+        }
+    }
+}
+
+// Whether a written argument is a struct boxed as it lands or a value holding a box of
+// this frame
+func arg_carries_box(tc: *TypeChecker, callee_id: int64, arg_off: int64, arg_len: int64, k: int64) -> bool {
+    if arg_box_kind(tc, callee_id, arg_off, arg_len, k) == view_box() { return true }
+    return holds_frame_box(tc, vec_get((*(*tc).ast).kids, arg_off + k))
+}
+
+// The function name or lambda literal a local's record names, or -1
+func local_source(tc: *TypeChecker, name: string, key: string) -> int64 {
+    index: int64 = name_scope_index(tc, name)
+    if index < 0 || index >= vec_len((*tc).owns) { return -1 }
+    return unwrap_or(map_get(vec_get((*tc).owns, index), key), -1)
+}
+
+// What a function name or a lambda literal keeps, its captures counted or not
+func source_keeps(tc: *TypeChecker, source: int64, withCaptures: bool) -> FnKeep {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, source)
+    if e.kind == xk_lambda() { return lambda_keeps(tc, e, withCaptures) }
+    if e.kind != xk_ident() { return keeps_none() }
+    return function_keeps(tc, ast_name(a, e.a))
+}
+
+// What a local holds, said ahead of where it stores: a named function, or a lambda
+func held_clause(tc: *TypeChecker, source: int64) -> string {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, source)
+    if e.kind == xk_ident() { return "may hold " + quoted(ast_name(a, e.a)) + ", which" }
+    return "may hold a lambda that"
+}
+
+// Where a module function stores a parameter whose type holds an interface, read off its
+// summary. A name with no summary is a foreign or builtin function, whose parameters take
+// no interface
+func function_keeps(tc: *TypeChecker, name: string) -> FnKeep {
+    t: *SumTables = (*tc).sum_tables
+    a: *Ast = (*t).ast
+    function_id: int64 = unwrap_or(map_get((*t).module_fns, name), -1)
+    if function_id < 0 || !sig_has_fn((*tc).sigtab, name) || !map_has((*tc).summaries, name) { return keeps_none() }
+    function: FuncNode = vec_get((*a).funcs, function_id)
+    summary: SummaryHandle = unwrap_or(map_get((*tc).summaries, name), empty_summary())
+    for i in 0..function.params_len {
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, function.params_off + i))
+        if sum_holds_iface(t, param.ty) {
+            kept: FnKeep = summary_keeps(summary, i)
+            if kept.param >= 0 { return kept }
+        }
+    }
+    return keeps_none()
+}
+
+// Where a summary stores parameter i, the first place found
+func summary_keeps(summary: SummaryHandle, i: int64) -> FnKeep {
+    if flow_row_any(summary.flows, i) {
+        for j in 0..64 {
+            if flow_has(summary.flows, i, j) { return FnKeep { param: i, kind: into_parameter(), dest: j, capture: "" } }
+        }
+    }
+    if ps_has(summary.sinks, i) { return FnKeep { param: i, kind: into_outside(), dest: -1, capture: "" } }
+    if ps_has(summary.returns_alias | summary.reads_through, i) { return FnKeep { param: i, kind: into_result(), dest: -1, capture: "" } }
+    return keeps_none()
+}
+
+// Where a lambda literal stores a parameter whose type holds an interface, read off its
+// own summary and the capture edges it left under its span
+func lambda_keeps(tc: *TypeChecker, e: ExprNode, withCaptures: bool) -> FnKeep {
+    t: *SumTables = (*tc).sum_tables
+    a: *Ast = (*t).ast
+    key: string = span_key(e.lo, e.hi)
+    summary: SummaryHandle = unwrap_or(map_get((*tc).lambda_summaries, key), empty_summary())
+    mut caps: string = ""
+    if withCaptures { caps = unwrap_or(map_get((*tc).lambda_capture_flows, key), "") }
+    edges: *Vector<CapFlow> = capture_edges(caps)
+    for i in 0..e.b {
+        param: ParamNode = vec_get((*a).params, vec_get((*a).kids, e.a + i))
+        // A store through a capture is named by the capture, the place the summary reads
+        // as memory that outlives the call
+        if sum_holds_iface(t, param.ty) {
+            for edge in edges {
+                if edge.idx == i { return FnKeep { param: i, kind: into_capture(), dest: -1, capture: edge.name } }
+            }
+            kept: FnKeep = summary_keeps(summary, i)
+            if kept.param >= 0 { return kept }
+        }
+    }
+    return keeps_none()
+}
+
+// The refusal of a function value, naming it, what it holds, where it stores the
+// parameter, and the fix
+func value_msg(what: string, subject: string, kept: FnKeep, fix: string) -> string {
+    return what + " cannot be used as a function value: " + keeps_clause(subject, kept) + ", and a call through a function value may hand that parameter an interface value boxed in the caller's frame; " + fix + ", or store the struct itself"
+}
+
+// The refusal of a call that hands a box of this frame to a local that may keep it
+func call_msg(subject: string, kept: FnKeep) -> string {
+    return "this call may keep an interface value boxed in this frame beyond it, since " + keeps_clause(subject, kept) + "; pass the struct itself, or box it inside the callee"
+}
+
+// What stores which parameter where, in words
+func keeps_clause(subject: string, kept: FnKeep) -> string {
+    return subject + " stores parameter " + int_to_string(kept.param + 1) + " " + keep_place(kept)
+}
+
+// Where a kept parameter goes, in words
+func keep_place(kept: FnKeep) -> string {
+    if kept.kind == into_parameter() { return "into parameter " + int_to_string(kept.dest + 1) }
+    if kept.kind == into_capture() { return "through the captured " + quoted(kept.capture) }
+    if kept.kind == into_result() { return "into its result" }
+    return "into memory that outlives the call"
+}
+
+func quoted(name: string) -> string { return "'" + name + "'" }
