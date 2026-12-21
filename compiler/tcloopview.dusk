@@ -366,6 +366,138 @@ export func carries_past_pass(tc: *TypeChecker, value_id: int64, view_kind: int6
     return outside_loop(tc, root) && param_alias_of(tc, root) < 0
 }
 
+// The record of a binding the loop declares that holds an object the pass allocates
+func fresh_key(name: string) -> string { return name + "#fresh" }
+
+/** Records whether a binding the loop declares holds an object the pass allocates, so a
+ *  store through it lands in memory no earlier pass reaches. Only the declaration sets
+ *  the record; an assignment of anything else clears it, and nothing sets it back
+ *  @params tc - The surface checker
+ *  @params name - The binding
+ *  @params value_id - Its value
+ *  @params isDeclaring - True at the binding's declaration */
+export func note_pass_fresh(tc: *TypeChecker, name: string, value_id: int64, isDeclaring: bool) -> void {
+    if (*tc).types_only || (*tc).loop_depth == 0 { return }
+    index: int64 = name_scope_index(tc, name)
+    if index <= loop_start(tc) || index >= vec_len((*tc).owns) { return }
+    scope: *Map<string, int64> = vec_get((*tc).owns, index)
+    if allocates_fresh(tc, value_id) {
+        if isDeclaring { map_put(scope, fresh_key(name), 1) }
+        return
+    }
+    if map_has(scope, fresh_key(name)) { map_remove(scope, fresh_key(name)) }
+}
+
+// Whether a value is an object the pass allocates: an alloc, or a binding the loop
+// declares that holds one
+func allocates_fresh(tc: *TypeChecker, value_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
+    if e.kind == xk_ident() { return is_pass_fresh(tc, ast_name(a, e.a)) }
+    if e.kind != xk_call() || e.c != 1 { return false }
+    callee: ExprNode = vec_get((*a).exprs, e.a)
+    return callee.kind == xk_ident() && str_eq(ast_name(a, callee.a), "alloc") && !is_local(tc, "alloc")
+}
+
+// Whether a binding the loop declares holds an object the pass allocates
+func is_pass_fresh(tc: *TypeChecker, name: string) -> bool {
+    index: int64 = name_scope_index(tc, name)
+    if index <= loop_start(tc) || index >= vec_len((*tc).owns) { return false }
+    return map_has(vec_get((*tc).owns, index), fresh_key(name))
+}
+
+/** Whether a store lands a view of a slot this pass writes in memory the pass does not
+ *  own, through a pointer, a slice, or an interface that a binding the loop declares
+ *  holds, when that binding does not hold an object the pass allocates. A place rooted
+ *  outside the loop is carries_past_pass's to judge, and a parameter's the escape rules'
+ *  @params tc - The surface checker
+ *  @params place_id - The place the store writes
+ *  @params value_id - The stored value
+ *  @params view_kind - How the value lands there
+ *  @returns {bool} - True when an earlier pass's memory would keep the view */
+export func reaches_past_pass(tc: *TypeChecker, place_id: int64, value_id: int64, view_kind: int64) -> bool {
+    if !is_pass_view(tc, value_id, view_kind) { return false }
+    return reads_outside_pass(tc, place_id)
+}
+
+/** Whether a call that stores a view of a slot this pass writes into what a destination
+ *  operand reaches lands it in memory the pass does not own: through the destination
+ *  when it holds a pointer, a slice, or an interface, through anything else it holds when
+ *  it is no method's receiver, and through the place it reads when it is
+ *  @params tc - The surface checker
+ *  @params value_id - The operand the call stores
+ *  @params view_kind - How the operand lands
+ *  @params destination_id - The operand the call stores into
+ *  @params isReceiver - Whether the destination is a method's receiver
+ *  @returns {bool} - True when an earlier pass's memory would keep the view */
+export func flows_past_pass(tc: *TypeChecker, value_id: int64, view_kind: int64, destination_id: int64, isReceiver: bool) -> bool {
+    if !is_pass_view(tc, value_id, view_kind) { return false }
+    if reads_outside_pass(tc, destination_id) { return true }
+    if isReceiver && !holds_reference(tc, chain_ty(tc, destination_id)) { return false }
+    return through_outside(tc, destination_id)
+}
+
+/** Whether a lambda that stores a view of a slot this pass writes through a binding it
+ *  captures lands it in memory the pass does not own
+ *  @params tc - The surface checker
+ *  @params value_id - The argument the lambda stores
+ *  @params view_kind - How the argument lands
+ *  @params name - The captured binding
+ *  @returns {bool} - True when an earlier pass's memory would keep the view */
+export func captures_past_pass(tc: *TypeChecker, value_id: int64, view_kind: int64, name: string) -> bool {
+    if !is_pass_view(tc, value_id, view_kind) { return false }
+    return root_outside(tc, name, true)
+}
+
+// Whether a value is a view of a slot this pass writes as it lands
+func is_pass_view(tc: *TypeChecker, value_id: int64, view_kind: int64) -> bool {
+    if (*tc).types_only || (*tc).loop_depth == 0 { return false }
+    return lands_on_pass_slot(tc, view_kind) || names_pass_view(tc, value_id) != view_none()
+}
+
+// Whether a place reads through a pointer, a slice, or an interface into memory the
+// pass does not own; a place a binding holds by value is the binding's own
+func reads_outside_pass(tc: *TypeChecker, place_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    mut id: int64 = tc_peel_try(tc, place_id)
+    mut e: ExprNode = vec_get((*a).exprs, id)
+    while e.kind == xk_field() || e.kind == xk_index() || (e.kind == xk_unary() && e.a == uop_deref()) {
+        if e.kind == xk_unary() { return through_outside(tc, e.b) }
+        base: TyNode = ty_get((*tc).ty, chain_ty(tc, e.a))
+        isOwn: bool = (e.kind == xk_field() && base.kind == tyk_named()) || (e.kind == xk_index() && base.kind == tyk_array())
+        if !isOwn { return through_outside(tc, e.a) }
+        id = e.a
+        e = vec_get((*a).exprs, id)
+    }
+    return false
+}
+
+// Whether the memory a value points at may be memory the pass does not own: anything
+// but a binding the loop declares that holds an object the pass allocates
+func through_outside(tc: *TypeChecker, value_id: int64) -> bool {
+    a: *Ast = (*tc).ast
+    root: string = store_root(tc, value_id)
+    if str_len(root) == 0 { return true }
+    e: ExprNode = vec_get((*a).exprs, tc_peel_try(tc, value_id))
+    return root_outside(tc, root, e.kind == xk_ident())
+}
+
+// Whether what a binding points at may be memory the pass does not own, the binding read
+// whole or through a part of it
+func root_outside(tc: *TypeChecker, root: string, isWhole: bool) -> bool {
+    if param_alias_of(tc, root) >= 0 || outside_loop(tc, root) { return false }
+    if (*tc).in_method && str_eq(root, "self") { return false }
+    return !isWhole || !is_pass_fresh(tc, root)
+}
+
+// Whether a value of a type refers to memory it does not hold: a pointer, a slice, an
+// interface, or a type the surface pass cannot read
+func holds_reference(tc: *TypeChecker, type_id: int64) -> bool {
+    n: TyNode = ty_get((*tc).ty, type_id)
+    if n.kind == tyk_ptr() || n.kind == tyk_slice() || n.kind == tyk_unknown() { return true }
+    return n.kind == tyk_named() && map_has((*tc).ifaces, ty_name((*tc).ty, type_id))
+}
+
 /** Refuses a view of a slot a loop pass writes kept past the pass
  *  @params tc - The surface checker
  *  @params lo - The span start of the store, the assignment, or the call
