@@ -1,0 +1,112 @@
+// ownsumtake: the parameters a body takes by a written move. A function that writes
+// move(p), or a move of a member path of p with no pointer hop, owns p from its entry
+// on every path, so the summary binds p as an owner that arrived, as an async body
+// binds the resources it is handed, and the body releases p at each exit that did not
+// move it. A lambda and a method's receiver never take this way: a lambda is a function
+// value, which borrows every argument, and a receiver is the caller's
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import ownclass
+@import ownroot
+@import ownbind
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumsets
+@import ownsumunknown
+@import ownsumdata
+@import ownsumwalk
+@import ownsumidentity
+@import ownsumstate
+
+/** Whether the body takes parameter index by a move it writes itself, outside any
+ *  lambda it holds, of the parameter or of a member path of it with no pointer hop
+ *  @params flow - The body being summarized, its events materialized
+ *  @params index - The parameter
+ *  @returns {bool} - True when the body binds the parameter as an owner from entry */
+export func own_sum_written_take(flow: *SumFlow, index: int64) -> bool {
+    return own_sum_takes_written((*flow).env, (*flow).node, index)
+}
+
+/** Whether a function body owns parameter index from its entry because it moves the
+ *  parameter itself: a resource parameter of a function, no lambda's and no receiver,
+ *  whose body writes move of it or of a member path of it with no pointer hop. The
+ *  summary, the judge, and the release plan all read a parameter's family from here
+ *  @params env - The summary environment
+ *  @params node - The body
+ *  @params index - The parameter
+ *  @returns {bool} - True when the parameter is an owner from entry */
+export func own_sum_takes_written(env: *OwnModeEnv, node: OwnSumNode, index: int64) -> bool {
+    if node.function_id < 0 || node.lambda_id >= 0 || index >= node.written_count { return false }
+    if str_eq(vec_get(node.names, index), "self") && str_len(node.receiver) > 0 { return false }
+    declared: int64 = vec_get(node.types, index)
+    is_resource: bool = own_sum_type_unknown((*env).ot, declared) || own_has_mode((*env).ot, declared)
+    if !is_resource || (declared >= 0 && own_class((*env).ot, declared) == oc_raw()) { return false }
+    key: string = vec_get(node.keys, index)
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth == 0 && event.kind == ev_enter_expr() && moves_root(env, node, event.id, key) { return true }
+    }
+    return false
+}
+
+/** The binding of a parameter the body takes: an owner that arrived, with the take
+ *  set on the record and the value marked taken, so where it flows is where the
+ *  caller's value goes
+ *  @params flow - The body being summarized
+ *  @params name - The parameter's key, or a member leaf of it
+ *  @params binding - Its binding as a borrowed parameter
+ *  @params index - The parameter
+ *  @returns {OwnBind} - The owner binding, anchored at the parameter */
+export func own_sum_take_binding(flow: *SumFlow, name: string, binding: OwnBind, index: int64) -> OwnBind {
+    mut owner: OwnBind = binding
+    owner.kind = bf_owner()
+    owner.share = sh_arrived()
+    // The owner designates the object argument index handed over, as the parameter did
+    owner.anchor = own_anchor_param(index)
+    own_rec_set_take((*flow).record, index)
+    mut value: OwnSumValue = own_sum_local_at((*(*flow).effects).locals, name)
+    value.taken = own_sum_set_join(value.taken, value.params)
+    map_put((*(*flow).effects).locals, name, value)
+    return owner
+}
+
+/** Whether a returned view reads a parameter the body takes by a written move. The
+ *  body releases such a parameter at each exit that did not move it, so a view of it,
+ *  or of what it owns, would outlive its storage, and the record never names a taken
+ *  parameter as a view source of the result. A view of a local the parameter was moved
+ *  into is the judge's, which refuses it where the local's block ends
+ *  @params flow - The body being summarized
+ *  @params mode - The returned view
+ *  @returns {bool} - True when the view must be refused as one of the frame */
+export func own_sum_views_taken(flow: *SumFlow, mode: OwnMode) -> bool {
+    node: OwnSumNode = (*flow).node
+    for i in 0..node.written_count {
+        if vec_contains(mode.d, vec_get(node.keys, i)) && own_sum_written_take(flow, i) { return true }
+    }
+    return false
+}
+
+// Whether an expression is a call of the move builtin whose operand is a place rooted
+// at the binding key with no pointer hop
+func moves_root(env: *OwnModeEnv, node: OwnSumNode, id: int64, key: string) -> bool {
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    if own_expr_shape(e.kind) != xs_call() || e.c != 1 { return false }
+    if own_expr_shape(vec_get((*module).exprs, e.a).kind) != xs_ident() { return false }
+    if !str_eq(own_sum_builtin_name(node.builtin_names, own_callee_name(env, id)), "move") { return false }
+    operand: int64 = own_arg_for_param(env, id, 0)
+    if operand < 0 { return false }
+    is_place, place := own_env_place(env, operand)
+    return is_place && own_place_hops(place) == 0 && str_eq(place.root, key)
+}
