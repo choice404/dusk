@@ -201,7 +201,7 @@ the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
-`declsig_std`, `wasm_std_symbols`, `export_table_runtime`, and `plan_reads_no_flow` among them. Run it
+`declsig_std`, `wasm_std_symbols`, `export_table_runtime`, `plan_reads_no_flow`, `ir_flags_equal`, and `tree_uses_no_manual_marker` among them. Run it
 the same way:
 
 ```sh
@@ -217,7 +217,8 @@ sysroot at <path>` and the record passes without checking the guard.
 `tests/sanitize.manifest` holds the records that build with `--sanitize` and so
 need clang's sanitizer runtimes, the compiler-rt package. A sanitized binary
 reserves far more address space than a `ulimit -v` cage allows, so run it under a
-CPU limit and a timeout only:
+CPU limit and a timeout only. Its `release_flags_out` records are the one way a
+record reaches a sanitizer build at `-O2`:
 
 ```sh
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/sanitize.manifest
@@ -383,6 +384,20 @@ single run line. The special's name selects its handler.
   closure holds, since the plan must be read off the ownership summaries alone. A
   closure without `ownsumflow`, the summary walk the plan reads, fails too, since
   the walk then read nothing it was meant to.
+- `ir_flags_equal` prints the IR of the record's `file` with no flags and again under
+  the flags its `args` name, and passes when the two are byte for byte the same. A
+  standard library body promises that under the owner check and automatic release,
+  and so does a body on manual memory that frees and moves only its own bindings.
+- `tree_uses_no_manual_marker` reads every source under `compiler/`, `lib/`, and
+  `tests/runner/` and fails naming each line that declares `@memory` or writes
+  `manual` at a func head, since the release before the tree builds all three and
+  does not know the marker. Each pattern is first matched against an example that
+  uses the marker, and a pattern that matches nothing fails the record, so a broken
+  pattern cannot pass the scan by reading nothing.
+- `release_flags_out` builds the record's `file` with `build --release` and the
+  flags its `args` name, runs the binary with no arguments, and compares its stdout
+  with the record's `out` byte for byte. A failed build, a non zero exit, and a
+  sanitizer report, a fault, or a heap report on stderr each fail it by name.
 - The `dawn_*` family drives the dawn package tool against a project, a directory
   holding a `package.dawn` manifest. Each of these builds its own git fixture
   repositories and its own consuming project under `target/testrun/dawn_<name>/`,

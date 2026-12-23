@@ -39,6 +39,7 @@
 @import ownplanbuild
 @import ownplandump
 @import clirel
+@import cliownhelp
 
 /** The outcome of lowering a program to IR: ok gates codegen, text is the LLVM IR,
  *  and links, csources, and exports carry the linker directives the driver threads
@@ -59,6 +60,14 @@ func emit_span_errors(files: *Vector<FileSrc>, errs: *Vector<SpanDiagnostic>) ->
         printerr(rendered)
         free(rendered)
     }
+}
+
+// Prints what the owner check refused, then the one help line that names the manual
+// memory marker, when it refused anything
+func emit_owner_refusals(files: *Vector<FileSrc>, refusals: *Vector<SpanDiagnostic>) -> void {
+    emit_span_errors(files, refusals)
+    if vec_len(refusals) == 0 { return }
+    printerr(owner_help_line(files, refusals))
 }
 
 // Prints the type pass's warnings to stderr, each as `file: line:col: warning: message`
@@ -110,19 +119,21 @@ func collect_ground_pass(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<S
 
 // The ground pass with the owner pass after it, for --own. The owner summaries run the
 // same ground type pass and keep its types, so its diagnostics come from that one run;
-// the owner pass judges only a module the ground pass and mono left clean
-func collect_owned_ground_pass(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<SpanDiagnostic>) -> *Vector<SpanDiagnostic> {
+// the owner pass judges only a module the ground pass and mono left clean, and the
+// flag says the diagnostics are the owner pass's refusals
+func collect_owned_ground_pass(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<SpanDiagnostic>) -> (*Vector<SpanDiagnostic>, bool) {
     ground: *Ast = mono_ground(m)
     typed: OwnSumGround = own_sum_ground(ground, m_future_table(m), files)
     news: *Vector<SpanDiagnostic> = new_ground_diags(typed.errors, mono_errs, m)
-    if vec_len(mono_errs) > 0 || vec_len(typed.errors) > 0 { return news }
-    return own_pass(ground, typed, files)
+    if vec_len(mono_errs) > 0 || vec_len(typed.errors) > 0 { return (news, false) }
+    return (own_pass(ground, typed, files), true)
 }
 
-// The ground diagnostics check reports, with the owner pass's after them under --own
-func ground_pass_for(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<SpanDiagnostic>, own: bool) -> *Vector<SpanDiagnostic> {
+// The ground diagnostics check reports, with the owner pass's after them under --own,
+// and whether they are the owner pass's refusals
+func ground_pass_for(files: *Vector<FileSrc>, m: *Mono, mono_errs: *Vector<SpanDiagnostic>, own: bool) -> (*Vector<SpanDiagnostic>, bool) {
     if own { return collect_owned_ground_pass(files, m, mono_errs) }
-    return collect_ground_pass(files, m, mono_errs)
+    return (collect_ground_pass(files, m, mono_errs), false)
 }
 
 // The owner pass for a build under --own, after the ground pass codegen reads, which
@@ -131,7 +142,7 @@ func owner_pass_clean(files: *Vector<FileSrc>, ground: *Ast, m: *Mono) -> bool {
     typed: OwnSumGround = own_sum_ground(ground, m_future_table(m), files)
     if vec_len(typed.errors) > 0 { return false }
     refusals: *Vector<SpanDiagnostic> = own_pass(ground, typed, files)
-    emit_span_errors(files, refusals)
+    emit_owner_refusals(files, refusals)
     return vec_len(refusals) == 0
 }
 
@@ -148,7 +159,7 @@ func release_plan_clean(files: *Vector<FileSrc>, ground: *Ast, m: *Mono) -> (boo
     typed: OwnSumGround = own_sum_ground(ground, m_future_table(m), files)
     if vec_len(typed.errors) > 0 { return (false, empty) }
     refusals: *Vector<SpanDiagnostic> = own_pass(ground, typed, files)
-    emit_span_errors(files, refusals)
+    emit_owner_refusals(files, refusals)
     if vec_len(refusals) > 0 { return (false, empty) }
     plan: *RelPlan = own_plan_build(ground, typed, files, false)
     faults: *Vector<SpanDiagnostic> = release_plan_refusals(plan)
@@ -344,6 +355,7 @@ struct CheckOutcome {
     mono_errs: *Vector<SpanDiagnostic>,
     ground_errs: *Vector<SpanDiagnostic>,
     warnings: *Vector<SpanDiagnostic>,
+    is_owner_refusal: bool,
 }
 
 func no_spans() -> *Vector<SpanDiagnostic> {
@@ -389,10 +401,10 @@ func run_check_spine(path: string, prog: string, from_manifest: bool, own: bool)
     p: Program = load_project(path, prog, from_manifest)
     load_diags: *Vector<LoadDiag> = p.errors
     if vec_len(load_diags) > 0 {
-        return CheckOutcome { load_diags: load_diags, has_module: p.has_module, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans() }
+        return CheckOutcome { load_diags: load_diags, has_module: p.has_module, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans(), is_owner_refusal: false }
     }
     if !p.has_module {
-        return CheckOutcome { load_diags: load_diags, has_module: false, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans() }
+        return CheckOutcome { load_diags: load_diags, has_module: false, files: p.files, resolve_errs: no_spans(), type_errs: no_spans(), mono_errs: no_spans(), ground_errs: no_spans(), warnings: no_spans(), is_owner_refusal: false }
     }
     desugar(p.module)
     info: EscapeInfo = compute_escape_info(p.module)
@@ -403,7 +415,7 @@ func run_check_spine(path: string, prog: string, from_manifest: bool, own: bool)
     tc: *TypeChecker = typeck_run_owned(p.module, info, p.files, own)
     type_errs: *Vector<SpanDiagnostic> = (*tc).errors
     if vec_len(resolve_errs) > 0 || vec_len(type_errs) > 0 {
-        return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: no_spans(), ground_errs: no_spans(), warnings: (*tc).warnings }
+        return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: no_spans(), ground_errs: no_spans(), warnings: (*tc).warnings, is_owner_refusal: false }
     }
     // Monomorphization contributes its inference and frame-view ban diagnostics,
     // so a type parameter no site pins down, or a channel element that would view
@@ -418,8 +430,8 @@ func run_check_spine(path: string, prog: string, from_manifest: bool, own: bool)
     foriter(p.module, (*tc).for_iters, (*tc).for_iter_asts)
     m: *Mono = mono_expand_at(p.module, (*tc).ty, root_end_of(p.files))
     mono_errs: *Vector<SpanDiagnostic> = (*m).diags
-    ground_errs: *Vector<SpanDiagnostic> = ground_pass_for(p.files, m, mono_errs, own)
-    return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: mono_errs, ground_errs: ground_errs, warnings: (*tc).warnings }
+    ground_errs, is_owner_refusal := ground_pass_for(p.files, m, mono_errs, own)
+    return CheckOutcome { load_diags: load_diags, has_module: true, files: p.files, resolve_errs: resolve_errs, type_errs: type_errs, mono_errs: mono_errs, ground_errs: ground_errs, warnings: (*tc).warnings, is_owner_refusal: is_owner_refusal }
 }
 
 /** Runs load with the per-file paradigm gate, desugar, name resolution, then the
@@ -443,7 +455,7 @@ export func cmd_check(path: string, prog: string, from_manifest: bool, deny: boo
     emit_span_errors(o.files, o.resolve_errs)
     emit_span_errors(o.files, o.type_errs)
     emit_span_errors(o.files, o.mono_errs)
-    emit_span_errors(o.files, o.ground_errs)
+    if o.is_owner_refusal { emit_owner_refusals(o.files, o.ground_errs) } else { emit_span_errors(o.files, o.ground_errs) }
     emit_warnings(o.files, o.warnings)
     if outcome_failed(o) {
         return 1
@@ -578,7 +590,7 @@ export func cmd_drops(path: string, prog: string, keep_std: bool) -> int32 {
     emit_span_errors(p.files, news)
     if vec_len(typed.errors) > 0 { return 1 }
     refusals: *Vector<SpanDiagnostic> = own_pass(ground, typed, p.files)
-    emit_span_errors(p.files, refusals)
+    emit_owner_refusals(p.files, refusals)
     if vec_len(refusals) > 0 { return 1 }
     plan: *RelPlan = own_plan_build(ground, typed, p.files, keep_std)
     emit_span_errors(p.files, (*plan).errors)
