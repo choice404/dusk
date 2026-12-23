@@ -1,0 +1,231 @@
+// owntry: what a try yields and what its failing path returns, read off the mode tree of
+// its operand. A try over a tuple with one error member yields the other members, one as
+// itself and several as a tuple; a try over an error yields nothing; a try over a Result
+// yields its success payload, which is taken out of an owned temporary and viewed in a
+// named or borrowed operand, as a match arm's payload binder is. On failure the try hands
+// the error member, or the whole error or Result, to the result of the function it is
+// written in, and every other member of that result holds its zero.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ty
+@import ast
+@import ownclass
+@import ownrec
+@import ownleaf
+@import ownmode
+@import ownplace
+
+// The shapes of a fallible operand, and 0 for an operand whose type the table does not give
+export func ots_none() -> int64 { return 0 }
+export func ots_tuple() -> int64 { return 1 }
+export func ots_error() -> int64 { return 2 }
+export func ots_result() -> int64 { return 3 }
+
+/** The index of a tuple type's one error member
+ *  @params t - The type arena
+ *  @params ty - The type, or -1
+ *  @returns {int64} - The member's index, or -1 when the type is no tuple or holds no
+ *  error member or several */
+export func own_try_err_index(t: *TyArena, ty: int64) -> int64 {
+    if ty < 0 || ty_get(t, ty).kind != tyk_tuple() { return -1 }
+    n: TyNode = ty_get(t, ty)
+    mut found: int64 = -1
+    for i in 0..n.len {
+        if ty_get(t, vec_get((*t).kids, n.off + i)).kind != tyk_error() { continue }
+        if found >= 0 { return -1 }
+        found = i
+    }
+    return found
+}
+
+/** The shape of a value a try examines, read off its ground type. The type pass refuses
+ *  every other operand, so a named type here is std's Result
+ *  @params t - The type arena
+ *  @params ty - The operand's type, or -1
+ *  @returns {int64} - ots_tuple, ots_error, ots_result, or ots_none */
+export func own_try_shape(t: *TyArena, ty: int64) -> int64 {
+    if ty < 0 { return ots_none() }
+    kind: int64 = ty_get(t, ty).kind
+    if kind == tyk_error() { return ots_error() }
+    if own_try_err_index(t, ty) >= 0 { return ots_tuple() }
+    if kind == tyk_named() { return ots_result() }
+    return ots_none()
+}
+
+/** The tree a try yields, from the tree of its operand
+ *  @params env - The environment
+ *  @params id - The try
+ *  @params operand - The operand's tree
+ *  @returns {OwnModeTree} - The yield's tree: the operand's members other than the error
+ *  with their modes, nothing for an error, the payload for a Result, and the operand's
+ *  own tree when its type is not known */
+export func own_try_yield(env: *OwnModeEnv, id: int64, operand: OwnModeTree) -> OwnModeTree {
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    t: *TyArena = (*(*env).ot).ty
+    operand_ty: int64 = own_expr_ty(env, e.a)
+    shape: int64 = own_try_shape(t, operand_ty)
+    if shape == ots_error() { return own_tree_one(own_mode_none()) }
+    if shape == ots_result() { return result_yield(env, id, e.a, operand) }
+    if shape != ots_tuple() { return operand }
+    return tuple_yield(env, operand_ty, operand)
+}
+
+// Each leaf of the operand's type outside its error member, at the path it takes in the
+// yield
+func tuple_yield(env: *OwnModeEnv, operand_ty: int64, operand: OwnModeTree) -> OwnModeTree {
+    t: *TyArena = (*(*env).ot).ty
+    err_index: int64 = own_try_err_index(t, operand_ty)
+    count: int64 = ty_get(t, operand_ty).len
+    leaves: *Vector<OwnResultRec> = own_result_leaves(t, operand_ty)
+    out: OwnModeTree = own_tree_empty()
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        member: int64 = own_try_path_member(leaf.path)
+        if member < 0 || member == err_index { continue }
+        vec_push(out.leaves, own_try_leaf_at(env, operand, leaf))
+        vec_push(out.paths, own_try_yield_path(member, own_try_path_rest(leaf.path), err_index, count))
+    }
+    return out
+}
+
+/** The path a member of the operand takes in what a try yields: a yield of one member
+ *  is that member, and the members after the error move down by one
+ *  @params member - The operand's member
+ *  @params rest - The path inside that member
+ *  @params err_index - The operand's error member
+ *  @params count - How many members the operand has
+ *  @returns {string} - The yield's path */
+export func own_try_yield_path(member: int64, rest: string, err_index: int64, count: int64) -> string {
+    if count == 2 { return rest }
+    mut index: int64 = member
+    if member > err_index { index = member - 1 }
+    return own_member_path(index, rest)
+}
+
+/** The member a leaf path of a tuple starts with
+ *  @params path - A leaf path, "1" or "1.0"
+ *  @returns {int64} - The member, -1 for a path that names none */
+export func own_try_path_member(path: string) -> int64 {
+    dot: int64 = str_find(path, ".")
+    mut head: string = path
+    if dot >= 0 { head = substring(path, 0, dot) }
+    value, bad := parse_int(head)
+    if bad.exists() { return -1 }
+    return value
+}
+
+/** The rest of a leaf path of a tuple after the member it starts with
+ *  @params path - A leaf path, "1" or "1.0"
+ *  @returns {string} - "" for "1", "0" for "1.0" */
+export func own_try_path_rest(path: string) -> string {
+    dot: int64 = str_find(path, ".")
+    if dot < 0 { return "" }
+    return substring(path, dot + 1, str_len(path))
+}
+
+/** The leaf a tree gives one leaf of a type: its own, or the leaf of a member above it
+ *  when the tree did not split that member, which a leaf of no mode does not take
+ *  @params env - The environment
+ *  @params tree - The tree
+ *  @params leaf - The leaf's path and type
+ *  @returns {OwnMode} - The leaf's mode, none when the tree holds nothing at it */
+export func own_try_leaf_at(env: *OwnModeEnv, tree: OwnModeTree, leaf: OwnResultRec) -> OwnMode {
+    for i in 0..vec_len(tree.paths) {
+        if str_eq(vec_get(tree.paths, i), leaf.path) { return vec_get(tree.leaves, i) }
+    }
+    ot: *OwnTypes = (*env).ot
+    if leaf.ty >= 0 && !own_has_mode(ot, leaf.ty) && own_class(ot, leaf.ty) != oc_raw() { return own_mode_none() }
+    for j in 0..vec_len(tree.paths) {
+        above: string = vec_get(tree.paths, j)
+        if str_len(above) == 0 || starts_with(leaf.path, above + ".") { return vec_get(tree.leaves, j) }
+    }
+    return own_mode_none()
+}
+
+// The success payload over the leaves of the type the try yields: a leaf of no mode holds
+// none, and a raw leaf keeps what the payload derives from
+func result_yield(env: *OwnModeEnv, id: int64, operand_id: int64, operand: OwnModeTree) -> OwnModeTree {
+    payload: OwnMode = result_payload(env, operand_id, own_tree_whole(operand))
+    yield_ty: int64 = own_expr_ty(env, id)
+    if yield_ty < 0 { return own_tree_one(payload) }
+    ot: *OwnTypes = (*env).ot
+    leaves: *Vector<OwnResultRec> = own_result_leaves((*ot).ty, yield_ty)
+    out: OwnModeTree = own_tree_empty()
+    for i in 0..vec_len(leaves) {
+        leaf: OwnResultRec = vec_get(leaves, i)
+        mut m: OwnMode = payload
+        if own_class(ot, leaf.ty) == oc_raw() { m = own_mode_raw(payload.d, payload.roots) }
+        else if !own_has_mode(ot, leaf.ty) { m = own_mode_none() }
+        vec_push(out.leaves, m)
+        vec_push(out.paths, leaf.path)
+    }
+    return out
+}
+
+// An owned temporary gives its payload up, unless its type has a drop, which releases
+// the value whole; a named place keeps it, and the try yields a view of it
+func result_payload(env: *OwnModeEnv, operand_id: int64, m: OwnMode) -> OwnMode {
+    ot: *OwnTypes = (*env).ot
+    actual: int64 = own_expr_ty(env, operand_id)
+    is_place, place := own_env_place(env, operand_id)
+    if is_place && str_len(place.root) > 0 { return own_mode_as_borrow_in(env, m, operand_id) }
+    if m.kind != om_owned() || actual < 0 || own_class(ot, actual) == oc_unground() || own_has_drop(ot, actual) {
+        return own_mode_as_borrow_in(env, m, operand_id)
+    }
+    return m
+}
+
+/** What a try's failing path returns, from its operand's tree: the error member of a
+ *  tuple, or the whole error or Result, which the try moves into the function's result
+ *  @params env - The environment
+ *  @params id - The try
+ *  @params operand - The operand's tree
+ *  @returns {OwnMode} - The returned leaf, the name of an owner it reads cleared */
+export func own_try_failure(env: *OwnModeEnv, id: int64, operand: OwnModeTree) -> OwnMode {
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    t: *TyArena = (*(*env).ot).ty
+    operand_ty: int64 = own_expr_ty(env, e.a)
+    mut m: OwnMode = own_tree_whole(operand)
+    if own_try_shape(t, operand_ty) == ots_tuple() {
+        error_path: string = int_to_string(own_try_err_index(t, operand_ty))
+        m = own_try_leaf_at(env, operand, own_result_rec(error_path, ty_error(t)))
+    }
+    m.named = ""
+    return m
+}
+
+/** The path of a function's result that a try's failing path writes its error into: the
+ *  one error member of a tuple result, and the whole result for an error or a Result
+ *  @params t - The type arena
+ *  @params result - The function's result type
+ *  @returns {string} - The path, "" for the whole result */
+export func own_try_result_path(t: *TyArena, result: int64) -> string {
+    err_index: int64 = own_try_err_index(t, result)
+    if err_index < 0 { return "" }
+    return int_to_string(err_index)
+}
+
+/** The tree a try's failing path hands the function's result: its zero at every leaf,
+ *  and the returned error at the path own_try_result_path names
+ *  @params env - The environment
+ *  @params result - The function's result type
+ *  @params failure - The returned leaf
+ *  @returns {OwnModeTree} - The tree at the result's paths */
+export func own_try_exit_tree(env: *OwnModeEnv, result: int64, failure: OwnMode) -> OwnModeTree {
+    zero: OwnModeTree = own_judge_zero(env, result)
+    target: string = own_try_result_path((*(*env).ot).ty, result)
+    out: OwnModeTree = own_tree_empty()
+    for i in 0..vec_len(zero.leaves) {
+        path: string = vec_get(zero.paths, i)
+        mut m: OwnMode = vec_get(zero.leaves, i)
+        if str_eq(path, target) { m = failure }
+        vec_push(out.leaves, m)
+        vec_push(out.paths, path)
+    }
+    return out
+}

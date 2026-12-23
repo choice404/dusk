@@ -126,13 +126,49 @@ export func own_sum_return(flow: *SumFlow, id: int64, tree: OwnModeTree) -> void
     value: OwnSumValue = own_sum_value_at(state, id)
     if own_tree_whole(tree).kind == om_owned() { own_sum_destination(state, value, dest_result(), -1) }
     own_sum_conversion(flow, id, (*flow).node.result, true)
-    for i in 0..vec_len(value.refs) { own_rec_set_refs((*flow).record, vec_get(value.refs, i)) }
-    for j in 0..own_rec_result_count((*flow).record) { return_leaf(flow, id, tree, j) }
+    return_leaves(flow, tree, ExitSource { id: id, is_routed: false, path: "", value: value, routes: (*(*flow).paths).empty_routes })
 }
 
-func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> void {
+/** Records what an exit returns when its value is no expression of the body, a try's
+ *  failing path: the leaf at one result path derives from the value given and reads the
+ *  routes given, each route already at that path, and every other leaf derives from nothing
+ *  @params flow - The current body
+ *  @params id - The exit, where a finding is reported
+ *  @params tree - The tree it returns, at the result's paths
+ *  @params path - The result path the value is returned at, "" for the whole result
+ *  @params value - What the returned value derives from
+ *  @params routes - The routes it reads
+ *  @returns {void} - Adds the facts own_sum_return adds */
+export func own_sum_return_routed(flow: *SumFlow, id: int64, tree: OwnModeTree, path: string, value: OwnSumValue, routes: *Vector<OwnSumRoute>) -> void {
+    if id < 0 { return }
+    if own_tree_whole(tree).kind == om_owned() { own_sum_destination((*flow).effects, value, dest_result(), -1) }
+    return_leaves(flow, tree, ExitSource { id: id, is_routed: true, path: path, value: value, routes: routes })
+}
+
+// Where a return's leaves come from: the returned expression, each leaf reading its own
+// member's value and routes, or a value and routes given for one result path
+struct ExitSource { id: int64, is_routed: bool, path: string, value: OwnSumValue, routes: *Vector<OwnSumRoute> }
+
+func return_leaves(flow: *SumFlow, tree: OwnModeTree, source: ExitSource) -> void {
+    for i in 0..vec_len(source.value.refs) { own_rec_set_refs((*flow).record, vec_get(source.value.refs, i)) }
+    for j in 0..own_rec_result_count((*flow).record) { return_leaf(flow, source, tree, j) }
+}
+
+func source_value(flow: *SumFlow, source: ExitSource, path: string) -> OwnSumValue {
+    if source.is_routed && str_eq(path, source.path) { return source.value }
+    if source.is_routed { return (*(*flow).effects).empty_value }
+    return result_origin(flow, source.id, path)
+}
+
+func source_routes(flow: *SumFlow, source: ExitSource, leaf: OwnResultRec) -> *Vector<OwnSumRoute> {
+    if source.is_routed { return own_sum_routes_select(source.routes, leaf.path) }
+    return own_sum_return_paths(flow, source.id, leaf)
+}
+
+func return_leaf(flow: *SumFlow, source: ExitSource, tree: OwnModeTree, index: int64) -> void {
+    id: int64 = source.id
     leaf: OwnResultRec = own_rec_result((*flow).record, index)
-    value: OwnSumValue = result_origin(flow, id, leaf.path)
+    value: OwnSumValue = source_value(flow, source, leaf.path)
     // A void result holds nothing, so return await tick() in an async -> void has no
     // owner to decide though the table keeps the await no type
     if leaf.ty >= 0 && ty_get((*(*(*flow).env).ot).ty, leaf.ty).kind == tyk_unit() { return }
@@ -157,7 +193,7 @@ func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> 
         if str_eq(leaf.path, vec_get(tree.paths, i)) { mode = vec_get(tree.leaves, i); has_leaf = true }
     }
     if !has_leaf { mode = own_mode_of(om_owned(), sh_shared()) }
-    if mode.kind == om_borrowed() { return_view(flow, id, index, mode) }
+    if mode.kind == om_borrowed() { return_view(flow, source, index, mode) }
     else { own_rec_join_result_mode((*flow).record, index, mode.kind) }
     if mode.kind == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
     if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result((*flow).record, index) }
@@ -165,18 +201,19 @@ func return_leaf(flow: *SumFlow, id: int64, tree: OwnModeTree, index: int64) -> 
     if own_rec_result((*flow).record, index).mode == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
 }
 
-func return_view(flow: *SumFlow, id: int64, index: int64, mode: OwnMode) -> void {
+func return_view(flow: *SumFlow, source: ExitSource, index: int64, mode: OwnMode) -> void {
+    id: int64 = source.id
     // S8/M1: moving a call-rooted place can remain a far view, a known leak limit
     mut has_frame: bool = false
     for i in 0..vec_len(mode.roots) { if own_root_is_frame(vec_get(mode.roots, i)) { has_frame = true } }
-    value: OwnSumValue = result_origin(flow, id, own_rec_result((*flow).record, index).path)
+    value: OwnSumValue = source_value(flow, source, own_rec_result((*flow).record, index).path)
     if has_frame || vec_len(value.params) == 0 {
         own_sum_finding((*flow).effects, "V4", id)
         own_rec_join_result_mode((*flow).record, index, om_owned()); own_rec_set_shared_result((*flow).record, index)
         return
     }
     if own_sum_is_async((*flow).env, (*flow).node) { own_sum_finding((*flow).effects, "A2", id) }
-    routes: *Vector<OwnSumRoute> = own_sum_return_paths(flow, id, own_rec_result((*flow).record, index))
+    routes: *Vector<OwnSumRoute> = source_routes(flow, source, own_rec_result((*flow).record, index))
     routed: *Vector<int64> = alloc(vec_new())
     for i in 0..vec_len(routes) {
         route: OwnSumRoute = vec_get(routes, i)

@@ -1,0 +1,138 @@
+// ownotry: a try in the owner walk. A try is a conditional exit: its operand runs, and
+// when the error exists the try returns it from the function as a return written there
+// would, so its failing path runs every exit list it leaves, innermost first, judges each
+// member taken out through a view that was not put back, and refuses a returned view the
+// exits end. The walk goes on along the path where the try succeeds, which keeps the
+// operand whole. A try over a named tuple yields its members, and an owning one among
+// them is copied unless the tuple is moved, as a destructure of it would copy it.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owntry
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownoflowexpr
+@import ownodefer
+@import ownoexit
+@import ownoreseat
+@import ownxheld
+
+/** Walks a try: the operand, then the failing path to the function's end, then the
+ *  path where it succeeds from the state the operand left
+ *  @params f - The walk
+ *  @params id - The try
+ *  @params e - Its node
+ *  @returns {void} - Advances the state along the passing path */
+export func owno_try(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
+    owno_flow_expr(f, e.a)
+    if (*f).state.is_dead { return }
+    passing: OwnoState = owno_state_copy((*f).state)
+    fail(f, id, e)
+    (*f).state = passing
+}
+
+// The failing path: the error moves into the result first, then every block runs its
+// exit list, and only then does the caller see what the returned error views
+func fail(f: *OwnoFlow, id: int64, e: ExprNode) -> void {
+    hidden: string = "__return$@" + int_to_string(id)
+    is_held: bool = hold_failure(f, hidden, id, e.a)
+    ownx_hold_exit(f, e.lo, "try")
+    owno_exit_to(f, 0, e.lo)
+    owno_check_reseated(f, e.lo, false)
+    if is_held && !(*f).state.is_dead { owno_use_key(f, id, hidden) }
+    (*f).state = owno_state_dead()
+}
+
+// An error or a Result a named owner holds leaves it on the failing path, which its
+// block then does not release; a returned view is held until the exits have run
+func hold_failure(f: *OwnoFlow, hidden: string, id: int64, operand: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_try_failure(env, id, owno_mode(ctx, operand))
+    if is_whole_failure(ctx, operand) { leave_owner(f, operand) }
+    if m.kind != om_borrowed() { return false }
+    // A view of this frame's own storage is refused where the summary records the result
+    for i in 0..vec_len(m.roots) { if own_root_is_frame(vec_get(m.roots, i)) { return false } }
+    map_put((*f).origins, hidden, operand)
+    owno_bind_mode(f, hidden, m)
+    return true
+}
+
+// Whether the failing path returns the operand whole: an error or a Result named by a
+// binding; a tuple keeps its other members, which its block still releases
+func is_whole_failure(ctx: *OwnoCtx, operand: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    if own_expr_shape(e.kind) != xs_ident() { return false }
+    shape: int64 = own_try_shape((*(*(*ctx).env).ot).ty, owno_ty(ctx, operand))
+    return shape == ots_error() || shape == ots_result()
+}
+
+func leave_owner(f: *OwnoFlow, operand: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, operand), "")
+    if str_len(key) == 0 || owno_pinned(f, key, operand, "returned") { return }
+    lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, operand).lo
+    if owno_is_owner(f, key) { map_put((*f).state.moved, key, owno_word(lo, ow_move(), os_sure())) }
+}
+
+/** Judges what a try over a named tuple yields: each member it yields is copied out of
+ *  the tuple, so one that owns is refused unless the tuple is moved, as a destructure of
+ *  the tuple is; the error member leaves only on the failing path, which the try takes
+ *  @params ctx - The body under judgment
+ *  @params id - The try
+ *  @returns {void} - Reports what it refuses */
+export func owno_try_copy(ctx: *OwnoCtx, id: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    operand: int64 = vec_get((*module).exprs, id).a
+    if own_expr_shape(vec_get((*module).exprs, operand).kind) != xs_ident() { return }
+    t: *TyArena = (*(*(*ctx).env).ot).ty
+    operand_ty: int64 = owno_ty(ctx, operand)
+    if own_try_shape(t, operand_ty) != ots_tuple() { return }
+    err_index: int64 = own_try_err_index(t, operand_ty)
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    tree: OwnModeTree = owno_mode(ctx, operand)
+    for i in 0..vec_len(tree.leaves) {
+        m: OwnMode = vec_get(tree.leaves, i)
+        member: int64 = own_try_path_member(vec_get(tree.paths, i))
+        if member == err_index || m.kind != om_owned() || str_len(m.named) == 0 || owno_is_compiler_name(m.named) { continue }
+        name: string = owno_src(ctx, operand)
+        owno_at(ctx, id, f"try {name} yields the owning member {vec_get(tree.paths, i)} of '{name}', which copies it; write try move({name}) to hand the members over, or copy that member first")
+        return
+    }
+}
+
+/** The leaf an exit hands its function's result: a returned value whole, or what the
+ *  failing path of a try returns
+ *  @params ctx - The body under judgment
+ *  @params id - A returned expression or a try
+ *  @returns {OwnMode} - The leaf */
+export func owno_exit_mode(ctx: *OwnoCtx, id: int64) -> OwnMode {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if e.kind != xk_try() { return own_tree_whole(owno_mode(ctx, id)) }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    return own_try_failure((*ctx).env, id, owno_mode(ctx, e.a))
+}
+
+/** The first borrowed leaf an exit hands its function's result, whether one exists
+ *  @params ctx - The body under judgment
+ *  @params id - A returned expression or a try
+ *  @returns {(bool, OwnMode)} - Whether a leaf is borrowed, and that leaf */
+export func owno_exit_view(ctx: *OwnoCtx, id: int64) -> (bool, OwnMode) {
+    if vec_get((*(*(*ctx).env).ast).exprs, id).kind != xk_try() { return owno_borrowed_leaf(ctx, id) }
+    m: OwnMode = owno_exit_mode(ctx, id)
+    return (m.kind == om_borrowed(), m)
+}
