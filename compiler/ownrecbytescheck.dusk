@@ -1,0 +1,117 @@
+/** ownrecbytescheck: ownsumtest rows-bytes, the check of the byte entry table against
+ *  the runtime's C sources. Each entry's definition is found in the file it names, at
+ *  the start of a line, and its parameters must match the letters one for one: an r
+ *  parameter a const pointer, a w parameter a pointer without const, and a - parameter
+ *  no pointer at all. Its body must call no free, realloc, or release of the runtime's,
+ *  since an entry frees nothing it is handed. A mismatch stops the check by name. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.fault
+@import home
+@import source
+@import ownrecbytes
+
+/** Checks every entry and prints one line for each. The weak run marks the first
+ *  entry's read pointer as written, which must stop the check
+ *  @params program - argv[0], which locates the runtime when DUSK_HOME is unset
+ *  @params is_weak - Whether to check the table with that one letter changed
+ *  @returns {void} - Faults on the first entry that does not match */
+export func own_rec_check_bytes(program: string, is_weak: bool) -> void {
+    runtime: string = path_join(dusk_home(program), "runtime")
+    table: *Vector<OwnByteEntry> = own_rec_byte_table()
+    for i in 0..vec_len(table) {
+        mut item: OwnByteEntry = vec_get(table, i)
+        if is_weak && i == 0 { item.letters = str_replace_r(item.letters) }
+        text: string = load_runtime(path_join(runtime, item.file))
+        check_entry(item, text)
+        println("bytes " + item.name + " checked")
+    }
+}
+
+// The letters with every r turned to w
+func str_replace_r(letters: string) -> string {
+    return replace_all(letters, "r", "w")
+}
+
+func load_runtime(path: string) -> string {
+    loaded, e := source_load(path)
+    if e.exists() { fault_raise(FaultClass.Internal, "internal: could not read " + path + ": " + e.message) }
+    return loaded.text
+}
+
+func check_entry(item: OwnByteEntry, text: string) -> void {
+    at: int64 = definition_at(text, item.name)
+    if at < 0 { mismatch(item, "no definition at the start of a line in " + item.file) }
+    open: int64 = at + str_len(item.name) + 1
+    close: int64 = open + str_find(substring(text, open, str_len(text)), ")")
+    check_params(item, substring(text, open, close))
+    body_len: int64 = str_find(substring(text, close, str_len(text)), "\n}")
+    if body_len < 0 { mismatch(item, "its body has no closing brace at the start of a line") }
+    check_body(item, substring(text, close, close + body_len))
+}
+
+// The offset of name in a line that begins with the definition's return type and
+// opens a body after its parameters, or -1
+func definition_at(text: string, name: string) -> int64 {
+    mut from: int64 = 0
+    mut found: int64 = -1
+    while found < 0 && from < str_len(text) {
+        hit: int64 = str_find(substring(text, from, str_len(text)), " " + name + "(")
+        if hit < 0 { return -1 }
+        at: int64 = from + hit + 1
+        if is_line_start_type(text, at) && opens_body(text, at + str_len(name)) { found = at }
+        from = at + 1
+    }
+    return found
+}
+
+// Whether the line holding at starts with a type at column zero, as a definition does
+func is_line_start_type(text: string, at: int64) -> bool {
+    mut start: int64 = at
+    while start > 0 && text[start - 1] != 10 { start-- }
+    if start == at { return false }
+    first: char = text[start]
+    // A space, a tab, a slash, a star, or a hash starts no definition
+    return first != 32 && first != 9 && first != 47 && first != 42 && first != 35
+}
+
+// Whether the parameter list at open is followed by a body rather than a semicolon
+func opens_body(text: string, open: int64) -> bool {
+    close: int64 = str_find(substring(text, open, str_len(text)), ")")
+    if close < 0 { return false }
+    rest: string = trim_start(substring(text, open + close + 1, str_len(text)))
+    return starts_with(rest, "{")
+}
+
+func check_params(item: OwnByteEntry, params: string) -> void {
+    parts: *Vector<string> = str_split(params, ",")
+    if vec_len(parts) != str_len(item.letters) {
+        mismatch(item, "the definition has " + int_to_string(vec_len(parts)) + " parameters and the entry " + int_to_string(str_len(item.letters)) + " letters")
+    }
+    for i in 0..vec_len(parts) {
+        check_param(item, i, trim(vec_get(parts, i)))
+    }
+}
+
+func check_param(item: OwnByteEntry, i: int64, param: string) -> void {
+    letter: char = item.letters[i]
+    is_pointer: bool = str_contains(param, "*")
+    is_const: bool = starts_with(param, "const ")
+    if letter == '-' && is_pointer { mismatch(item, "parameter " + int_to_string(i) + " is a pointer the entry marks -: " + param) }
+    if letter == 'r' && !(is_pointer && is_const) { mismatch(item, "parameter " + int_to_string(i) + " is not a const pointer the entry marks r: " + param) }
+    if letter == 'w' && !(is_pointer && !is_const) { mismatch(item, "parameter " + int_to_string(i) + " is not a plain pointer the entry marks w: " + param) }
+}
+
+func check_body(item: OwnByteEntry, body: string) -> void {
+    words: string[] = ["free(", "realloc(", "cool_release", "cool_gen_free", "cool_free"]
+    for i in 0..words.len {
+        if str_contains(body, words[i]) { mismatch(item, "its body calls " + words[i]) }
+    }
+}
+
+func mismatch(item: OwnByteEntry, why: string) -> void {
+    fault_raise(FaultClass.Internal, "internal: the byte entry " + item.name + " does not match its C definition: " + why)
+}

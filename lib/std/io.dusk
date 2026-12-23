@@ -137,7 +137,7 @@ export func discard_writer() -> Writer {
  *  free(m) */
 export func multi_new() -> MultiWriter {
     parts: *Vector<Writer> = alloc(vec_new())
-    return MultiWriter { parts: parts }
+    return MultiWriter { parts: move(parts) }
 }
 
 /** Appends a copy of w to the set. A writer added twice receives every write twice, which
@@ -147,7 +147,7 @@ export func multi_new() -> MultiWriter {
  *  @param m the set to append to, borrowed and grown in place
  *  @param w the writer to add, copied in */
 export func multi_add(m: *MultiWriter, w: Writer) -> void {
-    vec_push((*m).parts, w)
+    vec_push((*m).parts, move(w))
 }
 
 /** A Writer over the whole set. A write goes to each part in insertion order and stops at
@@ -180,14 +180,26 @@ export func write_buf(w: Writer, buf: *void, n: int64) -> (int64, error) {
     if n <= 0 {
         return (0, error {})
     }
+    wrote: *raw int64 = alloc_bytes(sizeof(int64))
+    wrote[0] = 0
+    e := write_buf_into(w, buf, n, wrote)
+    count: int64 = wrote[0]
+    free(wrote)
+    return (count, move(e))
+}
+
+// Writes the n bytes at buf to w and stores at wrote[0] the count it wrote, or for a
+// set the count of the part that failed, or n once every part took the bytes
+func write_buf_into(w: Writer, buf: *void, n: int64, wrote: *raw int64) -> error {
     match w {
         Fd(fd) => {
-            wrote: int64 = cool_io_write(fd, buf, n)
+            got: int64 = cool_io_write(fd, buf, n)
             code: int64 = os_errno()
-            if wrote < n {
-                return (wrote, error { message: errstr(code) })
+            wrote[0] = got
+            if got < n {
+                return error { message: errstr(code) }
             }
-            return (wrote, error {})
+            return error {}
         },
         Str(b) => {
             // The bytes arrive as *void, which cannot be indexed, so they land in a raw
@@ -198,23 +210,30 @@ export func write_buf(w: Writer, buf: *void, n: int64) -> (int64, error) {
                 sb_push_char(b, tmp[i])
             }
             free(tmp)
-            return (n, error {})
+            wrote[0] = n
+            return error {}
         },
         Many(m) => {
-            parts: *Vector<Writer> = (*m).parts
-            count: int64 = vec_len(parts)
-            for i in 0..count {
-                wrote, e := write_buf(vec_get(parts, i), buf, n)
-                if e.exists() {
-                    return (wrote, e)
-                }
-            }
-            return (n, error {})
+            return write_buf_parts(m, buf, n, wrote)
         },
         Discard => {
-            return (n, error {})
+            wrote[0] = n
+            return error {}
         },
     }
+}
+
+// Writes the bytes to each part of m in order, stopping at the first error
+func write_buf_parts(m: *MultiWriter, buf: *void, n: int64, wrote: *raw int64) -> error {
+    count: int64 = vec_len((*m).parts)
+    for i in 0..count {
+        e := write_buf_into(vec_get((*m).parts, i), buf, n, wrote)
+        if e.exists() {
+            return e
+        }
+    }
+    wrote[0] = n
+    return error {}
 }
 
 /** Writes every byte of s to w, NUL bytes included. s is borrowed.
@@ -240,20 +259,32 @@ export func write_string(w: Writer, s: string) -> error {
             return error {}
         },
         Many(m) => {
-            parts: *Vector<Writer> = (*m).parts
-            count: int64 = vec_len(parts)
-            for i in 0..count {
-                e := write_string(vec_get(parts, i), s)
-                if e.exists() {
-                    return e
-                }
-            }
-            return error {}
+            text: string = str_dup(s)
+            e := write_string_parts(m, text)
+            free(text)
+            return e
         },
         Discard => {
             return error {}
         },
     }
+}
+
+// Writes s to each part of m in order, stopping at the first error. Each part gets a
+// copy of s, since a part may be a builder s views into, whose buffer a write to an
+// earlier part could move
+func write_string_parts(m: *MultiWriter, s: string) -> error {
+    text: string = str_dup(s)
+    count: int64 = vec_len((*m).parts)
+    for i in 0..count {
+        e := write_string(vec_get((*m).parts, i), text)
+        if e.exists() {
+            free(text)
+            return e
+        }
+    }
+    free(text)
+    return error {}
 }
 
 /** Writes s and then a newline. The two are staged into one buffer and handed to the OS
@@ -287,20 +318,32 @@ export func write_line(w: Writer, s: string) -> error {
             return error {}
         },
         Many(m) => {
-            parts: *Vector<Writer> = (*m).parts
-            count: int64 = vec_len(parts)
-            for i in 0..count {
-                e := write_line(vec_get(parts, i), s)
-                if e.exists() {
-                    return e
-                }
-            }
-            return error {}
+            text: string = str_dup(s)
+            e := write_line_parts(m, text)
+            free(text)
+            return e
         },
         Discard => {
             return error {}
         },
     }
+}
+
+// Writes s to each part of m in order, stopping at the first error. Each part gets a
+// copy of s, since a part may be a builder s views into, whose buffer a write to an
+// earlier part could move
+func write_line_parts(m: *MultiWriter, s: string) -> error {
+    text: string = str_dup(s)
+    count: int64 = vec_len((*m).parts)
+    for i in 0..count {
+        e := write_line(vec_get((*m).parts, i), text)
+        if e.exists() {
+            free(text)
+            return e
+        }
+    }
+    free(text)
+    return error {}
 }
 
 /** Writes one byte.
@@ -326,20 +369,24 @@ export func write_char(w: Writer, c: char) -> error {
             return error {}
         },
         Many(m) => {
-            parts: *Vector<Writer> = (*m).parts
-            count: int64 = vec_len(parts)
-            for i in 0..count {
-                e := write_char(vec_get(parts, i), c)
-                if e.exists() {
-                    return e
-                }
-            }
-            return error {}
+            return write_char_parts(m, c)
         },
         Discard => {
             return error {}
         },
     }
+}
+
+// Writes c to each part of m in order, stopping at the first error
+func write_char_parts(m: *MultiWriter, c: char) -> error {
+    count: int64 = vec_len((*m).parts)
+    for i in 0..count {
+        e := write_char(vec_get((*m).parts, i), c)
+        if e.exists() {
+            return e
+        }
+    }
+    return error {}
 }
 
 /** Flushes what the writer has buffered. Descriptor 1 and descriptor 2 flush their C
@@ -539,7 +586,7 @@ export func read_to_end(r: Reader) -> (string, error) {
     while going {
         got, e := read_buf(r, buf, cap)
         if e.exists() {
-            fail = e
+            fail = move(e)
             going = false
         } else {
             if got == 0 {
@@ -555,7 +602,7 @@ export func read_to_end(r: Reader) -> (string, error) {
     sb_free(b)
     free(b)
     free(buf)
-    return (out, fail)
+    return (move(out), move(fail))
 }
 
 /** Closes the descriptor behind r when it is above 2, the rule writer_close follows, so
@@ -597,7 +644,7 @@ export func io_copy(dst: Writer, src: Reader) -> (int64, error) {
     while going {
         got, re := read_buf(src, buf, cap)
         if re.exists() {
-            fail = re
+            fail = move(re)
             going = false
         } else if got == 0 {
             going = false
@@ -605,13 +652,13 @@ export func io_copy(dst: Writer, src: Reader) -> (int64, error) {
             wrote, we := write_buf(dst, buf, got)
             total = total + wrote
             if we.exists() {
-                fail = we
+                fail = move(we)
                 going = false
             }
         }
     }
     free(buf)
-    return (total, fail)
+    return (total, move(fail))
 }
 
 /** Prints n on its own line to stdout, in base ten with a trailing newline.
