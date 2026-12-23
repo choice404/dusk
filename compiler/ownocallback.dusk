@@ -1,0 +1,97 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownrec
+@import ownsumdata
+@import ownsumstate
+@import ownsumviewret
+@import ownodiag
+@import ownofind
+
+// A library function that keeps what its callback returns, map's new elements and a
+// fold's running value, has a fixed record that reads every callback result as owned.
+// A callback that may return a view of what it is handed would leave the result holding
+// views its record cannot name, so the call is refused where the callback is passed. A
+// fold whose callback names a body reads that body's record instead, so only a fold
+// over a function value it cannot name is refused
+
+/** Refuses a call of map or vec_map whose callback may return a view, a lambda or a
+ *  named function whose body returns one or a function value of a type some view
+ *  returning body in the program has, and a call of fold, vec_fold, or reduce over such
+ *  a function value
+ *  @params ctx - The body under judgment
+ *  @params sink - The module's sink, holding the view returning parameter lists
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func owno_callback_views(ctx: *OwnoCtx, sink: *OwnoSink, id: int64) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))
+    at: int64 = callback_index(name)
+    if at < 0 { return }
+    arg: int64 = own_arg_for_param(env, id, at)
+    if arg < 0 { return }
+    t: int64 = own_sum_expr_type(env, arg)
+    if t < 0 { return }
+    node: TyNode = ty_get((*(*env).ot).ty, t)
+    if node.kind != tyk_func() || !own_has_mode((*env).ot, node.a) { return }
+    is_known, is_view := known_view(env, arg)
+    if is_known && !is_view { return }
+    // A fold reads a named callback's own record, which says what its result views
+    if is_known && !is_map(name) { return }
+    if !is_known && !map_has((*sink).view_params, param_list(env, node)) { return }
+    owno_at(ctx, arg, sentence(ctx, name, arg, is_known))
+}
+
+// Where each library function that keeps its callback's results takes the callback
+func callback_index(name: string) -> int64 {
+    if str_eq(name, "map") || str_eq(name, "vec_map") || str_eq(name, "reduce") { return 1 }
+    if str_eq(name, "fold") || str_eq(name, "vec_fold") { return 2 }
+    return -1
+}
+
+func is_map(name: string) -> bool {
+    return str_eq(name, "map") || str_eq(name, "vec_map")
+}
+
+// Whether the callback names a body, and whether that body returns a view
+func known_view(env: *OwnModeEnv, arg: int64) -> (bool, bool) {
+    e: ExprNode = vec_get((*(*env).ast).exprs, arg)
+    s: int64 = own_expr_shape(e.kind)
+    mut key: string = ""
+    if s == xs_lambda() { key = own_sum_lambda_key(arg) }
+    if s == xs_ident() && str_len(unwrap_or(map_get((*env).idents, arg), "?")) == 0 { key = ast_name((*env).ast, e.a) }
+    if str_len(key) == 0 { return (false, false) }
+    match map_get((*env).recs, key) {
+        Some(record) => { return (true, own_sum_returns_view(record)) }
+        None => { return (false, false) }
+    }
+}
+
+// A function type's parameters, spelled as the view returning lists are
+func param_list(env: *OwnModeEnv, node: TyNode) -> string {
+    arena: *TyArena = (*(*env).ot).ty
+    mut out: string = "("
+    for i in 0..node.len { out = out + ty_src(arena, vec_get((*arena).kids, node.off + i)) + "," }
+    return out + ")"
+}
+
+func sentence(ctx: *OwnoCtx, name: string, arg: int64, is_known: bool) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, arg)
+    tail: string = "so the result would hold a view that ends where what it views is released, and no one would release it"
+    if own_expr_shape(e.kind) == xs_lambda() {
+        return f"{name} keeps every value this lambda returns, and the lambda returns a view of what it is handed, {tail}; return an owned copy from the lambda, as in str_dup(...)"
+    }
+    subject: string = owno_subject(ctx, arg)
+    if is_known {
+        return f"{name} keeps every value {subject} returns, and {subject} returns a view of what it is handed, {tail}; pass a function that returns an owned copy, as in str_dup(...)"
+    }
+    return f"{name} keeps every value {subject} returns, and a function of its type in this program returns a view of what it is handed, {tail}; pass a function that returns an owned copy, as in str_dup(...)"
+}

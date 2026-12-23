@@ -1,0 +1,217 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ty
+@import ownclass
+@import ownrec
+@import ownmode
+@import ownsumdata
+
+// A function value or an interface method may return a view of what it was handed. A
+// call through one cannot name its body, so where any body that may answer it returns a
+// view, every such call's result is a view of the receiver and of every argument whose
+// type has a mode, a string or a pointer or what holds one: it then ends where any of
+// them is released or given another value, and its caller never releases it. A result
+// can derive from nothing else, since a conforming body keeps no view of a parameter
+// and returns no view of its own frame
+
+/** The keys of the calls a view returning body may answer: an interface method's name,
+ *  and a function value's signature, with its result alone for a call whose argument
+ *  types are not all known */
+export struct OwnSumViewKeys {
+    methods: *Map<string, bool>,
+    signatures: *Map<string, bool>,
+    results: *Map<string, bool>,
+}
+
+/** The keys every view returning function value, lambda, and interface method answers
+ *  @params env - The environment past the fixed point
+ *  @params graph - Ground bodies and function value uses
+ *  @returns {OwnSumViewKeys} - The keys, empty when no such body returns a view */
+export func own_sum_view_keys(env: *OwnModeEnv, graph: *OwnSumGraph) -> OwnSumViewKeys {
+    keys: OwnSumViewKeys = own_sum_view_keys_empty()
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        is_value: bool = node.lambda_id >= 0 || vec_contains((*graph).value_functions, node.name)
+        if !node.is_interface && !is_value { continue }
+        record: *OwnRec = unwrap_or(map_get((*env).recs, node.name), own_rec_new((*(*env).ot).ty, node.name, alloc(vec_new()), alloc(vec_new()), -1))
+        if !returns_view(record) { continue }
+        if node.is_interface { map_put(keys.methods, method_name(node.name), true) }
+        if is_value {
+            map_put(keys.signatures, signature(env, record, node.written_count), true)
+            map_put(keys.results, result_signature(env, record), true)
+        }
+    }
+    return keys
+}
+
+/** The parameter types of every view returning function value and lambda, for a call
+ *  that hands a library function a function value it cannot name
+ *  @params env - The environment past the fixed point
+ *  @params graph - Ground bodies and function value uses
+ *  @returns {*Map<string, bool>} - Each list of parameter types, as (string,) */
+export func own_sum_view_params(env: *OwnModeEnv, graph: *OwnSumGraph) -> *Map<string, bool> {
+    out: *Map<string, bool> = alloc(map_new())
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.lambda_id < 0 && !vec_contains((*graph).value_functions, node.name) { continue }
+        match map_get((*env).recs, node.name) {
+            Some(record) => { if returns_view(record) { map_put(out, params_from(env, record, 0, node.written_count), true) } }
+            None => {}
+        }
+    }
+    return out
+}
+
+/** Whether a body's record returns a view of what it was handed
+ *  @params record - The record
+ *  @returns {bool} - true when any result leaf is borrowed */
+export func own_sum_returns_view(record: *OwnRec) -> bool {
+    return returns_view(record)
+}
+
+/** No keys: the first summary reads every bodyless result as its type's class says
+ *  @returns {OwnSumViewKeys} - Empty keys */
+export func own_sum_view_keys_empty() -> OwnSumViewKeys {
+    return OwnSumViewKeys { methods: alloc(map_new()), signatures: alloc(map_new()), results: alloc(map_new()) }
+}
+
+/** Every key either set holds
+ *  @params a - One set
+ *  @params b - The other
+ *  @returns {OwnSumViewKeys} - Their union, a new set */
+export func own_sum_view_keys_union(a: OwnSumViewKeys, b: OwnSumViewKeys) -> OwnSumViewKeys {
+    out: OwnSumViewKeys = own_sum_view_keys_empty()
+    add_all(out.methods, a.methods)
+    add_all(out.methods, b.methods)
+    add_all(out.signatures, a.signatures)
+    add_all(out.signatures, b.signatures)
+    add_all(out.results, a.results)
+    add_all(out.results, b.results)
+    return out
+}
+
+func add_all(into: *Map<string, bool>, from: *Map<string, bool>) -> void {
+    for i in 0..map_len(from) { map_put(into, map_key_at(from, i), true) }
+}
+
+/** The number of keys, for a fixed point over them
+ *  @params keys - The keys
+ *  @returns {int64} - How many there are */
+export func own_sum_view_key_count(keys: OwnSumViewKeys) -> int64 {
+    return map_len(keys.methods) + map_len(keys.signatures) + map_len(keys.results)
+}
+
+/** Makes the result of every bodyless call a view returning body may answer a view of
+ *  the call's receiver and of each argument whose type has a mode
+ *  @params env - The environment past seeding, before the fixed point
+ *  @params keys - The keys
+ *  @returns {void} - Widens the records in place */
+export func own_sum_widen_view_dispatch(env: *OwnModeEnv, keys: OwnSumViewKeys) -> void {
+    for i in 0..map_len((*env).recs) {
+        record: *OwnRec = map_val_at((*env).recs, i)
+        if !(*record).bodyless { continue }
+        if !answers_view(env, map_key_at((*env).recs, i), record, keys) { continue }
+        widen(env, record)
+    }
+}
+
+// Whether a bodyless call's key is one a view returning body answers: an interface
+// method by its name, a function value by its signature, with or without the holder a
+// call of a struct field's function hands it first, and any other field call by result
+func answers_view(env: *OwnModeEnv, key: string, record: *OwnRec, keys: OwnSumViewKeys) -> bool {
+    at: int64 = str_find(key, "#dispatch")
+    if at > 0 { return map_has(keys.methods, method_name(substring(key, 0, at))) }
+    if is_field_function(key) { return map_has(keys.results, result_signature(env, record)) }
+    if !starts_with(key, "fnvalue#") { return false }
+    count: int64 = own_rec_param_count(record)
+    if has_unknown(env, record, count) { return map_has(keys.results, result_signature(env, record)) }
+    // A call of a function a struct field holds hands it the holder first
+    return map_has(keys.signatures, signature_from(env, record, 0, count)) || map_has(keys.signatures, signature_from(env, record, 1, count))
+}
+
+// A call of a function a struct field holds is keyed Type.field; ignore and toString
+// answer every value and return no view
+func is_field_function(key: string) -> bool {
+    if starts_with(key, "fnvalue#") || str_find(key, ".") <= 0 { return false }
+    method: string = method_name(key)
+    return !str_eq(method, "ignore") && !str_eq(method, "toString")
+}
+
+func widen(env: *OwnModeEnv, record: *OwnRec) -> void {
+    params: *Vector<int64> = alloc(vec_new())
+    for i in 0..own_rec_param_count(record) {
+        t: int64 = own_rec_param(record, i).ty
+        if t < 0 || own_sum_view_unknown(env, t) || own_has_mode((*env).ot, t) { vec_push(params, i) }
+    }
+    // A result that can read no parameter can only be owned or static
+    if vec_len(params) == 0 { return }
+    for k in 0..own_rec_result_count(record) {
+        leaf: OwnResultRec = own_rec_result(record, k)
+        if leaf.mode != om_owned() { continue }
+        // A raw pointer is no view the owner rules follow, wherever it points
+        if leaf.ty >= 0 && own_class((*env).ot, leaf.ty) == oc_raw() { continue }
+        own_rec_set_result_views(record, k, params)
+    }
+}
+
+func returns_view(record: *OwnRec) -> bool {
+    for k in 0..own_rec_result_count(record) {
+        if own_rec_result(record, k).mode == om_borrowed() { return true }
+    }
+    return false
+}
+
+// The method a key names, past its type or interface
+func method_name(name: string) -> string {
+    dot: int64 = str_rfind(name, ".")
+    if dot < 0 { return name }
+    return substring(name, dot + 1, str_len(name))
+}
+
+func signature(env: *OwnModeEnv, record: *OwnRec, count: int64) -> string {
+    return signature_from(env, record, 0, count)
+}
+
+// The parameter types from start up to count, then the result's leaves
+func signature_from(env: *OwnModeEnv, record: *OwnRec, start: int64, count: int64) -> string {
+    return params_from(env, record, start, count) + result_signature(env, record)
+}
+
+func params_from(env: *OwnModeEnv, record: *OwnRec, start: int64, count: int64) -> string {
+    mut out: string = "("
+    for i in start..count {
+        if i >= own_rec_param_count(record) { break }
+        out = out + ty_src((*(*env).ot).ty, own_rec_param(record, i).ty) + ","
+    }
+    return out + ")"
+}
+
+func result_signature(env: *OwnModeEnv, record: *OwnRec) -> string {
+    mut out: string = "->"
+    for k in 0..own_rec_result_count(record) {
+        leaf: OwnResultRec = own_rec_result(record, k)
+        out = out + leaf.path + ":" + ty_src((*(*env).ot).ty, leaf.ty) + ";"
+    }
+    return out
+}
+
+func has_unknown(env: *OwnModeEnv, record: *OwnRec, count: int64) -> bool {
+    for i in 0..count {
+        t: int64 = own_rec_param(record, i).ty
+        if t < 0 || own_sum_view_unknown(env, t) { return true }
+    }
+    return false
+}
+
+/** Whether a type is the arena's unknown type, which a call with an untyped argument
+ *  carries in its key
+ *  @params env - The environment
+ *  @params t - The type
+ *  @returns {bool} - true for the unknown type */
+export func own_sum_view_unknown(env: *OwnModeEnv, t: int64) -> bool {
+    return t == ty_unknown((*(*env).ot).ty)
+}

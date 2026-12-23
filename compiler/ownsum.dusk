@@ -9,6 +9,7 @@
 @import ownrec
 @import ownmode
 @import ownsumdata
+@import ownsumviewret
 @import ownsumscc
 @import ownsumbuiltin
 @import ownsumflow
@@ -39,19 +40,47 @@ export struct OwnSumModule {
 export func own_sum_module(types: *OwnTypes, module: *Ast, expression_types: *Map<int64, int64>, files: *Vector<FileSrc>, is_unruled_bodyless: bool, observe: (string) -> void) -> *OwnSumModule {
     if vec_len(files) == 0 { fault_raise(FaultClass.Internal, "internal: owner summaries require the loader file table") }
     own_leak_scan(types, module, expression_types)
+    first: *OwnSumPass = summarize(types, module, expression_types, files, is_unruled_bodyless, own_sum_view_keys_empty(), observe)
+    sum: *OwnSumPass = view_returns(first, types, module, expression_types, files, is_unruled_bodyless, observe)
+    env: *OwnModeEnv = (*sum).env
+    graph: *OwnSumGraph = (*sum).graph
+    findings: *Vector<OwnSumFinding> = own_sum_conformance(env, graph)
+    observe("conformance")
+    return alloc(OwnSumModule { findings: findings, recs: (*env).recs, env: env, graph: graph,
+        scc_count: vec_len((*graph).components), largest_scc: (*graph).largest_scc,
+        max_iterations: (*graph).max_iterations, function_count: vec_len((*graph).nodes), unruled_calls: (*sum).unruled_calls })
+}
+
+// One summary of the module: the graph, the seeded records with every call a view
+// returning body answers widened to a view, and the fixed point over them
+struct OwnSumPass { env: *OwnModeEnv, graph: *OwnSumGraph, unruled_calls: *Map<string, int64> }
+
+func summarize(types: *OwnTypes, module: *Ast, expression_types: *Map<int64, int64>, files: *Vector<FileSrc>, is_unruled_bodyless: bool, keys: OwnSumViewKeys, observe: (string) -> void) -> *OwnSumPass {
     env: *OwnModeEnv = own_env_new(types, module, expression_types)
     (*env).vouched = vouched_functions(module, files)
     graph: *OwnSumGraph = own_sum_graph(env)
     observe("graph")
     unruled_calls: *Map<string, int64> = own_sum_seed_files(env, graph, files, is_unruled_bodyless)
     observe("seed")
+    own_sum_widen_view_dispatch(env, keys)
     own_sum_fixpoint(env, graph, own_sum_compute)
     observe("fixed_point")
-    findings: *Vector<OwnSumFinding> = own_sum_conformance(env, graph)
-    observe("conformance")
-    return alloc(OwnSumModule { findings: findings, recs: (*env).recs, env: env, graph: graph,
-        scc_count: vec_len((*graph).components), largest_scc: (*graph).largest_scc,
-        max_iterations: (*graph).max_iterations, function_count: vec_len((*graph).nodes), unruled_calls: unruled_calls })
+    return alloc(OwnSumPass { env: env, graph: graph, unruled_calls: unruled_calls })
+}
+
+// A body that returns a view answers calls through a function value or an interface,
+// whose results were read as owned: the module is summarized again with those results
+// views, until no further body returns one, since a body's result can only grow
+func view_returns(first: *OwnSumPass, types: *OwnTypes, module: *Ast, expression_types: *Map<int64, int64>, files: *Vector<FileSrc>, is_unruled_bodyless: bool, observe: (string) -> void) -> *OwnSumPass {
+    mut sum: *OwnSumPass = first
+    mut keys: OwnSumViewKeys = own_sum_view_keys((*first).env, (*first).graph)
+    mut seen: int64 = 0
+    while own_sum_view_key_count(keys) > seen {
+        seen = own_sum_view_key_count(keys)
+        sum = summarize(types, module, expression_types, files, is_unruled_bodyless, keys, observe)
+        keys = own_sum_view_keys_union(keys, own_sum_view_keys((*sum).env, (*sum).graph))
+    }
+    return sum
 }
 
 // The functions on manual memory written owning, each of which vouches that its result
