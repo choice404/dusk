@@ -390,3 +390,95 @@ int64_t rt_free_begin_static_gen0(void) {
     }
     return 0;
 }
+
+/* The release drain over values of three widths, 24 bytes, the 56 the loop's own
+   buffer holds, and 120, wider than it: a chain 60 levels deep that then fans out three
+   ways at each level to 68, so the drain's depth is passed at every width and the list
+   grows while the glue of a value taken off it still runs. Each value holds a heap
+   block naming it and a fill its width and depth decide; the glue checks both, frees
+   the block, and hands over its children. Answers 1 when every value was released
+   once, each fill and name read back whole, and the live count is back where it began. */
+void cool_release_defer(void *src, int64_t size, void (*fn)(void *, const char *), const char *loc);
+
+#define RT_DRAIN_TOP 68
+#define RT_DRAIN_FAN_AT 60
+
+typedef struct {
+    int64_t depth;
+    int64_t size;
+    int64_t *name;
+    uint64_t fill[12];
+} rt_drain_val;
+
+static int64_t rt_drain_seen = 0;
+static int64_t rt_drain_bad = 0;
+static int64_t rt_drain_next = 0;
+
+static int64_t rt_drain_width(int64_t depth) {
+    int64_t widths[3] = { 24, 56, 120 };
+    return widths[depth % 3];
+}
+
+static uint64_t rt_drain_word(int64_t depth, int64_t size, int64_t i) {
+    return (uint64_t)(depth * 1000003 + size * 101 + i);
+}
+
+static void rt_drain_glue(void *v, const char *loc);
+
+/* Builds a value at the given depth on this frame and hands it to the drain */
+static void rt_drain_hand(int64_t depth, const char *loc) {
+    rt_drain_val val;
+    memset(&val, 0, sizeof(val));
+    val.depth = depth;
+    val.size = rt_drain_width(depth);
+    val.name = cool_gen_alloc(8);
+    *val.name = rt_drain_next++;
+    int64_t words = (val.size - 24) / 8;
+    for (int64_t i = 0; i < words; i++) {
+        val.fill[i] = rt_drain_word(depth, val.size, i);
+    }
+    cool_release_defer(&val, val.size, rt_drain_glue, loc);
+    // A value the drain copied aside is not read through this frame again
+    memset(&val, 0xA5, sizeof(val));
+}
+
+static void rt_drain_glue(void *v, const char *loc) {
+    rt_drain_val *val = (rt_drain_val *)v;
+    rt_drain_seen++;
+    if (val->size != rt_drain_width(val->depth) || *val->name < 0 || *val->name >= rt_drain_next) {
+        rt_drain_bad++;
+    }
+    int64_t words = (val->size - 24) / 8;
+    for (int64_t i = 0; i < words; i++) {
+        if (val->fill[i] != rt_drain_word(val->depth, val->size, i)) {
+            rt_drain_bad++;
+        }
+    }
+    cool_gen_free_at(val->name, loc);
+    if (val->depth == RT_DRAIN_TOP) {
+        return;
+    }
+    int64_t fan = val->depth >= RT_DRAIN_FAN_AT ? 3 : 1;
+    int64_t depth = val->depth;
+    for (int64_t k = 0; k < fan; k++) {
+        rt_drain_hand(depth + 1, loc);
+    }
+}
+
+/* The count of values the tree holds below and at a depth */
+static int64_t rt_drain_count(int64_t depth) {
+    if (depth == RT_DRAIN_TOP) {
+        return 1;
+    }
+    int64_t fan = depth >= RT_DRAIN_FAN_AT ? 3 : 1;
+    return 1 + fan * rt_drain_count(depth + 1);
+}
+
+int64_t rt_drain_widths(void) {
+    int64_t before = cool_heap_live_blocks();
+    rt_drain_seen = 0;
+    rt_drain_bad = 0;
+    rt_drain_hand(0, RT_LOC);
+    return rt_drain_seen == rt_drain_count(0) && rt_drain_bad == 0 && rt_drain_next == rt_drain_seen &&
+        cool_heap_live_blocks() == before;
+}

@@ -248,7 +248,7 @@ void cool_release_end(void *p, int64_t gen, const char *loc) {
    cool_release_defer with the glue that releases it. The first hand over on a thread
    opens the drain and runs that glue at once, on the value where it lies; a hand over
    inside it runs at once too, one level deeper, until COOL_DRAIN_DEPTH levels are open,
-   and past that it copies the value into the drain's list and returns. The drain runs
+   and past that it copies the value onto the drain's list and returns. The drain runs
    the list, last in first out, until it is empty, each copy at the first level again,
    and then closes. A list a million nodes long, or a tree a hundred thousand deep,
    is released by turns of COOL_DRAIN_DEPTH levels with a list that stays short. A
@@ -256,7 +256,15 @@ void cool_release_end(void *p, int64_t gen, const char *loc) {
    the copy runs, so a value the list holds is released after the block that held it;
    no release runs program code, so the order is seen only in which fault names a
    cycle. The list is the thread's own, and its storage is freed when the drain
-   closes. */
+   closes.
+
+   The list is one buffer of bytes, each entry the value's bytes, rounded up to a word,
+   with the glue, the location, and the size after them, so an entry costs the value
+   and three words: forty bytes for a managed pointer, forty eight for a vector. An
+   entry is taken off the top into a buffer of the drain loop's own before its glue
+   runs, since that glue may push onto the list and move it; a value wider than that
+   buffer, which no type the compiler emits today hands over, is copied into a block
+   of its own for the time its glue runs. */
 #define COOL_DRAIN_DEPTH 64
 #define COOL_DRAIN_INLINE 56
 
@@ -265,45 +273,65 @@ typedef void (*cool_glue_fn)(void *, const char *);
 typedef struct {
     cool_glue_fn fn;
     const char *loc;
-    void *heap;
-    uint64_t bytes[COOL_DRAIN_INLINE / 8];
-} cool_drain_job;
+    int64_t size;
+} cool_drain_tail;
 
 typedef struct {
-    cool_drain_job *jobs;
-    int64_t n;
+    unsigned char *bytes;
+    int64_t used;
     int64_t cap;
     int64_t depth;
 } cool_drain;
 
 static __thread cool_drain *cool_drain_open = NULL;
 
-/* Copies a value into the drain's list, in the job itself when it fits and in a block
-   of its own otherwise. */
+/* A value's size rounded up to a whole word, so every tail lies aligned */
+static int64_t cool_drain_round(int64_t size) {
+    return (size + 7) & ~(int64_t)7;
+}
+
+/* Copies a value onto the drain's list, its bytes and then its tail */
 static void cool_drain_push(cool_drain *d, const void *src, int64_t size, cool_glue_fn fn, const char *loc) {
-    if (d->n == d->cap) {
-        int64_t cap = d->cap > 0 ? d->cap * 2 : 64;
-        cool_drain_job *grown = (cool_drain_job *)realloc(d->jobs, (size_t)cap * sizeof(cool_drain_job));
+    int64_t need = d->used + cool_drain_round(size) + (int64_t)sizeof(cool_drain_tail);
+    if (need > d->cap) {
+        int64_t cap = d->cap > 0 ? d->cap * 2 : 4096;
+        while (cap < need) {
+            cap *= 2;
+        }
+        unsigned char *grown = (unsigned char *)realloc(d->bytes, (size_t)cap);
         if (!grown) {
             cool_fault(COOL_F_OOM, loc, "out of memory");
         }
-        d->jobs = grown;
+        d->bytes = grown;
         d->cap = cap;
     }
-    cool_drain_job *job = &d->jobs[d->n];
-    job->fn = fn;
-    job->loc = loc;
-    job->heap = NULL;
-    if (size > COOL_DRAIN_INLINE) {
-        job->heap = malloc((size_t)size);
-        if (!job->heap) {
-            cool_fault(COOL_F_OOM, loc, "out of memory");
+    memcpy(d->bytes + d->used, src, (size_t)size);
+    d->used += cool_drain_round(size);
+    cool_drain_tail tail = { fn, loc, size };
+    memcpy(d->bytes + d->used, &tail, sizeof(tail));
+    d->used += (int64_t)sizeof(tail);
+}
+
+/* Takes the top entry off the list and runs its glue on a copy the list no longer
+   holds, in the loop's own buffer or, for a value wider than it, a block of its own */
+static void cool_drain_run_top(cool_drain *d) {
+    cool_drain_tail tail;
+    d->used -= (int64_t)sizeof(tail);
+    memcpy(&tail, d->bytes + d->used, sizeof(tail));
+    d->used -= cool_drain_round(tail.size);
+    uint64_t local[COOL_DRAIN_INLINE / 8];
+    void *value = local;
+    if (tail.size > COOL_DRAIN_INLINE) {
+        value = malloc((size_t)tail.size);
+        if (!value) {
+            cool_fault(COOL_F_OOM, tail.loc, "out of memory");
         }
-        memcpy(job->heap, src, (size_t)size);
-    } else {
-        memcpy(job->bytes, src, (size_t)size);
     }
-    d->n++;
+    memcpy(value, d->bytes + d->used, (size_t)tail.size);
+    tail.fn(value, tail.loc);
+    if (value != (void *)local) {
+        free(value);
+    }
 }
 
 /* Releases the value of size bytes at src through fn, the glue of its type, now or,
@@ -323,15 +351,11 @@ void cool_release_defer(void *src, int64_t size, cool_glue_fn fn, const char *lo
     cool_drain own = { NULL, 0, 0, 1 };
     cool_drain_open = &own;
     fn(src, loc);
-    while (own.n > 0) {
-        // The job is copied out first, since the glue it runs may grow the list
-        own.n--;
-        cool_drain_job job = own.jobs[own.n];
-        job.fn(job.heap ? job.heap : (void *)job.bytes, job.loc);
-        free(job.heap);
+    while (own.used > 0) {
+        cool_drain_run_top(&own);
     }
     cool_drain_open = NULL;
-    free(own.jobs);
+    free(own.bytes);
 }
 
 /* A copy of a C library string as a static block, for a message the runtime hands
