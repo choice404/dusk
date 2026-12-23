@@ -28,6 +28,7 @@
 @import genptr
 @import genstr
 @import genglue
+@import genwalk
 @import genrel
 @import genstmt
 @import ownrelfn
@@ -157,6 +158,66 @@ func gr_free_pointee(s: *GenFuncState, fat: string, inner: int64, loc: string) -
     call: string = gg_call_text((*s).module, (*s).ctx, inner, data, loc)
     if str_len(call) > 0 { line(fb, call) }
     line(fb, f"call void @cool_release_end(ptr {data}, i64 {gen}, ptr {loc})")
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+/** Runs the element walk of a std container ahead of a user body's call of its free
+ *  function, vec_free, map_free, or set_free, so the call is the container's whole
+ *  release: the walk releases each element after the generation check finds the
+ *  container live, and the call frees the buffers and leaves the empty value, which a
+ *  later release of the container walks no more
+ *  @params s - The function state
+ *  @params name - The callee
+ *  @params arg - The call's first argument
+ *  @params op - Its lowered value, a managed pointer to the container
+ *  @returns {void} - Emits the check and the walk, or nothing */
+export func gr_table_free(s: *GenFuncState, name: string, arg: int64, op: string) -> void {
+    if !gr_on(s) || !gr_is_table_free(name) { return }
+    ctx: *GenCtx = (*s).ctx
+    match map_get((*(*(*ctx).rel_plan).lowering).expr_ty, arg) {
+        Some(t) => {
+            if gg_kind(ctx, t) != rf_pointee() { return }
+            inner: int64 = ty_get((*gg_ot(ctx)).ty, t).a
+            if gg_kind(ctx, inner) != rf_table() || !gw_walks(ctx, inner) { return }
+            gr_walk_live(s, op, gw_need_walk((*s).module, ctx, inner), gr_loc(s, "the elements a call of " + gr_call_base(name) + " frees"))
+        }
+        None => { gr_fail(s, "internal: automatic release has no type for the container a call of " + gr_call_base(name) + " frees") }
+    }
+}
+
+// A callee's name without the type arguments mono gave it
+func gr_call_base(name: string) -> string {
+    at: int64 = str_find(name, "$")
+    if at < 0 { return name }
+    return substring(name, 0, at)
+}
+
+/** Whether a callee is a std container's free function, by its name without type
+ *  arguments
+ *  @params name - The callee
+ *  @returns {bool} - true for vec_free, map_free, and set_free */
+export func gr_is_table_free(name: string) -> bool {
+    base: string = gr_call_base(name)
+    return str_eq(base, "vec_free") || str_eq(base, "map_free") || str_eq(base, "set_free")
+}
+
+// The walk of a container a managed pointer holds, when the generation check finds the
+// block live; the check frees nothing
+func gr_walk_live(s: *GenFuncState, fat: string, walk: string, loc: string) -> void {
+    emit_declare((*s).module, "zeroext i1 @cool_release_begin(ptr, i64, ptr)")
+    fb: *FuncBuilder = (*s).fb
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", fat, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", fat, 1)
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_release_begin", f"ptr {data}, i64 {gen}, ptr {loc}")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    line(fb, f"call void @{walk}(ptr {data}, ptr {loc})")
     br(fb, branch_label(done))
     place_label(fb, done)
 }

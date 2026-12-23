@@ -6,13 +6,17 @@
  *  Map's used, keys, vals, and the order vector, whose keys are a shadow of keys and
  *  are not released twice, and a Set's map, released as the managed pointer it is.
  *  The buffers are freed inline rather than by a call of the bound function, so a
- *  release never asks for a generic instance the program did not make. The counted
- *  loop the element walks and an array's glue share lives here too. */
+ *  release never asks for a generic instance the program did not make. A user body's
+ *  call of vec_free, map_free, or set_free is the container's release too: its element
+ *  walk runs first, from a walk function here, and the call frees the buffers as it
+ *  always has. The counted loop the element walks and an array's glue share lives here
+ *  too. */
 
 @paradigm procedural
 
 @import std.string
 @import std.vector
+@import std.map
 @import ty
 @import cty
 @import emit
@@ -250,4 +254,119 @@ func gw_field(m: *EmitModule, c: *CTyArena, sc: int64, field: string) -> int64 {
     if at >= 0 { return at }
     emit_error(m, "internal: the glue of a std container finds no field '" + field + "'")
     return 0
+}
+
+/** Whether a std container's elements have a release, so a walk over them does work
+ *  @params ctx - The codegen context
+ *  @params t - The container's type in the owner's arena
+ *  @returns {bool} - true for a Vector, a Map, or a Set whose element walk releases */
+export func gw_walks(ctx: *GenCtx, t: int64) -> bool {
+    ot: *OwnTypes = gg_ot(ctx)
+    name: string = ty_name((*ot).ty, t)
+    row: int64 = own_release_row(ot, name)
+    if row == rr_set() { return gw_walks(ctx, gw_set_map(ctx, name)) }
+    if row != rr_vector() && row != rr_map() { return false }
+    walked: *Vector<int64> = own_rel_walked(ot, name)
+    for i in 0..vec_len(walked) {
+        if gg_kind(ctx, vec_get(walked, i)) != rf_none() { return true }
+    }
+    return false
+}
+
+// The Map type a Set keeps its elements in
+func gw_set_map(ctx: *GenCtx, name: string) -> int64 {
+    ot: *OwnTypes = gg_ot(ctx)
+    return ty_get((*ot).ty, own_field_type(ot, name, "m")).a
+}
+
+/** Asks for the element walk of a std container type and answers the symbol a call
+ *  names
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params t - The container's type
+ *  @returns {string} - The symbol, without the @ */
+export func gw_need_walk(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
+    if !map_has((*ctx).walk_want, t) {
+        map_put((*ctx).walk_want, t, true)
+        vec_push((*ctx).walk_list, t)
+    }
+    return emit_fn_ref(m, gw_walk_name(t))
+}
+
+func gw_walk_name(t: int64) -> string {
+    return "$walk." + int_to_string(t)
+}
+
+/** One element walk function: the release of each element of the container at %p,
+ *  leaving its buffers to the container's own free function
+ *  @params m - The module
+ *  @params ctx - The codegen context
+ *  @params t - The container's type
+ *  @returns {string} - The function */
+export func gw_walk_body(m: *EmitModule, ctx: *GenCtx, t: int64) -> string {
+    head: string = emit_fn_head(m, false, "void", gw_walk_name(t), "ptr %p, ptr %loc")
+    fb: *FuncBuilder = func_new_head(head)
+    ot: *OwnTypes = gg_ot(ctx)
+    name: string = ty_name((*ot).ty, t)
+    row: int64 = own_release_row(ot, name)
+    if row == rr_vector() { gw_vector_elements(m, ctx, fb, gg_cty(ctx, t), "%p", gw_at(own_rel_walked(ot, name), 0)) }
+    if row == rr_map() { gw_map_elements(m, ctx, fb, t, "%p") }
+    if row == rr_set() { gw_set_elements(m, ctx, fb, t) }
+    line(fb, "ret void")
+    return finish(fb)
+}
+
+// A vector's elements, data[0..len], when the witness is not null
+func gw_vector_elements(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, sc: int64, base: string, elem: int64) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    ll: string = cty_ll(c, sc)
+    data: string = gw_load_field(m, fb, c, sc, base, "data")
+    done: int64 = gw_skip_null(fb, data)
+    lp_ptr: string = gg_member(fb, ll, base, gw_field(m, c, sc, "len"))
+    len: string = next_tmp(fb)
+    fb_load(fb, len, "i64", lp_ptr)
+    gw_walk(m, ctx, fb, data, len, elem)
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// A map's keys and values in the slots its used buffer marks, when the witness is not
+// null
+func gw_map_elements(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64, base: string) -> void {
+    c: *CTyArena = genctx_ctys(ctx)
+    sc: int64 = gg_cty(ctx, t)
+    walked: *Vector<int64> = own_rel_walked(gg_ot(ctx), ty_name((*gg_ot(ctx)).ty, t))
+    used: string = gw_load_field(m, fb, c, sc, base, "used")
+    done: int64 = gw_skip_null(fb, used)
+    keys: string = gw_load_field(m, fb, c, sc, base, "keys")
+    vals: string = gw_load_field(m, fb, c, sc, base, "vals")
+    cap: string = next_tmp(fb)
+    fb_load(fb, cap, "i64", gg_member(fb, cty_ll(c, sc), base, gw_field(m, c, sc, "cap")))
+    gw_slots(m, ctx, fb, used, keys, vals, cap, gw_at(walked, 0), gw_at(walked, 1))
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// A set's elements, the keys of the map its m field holds, once the generation check
+// finds that map live; the check frees nothing, and set_free frees the map
+func gw_set_elements(m: *EmitModule, ctx: *GenCtx, fb: *FuncBuilder, t: int64) -> void {
+    emit_declare(m, "zeroext i1 @cool_release_begin(ptr, i64, ptr)")
+    c: *CTyArena = genctx_ctys(ctx)
+    sc: int64 = gg_cty(ctx, t)
+    mp: string = gg_member(fb, cty_ll(c, sc), "%p", gw_field(m, c, sc, "m"))
+    v: string = next_tmp(fb)
+    fb_load(fb, v, "{ ptr, i64 }", mp)
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", v, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", v, 1)
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_release_begin", f"ptr {data}, i64 {gen}, ptr %loc")
+    go: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    gw_map_elements(m, ctx, fb, gw_set_map(ctx, ty_name((*gg_ot(ctx)).ty, t)), data)
+    br(fb, branch_label(done))
+    place_label(fb, done)
 }
