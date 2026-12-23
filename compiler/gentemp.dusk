@@ -36,6 +36,7 @@
 @import genrel
 @import genstmt
 @import genexpr
+@import genexit
 @import ownplan
 
 /** Whether the body being lowered releases its temporaries
@@ -353,4 +354,55 @@ func gk_state_conv(s: *GenFuncState, id: int64, kind: int64, value_ty: int64, ta
         return
     }
     gk_state(s, id, kind)
+}
+
+/** Keeps the temporary a match or a for reads as its header in a slot of its own,
+ *  released with the block the construct sits in, at its end or at any exit that leaves
+ *  it, so every binder that views the header is done with it first. A header whose
+ *  binders could hold an aggregate copy of part of it, or one a deferred expression
+ *  reads while its block's list replays, is not kept and stays unreleased
+ *  @params s - The function state
+ *  @params id - The header
+ *  @params v - Its value
+ *  @params is_safe - Whether every binder holds a plain value, a string, or a pointer
+ *  @returns {void} - Emits the slot and joins its release to the block */
+export func gt_header(s: *GenFuncState, id: int64, v: Val, is_safe: bool) -> void {
+    if !gt_on(s) || (*s).terminated || !is_safe || (*s).defer_replay { return }
+    ctx: *GenCtx = (*s).ctx
+    match map_get((*(*(*ctx).rel_plan).lowering).header_temps, id) {
+        Some(t) => {
+            if gg_kind(ctx, t) == rf_none() { return }
+            ll: string = cty_ll(genctx_ctys(ctx), v.ty)
+            if !str_eq(ll, gg_ll(ctx, t)) {
+                gr_fail_expr(s, id, "internal: automatic release finds a header whose value has the layout " + ll + " where its type has " + gg_ll(ctx, t))
+                return
+            }
+            slot: string = gen_alloca(s, v.ty)
+            push_entry_alloca((*s).fb, "store " + ll + " " + gen_zero_text(ll) + ", ptr " + slot)
+            store((*s).fb, ll, v.op, slot)
+            exits: *Vector<ExitEntry> = (*s).exits
+            entry: ExitEntry = vec_get(exits, vec_len(exits) - 1)
+            vec_push(entry.actions, ExitAction { kind: xa_temp(), expr: id, depth: vec_len((*s).scopes) - 1, key: "", leaf: -1, slot: slot, ty: t, name: "" })
+        }
+        None => {}
+    }
+}
+
+/** Releases a header an exit or its block's end leaves
+ *  @params s - The function state
+ *  @params action - The header's action
+ *  @returns {void} - Emits the release and the zero */
+export func gt_release_header(s: *GenFuncState, action: ExitAction) -> void {
+    gt_release(s, TempSlot { slot: action.slot, ty: action.ty, expr: action.expr, is_stated: true })
+}
+
+/** Whether a binder of this type holds a plain value, a string, or a pointer, never an
+ *  aggregate copy whose own method could change it
+ *  @params s - The function state
+ *  @params ty - The binder's type
+ *  @returns {bool} - true for a safe binder */
+export func gt_binder_ok(s: *GenFuncState, ty: int64) -> bool {
+    k: int64 = vec_get(cty_nodes(genctx_ctys((*s).ctx)), ty).kind
+    if k == ctyk_int() || k == ctyk_char() || k == ctyk_f64() || k == ctyk_f32() || k == ctyk_bool() { return true }
+    return k == ctyk_string() || k == ctyk_ptr() || k == ctyk_rawptr() || k == ctyk_void()
 }
