@@ -470,21 +470,26 @@ other word the tools do not take.
   and holds what codegen lowers each to against it, at every expression, place,
   and static type walk, and holds every load and store through a recorded slot to
   the slot's own type. A mismatch stops the build by name, `layout check: this
-  expression is a string but lowered as a raw char pointer at path:line`. `build`
-  and `ir` then print the counts on stderr, so a class the check skipped is seen
-  beside the ones it held:
+  expression is a string but lowered as a raw char pointer at path:line`. Each
+  `try` is held the same way: the ground pass records the shape it classified the
+  operand as, a bare error, a `Result`, or a tuple with its error at one member,
+  and the lowering, which derives the shape from the operand's layout on its own,
+  must agree, `layout check: this try's operand is a Result but lowered as a bare
+  error at path:line`. `build` and `ir` then print the counts on stderr, so a class
+  the check skipped is seen beside the ones it held:
 
   ```
-  layout check: 2245 kinds asserted, 89 unrecorded or untyped, 2150 recorded by the type pass, 1413 slot accesses asserted, 0 through a noted address, 193 through an unrecorded address
+  layout check: 1644 kinds asserted, 50 unrecorded or untyped, 1492 recorded by the type pass, 938 slot accesses asserted, 0 through a noted address, 102 through an unrecorded address, 7 try shapes asserted, 0 unrecorded
   ```
 
   `run` prints no counts, so a program's own stderr stays its own and a record
   compared by `err_eq` passes under the flag. Without the flag the type pass builds
   no table.
 - `--layout-check=plant` is the check's planted self test: the first expression
-  the check asserts to be a string is held to a raw char pointer instead, so a
-  check that works stops the build there. `layout_check_plant` in
-  `tests/gauge.manifest` runs it.
+  the check asserts to be a string is held to a raw char pointer instead, and the
+  first `try` to a shape it is not, so a check that works stops the build there.
+  `layout_check_plant` and `layout_check_plant_try` in `tests/gauge.manifest` run
+  it.
 - `--layout-marks` writes `; dusk.layout plain` on the line before every `define`
   whose lowering touched no type, size, value, or call whose layout holds a string
   or an error. A function marked plain before and after a layout change must emit

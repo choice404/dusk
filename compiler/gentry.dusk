@@ -14,6 +14,7 @@
 @import emit
 @import emitfb
 @import genctx
+@import genopts
 @import genstate
 @import genstr
 @import genexpr
@@ -66,6 +67,51 @@ export func try_yield_cty(c: *CTyArena, ty: int64) -> TryYield {
     index: int64 = try_err_index_cty(c, ty)
     if index < 0 { return TryYield { ty: -1, err_index: -1, ok_variant: -1 } }
     return TryYield { ty: try_tuple_cty(c, ty, index), err_index: index, ok_variant: -1 }
+}
+
+// The shape this lowering reads the operand as, in the encoding of genctx's try table
+func try_lowered_shape(c: *CTyArena, operand_ty: int64, projection: TryYield) -> int64 {
+    if projection.ok_variant >= 0 { return try_layout_result() }
+    if cty_is_error(c, operand_ty) { return try_layout_error() }
+    return try_layout_tuple(projection.err_index)
+}
+
+// A try's shape as a build error names it
+func try_shape_name(shape: int64) -> string {
+    if shape == try_layout_error() { return "a bare error" }
+    if shape == try_layout_result() { return "a Result" }
+    index: string = int_to_string(shape - try_layout_tuple(0))
+    out: string = "a tuple with its error at member " + index
+    free(index)
+    return out
+}
+
+// A shape other than the one given, for the planted self test
+func try_planted_shape(shape: int64) -> int64 {
+    if shape == try_layout_result() { return try_layout_error() }
+    return try_layout_result()
+}
+
+// Under --layout-check, holds the shape the lowering derived from the operand's layout
+// to the one the type pass classified, so the two derivations cannot drift apart
+func try_check_shape(s: *GenFuncState, id: int64, operand_ty: int64, projection: TryYield) -> void {
+    if !emit_layout((*s).module).check { return }
+    tally: *LayoutTally = emit_tally((*s).module)
+    mut want: int64 = genctx_try_shape((*s).ctx, id)
+    if want == try_layout_none() {
+        (*tally).try_unknown++
+        return
+    }
+    (*tally).try_checked++
+    got: int64 = try_lowered_shape(genctx_ctys((*s).ctx), operand_ty, projection)
+    // The planted self test holds the first try it asserts to a shape it is not, so a
+    // check that works stops the build at that try
+    if emit_layout((*s).module).plant && (*tally).try_checked == 1 { want = try_planted_shape(got) }
+    if got == want { return }
+    a: *Ast = (*(*s).ctx).ast
+    loc: string = genctx_loc_text((*s).ctx, vec_get((*a).exprs, id).lo)
+    emit_error((*s).module, "layout check: this try's operand is " + try_shape_name(want) + " but lowered as " + try_shape_name(got) + " at " + loc)
+    free(loc)
 }
 
 func try_invalid(s: *GenFuncState, id: int64, reason: string) -> Val {
@@ -191,6 +237,7 @@ export func gen_try(s: *GenFuncState, id: int64, e: ExprNode) -> Val {
     c: *CTyArena = genctx_ctys((*s).ctx)
     projection: TryYield = try_yield_cty(c, operand.ty)
     if projection.ty < 0 { return try_invalid(s, id, "invalid try operand, expected error, tuple or Result") }
+    try_check_shape(s, id, operand.ty, projection)
     // Both successors read the original operand from an entry slot or async frame
     slot: string = gen_alloca(s, operand.ty)
     gen_store_slot(s, operand.ty, operand.op, slot)
