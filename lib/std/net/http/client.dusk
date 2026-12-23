@@ -28,6 +28,7 @@
 @import std.io
 @import std.bufio
 @import std.string
+@import std.bytes
 
 /** One client connection. fd is the connected socket, -1 for a Conn that never connected
  *  or that conn_close closed;
@@ -348,8 +349,9 @@ func client_frame(c: *Conn, req: *Request) -> void {
         return
     }
     headers_remove((*req).headers, "Transfer-Encoding")
-    if (*req).body_len > 0 || client_method_has_content((*req).method) {
-        n: string = int_to_string((*req).body_len)
+    size: int64 = bytes_len((*req).body)
+    if size > 0 || client_method_has_content((*req).method) {
+        n: string = int_to_string(size)
         headers_set((*req).headers, "Content-Length", n)
         free(n)
         return
@@ -362,7 +364,7 @@ func client_frame(c: *Conn, req: *Request) -> void {
 func client_write_request(c: *Conn, req: *Request) -> error {
     head: *StringBuilder = alloc(sb_new())
     write_request_head(head, req)
-    mut n: int64 = (*req).body_len
+    mut n: int64 = bytes_len((*req).body)
     if (*req).chunked {
         n = 0
     }
@@ -372,7 +374,7 @@ func client_write_request(c: *Conn, req: *Request) -> error {
     if e.exists() || !(*req).chunked {
         return e
     }
-    return write_chunked((*c).w, (*req).body, (*req).body_len, client_chunk_size())
+    return write_chunked((*c).w, (*req).body, client_chunk_size())
 }
 
 // Whether any field named name in h holds token in its comma separated list
@@ -424,26 +426,25 @@ func client_keeps_open(req: *Request, resp: *Response) -> bool {
  *  client sets its own fields with headers_set, so a second send of the same request
  *  repeats them rather than doubling them: Host to the connection's host when the request
  *  carries none, Transfer-Encoding: chunked with any Content-Length removed when chunked is
- *  true, and otherwise Content-Length from body_len when the body is not empty or the method
- *  is POST, PUT, or PATCH, with any Transfer-Encoding removed. The body leaves with the head
- *  in one write, or in 4096 byte chunks after it when chunked is true. The response is read
- *  through http_read_response with the connection's max_body. The connection is marked
- *  closed after a response that says Connection: close, a request that said it, a 1.0
- *  response without keep-alive or with Transfer-Encoding, a body read to the close, a 101,
- *  and after every error, the write path included, so no exchange continues on a stream
- *  whose framing is unknown. A kept connection the server closed while it sat idle fails
- *  the next send with http: connection closed, and the program dials again. A connection
- *  already closed is http: connection is closed with nothing written. Bytes the server
- *  sent past the last response, waiting in the
- *  buffered reader when the next send begins, are http: unexpected data on the connection,
- *  and the connection is marked closed with nothing written. A request the writer could not
- *  send as one message is refused before a byte is written and the connection stays as it
- *  was: the method CONNECT, matched case sensitively, is http: CONNECT is not supported, a
- *  method that is not a token is http: bad method, a path or query byte below 0x21 or
- *  above 0x7E is http: bad target, so a program percent encodes such text with url_encode,
- *  and a header name that is empty or not a token is http: bad header name. An empty query
- *  is never written, so a request built from the target /a? goes out as /a. req is
- *  borrowed and never freed here.
+ *  true, and otherwise Content-Length from the body's length when the body is not empty or
+ *  the method is POST, PUT, or PATCH, with any Transfer-Encoding removed. The body leaves
+ *  with the head in one write, or in 4096 byte chunks after it when chunked is true. The
+ *  response is read through http_read_response with the connection's max_body. The
+ *  connection is marked closed after a response that says Connection: close, a request that
+ *  said it, a 1.0 response without keep-alive or with Transfer-Encoding, a body read to the
+ *  close, a 101, and after every error, the write path included, so no exchange continues
+ *  on a stream whose framing is unknown. A kept connection the server closed while it sat
+ *  idle fails the next send with http: connection closed, and the program dials again. A
+ *  connection already closed is http: connection is closed with nothing written. Bytes the
+ *  server sent past the last response, waiting in the buffered reader when the next send
+ *  begins, are http: unexpected data on the connection, and the connection is marked closed
+ *  with nothing written. A request the writer could not send as one message is refused
+ *  before a byte is written and the connection stays as it was: the method CONNECT, matched
+ *  case sensitively, is http: CONNECT is not supported, a method that is not a token is
+ *  http: bad method, a path or query byte below 0x21 or above 0x7E is http: bad target, so
+ *  a program percent encodes such text with url_encode, and a header name that is empty or
+ *  not a token is http: bad header name. An empty query is never written, so a request
+ *  built from the target /a? goes out as /a. req is borrowed and never freed here.
  *  @param c the connection to send on, borrowed and changed in place
  *  @param req the request to send, borrowed; the client's fields land in its headers
  *  @return a fresh heap Response the caller releases with response_free then free, paired
@@ -548,39 +549,42 @@ func client_has_body(method: string, status: int64) -> bool {
 func client_body_fixed(b: *BufReader, resp: *Response, n: int64, max: int64) -> error {
     body, e := read_body_fixed(b, n, max)
     if e.exists() {
+        bytes_free(body)
         free(body)
         return e
     }
+    bytes_free((*resp).body)
     free((*resp).body)
     (*resp).body = body
-    (*resp).body_len = n
     return error {}
 }
 
 // A chunked body into resp, which then records that it arrived chunked
 func client_body_chunked(b: *BufReader, resp: *Response, max: int64) -> error {
-    body, count, e := read_body_chunked(b, max)
+    body, e := read_body_chunked(b, max)
     if e.exists() {
+        bytes_free(body)
         free(body)
         return e
     }
+    bytes_free((*resp).body)
     free((*resp).body)
     (*resp).body = body
-    (*resp).body_len = count
     (*resp).chunked = true
     return error {}
 }
 
 // A body that runs to the end of the stream into resp
 func client_body_to_close(b: *BufReader, resp: *Response, max: int64) -> error {
-    body, count, e := read_body_to_close(b, max)
+    body, e := read_body_to_close(b, max)
     if e.exists() {
+        bytes_free(body)
         free(body)
         return e
     }
+    bytes_free((*resp).body)
     free((*resp).body)
     (*resp).body = body
-    (*resp).body_len = count
     return error {}
 }
 

@@ -1,0 +1,278 @@
+/** std.bytes: an owned, growable byte buffer. A Bytes holds a heap buffer, the count of
+ *  bytes in use, and the capacity behind them, and every byte is data, a NUL and a byte
+ *  past 0x7F among them, so a binary HTTP body, a file's contents, or a C buffer rides in
+ *  one whole.
+ *
+ *  A Bytes owns its buffer and nothing else. Build one with bytes_new, bytes_from_string,
+ *  or bytes_copy_from, put it on the heap with alloc, and pass it by pointer so an append
+ *  that grows the buffer is seen by every holder; release it with bytes_free and then
+ *  free, the convention vec_free and sb_free follow. bytes_free leaves the empty value, so
+ *  a second call does nothing, and the zero Bytes is the empty one.
+ *
+ *  A Bytes crosses to C as bytes_ptr and bytes_len, reads as a uint8[] through
+ *  bytes_view, and becomes text only through bytes_to_string, a copy that refuses bytes
+ *  that are not well formed UTF-8. std.bytes.io writes one to a Writer and reads into one
+ *  from a Reader. */
+
+@paradigm procedural
+
+@import std.string
+@import std.unicode
+
+// The runtime's byte copy, which takes overlapping buffers and copies nothing for a count
+// of 0 or below, and its fault funnel, a class as its number, Bounds 1, and the text as its
+// bytes and length, declared here as std.io and std.vector declare them
+foreign "C" {
+    func cool_mem_copy(dst: *void, src: *void, n: int64) -> void
+    func cool_std_fault(cls: int64, text: *raw char, n: int64) -> void
+}
+
+/** A byte buffer: data points at the heap buffer the value owns, len is the count of bytes
+ *  in use, and cap is how many the buffer holds before an append must grow it. The empty
+ *  value holds no buffer, data null and both counts 0. Build one with bytes_new,
+ *  bytes_from_string, or bytes_copy_from rather than naming the fields, and read the
+ *  bytes through the functions here. */
+export struct Bytes {
+    data: *raw uint8,
+    len: int64,
+    cap: int64,
+}
+
+// The first capacity a buffer grows to
+func bytes_min_cap() -> int64 {
+    return 16
+}
+
+// The largest int64, the length no Bytes can grow past
+func bytes_max_len() -> int64 {
+    return 9223372036854775807
+}
+
+// An index outside the bytes, a Bounds fault that ends the process with 101
+func bytes_bounds_fault() -> void {
+    text: string = "bytes index out of bounds"
+    cool_std_fault(1, str_ptr(text), text.len)
+}
+
+// A length past what an int64 holds, an OutOfMemory fault that ends the process with 109
+func bytes_overflow_fault() -> void {
+    text: string = "bytes length past what an int64 holds"
+    cool_std_fault(9, str_ptr(text), text.len)
+}
+
+// The length b reaches with extra more bytes, extra at least 1, faulting rather than
+// wrapping past what an int64 holds
+func bytes_need(b: *Bytes, extra: int64) -> int64 {
+    base: int64 = (*b).len
+    if extra > bytes_max_len() - base {
+        bytes_overflow_fault()
+    }
+    return base + extra
+}
+
+// The capacity a buffer of cap bytes grows to so it holds need: doubling from 16, and
+// need itself once a doubling would pass what an int64 holds
+func bytes_grown_cap(cap: int64, need: int64) -> int64 {
+    mut nc: int64 = cap
+    if nc < bytes_min_cap() {
+        nc = bytes_min_cap()
+    }
+    while nc < need {
+        if nc > bytes_max_len() / 2 {
+            nc = need
+        } else {
+            nc = nc * 2
+        }
+    }
+    return nc
+}
+
+// A fresh buffer of cap bytes holding the len bytes at data and then the n bytes at p,
+// both read before anything is freed, so p may point into data
+func bytes_regrow(data: *raw uint8, len: int64, p: *raw uint8, n: int64, cap: int64) -> *raw uint8 {
+    nd: *raw uint8 = alloc_bytes(cap)
+    cool_mem_copy(nd, data, len)
+    cool_mem_copy(ptr_add(nd, len), p, n)
+    return nd
+}
+
+/** The empty Bytes, with no buffer yet; the first append grows one. Build it on the heap
+ *  with alloc(bytes_new()), since every other function takes a pointer.
+ *  @return an empty Bytes of length 0
+ *  @example
+ *  b: *Bytes = alloc(bytes_new())
+ *  bytes_push(b, 0)
+ *  bytes_push(b, 255)
+ *  println(bytes_len(b))
+ *  bytes_free(b)
+ *  free(b) */
+export func bytes_new() -> Bytes {
+    return Bytes { data: zero(), len: 0, cap: 0 }
+}
+
+/** A Bytes holding a copy of every byte of s, by its length, so a NUL inside s is copied
+ *  like any other byte. s is borrowed and stays the caller's.
+ *  @param s the text to copy
+ *  @return a fresh Bytes the caller releases with bytes_free
+ *  @example
+ *  b: *Bytes = alloc(bytes_from_string("hi"))
+ *  println(bytes_get(b, 0))
+ *  bytes_free(b)
+ *  free(b) */
+export func bytes_from_string(s: string) -> Bytes {
+    n: int64 = s.len
+    if n <= 0 {
+        return bytes_new()
+    }
+    d: *raw uint8 = alloc_bytes(n)
+    cool_mem_copy(d, str_ptr(s), n)
+    return Bytes { data: d, len: n, cap: n }
+}
+
+/** A Bytes holding a copy of the n bytes at p, a C buffer handed in through foreign
+ *  among them. p must hold at least n bytes and is borrowed; an n of 0 or below copies
+ *  nothing and reads nothing, so p may then be null.
+ *  @param p the bytes to copy, borrowed
+ *  @param n the byte count
+ *  @return a fresh Bytes the caller releases with bytes_free */
+export func bytes_copy_from(p: *raw uint8, n: int64) -> Bytes {
+    if n <= 0 {
+        return bytes_new()
+    }
+    d: *raw uint8 = alloc_bytes(n)
+    cool_mem_copy(d, p, n)
+    return Bytes { data: d, len: n, cap: n }
+}
+
+/** The count of bytes in use.
+ *  @param b the bytes to measure, borrowed
+ *  @return the length in bytes */
+export func bytes_len(b: *Bytes) -> int64 {
+    return (*b).len
+}
+
+/** The byte at index i. i is bounds checked: a negative index or one at or past the length
+ *  is a Bounds fault, "fatal: bytes index out of bounds", which ends the process with 101.
+ *  @param b the bytes to read, borrowed
+ *  @param i the index to read, in [0, bytes_len(b))
+ *  @return the byte at i */
+export func bytes_get(b: *Bytes, i: int64) -> uint8 {
+    if i < 0 || i >= (*b).len {
+        bytes_bounds_fault()
+    }
+    return (*b).data[i]
+}
+
+/** Appends one byte, growing the buffer first when it is full.
+ *  @param b the bytes to append to, borrowed and grown in place
+ *  @param x the byte to append */
+export func bytes_push(b: *Bytes, x: uint8) -> void {
+    need: int64 = bytes_need(b, 1)
+    if need > (*b).cap {
+        nc: int64 = bytes_grown_cap((*b).cap, need)
+        nd: *raw uint8 = alloc_bytes(nc)
+        cool_mem_copy(nd, (*b).data, (*b).len)
+        free((*b).data)
+        (*b).data = nd
+        (*b).cap = nc
+    }
+    (*b).data[(*b).len] = x
+    (*b).len = need
+}
+
+/** Appends a copy of the n bytes at p, growing the buffer first when they do not fit. p
+ *  must hold at least n bytes and is borrowed, and an n of 0 or below appends nothing and
+ *  reads nothing. p may point into b's own buffer: a grow reads the bytes into the new
+ *  buffer before it frees the old one.
+ *  @param b the bytes to append to, borrowed and grown in place
+ *  @param p the bytes to copy, borrowed
+ *  @param n the byte count */
+export func bytes_append_raw(b: *Bytes, p: *raw uint8, n: int64) -> void {
+    if n <= 0 {
+        return
+    }
+    base: int64 = (*b).len
+    need: int64 = bytes_need(b, n)
+    if need <= (*b).cap {
+        cool_mem_copy(ptr_add((*b).data, base), p, n)
+        (*b).len = need
+        return
+    }
+    nc: int64 = bytes_grown_cap((*b).cap, need)
+    nd: *raw uint8 = bytes_regrow((*b).data, base, p, n, nc)
+    free((*b).data)
+    (*b).data = nd
+    (*b).cap = nc
+    (*b).len = need
+}
+
+/** Appends a copy of every byte of src. src is borrowed and unchanged, and appending a
+ *  Bytes to itself doubles it.
+ *  @param b the bytes to append to, borrowed and grown in place
+ *  @param src the bytes to copy, borrowed */
+export func bytes_append(b: *Bytes, src: *Bytes) -> void {
+    bytes_append_raw(b, (*src).data, (*src).len)
+}
+
+/** The address of the first byte, for a foreign call that takes a pointer and a count,
+ *  null for a Bytes with no buffer. The pointer is a borrow: it is valid until an append
+ *  grows the buffer or bytes_free releases it, and C must not keep it past that or free it.
+ *  @param b the bytes to hand over, borrowed
+ *  @return the raw address of the buffer, beside bytes_len(b) bytes */
+export func bytes_ptr(b: *Bytes) -> *raw uint8 {
+    return (*b).data
+}
+
+/** Every byte in use as a uint8[] view, with no copy. Each index into the view is bounds
+ *  checked against the length the Bytes had when the view was made. The view is a borrow
+ *  of the buffer: it is valid until an append grows the buffer or bytes_free releases it,
+ *  and the checker does not judge a read of a view after either yet.
+ *  @param b the bytes to view, borrowed
+ *  @return a borrowed view of bytes_len(b) bytes
+ *  @example
+ *  mut sum: int64 = 0
+ *  for x in bytes_view(b) {
+ *      sum = sum + int64(x)
+ *  } */
+export func bytes_view(b: *Bytes) -> uint8[] {
+    // A Bytes begins with its data pointer and its length, the two words a uint8[] holds,
+    // so the view is those two words read as a slice
+    at: *void = b
+    head: *raw uint8[] = void_to_raw(at)
+    return head[0]
+}
+
+/** A copy of every byte as a string, when the bytes are well formed UTF-8, a NUL among
+ *  them, by the rule utf8_valid applies; any other byte sequence is refused with the error
+ *  "bytes: not valid UTF-8" and nothing is copied. b is borrowed and unchanged.
+ *  @param b the bytes to convert, borrowed
+ *  @return a fresh heap string the caller frees, paired with an error; beside an error
+ *  the string is the empty heap string, freed the same way
+ *  @example
+ *  text, e := bytes_to_string(b)
+ *  if e.exists() {
+ *      println(e)
+ *  } else {
+ *      println(text)
+ *  }
+ *  free(text) */
+export func bytes_to_string(b: *Bytes) -> (string, error) {
+    raw: *void = (*b).data
+    p: *raw char = void_to_raw(raw)
+    n: int64 = (*b).len
+    if !utf8_valid(str_from_raw(p, n)) {
+        return (str_copy_from(p, 0), error { message: "bytes: not valid UTF-8" })
+    }
+    return (str_copy_from(p, n), error {})
+}
+
+/** Frees the buffer and nothing else, leaving the empty value, data null and both counts
+ *  0, so a second call does nothing; free the Bytes block itself with free once this
+ *  returns. A view or a pointer taken from b before the call must not be read after it.
+ *  @param b the bytes whose buffer to release, borrowed */
+export func bytes_free(b: *Bytes) -> void {
+    free((*b).data)
+    (*b).data = zero()
+    (*b).len = 0
+    (*b).cap = 0
+}

@@ -1,6 +1,6 @@
 /** std.net.http: the HTTP/1.1 message types. A Request and a Response each carry an
- *  ordered header list and a body of raw bytes, and every string inside them, the method
- *  or the reason, the path and the query, and every header name and value, is a fresh heap
+ *  ordered header list and a body of bytes, and every string inside them, the method or
+ *  the reason, the path and the query, and every header name and value, is a fresh heap
  *  string the message owns. request_free and response_free release all of it and the
  *  caller frees the block, the vec_free convention. status_text is the reason phrase table.
  *
@@ -11,10 +11,11 @@
  *  a message carries. headers_add and headers_set copy what they are given; headers_get
  *  hands back a borrow into the list.
  *
- *  A body is a *raw char buffer plus body_len, which C reads and writes as it is. The
- *  buffer always holds a NUL after its body_len bytes and is null only once the message is
- *  freed, one byte when the body is empty, and request_text and response_text hand back a zero copy text view
- *  of all body_len bytes, NULs included.
+ *  A body is a *Bytes from std.bytes the message owns, so every byte of it is data, a NUL
+ *  among them, its length is bytes_len((*r).body), and it crosses to C as bytes_ptr and
+ *  bytes_len. It is never null until the message is freed, and an empty body holds no
+ *  buffer. request_text and response_text hand back a zero copy text view of every body
+ *  byte, unchecked, and bytes_to_string a checked copy.
  *
  *  This module builds and frees messages and nothing more. The parsers, the framing, and
  *  the chunked coding are std.net.http.wire; the client and the server sit above that. */
@@ -23,6 +24,12 @@
 
 @import std.string
 @import std.vector
+@import std.bytes
+
+// The runtime's null test, the one way to ask whether a managed pointer was cleared
+foreign "C" {
+    func cool_ptr_is_null(p: *void) -> int64
+}
 
 /** One header field: name and value are fresh heap strings the list owns, the name kept in
  *  the case it was written and compared case insensitively, the value with no surrounding
@@ -35,8 +42,8 @@ export struct Header {
 /** An HTTP/1.x request. method, path, and query are fresh heap strings the request owns,
  *  path and query split at the first ? of the target, query empty when there was none;
  *  minor is the HTTP/1.x minor version, 1 or 0; headers is the ordered field list; body is
- *  a heap buffer of body_len bytes with a NUL after them, null once freed; chunked asks a writer
- *  to send the body in chunked coding, and a parser sets it to say the body arrived so.
+ *  the bytes of the body, null once freed; chunked asks a writer to send the body in
+ *  chunked coding, and a parser sets it to say the body arrived so.
  *  Build one with request_new and release it with request_free then free. */
 export struct Request {
     method: string,
@@ -44,22 +51,20 @@ export struct Request {
     query: string,
     minor: int64,
     headers: *Vector<Header>,
-    body: *raw char,
-    body_len: int64,
+    body: *Bytes,
     chunked: bool,
 }
 
 /** An HTTP/1.x response. status is the three digit code; reason is a fresh heap string the
- *  response owns, possibly empty; minor, headers, body, body_len, and chunked mean what they
- *  mean on a Request. Build one with response_new and release it with response_free then
+ *  response owns, possibly empty; minor, headers, body, and chunked mean what they mean on
+ *  a Request. Build one with response_new and release it with response_free then
  *  free. */
 export struct Response {
     status: int64,
     reason: string,
     minor: int64,
     headers: *Vector<Header>,
-    body: *raw char,
-    body_len: int64,
+    body: *Bytes,
     chunked: bool,
 }
 
@@ -68,31 +73,16 @@ func http_copy(s: string) -> string {
     return substring(s, 0, str_len(s))
 }
 
-// The empty body: a one byte heap buffer holding only its NUL
-func http_empty_body() -> *raw char {
-    d: *raw char = alloc_bytes(1)
-    d[0] = 0
-    return d
+// The empty body, a Bytes on the heap holding no buffer
+func http_empty_body() -> *Bytes {
+    return alloc(bytes_new())
 }
 
-// A fresh heap buffer of the n bytes at src followed by a NUL
-func http_copy_bytes(src: *raw char, n: int64) -> *raw char {
-    d: *raw char = alloc_bytes(n + 1)
-    for i in 0..n {
-        d[i] = src[i]
-    }
-    d[n] = 0
-    return d
-}
-
-// A fresh heap buffer of every byte of text followed by a NUL
-func http_text_bytes(text: string, n: int64) -> *raw char {
-    d: *raw char = alloc_bytes(n + 1)
-    for i in 0..n {
-        d[i] = text[i]
-    }
-    d[n] = 0
-    return d
+// The body as text, a zero copy view of every byte
+func http_body_text(body: *Bytes) -> string {
+    at: *void = bytes_ptr(body)
+    p: *raw char = void_to_raw(at)
+    return str_from_raw(p, bytes_len(body))
 }
 
 // The byte ASCII lowercased; every other byte unchanged
@@ -265,52 +255,59 @@ export func request_new(method: string, target: string) -> *Request {
     path: string = substring(target, 0, q)
     query: string = substring(target, q + 1, n)
     h: *Vector<Header> = headers_new()
-    body: *raw char = http_empty_body()
-    return alloc(Request { method: m, path: path, query: query, minor: 1, headers: h, body: body, body_len: 0, chunked: false })
+    body: *Bytes = http_empty_body()
+    return alloc(Request { method: m, path: path, query: query, minor: 1, headers: h, body: body, chunked: false })
 }
 
-/** The request body as text: a zero copy view of all body_len bytes, NULs included, valid
- *  until the body is replaced or the request is freed; never free it.
+/** The request body as text: a zero copy view of every body byte, NULs included, valid
+ *  until the body is replaced or the request is freed; never free it. The bytes are not
+ *  checked, so a body that is not UTF-8 reads as the bytes it is; bytes_to_string of the
+ *  body is the checked copy.
  *  @param r the request to read, borrowed
  *  @return a borrowed view of the body bytes */
 export func request_text(r: *Request) -> string {
-    return str_from_raw((*r).body, (*r).body_len)
+    return http_body_text((*r).body)
 }
 
-/** Replaces the body with a copy of every byte of text, setting body_len to their
- *  count. The copy is made before the old body is freed, so text may be a view of the
- *  current body.
+/** Replaces the body with a copy of every byte of text. The copy is made before the old
+ *  body is freed, so text may be a view of the current body.
  *  @param r the request to change, borrowed and changed in place
  *  @param text the new body text, copied in */
 export func request_set_body(r: *Request, text: string) -> void {
-    n: int64 = str_len(text)
-    d: *raw char = http_text_bytes(text, n)
+    d: *Bytes = alloc(bytes_from_string(text))
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = d
-    (*r).body_len = n
 }
 
-/** Replaces the body with a copy of the n bytes at buf, a NUL byte among them kept, and
- *  sets body_len to n, so a binary body is settable. A NUL is appended after the copy, and
- *  an n below 0 reads as 0. The copy is made before the old body is freed.
+/** Replaces the body with a copy of every byte of b, a NUL among them kept, so a binary
+ *  body is settable. The copy is made before the old body is freed, so b may be the
+ *  current body itself. b is borrowed and stays the caller's to free.
  *  @param r the request to change, borrowed and changed in place
- *  @param buf the bytes to copy, at least n of them, borrowed
- *  @param n the byte count */
-export func request_set_body_bytes(r: *Request, buf: *raw char, n: int64) -> void {
-    mut count: int64 = n
-    if count < 0 {
-        count = 0
-    }
-    d: *raw char = http_copy_bytes(buf, count)
+ *  @param b the bytes to copy, borrowed
+ *  @example
+ *  b: *Bytes = alloc(bytes_new())
+ *  bytes_push(b, 0)
+ *  bytes_push(b, 255)
+ *  request_set_body_bytes(req, b)
+ *  bytes_free(b)
+ *  free(b) */
+export func request_set_body_bytes(r: *Request, b: *Bytes) -> void {
+    d: *Bytes = alloc(bytes_copy_from(bytes_ptr(b), bytes_len(b)))
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = d
-    (*r).body_len = count
 }
 
 /** Frees the method, the path, the query, every header and the header list block, and the
- *  body; free the Request block itself with free once this returns.
+ *  body; free the Request block itself with free once this returns. Every field is left
+ *  cleared, so a second call does nothing.
  *  @param r the request whose parts to release, borrowed */
 export func request_free(r: *Request) -> void {
+    // A request already freed holds no header list
+    if cool_ptr_is_null((*r).headers) == 1 {
+        return
+    }
     free((*r).method)
     (*r).method = zero()
     free((*r).path)
@@ -320,9 +317,9 @@ export func request_free(r: *Request) -> void {
     headers_free((*r).headers)
     free((*r).headers)
     (*r).headers = zero()
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = zero()
-    (*r).body_len = 0
 }
 
 /** A response with status, reason a copy of status_text(status), minor 1, an empty header
@@ -339,57 +336,56 @@ export func request_free(r: *Request) -> void {
 export func response_new(status: int64) -> *Response {
     reason: string = http_copy(status_text(status))
     h: *Vector<Header> = headers_new()
-    body: *raw char = http_empty_body()
-    return alloc(Response { status: status, reason: reason, minor: 1, headers: h, body: body, body_len: 0, chunked: false })
+    body: *Bytes = http_empty_body()
+    return alloc(Response { status: status, reason: reason, minor: 1, headers: h, body: body, chunked: false })
 }
 
-/** The response body as text, request_text's twin: a zero copy view of all body_len bytes,
- *  valid until the body is replaced or the response is freed; never free it.
+/** The response body as text, request_text's twin: a zero copy view of every body byte,
+ *  unchecked, valid until the body is replaced or the response is freed; never free it.
  *  @param r the response to read, borrowed
  *  @return a borrowed view of the body bytes */
 export func response_text(r: *Response) -> string {
-    return str_from_raw((*r).body, (*r).body_len)
+    return http_body_text((*r).body)
 }
 
 /** Replaces the body with a copy of every byte of text, request_set_body's twin.
  *  @param r the response to change, borrowed and changed in place
  *  @param text the new body text, copied in */
 export func response_set_body(r: *Response, text: string) -> void {
-    n: int64 = str_len(text)
-    d: *raw char = http_text_bytes(text, n)
+    d: *Bytes = alloc(bytes_from_string(text))
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = d
-    (*r).body_len = n
 }
 
-/** Replaces the body with a copy of the n bytes at buf, request_set_body_bytes's twin: a
- *  NUL byte among them is kept, a NUL is appended, and an n below 0 reads as 0.
+/** Replaces the body with a copy of every byte of b, request_set_body_bytes's twin: a NUL
+ *  among them is kept, and b may be the current body itself.
  *  @param r the response to change, borrowed and changed in place
- *  @param buf the bytes to copy, at least n of them, borrowed
- *  @param n the byte count */
-export func response_set_body_bytes(r: *Response, buf: *raw char, n: int64) -> void {
-    mut count: int64 = n
-    if count < 0 {
-        count = 0
-    }
-    d: *raw char = http_copy_bytes(buf, count)
+ *  @param b the bytes to copy, borrowed */
+export func response_set_body_bytes(r: *Response, b: *Bytes) -> void {
+    d: *Bytes = alloc(bytes_copy_from(bytes_ptr(b), bytes_len(b)))
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = d
-    (*r).body_len = count
 }
 
 /** Frees the reason, every header and the header list block, and the body; free the
- *  Response block itself with free once this returns.
+ *  Response block itself with free once this returns. Every field is left cleared, so a
+ *  second call does nothing.
  *  @param r the response whose parts to release, borrowed */
 export func response_free(r: *Response) -> void {
+    // A response already freed holds no header list
+    if cool_ptr_is_null((*r).headers) == 1 {
+        return
+    }
     free((*r).reason)
     (*r).reason = zero()
     headers_free((*r).headers)
     free((*r).headers)
     (*r).headers = zero()
+    bytes_free((*r).body)
     free((*r).body)
     (*r).body = zero()
-    (*r).body_len = 0
 }
 
 // The reason phrases of the informational and success codes
