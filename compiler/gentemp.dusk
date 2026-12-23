@@ -9,7 +9,16 @@
  *  release nothing of a frame they leave, so those temporaries leak, as every
  *  temporary did before, and a slot a later turn fills again leaks the value it held.
  *  Zero is the drop flag, so a temporary a short circuit or a branch never made
- *  releases nothing. An async body opens no frame. */
+ *  releases nothing. An async body opens no frame.
+ *
+ *  Each site that consumes a value says what it does with it. A site that only reads
+ *  the value lowers it through gen_lent, one that keeps it or hands it on through
+ *  gen_taken, and an expression statement through gen_dropped. Each compares what it
+ *  does with the owner check's verdict on that consumer and stops the build on a
+ *  difference, so a site that keeps a temporary the plan would release fails here and
+ *  never frees twice; a site that reads or drops one marks its slot, and the frame's end
+ *  refuses a slot nothing marked. A call's argument takes when the callee's own record
+ *  says it takes that parameter. */
 
 @paradigm procedural
 
@@ -26,10 +35,13 @@
 @import genglue
 @import genrel
 @import genstmt
+@import genexpr
 @import ownplan
 
-// Whether the body being lowered releases its temporaries
-func gt_on(s: *GenFuncState) -> bool {
+/** Whether the body being lowered releases its temporaries
+ *  @params s - The function state
+ *  @returns {bool} - true under --release-bindings=temps outside an async body */
+export func gt_on(s: *GenFuncState) -> bool {
     return gr_on(s) && (*(*s).ctx).is_release_temps && !(*s).frame_on
 }
 
@@ -53,7 +65,44 @@ export func gt_close(s: *GenFuncState) -> void {
         return
     }
     frame: *Vector<TempSlot> = vec_take(frames, n - 1)
+    gt_audit(s, frame)
     if !(*s).terminated { gt_release_frame(s, frame) }
+}
+
+// Every temporary a frame keeps was consumed by a site that said it reads or drops it
+func gt_audit(s: *GenFuncState, frame: *Vector<TempSlot>) -> void {
+    for k in 0..vec_len(frame) {
+        temp: TempSlot = vec_get(frame, k)
+        if !temp.is_stated { gr_fail_expr(s, temp.expr, "internal: automatic release keeps a temporary that no site says it consumes") }
+    }
+}
+
+/** Marks the latest kept temporary of an expression as consumed by a site that reads or
+ *  drops it
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {int64} - 1 when a slot is marked, 0 when the expression has no slot, and
+ *  -1 when every slot it has is marked already */
+export func gt_mark(s: *GenFuncState, id: int64) -> int64 {
+    if !gt_on(s) { return 0 }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    mut seen: int64 = 0
+    mut f: int64 = vec_len(frames) - 1
+    while f >= 0 {
+        frame: *Vector<TempSlot> = vec_get(frames, f)
+        mut k: int64 = vec_len(frame) - 1
+        while k >= 0 {
+            temp: TempSlot = vec_get(frame, k)
+            if temp.expr == id && !temp.is_stated {
+                vec_set(frame, k, TempSlot { slot: temp.slot, ty: temp.ty, expr: temp.expr, is_stated: true })
+                return 1
+            }
+            if temp.expr == id { seen = -1 }
+            k--
+        }
+        f--
+    }
+    return seen
 }
 
 /** Releases every open temporary frame, innermost first, on the path of a return whose
@@ -102,7 +151,7 @@ func gt_keep(s: *GenFuncState, id: int64, t: int64, v: Val, frame: *Vector<TempS
     slot: string = gen_alloca(s, v.ty)
     push_entry_alloca((*s).fb, "store " + ll + " " + gen_zero_text(ll) + ", ptr " + slot)
     store((*s).fb, ll, v.op, slot)
-    vec_push(frame, TempSlot { slot: slot, ty: t, expr: id })
+    vec_push(frame, TempSlot { slot: slot, ty: t, expr: id, is_stated: false })
 }
 
 // A frame's slots, last made first
@@ -131,4 +180,177 @@ func gt_release(s: *GenFuncState, temp: TempSlot) -> void {
     if is_tested { gr_null_close(s, done) }
     ll: string = gg_ll(ctx, temp.ty)
     store((*s).fb, ll, gen_zero_text(ll), temp.slot)
+}
+
+/** The site only reads the value
+ *  @returns {int64} - The kind */
+export func gk_lend() -> int64 { return 1 }
+
+/** The site keeps the value or hands it on
+ *  @returns {int64} - The kind */
+export func gk_take() -> int64 { return 2 }
+
+/** The statement throws the value away
+ *  @returns {int64} - The kind */
+export func gk_drop() -> int64 { return 3 }
+
+/** The site reads a field, an element, or a dereference of the value, which lends it
+ *  unless the plan found a raw pointer read out of it, a conversion that takes it
+ *  @returns {int64} - The kind */
+export func gk_base() -> int64 { return 4 }
+
+/** Lowers a value the site only reads
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {Val} - Its value */
+export func gen_lent(s: *GenFuncState, id: int64) -> Val {
+    return gk_stated(s, id, gk_lend(), gen_expr(s, id))
+}
+
+/** Lowers a value the site keeps or hands on
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {Val} - Its value */
+export func gen_taken(s: *GenFuncState, id: int64) -> Val {
+    return gk_stated(s, id, gk_take(), gen_expr(s, id))
+}
+
+/** Lowers the base of a field, an element, or a dereference
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {Val} - Its value */
+export func gen_base(s: *GenFuncState, id: int64) -> Val {
+    return gk_stated(s, id, gk_base(), gen_expr(s, id))
+}
+
+/** Lowers a value an expression statement throws away
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @returns {Val} - Its value */
+export func gen_dropped(s: *GenFuncState, id: int64) -> Val {
+    return gk_stated(s, id, gk_drop(), gen_expr(s, id))
+}
+
+/** States what a site does with a value already lowered
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @params kind - A gk_ kind
+ *  @params v - Its value
+ *  @returns {Val} - The value, unchanged */
+export func gk_stated(s: *GenFuncState, id: int64, kind: int64, v: Val) -> Val {
+    gk_state(s, id, kind)
+    return v
+}
+
+/** States what a site does with an expression's value, checked against the plan
+ *  @params s - The function state
+ *  @params id - The expression
+ *  @params kind - A gk_ kind
+ *  @returns {void} - Marks its slot, or records the build error */
+export func gk_state(s: *GenFuncState, id: int64, kind: int64) -> void {
+    if !gt_on(s) || id < 0 { return }
+    // A tuple literal is transparent: what its consumer does, it does to each member
+    a: *Ast = (*(*s).ctx).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_tuple() {
+        for i in 0..e.b { gk_state(s, vec_get((*a).kids, e.a + i), kind) }
+        return
+    }
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    if unwrap_or(map_get((*plan).expr, id), 0) != rc_temp() || gk_never_released(s, id) { return }
+    verdict: int64 = unwrap_or(map_get((*plan).consumer, id), 0)
+    if !gk_agrees(plan, id, kind, verdict) {
+        gr_fail_expr(s, id, "internal: this site " + gk_text(kind) + " a temporary the owner check counts as " + gk_verdict_text(verdict))
+        return
+    }
+    if kind == gk_take() || (kind == gk_base() && verdict == cv_taken()) { return }
+    if gt_mark(s, id) < 0 { gr_fail_expr(s, id, "internal: two sites consume one kept temporary") }
+}
+
+// A temporary the plan would release whose type has no release: nothing is released
+// whichever way a site and the plan read it
+func gk_never_released(s: *GenFuncState, id: int64) -> bool {
+    ctx: *GenCtx = (*s).ctx
+    match map_get((*(*(*ctx).rel_plan).lowering).temps, id) {
+        Some(t) => { return gg_kind(ctx, t) == rf_none() }
+        None => { return false }
+    }
+}
+
+// Whether a site's kind is the verdict the plan gave its consumer. A temporary whose
+// members go to different sinks is taken apart, which only a taking site does
+func gk_agrees(plan: *RelPlan, id: int64, kind: int64, verdict: int64) -> bool {
+    if map_has((*plan).consumer_leaves, id) { return kind == gk_take() }
+    if kind == gk_lend() { return verdict == cv_lent() }
+    if kind == gk_drop() { return verdict == cv_dropped() }
+    if kind == gk_base() { return verdict == cv_lent() || (verdict == cv_taken() && map_has((*(*plan).lowering).raw_bases, id)) }
+    return verdict == cv_taken() || verdict == cv_root()
+}
+
+func gk_text(kind: int64) -> string {
+    if kind == gk_lend() || kind == gk_base() { return "only reads" }
+    if kind == gk_drop() { return "drops" }
+    return "keeps"
+}
+
+func gk_verdict_text(verdict: int64) -> string {
+    if verdict == cv_taken() { return "taken" }
+    if verdict == cv_lent() { return "lent" }
+    if verdict == cv_root() { return "a statement's root" }
+    if verdict == cv_dropped() { return "dropped" }
+    if verdict == cv_nothing() { return "needing nothing" }
+    return "having no verdict"
+}
+
+/** The kind of a call's argument, from the callee's own record: a parameter it takes
+ *  takes, any other reads, and a callee with no record, a foreign function among them,
+ *  reads what it is handed
+ *  @params s - The function state
+ *  @params name - The callee, as codegen names it
+ *  @params index - The parameter, counting a method's receiver as 0
+ *  @returns {int64} - A gk_ kind */
+export func gk_param_kind(s: *GenFuncState, name: string, index: int64) -> int64 {
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    match map_get((*(*plan).lowering).rec_takes, name) {
+        Some(takes) => {
+            if index < vec_len(takes) && vec_get(takes, index) { return gk_take() }
+            return gk_lend()
+        }
+        None => { return gk_lend() }
+    }
+}
+
+/** States what a call does with an argument: the callee's own record decides, a
+ *  managed value handed to a raw pointer parameter is taken by the conversion, which
+ *  never releases it, and a tuple literal argument is judged member by member
+ *  @params s - The function state
+ *  @params id - The argument
+ *  @params name - The callee
+ *  @params index - The parameter
+ *  @params value_ty - The argument's type
+ *  @params param_ty - The parameter's type
+ *  @returns {void} - Marks its slot, or records the build error */
+export func gk_state_arg(s: *GenFuncState, id: int64, name: string, index: int64, value_ty: int64, param_ty: int64) -> void {
+    if !gt_on(s) { return }
+    gk_state_conv(s, id, gk_param_kind(s, name, index), value_ty, param_ty)
+}
+
+// A value handed to a slot of the target type: a tuple literal member by member, each
+// converted to a raw pointer taken, and anything else as the kind says
+func gk_state_conv(s: *GenFuncState, id: int64, kind: int64, value_ty: int64, target_ty: int64) -> void {
+    if id < 0 { return }
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    e: ExprNode = vec_get((*a).exprs, id)
+    vn: CTyNode = vec_get(cty_nodes(c), value_ty)
+    tn: CTyNode = vec_get(cty_nodes(c), target_ty)
+    if e.kind == xk_tuple() && vn.kind == ctyk_tuple() && tn.kind == ctyk_tuple() && vn.b == e.b && tn.b == e.b {
+        for i in 0..e.b { gk_state_conv(s, vec_get((*a).kids, e.a + i), kind, cty_tuple_elem(c, value_ty, i), cty_tuple_elem(c, target_ty, i)) }
+        return
+    }
+    if tn.kind == ctyk_rawptr() && vn.kind != ctyk_rawptr() {
+        gk_state(s, id, gk_take())
+        return
+    }
+    gk_state(s, id, kind)
 }
