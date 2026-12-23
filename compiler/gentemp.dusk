@@ -1,0 +1,134 @@
+/** gentemp: the temporaries a body releases under --release-bindings=temps. Each
+ *  statement opens a frame, and so does each condition of an if or a while, which
+ *  closes once the condition's value is computed. A value the plan's temps table names
+ *  is stored, as it is made, into a slot of its own, zeroed in the entry block, and
+ *  noted in the innermost frame, and the value flows on as it did. A frame that closes
+ *  on a path that still runs releases its slots in reverse order of making, each
+ *  through the glue of its type and then zero, and a return releases every open frame
+ *  once its value is built and before its exits. A break, a continue, and a fault
+ *  release nothing of a frame they leave, so those temporaries leak, as every
+ *  temporary did before, and a slot a later turn fills again leaks the value it held.
+ *  Zero is the drop flag, so a temporary a short circuit or a branch never made
+ *  releases nothing. An async body opens no frame. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import emit
+@import emitfb
+@import cty
+@import genctx
+@import genstate
+@import genglue
+@import genrel
+@import genstmt
+@import ownplan
+
+// Whether the body being lowered releases its temporaries
+func gt_on(s: *GenFuncState) -> bool {
+    return gr_on(s) && (*(*s).ctx).is_release_temps && !(*s).frame_on
+}
+
+/** Opens a temporary frame, for a statement or a condition
+ *  @params s - The function state
+ *  @returns {void} - Pushes an empty frame */
+export func gt_open(s: *GenFuncState) -> void {
+    if !gt_on(s) { return }
+    vec_push((*(*s).rel).temps, alloc(vec_new()))
+}
+
+/** Closes the innermost temporary frame, releasing its slots when the path still runs
+ *  @params s - The function state
+ *  @returns {void} - Emits the releases and pops the frame */
+export func gt_close(s: *GenFuncState) -> void {
+    if !gt_on(s) { return }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    n: int64 = vec_len(frames)
+    if n == 0 {
+        gr_fail(s, "internal: automatic release closes a temporary frame it never opened")
+        return
+    }
+    frame: *Vector<TempSlot> = vec_take(frames, n - 1)
+    if !(*s).terminated { gt_release_frame(s, frame) }
+}
+
+/** Releases every open temporary frame, innermost first, on the path of a return whose
+ *  value is built; the frames stay open for the code after the return
+ *  @params s - The function state
+ *  @returns {void} - Emits the releases */
+export func gt_release_open(s: *GenFuncState) -> void {
+    if !gt_on(s) { return }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    n: int64 = vec_len(frames)
+    for k in 0..n { gt_release_frame(s, vec_get(frames, n - 1 - k)) }
+}
+
+/** Keeps a value the plan releases at the end of its statement in a slot of its own
+ *  @params s - The function state
+ *  @params id - The expression just lowered
+ *  @params v - Its value
+ *  @returns {Val} - The value, unchanged, after the slot, its zero, and the store */
+export func gt_noted(s: *GenFuncState, id: int64, v: Val) -> Val {
+    if !gt_on(s) { return v }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    if vec_len(frames) == 0 { return v }
+    match map_get((*(*(*(*s).ctx).rel_plan).lowering).temps, id) {
+        Some(t) => { gt_keep(s, id, t, v, vec_get(frames, vec_len(frames) - 1)) }
+        None => {}
+    }
+    return v
+}
+
+// The slot of one temporary, when its type releases something and its value has the
+// layout of that type. A string or a managed pointer is a handle, whose consumer sees
+// the value the slot holds; an aggregate held by value is kept only when a statement
+// drops it or a function called by name reads it as an argument, since any other
+// consumer may change the copy it reads, through a receiver or an interface
+func gt_keep(s: *GenFuncState, id: int64, t: int64, v: Val, frame: *Vector<TempSlot>) -> void {
+    ctx: *GenCtx = (*s).ctx
+    kind: int64 = gg_kind(ctx, t)
+    if kind == rf_none() { return }
+    is_handle: bool = kind == rf_text() || kind == rf_pointee()
+    if !is_handle && !map_has((*(*(*ctx).rel_plan).lowering).temp_plain, id) { return }
+    ll: string = cty_ll(genctx_ctys(ctx), v.ty)
+    if !str_eq(ll, gg_ll(ctx, t)) {
+        gr_fail_expr(s, id, "internal: automatic release finds a temporary whose value has the layout " + ll + " where its type has " + gg_ll(ctx, t))
+        return
+    }
+    slot: string = gen_alloca(s, v.ty)
+    push_entry_alloca((*s).fb, "store " + ll + " " + gen_zero_text(ll) + ", ptr " + slot)
+    store((*s).fb, ll, v.op, slot)
+    vec_push(frame, TempSlot { slot: slot, ty: t, expr: id })
+}
+
+// A frame's slots, last made first
+func gt_release_frame(s: *GenFuncState, frame: *Vector<TempSlot>) -> void {
+    n: int64 = vec_len(frame)
+    for k in 0..n { gt_release(s, vec_get(frame, n - 1 - k)) }
+}
+
+// One temporary's release: the glue of its type on its slot, tested inline for a
+// string or a managed pointer, with a location at the expression that made it, then zero
+func gt_release(s: *GenFuncState, temp: TempSlot) -> void {
+    ctx: *GenCtx = (*s).ctx
+    e: ExprNode = vec_get((*(*ctx).ast).exprs, temp.expr)
+    text: string = genctx_loc_text(ctx, e.lo) + " (the release of a temporary)"
+    loc: string = emit_loc((*s).module, text)
+    call: string = gg_call_text((*s).module, ctx, temp.ty, temp.slot, loc)
+    if str_len(call) == 0 {
+        gr_fail_expr(s, temp.expr, "internal: a temporary is released and its type has no release")
+        return
+    }
+    kind: int64 = gg_kind(ctx, temp.ty)
+    is_tested: bool = kind == rf_text() || kind == rf_pointee()
+    mut done: int64 = -1
+    if is_tested { done = gr_null_open(s, temp.slot) }
+    line((*s).fb, call)
+    if is_tested { gr_null_close(s, done) }
+    ll: string = gg_ll(ctx, temp.ty)
+    store((*s).fb, ll, gen_zero_text(ll), temp.slot)
+}
