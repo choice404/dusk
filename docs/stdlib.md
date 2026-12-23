@@ -319,6 +319,95 @@ free(scratch)
 - Do not mix a `BufReader` with a `read_buf` on the same underlying `Reader`. Bytes already in the buffer are invisible to one and gone from the other, which is the same rule the C `stdin` buffer and `stdin_reader()` follow.
 - Reads block, the rule `std.io`'s `Reader` carries. A descriptor set non blocking with `fd_nonblock` lands a `would block` error in the reader, which ends the stream and comes back out of `bufreader_err`; use `std.async.io` for a non blocking stream.
 
+## std.bytes
+
+Added in 2.0.0. An owned growable buffer of bytes with no meaning attached to them, the type a binary payload is held in, a NUL and every byte past 0x7F among them. An HTTP body is one. Build a buffer on the heap with `alloc(bytes_new())` or `alloc(bytes_from_string(s))` and pass it by pointer so a push persists, the way `std.vector` works.
+
+```text
+struct Bytes {
+    data: *raw uint8,
+    len: int64,
+    cap: int64,
+}
+```
+
+| Function                                                        | Description                                                    |
+| --------------------------------------------------------------- | -------------------------------------------------------------- |
+| `bytes_new() -> Bytes`                                          | The empty buffer, every field zero; allocates nothing.         |
+| `bytes_from_string(s: string) -> Bytes`                         | A copy of every byte of `s`, NULs included.                    |
+| `bytes_copy_from(p: *raw uint8, n: int64) -> Bytes`             | A copy of `n` bytes from a raw buffer; a count of 0 or below makes the empty buffer. |
+| `bytes_len(b: *Bytes) -> int64`                                 | The byte count.                                                |
+| `bytes_get(b: *Bytes, i: int64) -> uint8`                       | Byte `i`; an index outside the length is the Bounds fault.     |
+| `bytes_push(b: *Bytes, x: uint8) -> void`                       | Appends one byte, growing the buffer when it is full.          |
+| `bytes_append_raw(b: *Bytes, p: *raw uint8, n: int64) -> void`  | Appends `n` bytes from a raw buffer, which may lie inside `b`; a count of 0 or below appends nothing. |
+| `bytes_append(b: *Bytes, src: *Bytes) -> void`                  | Appends every byte of `src`, which may be `b` itself.          |
+| `bytes_ptr(b: *Bytes) -> *raw uint8`                            | The data pointer, for a C call; null for the empty buffer.     |
+| `bytes_view(b: *Bytes) -> uint8[]`                              | A slice over the bytes, checked against the length at the time of the call. |
+| `bytes_to_string(b: *Bytes) -> (string, error)`                 | A fresh string copy of the bytes when they are valid UTF-8; the empty string and `bytes: not valid UTF-8` otherwise. |
+| `bytes_free(b: *Bytes) -> void`                                 | Frees the buffer and leaves the empty value; free the block with `free` after. |
+
+```text
+@import std.bytes
+
+b: *Bytes = alloc(bytes_from_string("a\0b"))
+println(bytes_len(b))             // 3
+println(bytes_get(b, 1))          // 0
+bytes_push(b, 255)
+bytes_append(b, b)
+println(bytes_len(b))             // 8
+mut sum: int64 = 0
+for x in bytes_view(b) {
+    sum = sum + int64(x)
+}
+println(sum)                      // 900
+text, e := bytes_to_string(b)
+if e.exists() {
+    println(e)                    // bytes: not valid UTF-8, since 255 is no UTF-8
+}
+free(text)
+bytes_free(b)
+bytes_free(b)                     // does nothing
+free(b)
+```
+
+A buffer grows by doubling from 16 bytes, and every append copies the old bytes and the new into the grown block before it frees the old one, so `bytes_append(b, b)` and a `bytes_append_raw` from `bytes_ptr(b)` append the bytes as they stood. A length that would pass what an `int64` holds is the OutOfMemory fault, exit 109, and `bytes_get` past the length is `fatal: bytes index out of bounds`, exit 101. The empty value has a null `data`, so a buffer that never held a byte allocated nothing, and `bytes_ptr` of it is null; a C call that takes the pointer takes the length beside it.
+
+`bytes_to_string` is the checked way from bytes to text. It validates the bytes as UTF-8 through `std.unicode`'s `utf8_valid`, a NUL counting as U+0000, and hands back a fresh copy the caller frees, or the empty string beside the error; the error is one a program must handle, so `text, e := bytes_to_string(b)` with `e` never read is refused at check. A program that wants the bytes as a string whatever they hold, the way a protocol reads a header out of a body, reads `bytes_view` or `bytes_get` instead.
+
+`bytes_free` frees the buffer and stores the empty value back, the data null and the length and the capacity zero, so a second call does nothing and a read after it sees length 0. A view from `bytes_view` and a pointer from `bytes_ptr` are not tied to the buffer by the checker: either one read after a push that grows the buffer, or after `bytes_free`, reads memory the buffer gave back, with no fault. Take a view after the last push and drop it before the free.
+
+## std.bytes.io
+
+Added in 2.0.0. A `Bytes` over the stream layer of `std.io`. It lives apart from `std.bytes`, so a program that holds bytes and never names a stream imports `std.bytes` alone and keeps `std.io`'s names out of its scope. `@import std.bytes.io` brings both `std.bytes` and `std.io`.
+
+| Function                                                        | Description                                                    |
+| --------------------------------------------------------------- | -------------------------------------------------------------- |
+| `bytes_write_to(b: *Bytes, w: Writer) -> error`                 | Writes every byte of `b` to `w` in one write; an empty `b` writes nothing. |
+| `bytes_read_from(b: *Bytes, r: Reader, cap: int64) -> (int64, error)` | One read of up to `cap` bytes from `r`, appended to `b`; the count read, 0 with an empty error at the end of the stream. |
+
+```text
+@import std.bytes.io
+
+cursor: *StringReader = alloc(string_reader_new("one\0two"))
+b: *Bytes = alloc(bytes_new())
+mut going: bool = true
+while going {
+    got, e := bytes_read_from(b, string_reader(cursor), 4096)
+    if e.exists() {
+        println(e)
+    }
+    going = !e.exists() && got > 0
+}
+println(bytes_len(b))             // 7
+we := bytes_write_to(b, stdout_writer())
+we.ignore()
+bytes_free(b)
+free(b)
+free(cursor)
+```
+
+A writer that reports fewer bytes than it was handed with no error is `bytes: short write`, and a failed read appends nothing and hands back the reader's error, `would block` among them for a descriptor set non blocking. Neither function closes or frees the stream.
+
 ## std.fmt
 
 The verb formatter, added in 1.17.0. A format string carries directives, `%v`, `%s`, `%d`, `%q`, `%x`, `%.2f` and the rest, and each one renders the next argument beside it. dusk has no variadics for a dusk function and no way to ask a monomorphized body what type it was stamped for, so the type travels with the value: every argument is an `Arg`, and a format call takes a slice of them.
@@ -2503,7 +2592,7 @@ The layer is four modules. The wire imports the message types, the client and th
 | `std.net.http.client`  | A `Conn` over one connection, `http_get`, `http_post`, and `http_send`. |
 | `std.net.http.server`  | A sequential accept loop with a typed context and a named handler. |
 
-`@import std.net.http.client` brings `Url`, the message types, the header functions, and `std.net`'s `Addr` with it, and `@import std.net.http.server` brings the same set plus the server. A program that only builds and reads messages imports `std.net.http`. The client and the server never import each other, so a client program links no accept loop and a server program links no resolver call.
+`@import std.net.http.client` brings `Url`, the message types, the header functions, `std.bytes` for the body, and `std.net`'s `Addr` with it, and `@import std.net.http.server` brings the same set plus the server. A program that only builds and reads messages imports `std.net.http`, which brings `std.bytes` too. The client and the server never import each other, so a client program links no accept loop and a server program links no resolver call.
 
 ### Messages and headers
 
@@ -2516,8 +2605,7 @@ export struct Request {
     query: string,
     minor: int64,
     headers: *Vector<Header>,
-    body: *raw char,
-    body_len: int64,
+    body: *Bytes,
     chunked: bool,
 }
 
@@ -2526,13 +2614,12 @@ export struct Response {
     reason: string,
     minor: int64,
     headers: *Vector<Header>,
-    body: *raw char,
-    body_len: int64,
+    body: *Bytes,
     chunked: bool,
 }
 ```
 
-`method`, `path`, `query`, `reason`, and every header name and value are fresh heap strings the message owns. A request's target is held split at its first `?`, `path` before it and `query` after it without the mark, so a target with no query has the empty `query`. `minor` is the HTTP/1.x minor version, `1` or `0`. `body` is a heap buffer of `body_len` bytes with a NUL appended after them, never null and one byte when the body is empty. `chunked` asks a writer to send the body in chunked coding, and a parser sets it to say the body arrived that way.
+`method`, `path`, `query`, `reason`, and every header name and value are fresh heap strings the message owns. A request's target is held split at its first `?`, `path` before it and `query` after it without the mark, so a target with no query has the empty `query`. `minor` is the HTTP/1.x minor version, `1` or `0`. `body` is a heap `*Bytes` from [`std.bytes`](#stdbytes) the message owns, never null and the empty buffer when the body is empty, so its length is `bytes_len((*r).body)`. Through 1.17.3 it was a `*raw char` with a separate `body_len` field. `chunked` asks a writer to send the body in chunked coding, and a parser sets it to say the body arrived that way.
 
 | Function                                                        | Description                                                    |
 | --------------------------------------------------------------- | -------------------------------------------------------------- |
@@ -2545,15 +2632,15 @@ export struct Response {
 | `headers_free(h: *Vector<Header>) -> void`                      | Frees every name and value and the backing buffer; free the block with `free` after. |
 | `header_name_eq(a: string, b: string) -> bool`                  | ASCII case insensitive byte equality, no allocation.           |
 | `request_new(method: string, target: string) -> *Request`       | `method` copied, `target` split at its first `?`, `minor` 1, empty headers and body, `chunked` false. |
-| `request_text(r: *Request) -> string`                           | All `body_len` bytes of the body, NULs included, a borrowed view. |
-| `request_set_body(r: *Request, text: string) -> void`           | Replaces the body with a copy of `text`; `body_len` is its byte count. |
-| `request_set_body_bytes(r: *Request, buf: *raw char, n: int64) -> void` | Replaces the body with a copy of `n` raw bytes, a NUL among them kept. |
-| `request_free(r: *Request) -> void`                             | Frees the method, path, query, headers and their list block, and body; free the block with `free` after. |
+| `request_text(r: *Request) -> string`                           | Every byte of the body, NULs included, a borrowed view with no UTF-8 check. |
+| `request_set_body(r: *Request, text: string) -> void`           | Replaces the body with a copy of every byte of `text`.          |
+| `request_set_body_bytes(r: *Request, b: *Bytes) -> void`       | Replaces the body with a copy of the bytes of `b`, a NUL among them kept; `b` stays yours. |
+| `request_free(r: *Request) -> void`                             | Frees the method, path, query, headers and their list block, and body; a second call does nothing; free the block with `free` after. |
 | `response_new(status: int64) -> *Response`                      | `status`, `reason` a copy of `status_text(status)`, `minor` 1, empty headers and body, `chunked` false. |
 | `response_text(r: *Response) -> string`                         | `request_text`'s twin.                                         |
 | `response_set_body(r: *Response, text: string) -> void`         | `request_set_body`'s twin.                                     |
-| `response_set_body_bytes(r: *Response, buf: *raw char, n: int64) -> void` | `request_set_body_bytes`'s twin.                           |
-| `response_free(r: *Response) -> void`                           | Frees the reason, headers and their list block, and body; free the block with `free` after. |
+| `response_set_body_bytes(r: *Response, b: *Bytes) -> void`     | `request_set_body_bytes`'s twin.                               |
+| `response_free(r: *Response) -> void`                           | Frees the reason, headers and their list block, and body; a second call does nothing; free the block with `free` after. |
 | `status_text(code: int64) -> string`                            | The reason phrase for a status code, a literal; the empty literal for a code it does not know. |
 
 The header section is an ordered `*Vector<Header>` rather than a `Map`, since header fields are a list that may repeat a name, `Set-Cookie` and `Via` among them, and a field name compares case insensitively. Every lookup is a linear scan through `header_name_eq`, which folds ASCII case byte by byte and allocates nothing, cheaper than a hash over the dozen fields a message carries. `headers_get` answers with the first match, the rule RFC 9110 permits for every field but `Set-Cookie`; a program that wants every value of a repeated field walks the list with `vec_len`, `vec_get`, and `header_name_eq`. `headers_set` is the call to reach for when a field must appear exactly once, `Host` or `Content-Length`, since it removes every field of the name before it appends. `headers_set` copies the name and the value, and `headers_remove` copies the name, before either frees a field, so both take a borrow from the same list, the value `headers_get` returned or the name of a field read with `vec_get`, and `headers_set(h, "Host", v)` with `v` from `headers_get(h, "Host")` keeps the value.
@@ -2580,7 +2667,7 @@ headers_free(h)
 free(h)
 ```
 
-A body is a raw buffer plus a length, the shape C reads and writes, with a NUL after its bytes. `request_text` and `response_text` are zero copy views of all `body_len` bytes, NULs included, so a binary body reads whole through them as it does through `(*r).body` and `(*r).body_len`. `request_set_body` copies every byte of a string, `request_set_body_bytes` copies raw bytes, and each makes its copy before it frees the old body, so the new text may be a view of the current one.
+A body is a `Bytes`, so it holds any byte and reads through the `std.bytes` functions, `bytes_len`, `bytes_get`, and `bytes_view`, and `bytes_to_string` when the program wants it as checked text. `request_text` and `response_text` are zero copy views of every byte, NULs included, with no UTF-8 check, the quick way to read a text body. `request_set_body` copies every byte of a string, `request_set_body_bytes` copies the bytes of a `*Bytes` the caller keeps, and each makes its copy before it frees the old body, so the new body may be a view of the current one, `request_set_body_bytes(r, (*r).body)` among them.
 
 ```text
 resp := response_new(404)
@@ -2588,7 +2675,7 @@ println((*resp).reason)                    // Not Found
 headers_set((*resp).headers, "Content-Type", "text/plain")
 response_set_body(resp, "no such page")
 println(response_text(resp))               // no such page
-println((*resp).body_len)                  // 12
+println(bytes_len((*resp).body))           // 12
 response_free(resp)
 free(resp)
 ```
@@ -2609,11 +2696,11 @@ A message owns everything inside it. `request_free` and `response_free` release 
 | `parse_header_line(line: string, into: *Vector<Header>) -> error` | `name ":" OWS value OWS`, appended to `into`.                 |
 | `read_headers(b: *BufReader, into: *Vector<Header>, max_bytes: int64, max_count: int64) -> error` | Header field lines until the empty line, each parsed into `into`. |
 | `body_framing(h: *Vector<Header>, is_request: bool) -> (int64, int64, error)` | How the body ends: kind `0` none, `1` `Content-Length` with the length, `2` chunked, `3` to the close. |
-| `read_body_fixed(b: *BufReader, n: int64, max: int64) -> (*raw char, error)` | Exactly `n` bytes, with a NUL after them.                      |
-| `read_body_chunked(b: *BufReader, max: int64) -> (*raw char, int64, error)` | A chunked body decoded, its trailer section read and dropped; the bytes and their count. |
-| `read_body_to_close(b: *BufReader, max: int64) -> (*raw char, int64, error)` | Every byte to the end of the stream; the bytes and their count. |
-| `write_chunked(w: Writer, body: *raw char, n: int64, chunk: int64) -> error` | `n` bytes as chunks of at most `chunk` bytes, then the last chunk; `chunk` below 1 reads as 4096. |
-| `write_message(w: Writer, head: *StringBuilder, body: *raw char, n: int64) -> error` | The head and the body staged as one buffer and written in one write. |
+| `read_body_fixed(b: *BufReader, n: int64, max: int64) -> (*Bytes, error)` | Exactly `n` bytes.                                             |
+| `read_body_chunked(b: *BufReader, max: int64) -> (*Bytes, error)` | A chunked body decoded, its trailer section read and dropped.  |
+| `read_body_to_close(b: *BufReader, max: int64) -> (*Bytes, error)` | Every byte to the end of the stream.                           |
+| `write_chunked(w: Writer, body: *Bytes, chunk: int64) -> error` | Every byte of `body` as chunks of at most `chunk` bytes, then the last chunk; `chunk` below 1 reads as 4096. |
+| `write_message(w: Writer, head: *StringBuilder, body: *Bytes, n: int64) -> error` | The head and the first `n` body bytes staged as one buffer and written in one write; `n` is clamped to the body. |
 | `write_request_head(head: *StringBuilder, r: *Request) -> void` | Appends the request line, every header, and the empty line.    |
 | `write_response_head(head: *StringBuilder, r: *Response) -> void` | Appends the status line, every header, and the empty line.    |
 | `token_list_has(value: string, token: string) -> bool`          | Whether a comma separated list field holds `token`, case folded, with the whitespace around each element ignored. |
@@ -2655,9 +2742,9 @@ Every reader failure is one sentence from a closed set, a value a program may ma
 
 `body_framing` is where a request smuggling shape would slip through, so it refuses rather than resolves. A message with both a `Content-Length` and a `Transfer-Encoding` field is refused outright. Every `Transfer-Encoding` field read together as one comma separated list must be exactly the one element `chunked`, case folded, so `gzip, chunked`, two `chunked` fields, and `chunked,` are all refused. Every `Content-Length` field, and every comma separated element inside one, must be 1 to 18 ASCII digits with no sign and no space, which keeps the value inside an `int64` with no overflow test, and all of them must name the same length. A message with neither field is a request with no body or a response that runs to the close; the caller applies the status and method rules first, since a `HEAD` response, a 1xx, a 204, and a 304 carry no body whatever the fields say.
 
-Each body reader returns a fresh heap buffer with a NUL after the body bytes, the shape a `Request` or `Response` body holds, and beside an error a one byte empty buffer, so every call pairs with one `free`. The buffer grows only as bytes arrive, so a length a peer claims and never sends costs nothing beyond what did arrive. `read_body_fixed` refuses an `n` above `max` before reading a byte. `read_body_chunked` requires CR LF at the end of every chunk size line and trailer line, a bare LF being `http: bad chunk size` on a size line and `http: bad chunk terminator` on a trailer line, ignores chunk extensions after a `;` without checking their grammar, judges each chunk's size against what the budget has left before reading a byte of it, a size past what an `int64` holds included, caps a chunk size line at 256 bytes and a trailer line at 8192 bytes, and reads and discards at most 100 trailer fields, so a peer streaming trailer lines without end is refused after a bounded read. `read_body_to_close` refuses a body past `max` after reading at most `max + 1` bytes. The chunk size line cap is small on purpose: a chunk extension has only what is left of 256 bytes after the size, so a peer cannot pad each chunk with kilobytes the reader must consume, and a line past the cap is `http: line too long`.
+Each body reader returns a fresh heap `*Bytes` holding the body, the shape a `Request` or `Response` body holds, and beside an error the empty buffer, so every call pairs with one `bytes_free` and one `free`. The buffer grows only as bytes arrive, so a length a peer claims and never sends costs nothing beyond what did arrive. `read_body_fixed` refuses an `n` above `max` before reading a byte. `read_body_chunked` requires CR LF at the end of every chunk size line and trailer line, a bare LF being `http: bad chunk size` on a size line and `http: bad chunk terminator` on a trailer line, ignores chunk extensions after a `;` without checking their grammar, judges each chunk's size against what the budget has left before reading a byte of it, a size past what an `int64` holds included, caps a chunk size line at 256 bytes and a trailer line at 8192 bytes, and reads and discards at most 100 trailer fields, so a peer streaming trailer lines without end is refused after a bounded read. `read_body_to_close` refuses a body past `max` after reading at most `max + 1` bytes. The chunk size line cap is small on purpose: a chunk extension has only what is left of 256 bytes after the size, so a peer cannot pad each chunk with kilobytes the reader must consume, and a line past the cap is `http: line too long`.
 
-`write_request_head` and `write_response_head` add no field of their own; the client and the server decide `Host`, `Content-Length`, `Transfer-Encoding`, `Date`, and `Connection` before calling them. The request target is rebuilt from the path and the query, `/` for an empty path, and the version written is always `HTTP/1.1`. A control byte other than HTAB, or DEL, anywhere in the text is written as SP, the replacement RFC 9110 names for a CR, LF, or NUL in a field, so a value a program copied from its input can never end a line early and start a header or a message of its own. `write_message` sends the head and the body as one buffer, so a small message leaves in one segment; a chunked body goes out as `write_message` with `n` 0 and then `write_chunked`. A writer failure is the writer's own error, and a writer that reports fewer bytes than it was handed with no error, which no `std.io` writer does, is `http: short write` rather than a silent success.
+`write_request_head` and `write_response_head` add no field of their own; the client and the server decide `Host`, `Content-Length`, `Transfer-Encoding`, `Date`, and `Connection` before calling them. The request target is rebuilt from the path and the query, `/` for an empty path, and the version written is always `HTTP/1.1`. A control byte other than HTAB, or DEL, anywhere in the text is written as SP, the replacement RFC 9110 names for a CR, LF, or NUL in a field, so a value a program copied from its input can never end a line early and start a header or a message of its own. `write_message` sends the head and the body as one buffer, so a small message leaves in one segment; a chunked body goes out as `write_message` with `n` 0 and then `write_chunked`, and `n` past the body's length sends the whole body. A writer failure is the writer's own error, and a writer that reports fewer bytes than it was handed with no error, which no `std.io` writer does, is `http: short write` rather than a silent success.
 
 ```text
 @import std.net.http.wire
@@ -2684,11 +2771,10 @@ func read_request(b: *BufReader) -> (*Request, error) {
     }
     if kind == 1 {
         body, be := read_body_fixed(b, n, 1048576)
+        bytes_free((*req).body)
         free((*req).body)
         (*req).body = body
-        (*req).body_len = n
         if be.exists() {
-            (*req).body_len = 0
             return (req, be)
         }
     }
@@ -2717,7 +2803,7 @@ headers_set((*resp).headers, "Content-Length", "2")
 head: *StringBuilder = alloc(sb_new())
 write_response_head(head, resp)
 out: *StringBuilder = alloc(sb_new())
-we := write_message(sb_writer(out), head, (*resp).body, (*resp).body_len)
+we := write_message(sb_writer(out), head, (*resp).body, bytes_len((*resp).body))
 we.ignore()
 // out now holds HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok
 sb_free(out)
@@ -2774,7 +2860,7 @@ Every failure is a value. The wire's sentences come back as they are, `http: tim
 
 Every response comes back as a fresh heap `Response`, and on an error too: beside an error it is a real `response_new(0)`, so every call pairs with `response_free` and `free` whatever happened. A `Conn` is the same, a `Conn` that never connected comes back beside a dial error, closed from the start and holding no socket, so every `http_dial` pairs with one `conn_close` and one `free`. `conn_close` is the one place the socket is closed. `conn_send` marks a connection closed when the server says `Connection: close` and leaves the socket to `conn_close`, and `conn_close` marks it closed too, so a `conn_send` that reaches it before the `free` is refused rather than reading freed memory.
 
-`conn_send` decides the fields that frame the request before it writes the head, with `headers_set`, so sending the same request a second time repeats them rather than doubling them. `Host` is set to the connection's host when the request carries none; a `Host` the request already has is sent as it is, so a program that sends one request on to a second origin removes it first with `headers_remove`. The framing fields belong to the client outright: with `chunked` true the request goes out with `Transfer-Encoding: chunked`, any `Content-Length` removed, and the body follows the head in chunks of 4096 bytes; otherwise any `Transfer-Encoding` is removed and `Content-Length` is set from `body_len` when the body is not empty or the method is `POST`, `PUT`, or `PATCH`, which state an empty body as `Content-Length: 0`, and removed when neither holds. A whole body leaves with the head in one write. An empty query is never written, so a request built from the target `/a?` goes out as `/a`. The request is borrowed and never freed, so it keeps those fields and is yours to free after the send, the same way after `http_send`.
+`conn_send` decides the fields that frame the request before it writes the head, with `headers_set`, so sending the same request a second time repeats them rather than doubling them. `Host` is set to the connection's host when the request carries none; a `Host` the request already has is sent as it is, so a program that sends one request on to a second origin removes it first with `headers_remove`. The framing fields belong to the client outright: with `chunked` true the request goes out with `Transfer-Encoding: chunked`, any `Content-Length` removed, and the body follows the head in chunks of 4096 bytes; otherwise any `Transfer-Encoding` is removed and `Content-Length` is set from `bytes_len` of the body when it is not empty or the method is `POST`, `PUT`, or `PATCH`, which state an empty body as `Content-Length: 0`, and removed when neither holds. A whole body leaves with the head in one write. An empty query is never written, so a request built from the target `/a?` goes out as `/a`. The request is borrowed and never freed, so it keeps those fields and is yours to free after the send, the same way after `http_send`.
 
 The response is read through `http_read_response` with the connection's `max_body`. Interim 1xx responses before the final one, `100 Continue` and `103 Early Hints` among them, are read whole and dropped, at most 8 in a row; a `101` is final, since it switches the protocol. A response to `HEAD`, a 1xx, a `204`, and a `304` carry no body whatever their fields say. Any other body is framed by `body_framing`: a `Content-Length` body is refused before a byte of it is read when it passes `max_body`, a chunked one arrives decoded with `chunked` set to say so, and a response with neither field, an HTTP/1.0 response among them, runs to the close. The status line is capped at 8192 bytes and the header section at 65536 bytes and 100 fields. `http_read_response` is exported so a program can parse a canned response from a `string_reader` the same way.
 
@@ -2855,7 +2941,7 @@ export struct Server {
 
 The handler is a parameter of every serve function and never a field: a named top level function, or a lambda with no captures, of the shape `(*Request, C) -> *Response`. `handler(req, ctx)` borrows `req` for the length of the call and the server frees it afterwards, so nothing from it survives the return except what the handler copied. It returns a fresh `Response` built with `response_new`, which the server finishes, writes, and frees, so the handler never frees it and never keeps it. State lives behind `ctx`, the same value on every call: a scalar, or a managed pointer the program owns and frees once the serve has returned. A stateless handler passes `0`. A closure value cannot cross a `spawn`, while a named function written inside a spawned lambda is a plain reference, so the handler arrives by name and the context carries the state, and the capture rule that refuses `h := handle` captured into a spawned lambda stays in force at the one place a program would reach for it.
 
-After the handler returns, the server writes the fields it owns. `Content-Length` comes from `body_len`; a response the handler marked `chunked` gets `Transfer-Encoding: chunked` and its body in chunks instead, when the client speaks 1.1, while a 1.0 client gets the length. A framing field the handler wrote itself is replaced, so a response never carries both. A 1xx and a 204 carry neither field and no body, and a 304 carries no body and keeps whatever length the handler set. `Date` is added when `send_date` holds and the handler set none. `Connection: close` is set when the stream ends after the response, and a 1.0 client the stream stays open for gets `Connection: keep-alive`, since it assumes a close otherwise. A `HEAD` request runs the handler like a `GET` and gets the head alone, its `Content-Length` kept. A response whose status is below 200 or above 999 is one the wire cannot carry as a final answer, a 0 left unset or an interim 1xx among them, so the server never sends it: it frees the handler's response, answers a 500 with `Connection: close` and the body `http: bad handler status` and an LF, and ends the stream with that error.
+After the handler returns, the server writes the fields it owns. `Content-Length` comes from `bytes_len` of the body; a response the handler marked `chunked` gets `Transfer-Encoding: chunked` and its body in chunks instead, when the client speaks 1.1, while a 1.0 client gets the length. A framing field the handler wrote itself is replaced, so a response never carries both. A 1xx and a 204 carry neither field and no body, and a 304 carries no body and keeps whatever length the handler set. `Date` is added when `send_date` holds and the handler set none. `Connection: close` is set when the stream ends after the response, and a 1.0 client the stream stays open for gets `Connection: keep-alive`, since it assumes a close otherwise. A `HEAD` request runs the handler like a `GET` and gets the head alone, its `Content-Length` kept. A response whose status is below 200 or above 999 is one the wire cannot carry as a final answer, a 0 left unset or an interim 1xx among them, so the server never sends it: it frees the handler's response, answers a 500 with `Connection: close` and the body `http: bad handler status` and an LF, and ends the stream with that error.
 
 A connection stays open after a response while `keep_alive` holds, the request's `Connection` field does not list `close`, a 1.0 request asked for `keep-alive` and carries no `Transfer-Encoding`, the rule RFC 9112 gives for a message a 1.0 hop may have framed differently, the request is not number `max_requests` on the connection, and the handler's response does not say `Connection: close` itself. Requests on a kept connection are read in order through one buffer, so a pipelining client is answered in turn. One empty line before a request line is skipped, the tolerance RFC 9112 asks of a server for the stray CR LF some clients send after a body, and no more than one. A 1.1 request with `Expect: 100-continue` and a body still to come gets `HTTP/1.1 100 Continue` before a byte of the body is read; a `Content-Length` past `max_body` is refused with 413 first, so a client told to go on is never refused for the size it announced, and a 1.0 expectation is ignored. `http_read_request` writes nothing, so it never answers one.
 
@@ -2962,7 +3048,8 @@ The rules are the ones the rest of the standard library follows. `free` on a par
 | a `Response` from `response_new`, `http_get`, `http_post`, `http_send`, `conn_send`, `http_read_response`, or `parse_status_line` | `response_free(resp)` then `free(resp)`, on the error path too |
 | a `Conn` from `http_dial`                                        | `conn_close(c)` then `free(c)`, once per dial, on the error path too |
 | a header list from `headers_new` that no message holds          | `headers_free(h)` then `free(h)`                               |
-| a string from `url_host_header`, `url_target`, `url_encode`, `url_decode`, `read_line_capped`, or `http_date_now`, and a body buffer from a body reader | `free`                                      |
+| a string from `url_host_header`, `url_target`, `url_encode`, `url_decode`, `read_line_capped`, or `http_date_now` | `free`                                      |
+| a body from `read_body_fixed`, `read_body_chunked`, or `read_body_to_close` | `bytes_free(body)` then `free(body)`, on the error path too |
 | a `Server`                                                       | `free(s)`, since it owns nothing                               |
 | the listener a `Server` names                                    | `net_close` after the stop, the program's own                  |
 
@@ -3132,7 +3219,7 @@ func route(req: *Request, hits: AtomicInt) -> *Response {
     if (*req).method == "POST" && (*req).path == "/echo" {
         echo := response_new(200)
         // The request body is a borrow, so the response takes a copy of the bytes
-        response_set_body_bytes(echo, (*req).body, (*req).body_len)
+        response_set_body_bytes(echo, (*req).body)
         return echo
     }
     missing := response_new(404)
