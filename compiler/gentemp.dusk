@@ -5,11 +5,13 @@
  *  noted in the innermost frame, and the value flows on as it did. A frame that closes
  *  on a path that still runs releases its slots in reverse order of making, each
  *  through the glue of its type and then zero, and a return releases every open frame
- *  once its value is built and before its exits. A break, a continue, and a fault
- *  release nothing of a frame they leave, so those temporaries leak, as every
- *  temporary did before, and a slot a later turn fills again leaks the value it held.
- *  Zero is the drop flag, so a temporary a short circuit or a branch never made
- *  releases nothing. An async body opens no frame.
+ *  once its value is built and before its exits; a break or a continue releases the
+ *  frames its loop's body opened. A fault releases nothing. Zero is the drop flag, so a
+ *  temporary a short circuit or a branch never made releases nothing. In an async body
+ *  the slots are frame slots, zeroed where the poll function first starts, and a
+ *  temporary an await statement keeps is released once the statement resumes. A member
+ *  of a destructured temporary a `_` target drops is kept in the statement's frame too,
+ *  and so is a struct a method reads as its receiver, whose slot the method is passed.
  *
  *  Each site that consumes a value says what it does with it. A site that only reads
  *  the value lowers it through gen_lent, one that keeps it or hands it on through
@@ -39,11 +41,13 @@
 @import genexit
 @import ownplan
 
-/** Whether the body being lowered releases its temporaries
+/** Whether the body being lowered releases its temporaries. An async body's slots are
+ *  frame slots, zeroed where the poll first starts, so a temporary an await statement
+ *  keeps survives the suspension
  *  @params s - The function state
- *  @returns {bool} - true under --release-bindings, not =notemps, outside an async body */
+ *  @returns {bool} - true under --release-bindings, not =notemps */
 export func gt_on(s: *GenFuncState) -> bool {
-    return gr_on(s) && (*(*s).ctx).is_release_temps && !(*s).frame_on
+    return gr_on(s) && (*(*s).ctx).is_release_temps
 }
 
 /** Opens a temporary frame, for a statement or a condition
@@ -117,6 +121,84 @@ export func gt_release_open(s: *GenFuncState) -> void {
     for k in 0..n { gt_release_frame(s, vec_get(frames, n - 1 - k)) }
 }
 
+/** The count of open temporary frames, 0 when temporaries are not released
+ *  @params s - The function state
+ *  @returns {int64} - The depth a loop's body begins at */
+export func gt_depth(s: *GenFuncState) -> int64 {
+    if !gt_on(s) { return 0 }
+    return vec_len((*(*s).rel).temps)
+}
+
+/** Releases the open temporary frames at depth and above, innermost first, on the path
+ *  of a break or a continue, which leaves the statements of its loop's body those frames
+ *  belong to; the frames stay open for the code after it
+ *  @params s - The function state
+ *  @params depth - The count of frames open when the loop's body began
+ *  @returns {void} - Emits the releases */
+export func gt_release_from(s: *GenFuncState, depth: int64) -> void {
+    if !gt_on(s) { return }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    mut k: int64 = vec_len(frames) - 1
+    while k >= depth {
+        gt_release_frame(s, vec_get(frames, k))
+        k--
+    }
+}
+
+/** Keeps a member of a destructured temporary that the statement drops, a `_` target's,
+ *  in a slot of the statement's frame, released with the frame like any temporary
+ *  @params s - The function state
+ *  @params id - The destructured value
+ *  @params index - The member
+ *  @params v - The member's value
+ *  @returns {void} - Stores the member when the plan drops it */
+export func gt_drop_member(s: *GenFuncState, id: int64, index: int64, v: Val) -> void {
+    t: int64 = gt_member_type(s, id, index)
+    if t < 0 { return }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    gt_slot(s, id, t, v, vec_get(frames, vec_len(frames) - 1), true)
+}
+
+/** The slot of a struct temporary a method reads as its receiver, kept in the
+ *  statement's frame so the frame releases what the method leaves in it; empty when the
+ *  plan keeps it otherwise or it releases nothing
+ *  @params s - The function state
+ *  @params id - The receiver expression
+ *  @params v - Its value
+ *  @returns {string} - The slot to pass as the receiver, or "" */
+export func gt_receiver(s: *GenFuncState, id: int64, v: Val) -> string {
+    if !gt_on(s) || vec_len((*(*s).rel).temps) == 0 { return "" }
+    lowering: *RelLowering = (*(*(*s).ctx).rel_plan).lowering
+    if map_has((*lowering).temp_plain, id) { return "" }
+    if vec_get(cty_nodes(genctx_ctys((*s).ctx)), v.ty).kind != ctyk_struct() { return "" }
+    t: int64 = unwrap_or(map_get((*lowering).temps, id), -1)
+    if t < 0 || gg_kind((*s).ctx, t) == rf_none() { return "" }
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    frame: *Vector<TempSlot> = vec_get(frames, vec_len(frames) - 1)
+    before: int64 = vec_len(frame)
+    gt_slot(s, id, t, v, frame, true)
+    if vec_len(frame) == before { return "" }
+    return vec_get(frame, before).slot
+}
+
+/** Whether the statement drops a member of a destructured temporary
+ *  @params s - The function state
+ *  @params id - The destructured value
+ *  @params index - The member
+ *  @returns {bool} - true when gt_drop_member keeps it */
+export func gt_drops_member(s: *GenFuncState, id: int64, index: int64) -> bool {
+    return gt_member_type(s, id, index) >= 0
+}
+
+// The plan type of a member the statement drops, -1 for one it does not or with no frame
+func gt_member_type(s: *GenFuncState, id: int64, index: int64) -> int64 {
+    if !gt_on(s) || vec_len((*(*s).rel).temps) == 0 { return -1 }
+    match map_get((*(*(*(*s).ctx).rel_plan).lowering).drop_members, id) {
+        Some(types) => { return vec_get(types, index) }
+        None => { return -1 }
+    }
+}
+
 /** Keeps a value the plan releases at the end of its statement in a slot of its own
  *  @params s - The function state
  *  @params id - The expression just lowered
@@ -135,15 +217,23 @@ export func gt_noted(s: *GenFuncState, id: int64, v: Val) -> Val {
 
 // The slot of one temporary, when its type releases something and its value has the
 // layout of that type. A string or a managed pointer is a handle, whose consumer sees
-// the value the slot holds; an aggregate held by value is kept only when a statement
-// drops it or a function called by name reads it as an argument, since any other
-// consumer may change the copy it reads, through a receiver or an interface
+// the value the slot holds; an aggregate held by value is kept here only when a
+// statement drops it or a function called by name reads it as an argument, since any
+// other consumer may change the copy it reads. A struct a method reads as its receiver
+// is kept by gt_receiver instead, whose slot is the receiver itself
 func gt_keep(s: *GenFuncState, id: int64, t: int64, v: Val, frame: *Vector<TempSlot>) -> void {
     ctx: *GenCtx = (*s).ctx
     kind: int64 = gg_kind(ctx, t)
     if kind == rf_none() { return }
     is_handle: bool = kind == rf_text() || kind == rf_pointee()
     if !is_handle && !map_has((*(*(*ctx).rel_plan).lowering).temp_plain, id) { return }
+    gt_slot(s, id, t, v, frame, false)
+}
+
+// Stores a kept value in a fresh slot zeroed at the entry and notes it in the frame
+func gt_slot(s: *GenFuncState, id: int64, t: int64, v: Val, frame: *Vector<TempSlot>, is_stated: bool) -> void {
+    ctx: *GenCtx = (*s).ctx
+    if gg_kind(ctx, t) == rf_none() { return }
     ll: string = cty_ll(genctx_ctys(ctx), v.ty)
     if !str_eq(ll, gg_ll(ctx, t)) {
         gr_fail_expr(s, id, "internal: automatic release finds a temporary whose value has the layout " + ll + " where its type has " + gg_ll(ctx, t))
@@ -152,7 +242,7 @@ func gt_keep(s: *GenFuncState, id: int64, t: int64, v: Val, frame: *Vector<TempS
     slot: string = gen_alloca(s, v.ty)
     push_entry_alloca((*s).fb, "store " + ll + " " + gen_zero_text(ll) + ", ptr " + slot)
     store((*s).fb, ll, v.op, slot)
-    vec_push(frame, TempSlot { slot: slot, ty: t, expr: id, is_stated: false })
+    vec_push(frame, TempSlot { slot: slot, ty: t, expr: id, is_stated: is_stated })
 }
 
 // A frame's slots, last made first

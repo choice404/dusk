@@ -83,6 +83,52 @@ func gl_diverging_let(s: *GenFuncState, st: StmtNode) -> void {
     }
 }
 
+// Whether a destructuring let of a tuple literal drops a member at a `_` under automatic
+// release, which lowers it member by member so the dropped one goes out as a statement's
+// value does
+func gl_drops_literal_member(s: *GenFuncState, st: StmtNode) -> bool {
+    if !gt_on(s) { return false }
+    a: *Ast = (*(*s).ctx).ast
+    init: ExprNode = vec_get((*a).exprs, st.c)
+    if init.kind != xk_tuple() || init.b != st.b { return false }
+    for i in 0..st.b {
+        db: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a + i))
+        if is_discard(a, db.name) { return true }
+    }
+    return false
+}
+
+// Each member of the literal lowered in order into its binding's slot, a dropped one
+// lowered and dropped, and the names bound once every member is computed
+func gl_let_members(s: *GenFuncState, st: StmtNode) -> void {
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    init: ExprNode = vec_get((*a).exprs, st.c)
+    names: *Vector<string> = alloc(vec_new())
+    locals: *Vector<LocalVal> = alloc(vec_new())
+    for i in 0..st.b {
+        // A member that diverges leaves nothing after it to lower
+        if (*s).terminated { break }
+        member_id: int64 = vec_get((*a).kids, init.a + i)
+        db: BindNode = vec_get((*a).binds, vec_get((*a).kids, st.a + i))
+        if is_discard(a, db.name) { gen_dropped(s, member_id) }
+        else {
+            v: Val = gen_taken(s, member_id)
+            mut dty: int64 = v.ty
+            if db.ty >= 0 { dty = cty_lower_ast(c, a, db.ty) }
+            dp: string = gen_alloca(s, dty)
+            gen_store_slot(s, dty, adapt(s, v, dty).op, dp)
+            vec_push(names, gs_copy(ast_name(a, db.name)))
+            vec_push(locals, LocalVal { ty: dty, op: dp })
+        }
+    }
+    for k in 0..vec_len(names) { gs_bind(s, vec_get(names, k), vec_get(locals, k)) }
+    vec_free(names)
+    free(names)
+    vec_free(locals)
+    free(locals)
+}
+
 // Lowers a scalar binding and records its stack slot for later loads and stores.
 export func gen_let(s: *GenFuncState, sid: int64) -> void {
     a: *Ast = (*(*s).ctx).ast
@@ -92,12 +138,17 @@ export func gen_let(s: *GenFuncState, sid: int64) -> void {
         gl_diverging_let(s, st)
         return
     }
+    if st.b != 1 && gl_drops_literal_member(s, st) {
+        gl_let_members(s, st)
+        return
+    }
     if st.b != 1 {
         v0: Val = gen_taken(s, st.c)
         for di in 0..st.b {
             member: Val = gen_tuple_member(s, v0, di)
             dbid: int64 = vec_get((*a).kids, st.a + di)
             db: BindNode = vec_get((*a).binds, dbid)
+            if is_discard(a, db.name) { gt_drop_member(s, st.c, di, member) }
             mut dty: int64 = member.ty
             if db.ty >= 0 { dty = cty_lower_ast(c, a, db.ty) }
             av0: Val = adapt(s, member, dty)
