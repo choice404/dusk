@@ -17,6 +17,7 @@
 @import litclass
 @import monoemit
 @import monoresult
+@import monobind
 @import resolveexpr
 @import tryyield
 
@@ -83,7 +84,7 @@ export func subst_apply(m: *Mono, id: int64, subst: *Map<string, int64>) -> int6
     return mt_infer(a)
 }
 
-func contains_infer(a: *Ast, id: int64) -> bool {
+export func contains_infer(a: *Ast, id: int64) -> bool {
     n: TypeNode = vec_get((*a).types, id)
     if n.kind == tk_infer() { return true }
     if n.kind == tk_named() {
@@ -111,7 +112,7 @@ func contains_infer(a: *Ast, id: int64) -> bool {
     return false
 }
 
-func mentions(a: *Ast, id: int64, names: *Map<string, int64>) -> bool {
+export func mentions(a: *Ast, id: int64, names: *Map<string, int64>) -> bool {
     n: TypeNode = vec_get((*a).types, id)
     if n.kind == tk_named() {
         if n.c == 0 { return map_has(names, ast_name(a, n.a)) }
@@ -139,7 +140,7 @@ func mentions(a: *Ast, id: int64, names: *Map<string, int64>) -> bool {
     return false
 }
 
-func unify(m: *Mono, pat: int64, concrete: int64, params: *Map<string, int64>, out: *Map<string, int64>) -> void {
+export func unify(m: *Mono, pat: int64, concrete: int64, params: *Map<string, int64>, out: *Map<string, int64>) -> void {
     a: *Ast = (*m).ast
     pn: TypeNode = vec_get((*a).types, pat)
     if pn.kind == tk_named() {
@@ -266,7 +267,7 @@ export func map_clone_i64(src: *Map<string, int64>) -> *Map<string, int64> {
     return out
 }
 
-func union_subst(base: *Map<string, int64>, over: *Map<string, int64>) -> *Map<string, int64> {
+export func union_subst(base: *Map<string, int64>, over: *Map<string, int64>) -> *Map<string, int64> {
     out: *Map<string, int64> = map_clone_i64(base)
     ks: *Vector<string> = map_keys(over)
     for k in ks {
@@ -293,7 +294,7 @@ export func is_lambda(a: *Ast, exprid: int64) -> bool {
 
 // The single `return E` a desugar continuation is; -1 if the lambda body is any
 // other shape.
-func lambda_single_return(a: *Ast, exprid: int64) -> int64 {
+export func lambda_single_return(a: *Ast, exprid: int64) -> int64 {
     e: ExprNode = vec_get((*a).exprs, exprid)
     body: BlockNode = vec_get((*a).blocks, e.d)
     if body.len != 1 { return -1 }
@@ -555,61 +556,37 @@ export func solve_call(m: *Mono, gfid: int64, args: *Vector<int64>, subst: *Map<
     a: *Ast = (*m).ast
     gf: FuncNode = vec_get((*a).funcs, gfid)
     params: *Map<string, int64> = generics_set(m, gf.generics_off, gf.generics_len)
-    inf: *Map<string, int64> = alloc(map_new())
-    // Non-lambda arguments first; their bindings are authoritative.
+    st: CallBinds = call_binds_new(m, gf.generics_off, gf.generics_len)
+    // Non-lambda arguments first; a binding only a literal made yields to a lambda's
     for i in 0..gf.params_len {
-        if i < vec_len(args) {
-            argid: int64 = vec_get(args, i)
-            if !is_lambda(a, argid) {
-                p: ParamNode = vec_get((*a).params, vec_get((*a).kids, gf.params_off + i))
-                at: int64 = static_ty(m, argid, subst, env)
-                if at >= 0 {
-                    unify(m, p.ty, at, params, inf)
-                }
-            }
+        if i < vec_len(args) && !is_lambda(a, vec_get(args, i)) {
+            bind_plain_arg(m, st, params, call_param_ty(a, gf, i), vec_get(args, i), i, subst, env)
         }
     }
     // Push down the expected (annotation) type.
     if expected >= 0 {
-        unify(m, gf.ret, expected, params, inf)
+        bind_found(m, st, params, gf.ret, expected, "the type expected of the call", false, false)
     }
-    // Lambda arguments last; each pins its result-only parameters from its body.
+    // Lambda arguments last; each binds from the types it wrote, then pins result-only
+    // parameters from its body.
     for j in 0..gf.params_len {
-        if j < vec_len(args) {
-            argid2: int64 = vec_get(args, j)
-            if is_lambda(a, argid2) {
-                p2: ParamNode = vec_get((*a).params, vec_get((*a).kids, gf.params_off + j))
-                dty: int64 = unwrap_collector(a, p2.ty)
-                dn: TypeNode = vec_get((*a).types, dty)
-                if dn.kind == tk_func() {
-                    merged: *Map<string, int64> = union_subst(subst, inf)
-                    env2: *Map<string, int64> = map_clone_i64(env)
-                    lam: ExprNode = vec_get((*a).exprs, argid2)
-                    for lp in 0..lam.b {
-                        lparam: ParamNode = vec_get((*a).params, vec_get((*a).kids, lam.a + lp))
-                        if lp < dn.b {
-                            pt: int64 = vec_get((*a).kids, dn.a + lp)
-                            map_put(env2, ast_name(a, lparam.name), subst_apply(m, pt, merged))
-                        }
-                    }
-                    rexpr: int64 = lambda_single_return(a, argid2)
-                    if rexpr >= 0 {
-                        rt: int64 = static_ty(m, rexpr, subst, env2)
-                        if rt >= 0 {
-                            unify(m, dn.c, rt, params, inf)
-                        }
-                    }
-                }
-            }
+        if j < vec_len(args) && is_lambda(a, vec_get(args, j)) {
+            bind_lambda_arg(m, st, params, call_param_ty(a, gf, j), vec_get(args, j), j, subst, env)
         }
     }
-    applied_ret: int64 = subst_apply(m, gf.ret, inf)
+    applied_ret: int64 = subst_apply(m, gf.ret, st.inf)
     ret_open: bool = mentions(a, applied_ret, params)
-    r: ArgResult = solve(m, gf.generics_off, gf.generics_len, inf)
-    return SolveResult { targs: r.targs, missing: r.missing, ret_open: ret_open }
+    r: ArgResult = solve(m, gf.generics_off, gf.generics_len, st.inf)
+    return SolveResult { targs: r.targs, missing: r.missing, ret_open: ret_open, sources: st.sources }
 }
 
-func unwrap_collector(a: *Ast, id: int64) -> int64 {
+// The declared type of a generic function's parameter
+func call_param_ty(a: *Ast, gf: FuncNode, i: int64) -> int64 {
+    p: ParamNode = vec_get((*a).params, vec_get((*a).kids, gf.params_off + i))
+    return p.ty
+}
+
+export func unwrap_collector(a: *Ast, id: int64) -> int64 {
     n: TypeNode = vec_get((*a).types, id)
     if n.kind == tk_collector() { return n.a }
     return id
@@ -629,22 +606,8 @@ export func infer_struct_args(m: *Mono, gsid: int64, off: int64, len: int64, exp
             return ArgResult { targs: targs, missing: nomiss }
         }
     }
-    params: *Map<string, int64> = generics_set(m, gs.generics_off, gs.generics_len)
-    inf: *Map<string, int64> = alloc(map_new())
-    for fi in 0..len by 2 {
-        fname: string = ast_name(a, vec_get((*a).kids, off + fi))
-        vexpr: int64 = vec_get((*a).kids, off + fi + 1)
-        for si in 0..gs.fields_len {
-            fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, gs.fields_off + si))
-            if str_eq(ast_name(a, fld.name), fname) {
-                vt: int64 = static_ty(m, vexpr, subst, env)
-                if vt >= 0 {
-                    unify(m, fld.ty, vt, params, inf)
-                }
-            }
-        }
-    }
-    return solve(m, gs.generics_off, gs.generics_len, inf)
+    st: CallBinds = bind_struct_fields(m, gs, off, len, subst, env)
+    return solve(m, gs.generics_off, gs.generics_len, st.inf)
 }
 
 export func enum_args(m: *Mono, g: string, expected: int64, payload: *Vector<int64>, subst: *Map<string, int64>, env: *Map<string, int64>, variant: string) -> ArgResult {

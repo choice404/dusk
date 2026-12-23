@@ -1,0 +1,237 @@
+/** monobind: the bindings one generic call or struct literal makes for its type
+ *  parameters, and where each came from. The arguments bind in order and the first
+ *  binding of a parameter stands, with one exception: an unsuffixed literal has no
+ *  width of its own, so a parameter only a literal bound yields to the type a lambda
+ *  argument writes. A lambda's written parameter and result types are its
+ *  type, so they bind like any other argument's, and a binding they disagree with is
+ *  refused by name rather than overwriting what the lambda wrote. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import litclass
+@import monoemit
+@import monosolve
+@import monozeroarg
+
+/** The bindings of one call: the type each parameter is bound to, the phrase naming
+ *  what bound it, the parameters only a literal bound so far, and the declared names
+ *  in order */
+export struct CallBinds {
+    inf: *Map<string, int64>,
+    sources: *Map<string, string>,
+    soft: *Map<string, int64>,
+    names: *Vector<string>
+}
+
+/** Fresh bindings over a declared type parameter list
+ *  @params m - The mono state
+ *  @params off - The list's offset in the kids arena
+ *  @params len - The list's length
+ *  @returns {CallBinds} - No parameter bound yet */
+export func call_binds_new(m: *Mono, off: int64, len: int64) -> CallBinds {
+    a: *Ast = (*m).ast
+    names: *Vector<string> = alloc(vec_new())
+    for i in 0..len {
+        vec_push(names, ast_name(a, vec_get((*a).kids, off + i)))
+    }
+    return CallBinds { inf: alloc(map_new()), sources: alloc(map_new()), soft: alloc(map_new()), names: names }
+}
+
+/** Binds what one type found at one parameter's position says, keeping every binding
+ *  already made unless it came only from a literal and this one may displace it
+ *  @params m - The mono state
+ *  @params st - The call's bindings
+ *  @params params - The call's type parameter names
+ *  @params pat - The declared type at the position
+ *  @params found - The type the argument has there
+ *  @params phrase - What the argument is, for a refusal that names it
+ *  @params isLiteral - Whether the argument is an unsuffixed literal
+ *  @params canDisplace - Whether a literal's binding yields to this one */
+export func bind_found(m: *Mono, st: CallBinds, params: *Map<string, int64>, pat: int64, found: int64, phrase: string, isLiteral: bool, canDisplace: bool) -> void {
+    fresh: *Map<string, int64> = alloc(map_new())
+    unify(m, pat, found, params, fresh)
+    for g in st.names {
+        if map_has(fresh, g) {
+            take_binding((*m).ast, st, g, unwrap_or(map_get(fresh, g), -1), phrase, isLiteral, canDisplace)
+        }
+    }
+}
+
+// Records one parameter's binding when it is free, or when only a literal bound it
+// and the new binding may displace that. A binding that is not a literal's and
+// agrees with a literal's confirms it, so a lambda no longer displaces it
+func take_binding(a: *Ast, st: CallBinds, g: string, ty: int64, phrase: string, isLiteral: bool, canDisplace: bool) -> void {
+    isFree: bool = !map_has(st.inf, g)
+    isSoft: bool = map_has(st.soft, g)
+    if !isFree && isSoft && !isLiteral && !canDisplace && same_ty(a, unwrap_or(map_get(st.inf, g), -1), ty) {
+        map_put(st.sources, g, phrase)
+        map_remove(st.soft, g)
+        return
+    }
+    if !isFree && !(canDisplace && isSoft) { return }
+    map_put(st.inf, g, ty)
+    map_put(st.sources, g, phrase)
+    if isLiteral {
+        map_put(st.soft, g, 1)
+        return
+    }
+    if isSoft { map_remove(st.soft, g) }
+}
+
+// Whether two syntax types are one type, by their mangled spelling
+func same_ty(a: *Ast, x: int64, y: int64) -> bool {
+    if x < 0 || y < 0 { return false }
+    return str_eq(mono_flat(a, x), mono_flat(a, y))
+}
+
+/** Binds from one argument that is not a lambda, at its static type
+ *  @params m - The mono state
+ *  @params st - The call's bindings
+ *  @params params - The call's type parameter names
+ *  @params decl - The declared parameter type
+ *  @params argid - The argument
+ *  @params index - The argument's position, from 0
+ *  @params subst - The enclosing instance's substitution
+ *  @params env - The enclosing locals' types */
+export func bind_plain_arg(m: *Mono, st: CallBinds, params: *Map<string, int64>, decl: int64, argid: int64, index: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> void {
+    at: int64 = static_ty(m, argid, subst, env)
+    if at < 0 { return }
+    bind_found(m, st, params, decl, at, "argument " + int_to_string(index + 1), is_open_literal((*m).ast, argid), false)
+}
+
+// Whether an argument is a literal with no width of its own: an integer one of the
+// literal class, or an unsuffixed float literal, negated or not
+func is_open_literal(a: *Ast, id: int64) -> bool {
+    if literal_class(a, id) { return true }
+    e: ExprNode = vec_get((*a).exprs, id)
+    if e.kind == xk_unary() && e.a == uop_neg() { return is_open_literal_float(a, e.b) }
+    return is_open_literal_float(a, id)
+}
+
+// Whether an expression is an unsuffixed float literal
+func is_open_literal_float(a: *Ast, id: int64) -> bool {
+    e: ExprNode = vec_get((*a).exprs, id)
+    return e.kind == xk_float() && e.b < 0
+}
+
+/** Whether a lambda is one the do desugar wrote: its body is the single return of a
+ *  bind or unit call spanning exactly the lambda, since the desugar gives both the do
+ *  expression's span. Its parameter is spelled with the bind's own type parameter
+ *  names, which bind nothing at the call, so it binds only from its body
+ *  @params a - The AST
+ *  @params argid - The lambda
+ *  @returns {bool} - True for a desugared continuation */
+export func is_desugared_lambda(a: *Ast, argid: int64) -> bool {
+    rexpr: int64 = lambda_single_return(a, argid)
+    if rexpr < 0 { return false }
+    lam: ExprNode = vec_get((*a).exprs, argid)
+    ret: ExprNode = vec_get((*a).exprs, rexpr)
+    return ret.kind == xk_call() && ret.lo == lam.lo && ret.hi == lam.hi
+}
+
+/** Binds from one lambda argument: its written parameter types, then its written
+ *  result, each displacing a binding only a literal made, then the value its body
+ *  returns for a parameter still free
+ *  @params m - The mono state
+ *  @params st - The call's bindings
+ *  @params params - The call's type parameter names
+ *  @params decl - The declared parameter type
+ *  @params argid - The lambda
+ *  @params index - The argument's position, from 0
+ *  @params subst - The enclosing instance's substitution
+ *  @params env - The enclosing locals' types */
+export func bind_lambda_arg(m: *Mono, st: CallBinds, params: *Map<string, int64>, decl: int64, argid: int64, index: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> void {
+    a: *Ast = (*m).ast
+    dty: int64 = unwrap_collector(a, decl)
+    dn: TypeNode = vec_get((*a).types, dty)
+    if dn.kind != tk_func() { return }
+    if !is_desugared_lambda(a, argid) { bind_written(m, st, params, dn, argid, index, subst) }
+    lam: ExprNode = vec_get((*a).exprs, argid)
+    rexpr: int64 = lambda_single_return(a, argid)
+    if rexpr < 0 { return }
+    merged: *Map<string, int64> = union_subst(subst, st.inf)
+    env2: *Map<string, int64> = map_clone_i64(env)
+    for lp in 0..lam.b {
+        lparam: ParamNode = vec_get((*a).params, vec_get((*a).kids, lam.a + lp))
+        if lp < dn.b { map_put(env2, ast_name(a, lparam.name), subst_apply(m, vec_get((*a).kids, dn.a + lp), merged)) }
+    }
+    rt: int64 = static_ty(m, rexpr, subst, env2)
+    if rt >= 0 { bind_found(m, st, params, dn.c, rt, lambda_phrase("the value", index, " returns"), false, false) }
+}
+
+// Binds from the types a lambda wrote, each parameter's and then its result's
+func bind_written(m: *Mono, st: CallBinds, params: *Map<string, int64>, dn: TypeNode, argid: int64, index: int64, subst: *Map<string, int64>) -> void {
+    a: *Ast = (*m).ast
+    lam: ExprNode = vec_get((*a).exprs, argid)
+    for lp in 0..lam.b {
+        lparam: ParamNode = vec_get((*a).params, vec_get((*a).kids, lam.a + lp))
+        if lp < dn.b && lparam.ty >= 0 {
+            phrase: string = lambda_phrase("the parameter '" + ast_name(a, lparam.name) + "'", index, "")
+            bind_found(m, st, params, vec_get((*a).kids, dn.a + lp), subst_apply(m, lparam.ty, subst), phrase, false, true)
+        }
+    }
+    if lam.c >= 0 { bind_found(m, st, params, dn.c, subst_apply(m, lam.c, subst), lambda_phrase("the result type", index, ""), false, true) }
+}
+
+// A phrase naming a part of the lambda at one argument position
+func lambda_phrase(part: string, index: int64, tail: string) -> string {
+    return part + " of the lambda at argument " + int_to_string(index + 1) + tail
+}
+
+/** Binds a generic struct literal's parameters from its field values in the order
+ *  they are written, a lambda's at its written type, and the lambdas after the other
+ *  values so a literal's binding yields to what a lambda wrote
+ *  @params m - The mono state
+ *  @params gs - The generic struct
+ *  @params off - The literal's field list offset, name and value pairs
+ *  @params len - The field list's length
+ *  @params subst - The enclosing instance's substitution
+ *  @params env - The enclosing locals' types
+ *  @returns {CallBinds} - The bindings */
+export func bind_struct_fields(m: *Mono, gs: StructNode, off: int64, len: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> CallBinds {
+    st: CallBinds = call_binds_new(m, gs.generics_off, gs.generics_len)
+    params: *Map<string, int64> = generics_set(m, gs.generics_off, gs.generics_len)
+    bind_field_values(m, st, params, gs, off, len, subst, env, false)
+    bind_field_values(m, st, params, gs, off, len, subst, env, true)
+    return st
+}
+
+// One sweep over a struct literal's values, the lambdas or the others
+func bind_field_values(m: *Mono, st: CallBinds, params: *Map<string, int64>, gs: StructNode, off: int64, len: int64, subst: *Map<string, int64>, env: *Map<string, int64>, lambdas: bool) -> void {
+    a: *Ast = (*m).ast
+    for fi in 0..len by 2 {
+        fname: string = ast_name(a, vec_get((*a).kids, off + fi))
+        vexpr: int64 = vec_get((*a).kids, off + fi + 1)
+        fty: int64 = struct_field_decl(a, gs, fname)
+        if fty >= 0 && is_lambda(a, vexpr) == lambdas {
+            bind_field_value(m, st, params, fty, vexpr, fname, subst, env)
+        }
+    }
+}
+
+// Binds from one field value, a lambda at the type it wrote
+func bind_field_value(m: *Mono, st: CallBinds, params: *Map<string, int64>, fty: int64, vexpr: int64, fname: string, subst: *Map<string, int64>, env: *Map<string, int64>) -> void {
+    a: *Ast = (*m).ast
+    phrase: string = "the field '" + fname + "'"
+    if is_lambda(a, vexpr) {
+        lt: int64 = lambda_literal_ty(m, vexpr, subst)
+        if lt >= 0 { bind_found(m, st, params, unwrap_collector(a, fty), lt, phrase, false, true) }
+        return
+    }
+    vt: int64 = static_ty(m, vexpr, subst, env)
+    if vt >= 0 { bind_found(m, st, params, fty, vt, phrase, is_open_literal(a, vexpr), false) }
+}
+
+// The declared type of a struct's field, or -1
+func struct_field_decl(a: *Ast, gs: StructNode, fname: string) -> int64 {
+    for si in 0..gs.fields_len {
+        fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, gs.fields_off + si))
+        if str_eq(ast_name(a, fld.name), fname) { return fld.ty }
+    }
+    return -1
+}

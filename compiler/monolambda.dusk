@@ -1,0 +1,163 @@
+/** monolambda: a lambda argument whose written types disagree with the instance a
+ *  generic call solved to. A lambda's written types are its type, so the body runs at
+ *  them and nothing converts them at the call; a disagreement is refused at the
+ *  lambda, naming the type it wrote and the type the call fixed, and the parameter
+ *  whose binding fixed it. An array written where the instance holds a slice, or the
+ *  reverse, is left to the pass after this one, which refuses that argument by name. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import docty
+@import monoemit
+@import monosolve
+@import monozeroarg
+@import monobind
+
+/** Refuses every lambda argument of a solved generic call whose written types are not
+ *  the instance's
+ *  @params m - The mono state
+ *  @params f - The generic's name
+ *  @params gf - The generic function
+ *  @params args - The call's arguments
+ *  @params inf_full - The solved substitution
+ *  @params subst - The enclosing instance's substitution
+ *  @params sr - The solve, for the binding sources and the parameters left open */
+export func report_lambda_conflicts(m: *Mono, f: string, gf: FuncNode, args: *Vector<int64>, inf_full: *Map<string, int64>, subst: *Map<string, int64>, sr: SolveResult) -> void {
+    a: *Ast = (*m).ast
+    for i in 0..vec_len(args) {
+        argid: int64 = vec_get(args, i)
+        if i < gf.params_len && is_lambda(a, argid) && !is_desugared_lambda(a, argid) {
+            p: ParamNode = vec_get((*a).params, vec_get((*a).kids, gf.params_off + i))
+            msg: string = lambda_conflict(m, f, unwrap_collector(a, p.ty), argid, inf_full, subst, sr)
+            lam: ExprNode = vec_get((*a).exprs, argid)
+            if str_len(msg) > 0 { mono_diag(m, msg, lam.lo, lam.hi) }
+        }
+    }
+}
+
+// The refusal one lambda earns, at its first written type the instance disagrees
+// with, or "" when it agrees
+func lambda_conflict(m: *Mono, f: string, decl: int64, argid: int64, inf_full: *Map<string, int64>, subst: *Map<string, int64>, sr: SolveResult) -> string {
+    a: *Ast = (*m).ast
+    dn: TypeNode = vec_get((*a).types, decl)
+    if dn.kind != tk_func() { return "" }
+    lam: ExprNode = vec_get((*a).exprs, argid)
+    if lam.b != dn.b { return "" }
+    for lp in 0..lam.b {
+        lparam: ParamNode = vec_get((*a).params, vec_get((*a).kids, lam.a + lp))
+        pat: int64 = vec_get((*a).kids, dn.a + lp)
+        part: string = "the lambda's parameter '" + ast_name(a, lparam.name) + "'"
+        msg: string = written_conflict(m, f, pat, lparam.ty, part, "parameter", inf_full, subst, sr)
+        if str_len(msg) > 0 { return msg }
+    }
+    if lam.c < 0 { return "" }
+    return written_conflict(m, f, dn.c, lam.c, "the lambda's result", "result", inf_full, subst, sr)
+}
+
+// The refusal one written type earns against the declared type at its position, or ""
+func written_conflict(m: *Mono, f: string, pat: int64, written: int64, part: string, noun: string, inf_full: *Map<string, int64>, subst: *Map<string, int64>, sr: SolveResult) -> string {
+    a: *Ast = (*m).ast
+    if written < 0 { return "" }
+    w: int64 = subst_apply(m, written, subst)
+    g: int64 = subst_apply(m, pat, inf_full)
+    if contains_infer(a, w) || contains_infer(a, g) || views_apart(a, w, g) { return "" }
+    if mentions_missing(a, pat, sr.missing) { return "" }
+    if str_eq(mono_flat(a, w), mono_flat(a, g)) { return "" }
+    param: string = bare_param_name(m, pat, inf_full)
+    if str_len(param) > 0 && map_has(sr.sources, param) {
+        return bound_conflict_msg(param, docty_type(a, g), f, unwrap_or(map_get(sr.sources, param), ""), part, docty_type(a, w), noun)
+    }
+    return fixed_conflict_msg(f, part, docty_type(a, g), docty_type(a, w), noun)
+}
+
+// Whether a declared type names a parameter the solve left open, which is refused
+// already as one it cannot infer
+func mentions_missing(a: *Ast, pat: int64, missing: *Vector<string>) -> bool {
+    open: *Map<string, int64> = alloc(map_new())
+    for g in missing {
+        map_put(open, g, 1)
+    }
+    return mentions(a, pat, open)
+}
+
+// The name of the type parameter a declared type is, when it is one bare, or ""
+func bare_param_name(m: *Mono, pat: int64, inf_full: *Map<string, int64>) -> string {
+    a: *Ast = (*m).ast
+    pn: TypeNode = vec_get((*a).types, pat)
+    if pn.kind != tk_named() || pn.c != 0 { return "" }
+    name: string = ast_name(a, pn.a)
+    if !map_has(inf_full, name) { return "" }
+    return name
+}
+
+/** The refusal of a written type that disagrees with a type parameter's binding:
+ *  `'T' is int64 for this call of 'gk' (bound by argument 2), but the lambda's
+ *  parameter 'a' is written uint8; declare the parameter int64`
+ *  @params param - The type parameter
+ *  @params bound - The type it is bound to
+ *  @params f - The generic's name
+ *  @params source - What bound it
+ *  @params part - The lambda's part, its parameter or its result
+ *  @params written - The type the lambda wrote there
+ *  @params noun - The part's noun in the fix, parameter or result
+ *  @returns {string} - The sentence */
+export func bound_conflict_msg(param: string, bound: string, f: string, source: string, part: string, written: string, noun: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "'")
+    sb_push(b, param)
+    sb_push(b, "' is ")
+    sb_push(b, bound)
+    sb_push(b, " for this call of '")
+    sb_push(b, f)
+    sb_push(b, "' (bound by ")
+    sb_push(b, source)
+    sb_push(b, "), but ")
+    sb_push(b, part)
+    sb_push(b, " is written ")
+    sb_push(b, written)
+    push_conflict_fix(b, noun, bound)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+/** The refusal of a written type that disagrees with a position the generic declares
+ *  whole, or holds a parameter inside another type: `this call of 'gs' needs the
+ *  lambda's parameter 'xs' to be int64[], but it is written uint8[]; ...`
+ *  @params f - The generic's name
+ *  @params part - The lambda's part, its parameter or its result
+ *  @params want - The type the instance has there
+ *  @params written - The type the lambda wrote there
+ *  @params noun - The part's noun in the fix, parameter or result
+ *  @returns {string} - The sentence */
+export func fixed_conflict_msg(f: string, part: string, want: string, written: string, noun: string) -> string {
+    b: *StringBuilder = alloc(sb_new())
+    sb_push(b, "this call of '")
+    sb_push(b, f)
+    sb_push(b, "' needs ")
+    sb_push(b, part)
+    sb_push(b, " to be ")
+    sb_push(b, want)
+    sb_push(b, ", but it is written ")
+    sb_push(b, written)
+    push_conflict_fix(b, noun, want)
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+// The fix both refusals close with: a lambda runs at the types it wrote, so the
+// written type is what changes
+func push_conflict_fix(b: *StringBuilder, noun: string, want: string) -> void {
+    sb_push(b, "; a lambda runs at the types it is written with, so declare the ")
+    sb_push(b, noun)
+    sb_push(b, " ")
+    sb_push(b, want)
+}
