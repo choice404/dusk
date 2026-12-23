@@ -3360,7 +3360,6 @@ Added in 0.4.2. `async func`, `await`, and `async_run` are keywords and a builti
 | Form                          | Description                                            |
 | ------------------------------| ------------------------------------------------------|
 | `async func f(...) -> T`      | Compiles to a poll function over a heap frame; calling it mints a task and a `Future<T>` and runs nothing until the loop cranks it. No type parameters, no future, slice, closure, or interface value as a parameter or return. |
-| `x := await f`                | Suspends until `f` completes; binds the value, discards the completer's error. |
 | `x, e := await f`             | Suspends until `f` completes; binds the value and the completer's error. |
 | `await f`                     | Suspends until `f` completes; discards the value, legal only when `f`'s element is void. |
 | `return await f`              | Suspends until `f` completes, then propagates the value and error to the caller. |
@@ -3375,8 +3374,10 @@ async func fetch(n: int64) -> int64 {
 }
 
 async func amain() -> int32 {
-    a := await fetch(10)
-    b := await fetch(20)
+    a, ae := await fetch(10)
+    ae.ignore()
+    b, be := await fetch(20)
+    be.ignore()
     println(a + b)
     return 0
 }
@@ -3390,7 +3391,7 @@ func main() -> int32 {
 }
 ```
 
-`await` is legal only in the four statement shapes above, never mid expression, and only directly inside an async func body, never inside a lambda literal created there or under `defer`. A future, a slice, a closure, and an interface value all share one reason for being barred from an async func's signature and from a spawned or submitted lambda's captures: each may view a frame or a thread the task outlives, so a completer on another thread carries a future's raw handle and generation through `complete_raw` instead of the typed value.
+`await` is legal only in the three statement shapes above, never mid expression, and one name over it is refused since 2.0.0 because it would drop the completer's error, and only directly inside an async func body, never inside a lambda literal created there or under `defer`. A future, a slice, a closure, and an interface value all share one reason for being barred from an async func's signature and from a spawned or submitted lambda's captures: each may view a frame or a thread the task outlives, so a completer on another thread carries a future's raw handle and generation through `complete_raw` instead of the typed value.
 
 ## Operators
 
