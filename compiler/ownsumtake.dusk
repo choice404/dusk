@@ -11,6 +11,7 @@
 @import std.vector
 @import std.map
 @import ast
+@import ty
 @import ownclass
 @import ownroot
 @import ownbind
@@ -70,6 +71,76 @@ export func own_sum_take_binding(flow: *SumFlow, name: string, binding: OwnBind,
     value.taken = own_sum_set_join(value.taken, value.params)
     map_put((*(*flow).effects).locals, name, value)
     return owner
+}
+
+/** Finishes a taken parameter whose type is ground and known: what the body releases
+ *  of it is the object the caller handed over, every type its reach holds, not every
+ *  view the caller has. The take rule at each call lets only an owned or static value
+ *  reach a taking parameter, so no view of the caller's reaches into that object but
+ *  the ones the move itself ends, and the classes a callee wrote for it are inside that
+ *  reach. Any other type keeps the widest release
+ *  @params flow - The body being summarized
+ *  @params index - A parameter the record takes
+ *  @returns {bool} - True when the parameter was finished here */
+export func own_sum_take_bounded(flow: *SumFlow, index: int64) -> bool {
+    record: *OwnRec = (*flow).record
+    ot: *OwnTypes = (*(*flow).env).ot
+    tau: int64 = own_rec_param(record, index).ty
+    if tau < 0 || own_sum_type_unknown(ot, tau) || !is_bounded_type(ot, tau) { return false }
+    first: OwnParamRec = own_rec_param(record, index)
+    if !first.dest_result && !first.dest_released && !first.dest_unknown && vec_len(first.dest_params) == 0 { own_rec_add_dest(record, index, dest_released(), -1) }
+    parameter: OwnParamRec = own_rec_param(record, index)
+    if !parameter.dest_released && !parameter.dest_unknown && vec_len(parameter.dest_params) == 0 { return true }
+    own_rec_set_mutates(record, index)
+    // The reach of the object stands for every class a callee released through it, and
+    // for a class of unknown holder, which reads as releasing anything
+    own_rec_bound_releases(record, index, tau)
+    return true
+}
+
+// Whether a taken value's release stays inside the reach of its type: a managed pointer,
+// a struct, an enum, a tuple, or an array whose reach holds no future, thread, function
+// value, interface value, or raw pointer outside a std container's buffer, since
+// releasing one of those may run a task or a closure, or free memory no type names, and
+// whose own class is no raw or interface class. A bare string keeps the widest release,
+// since a view of one may name no holder the reach can find
+func is_bounded_type(ot: *OwnTypes, ty: int64) -> bool {
+    k: int64 = ty_get((*ot).ty, ty).kind
+    is_shaped: bool = k == tyk_ptr() || k == tyk_named() || k == tyk_tuple() || k == tyk_array()
+    if !is_shaped { return false }
+    seen: *Map<int64, int64> = alloc(map_new())
+    is_bounded: bool = reach_is_plain(ot, ty, seen)
+    map_free(seen)
+    free(seen)
+    return is_bounded
+}
+
+func reach_is_plain(ot: *OwnTypes, ty: int64, seen: *Map<int64, int64>) -> bool {
+    if ty < 0 || own_sum_type_unknown(ot, ty) { return false }
+    if map_has(seen, ty) { return true }
+    map_put(seen, ty, 1)
+    c: int64 = own_class(ot, ty)
+    if c == oc_unground() || c == oc_raw() || c == oc_func() || c == oc_view() { return false }
+    n: TyNode = ty_get((*ot).ty, ty)
+    if n.kind == tyk_future() || n.kind == tyk_thread() || n.kind == tyk_func() || n.kind == tyk_rawptr() { return false }
+    if n.kind == tyk_ptr() || n.kind == tyk_array() || n.kind == tyk_slice() { return reach_is_plain(ot, n.a, seen) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len {
+            if !reach_is_plain(ot, vec_get((*(*ot).ty).kids, n.off + i), seen) { return false }
+        }
+        return true
+    }
+    if n.kind != tyk_named() { return true }
+    // A std container's raw buffer is the row's to release, so its elements are the reach
+    is_row: bool = own_release_row(ot, ty_name((*ot).ty, ty)) > 0
+    members: *Vector<int64> = own_member_types(ot, ty_name((*ot).ty, ty))
+    for j in 0..vec_len(members) {
+        member: int64 = vec_get(members, j)
+        is_buffer: bool = is_row && member >= 0 && ty_get((*ot).ty, member).kind == tyk_rawptr()
+        if is_buffer && !reach_is_plain(ot, ty_get((*ot).ty, member).a, seen) { return false }
+        if !is_buffer && !reach_is_plain(ot, member, seen) { return false }
+    }
+    return true
 }
 
 /** Whether a returned view reads a parameter the body takes by a written move. The
