@@ -32,6 +32,9 @@ export struct OwnoSink {
     turns: int64,
     valued: *Map<string, bool>,
     sealed: *Map<int64, bool>,
+    // A manual body's refusal a checked caller reports, by index into diags: the
+    // sentence it reports, or "" for one that keeps its own and names the body
+    kinds: *Map<int64, string>,
 }
 
 /** An empty sink
@@ -41,7 +44,7 @@ export struct OwnoSink {
  *  @returns {*OwnoSink} - Nothing collected yet */
 export func owno_sink_new(files: *Vector<FileSrc>, module: *Ast, keep_std: bool) -> *OwnoSink {
     return alloc(OwnoSink { files: files, module: module, diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()),
-        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std, turns: owno_loop_turns(), valued: owno_valued_functions(module), sealed: alloc(map_new()) })
+        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std, turns: owno_loop_turns(), valued: owno_valued_functions(module), sealed: alloc(map_new()), kinds: alloc(map_new()) })
 }
 
 /** Records one call: which body makes it, and which callee it reaches
@@ -147,7 +150,15 @@ export func owno_findings(sink: *OwnoSink, result: *OwnSumModule) -> void {
         map_put((*sink).seen, key, 1)
         vec_push((*sink).diags, span_diag(finding.lo, finding.hi, msg))
         vec_push((*sink).fns, finding.function)
+        if is_boundary_finding(sink, finding) { map_put((*sink).kinds, vec_len((*sink).diags) - 1, "") }
     }
+}
+
+// A summary failure of a manual body is a caller's to report, but for the conformance
+// of a function value or an interface method, which manual code vouches for
+func is_boundary_finding(sink: *OwnoSink, finding: OwnSumFinding) -> bool {
+    if !owno_in_manual(sink, finding.lo) { return false }
+    return !str_eq(finding.rule, "V7") && !str_eq(finding.rule, "V7a") && !str_eq(finding.rule, "S6")
 }
 
 // How many returns share each cause of an undecided result
@@ -229,6 +240,14 @@ export func owno_in_inert(sink: *OwnoSink, lo: int64) -> bool {
     return file_is_inert_at((*sink).files, lo)
 }
 
+/** Whether an offset lies in a body on manual memory
+ *  @params sink - The module's sink
+ *  @params lo - The offset
+ *  @returns {bool} - true in a file that declares it or a func written manual */
+export func owno_in_manual(sink: *OwnoSink, lo: int64) -> bool {
+    return file_is_manual_at((*sink).files, lo)
+}
+
 func in_std(sink: *OwnoSink, lo: int64) -> bool {
     at: int64 = file_for_span((*sink).files, lo)
     return at >= 0 && vec_get((*sink).files, at).is_std
@@ -248,14 +267,24 @@ export func owno_finish(sink: *OwnoSink) -> *Vector<SpanDiagnostic> {
     for i in 0..vec_len((*sink).diags) {
         d: SpanDiagnostic = vec_get((*sink).diags, i)
         if is_std_root || !owno_in_inert(sink, d.lo) { keep(out, seen, d, is_cause_on); continue }
+        // A manual body's refusal reaches a caller only when it is a boundary one
+        if owno_in_manual(sink, d.lo) && !map_has((*sink).kinds, i) { continue }
+        sentence: string = unwrap_or(map_get((*sink).kinds, i), "")
         sites: *Vector<int64> = outer_calls(sink, vec_get((*sink).fns, i))
         for j in 0..vec_len(sites) {
             call: ExprNode = vec_get((*(*sink).module).exprs, vec_get(sites, j))
             where: string = owno_line((*sink).files, call.lo, d.lo)
-            keep(out, seen, span_diag(call.lo, call.hi, f"{d.msg} (in {owno_fn_name(vec_get((*sink).fns, i))} at {where})"), is_cause_on)
+            keep(out, seen, span_diag(call.lo, call.hi, moved_text(d.msg, sentence, owno_fn_name(vec_get((*sink).fns, i)), where)), is_cause_on)
         }
     }
     return out
+}
+
+// A refusal moved to a call names the body and line it came from; a boundary sentence
+// names the line itself
+func moved_text(msg: string, sentence: string, fn: string, where: string) -> string {
+    if str_len(sentence) == 0 { return f"{msg} (in {fn} at {where})" }
+    return replace_all(sentence, owno_where_mark(), where)
 }
 
 func keep(out: *Vector<SpanDiagnostic>, seen: *Map<string, int64>, d: SpanDiagnostic, is_cause_on: bool) -> void {
