@@ -1,0 +1,238 @@
+// tcraise: the must handle raise rules. A deferred call that hands back an error or a
+// Result, a statement that drops a Result or a value holding an error, an assignment over
+// an error nothing examined since its own block armed it, an await bound to one name, and
+// ignore() on a value that is neither an error nor a Result each lose an error, or hide
+// that one was lost, so each is refused by name. All of them run on the surface pass,
+// which owns the must handle rule; the ground pass judges none of them
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import tcstate
+@import tcscope
+@import tcown
+@import tcdiscard
+
+/** Refuses a deferred expression whose own value carries an error or a Result: the defer
+ *  runs at exit and nothing reads what it hands back. A call ended with .ignore() or
+ *  .check(...) is void and passes
+ *  @params tc - The surface checker
+ *  @params expr_id - The deferred expression
+ *  @params tyid - Its type */
+export func judge_deferred_value(tc: *TypeChecker, expr_id: int64, tyid: int64) -> void {
+    if (*tc).types_only || expr_id < 0 { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, expr_id)
+    mut noun: string = "expression"
+    if e.kind == xk_call() { noun = "call" }
+    if ty_get((*tc).ty, tyid).kind == tyk_error() {
+        tc_emit(tc, f"this deferred {noun}'s error is never handled; end the {noun} with .ignore() or .check(...)", e.lo, e.hi)
+        return
+    }
+    if is_result_ty(tc, tyid) {
+        tc_emit(tc, f"this deferred {noun}'s Result is never examined; end the {noun} with .ignore()", e.lo, e.hi)
+        return
+    }
+    if !ty_holds_error(tc, tyid) { return }
+    tc_emit(tc, f"this deferred {noun} returns a value that holds an error, and a defer never reads it; defer a function that handles the error itself", e.lo, e.hi)
+}
+
+/** Refuses an expression statement that drops a Result, or a value holding an error inside
+ *  a struct, an enum, or an array. A bare error and a tuple holding one are the older
+ *  rule's, which runs on both passes; this one widens it on the surface
+ *  @params tc - The surface checker
+ *  @params expr_id - The statement's expression
+ *  @params tyid - Its type */
+export func judge_dropped_value(tc: *TypeChecker, expr_id: int64, tyid: int64) -> void {
+    if (*tc).types_only { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, expr_id)
+    if is_result_ty(tc, tyid) {
+        tc_emit(tc, "this Result is dropped; bind it and match on it, or call ignore()", e.lo, e.hi)
+        return
+    }
+    if ty_has_error(tc, tyid) || !ty_holds_error(tc, tyid) { return }
+    tc_emit(tc, "this expression's error result is ignored; bind it and handle the error with exists, check, or ignore", e.lo, e.hi)
+}
+
+// Whether an expression is the empty error literal, error {}, which holds no error
+func is_empty_error_lit(tc: *TypeChecker, id: int64) -> bool {
+    if id < 0 { return false }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, id)
+    return e.kind == xk_struct_lit() && e.c == 0 && str_eq(ast_name(a, e.a), "error")
+}
+
+/** A binding an empty error literal initializes holds no error yet, so the overwrite rule
+ *  does not count it as armed: the canonical retry loop starts from one
+ *  @params tc - The surface checker
+ *  @params name - The binding
+ *  @params value_id - Its initializer */
+export func unarm_empty_error(tc: *TypeChecker, name: string, value_id: int64) -> void {
+    if (*tc).types_only || !is_empty_error_lit(tc, value_id) { return }
+    depth: int64 = err_scope_of(tc, name)
+    if depth >= 0 { note_err_arm(tc, name, depth, -1) }
+}
+
+// The depth of the scope whose error bindings hold a name, innermost first, or -1
+func err_scope_of(tc: *TypeChecker, name: string) -> int64 {
+    err_binds: *Vector<*Map<string, ErrBind>> = (*tc).err_binds
+    mut i: int64 = vec_len(err_binds) - 1
+    while i >= 0 {
+        if map_has(vec_get(err_binds, i), name) { return i }
+        i--
+    }
+    return -1
+}
+
+// Whether the error a binding holds was armed in the block being checked and nothing has
+// examined it since
+func is_armed_here(tc: *TypeChecker, name: string, depth: int64) -> bool {
+    none: ErrBind = ErrBind { lo: 0, hi: 0, pending: false }
+    eb: ErrBind = unwrap_or(map_get(vec_get((*tc).err_binds, depth), name), none)
+    if !eb.pending { return false }
+    arms: *Vector<*Map<string, int64>> = (*tc).err_arm_blocks
+    if depth >= vec_len(arms) { return false }
+    serial: int64 = unwrap_or(map_get(vec_get(arms, depth), name), -1)
+    return serial >= 0 && serial == current_block_serial(tc)
+}
+
+// The error binding a value reads whole, a plain name, or empty for any other value
+func error_name_of(tc: *TypeChecker, value_id: int64) -> string {
+    if value_id < 0 { return "" }
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind != xk_ident() { return "" }
+    return ast_name(a, e.a)
+}
+
+/** An assignment to an error binding, plain or destructuring: refused when the error the
+ *  binding holds was armed in this same block and nothing examined it since, since the
+ *  assignment loses it. An error binding the value names whole hands its obligation over
+ *  to the target, and the target is armed with the new error at the assignment, unless
+ *  the value is the empty error literal, which holds none
+ *  @params tc - The surface checker
+ *  @params name - The target binding
+ *  @params lo - The target's span start
+ *  @params hi - The target's span end
+ *  @params value_id - The value the target takes whole, or -1 for a member of a value */
+export func assign_error_target(tc: *TypeChecker, name: string, lo: int64, hi: int64, value_id: int64) -> void {
+    if (*tc).types_only || str_len(name) == 0 { return }
+    from: string = error_name_of(tc, value_id)
+    if str_len(from) > 0 && !str_eq(from, name) { mark_err_handled(tc, from) }
+    depth: int64 = err_scope_of(tc, name)
+    if depth < 0 { return }
+    isLost: bool = is_armed_here(tc, name, depth)
+    if isLost { tc_emit(tc, f"the error in '{name}' is overwritten before it is examined; handle it with exists, check, or ignore first", lo, hi) }
+    m: *Map<string, ErrBind> = vec_get((*tc).err_binds, depth)
+    if is_empty_error_lit(tc, value_id) {
+        // An empty error adds no obligation, and a refused overwrite was reported once
+        if isLost { map_put(m, name, ErrBind { lo: lo, hi: hi, pending: false }) }
+        note_err_arm(tc, name, depth, -1)
+        return
+    }
+    map_put(m, name, ErrBind { lo: lo, hi: hi, pending: true })
+    note_err_arm(tc, name, depth, current_block_serial(tc))
+}
+
+// Names for an awaited tuple's members in the advice: e for the error, v for a value, and
+// numbered when one name would stand for several
+func await_names(tc: *TypeChecker, tyid: int64) -> string {
+    n: TyNode = ty_get((*tc).ty, tyid)
+    mut errs: int64 = 0
+    for i in 0..n.len {
+        if ty_get((*tc).ty, vec_get((*(*tc).ty).kids, n.off + i)).kind == tyk_error() { errs++ }
+    }
+    values: int64 = n.len - errs
+    b: *StringBuilder = alloc(sb_new())
+    mut ei: int64 = 0
+    mut vi: int64 = 0
+    for i in 0..n.len {
+        if i > 0 { sb_push(b, ", ") }
+        if ty_get((*tc).ty, vec_get((*(*tc).ty).kids, n.off + i)).kind == tyk_error() {
+            ei++
+            sb_push(b, "e")
+            if errs > 1 { sb_push_int(b, ei) }
+        } else {
+            vi++
+            sb_push(b, "v")
+            if values > 1 { sb_push_int(b, vi) }
+        }
+    }
+    out: string = substring(sb_cstr(b), 0, sb_size(b))
+    sb_free(b)
+    free(b)
+    return out
+}
+
+/** Refuses an await bound to one name: the await yields the completer's error beside the
+ *  value, and a tuple future yields each member, so one name loses the error or binds a
+ *  tuple holding it whole. A lone _ is refused by its own rule
+ *  @params tc - The surface checker
+ *  @params b - The one binder
+ *  @params el - The future's element
+ *  @params lo - The await's span start
+ *  @params hi - The await's span end */
+export func judge_single_await(tc: *TypeChecker, b: BindNode, el: int64, lo: int64, hi: int64) -> void {
+    if (*tc).types_only || is_discard((*tc).ast, b.name) { return }
+    n: TyNode = ty_get((*tc).ty, el)
+    if n.kind == tyk_unknown() { return }
+    if n.kind == tyk_tuple() {
+        names: string = await_names(tc, el)
+        count: int64 = n.len
+        tc_emit(tc, f"await of this future yields {count} members; bind each, as in {names} := await f", lo, hi)
+        return
+    }
+    if n.kind == tyk_unit() {
+        tc_emit(tc, "await of a void future yields only the completer's error; bind it: _, e := await f", lo, hi)
+        return
+    }
+    tc_emit(tc, "await yields the completer's error too; bind it: v, e := await f", lo, hi)
+}
+
+/** Whether ignore() is called on std's Result, which it discards as it does an error
+ *  @params tc - The surface checker
+ *  @params enum_name - The receiver's enum
+ *  @params method - The method called
+ *  @returns {bool} - True for ignore() on a Result */
+export func is_result_ignore(tc: *TypeChecker, enum_name: string, method: string) -> bool {
+    if !str_eq(method, "ignore") { return false }
+    return map_has((*tc).std_results, enum_name) && map_has((*tc).enums, enum_name)
+}
+
+// Whether the receiver's type declares ignore itself, as a method of its own or its
+// interface's, which then answers the call
+func has_own_ignore(tc: *TypeChecker, recv_name: string) -> bool {
+    if str_len(recv_name) == 0 { return false }
+    key: string = sig_pair_key(recv_name, "ignore")
+    return map_has((*tc).method_params, key) || map_has((*tc).iface_method_params, key)
+}
+
+/** Judges ignore() where the built in discard answers it, on a receiver that is neither an
+ *  error nor a Result and declares no ignore of its own: there it discards nothing a
+ *  program must handle, so it hides an error dropped with a value that holds one, or does
+ *  nothing at all
+ *  @params tc - The surface checker
+ *  @params callee - The ignore field expression
+ *  @params base_ty - The receiver's type
+ *  @params recv_name - The receiver's named type or interface, or empty */
+export func judge_builtin_ignore(tc: *TypeChecker, callee: ExprNode, base_ty: int64, recv_name: string) -> void {
+    if (*tc).types_only || has_own_ignore(tc, recv_name) { return }
+    kind: int64 = ty_get((*tc).ty, base_ty).kind
+    if kind == tyk_unknown() || kind == tyk_error() || is_result_ty(tc, base_ty) { return }
+    tc_warn(tc, builtin_ignore_msg(tc, base_ty), callee.lo, callee.hi)
+}
+
+// The sentence for ignore() on a value that is neither an error nor a Result, naming the
+// value's type as the source spells it, and the error to handle when the value holds one
+func builtin_ignore_msg(tc: *TypeChecker, base_ty: int64) -> string {
+    spelled: string = ty_src((*tc).ty, base_ty)
+    if ty_holds_error(tc, base_ty) {
+        return f"ignore() discards an error or a Result, and this value is {spelled}, which holds an error; take the error out and handle it with exists, check, or ignore"
+    }
+    return f"ignore() discards an error or a Result, and this value is {spelled}; remove the call, or discard the value with _ where it is bound"
+}
