@@ -120,7 +120,8 @@ struct StringReader {
 | ------------------------------------------------------------- | ------------------------------------------------------------------ |
 | `stdin_reader() -> Reader`                                   | Descriptor 0, read directly rather than through the C stdin buffer. |
 | `fd_reader(fd: int64) -> Reader`                             | Any descriptor.                                                   |
-| `string_reader_new(s: string) -> StringReader`               | A cursor at offset 0 over `s`, measured once; build it with `alloc(string_reader_new(s))`. |
+| `string_reader_new(s: string) -> StringReader`               | A cursor at offset 0 over `s`, measured once, which takes `s`: hand it `move(s)`, `str_dup(s)`, or a literal, and build it with `alloc(string_reader_new(s))`. |
+| `string_reader_free(c: *StringReader)`                        | Frees the text the cursor took and leaves it empty; `free(c)` frees the cursor after. A cursor over a literal needs only `free(c)`. |
 | `string_reader(c: *StringReader) -> Reader`                  | Reads through the cursor, advancing it.                          |
 | `read_buf(r: Reader, buf: *void, cap: int64) -> (int64, error)` | Reads up to `cap` bytes; a count of 0 with an empty error is end of stream. |
 | `read_to_end(r: Reader) -> (string, error)`                  | Reads to end of stream into a fresh heap string the caller frees. |
