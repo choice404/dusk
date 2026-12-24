@@ -485,8 +485,9 @@ func srv_refuse(w: Writer, s: *Server, req: *Request, status: int64, text: strin
 }
 
 // The error a stream ends with once a request failed: none for a clean end, and otherwise
-// the wire error, after the refusal when a status is owed. A refusal that cannot be
-// written changes nothing, since the stream ends either way and the wire error is the cause
+// the wire error, which it takes, after the refusal when a status is owed. A refusal that
+// cannot be written changes nothing, since the stream ends either way and the wire error
+// is the cause
 func srv_end(w: Writer, s: *Server, req: *Request, status: int64, e: error) -> error {
     text: string = e.toString()
     if status == 0 && (text == "http: connection closed" || text == "http: timed out") {
@@ -494,24 +495,22 @@ func srv_end(w: Writer, s: *Server, req: *Request, status: int64, e: error) -> e
         return error {}
     }
     if status == 0 {
-        return e
+        return move(e)
     }
     we := srv_refuse(w, s, req, status, text)
     we.ignore()
-    return e
+    return move(e)
 }
 
-// Hands req to the handler and writes the response it returns, finished and then freed;
-// whether the stream stays open beside the write error. A handler's own Connection: close
+// Writes the response the handler returned for req, finished; whether the stream stays
+// open beside the write error, and the caller frees the response. asked is the keep alive
+// the request asked for, read before the handler ran. A handler's own Connection: close
 // ends the stream after its response. A status the wire cannot carry as a final response,
 // below 200 or past three digits, is answered as a 500 in its place and ends the stream
-func srv_exchange<C>(w: Writer, s: *Server, req: *Request, served: int64, ctx: C, handler: (*Request, C) -> *Response) -> (bool, error) {
-    mut keep: bool = srv_keep_alive(s, req, served)
-    resp: *Response = handler(req, ctx)
+func srv_exchange(w: Writer, s: *Server, req: *Request, asked: bool, resp: *Response) -> (bool, error) {
+    mut keep: bool = asked
     status: int64 = (*resp).status
     if status < 200 || status > 999 {
-        response_free(resp)
-        free(resp)
         // The handler's mistake is the cause, so a 500 that cannot be written changes nothing
         we := srv_refuse(w, s, req, 500, "http: bad handler status")
         we.ignore()
@@ -522,8 +521,6 @@ func srv_exchange<C>(w: Writer, s: *Server, req: *Request, served: int64, ctx: C
     }
     srv_finish(s, resp, keep, (*req).minor)
     we := srv_write(w, resp, (*req).method == "HEAD")
-    response_free(resp)
-    free(resp)
     return (keep, we)
 }
 
@@ -573,20 +570,26 @@ func srv_exchange<C>(w: Writer, s: *Server, req: *Request, served: int64, ctx: C
  *  free(c)
  *  free(s) */
 export func http_serve_stream<C>(s: *Server, r: Reader, w: Writer, ctx: C, handler: (*Request, C) -> *Response) -> (int64, error) {
-    b: *BufReader = bufreader_new(r, srv_buffer())
+    b: *BufReader = bufreader_new(move(r), srv_buffer())
     mut count: int64 = 0
     mut fail: error = error {}
     mut going: bool = true
     while going {
         req, status, e := srv_read_request(b, s, w, true)
         if e.exists() {
-            fail = srv_end(w, s, req, status, e)
+            fail = srv_end(w, s, req, status, move(e))
             going = false
         } else {
-            keep, we := srv_exchange(w, s, req, count, ctx, handler)
+            // The handler runs here, where the request is this loop's own, so the calls
+            // that write the answer are handed only the response it returned
+            asked: bool = srv_keep_alive(s, req, count)
+            resp: *Response = handler(req, ctx)
+            keep, we := srv_exchange(w, s, req, asked, resp)
+            response_free(resp)
+            free(resp)
             count++
             if we.exists() {
-                fail = we
+                fail = move(we)
                 going = false
             } else if !keep {
                 going = false
@@ -597,7 +600,7 @@ export func http_serve_stream<C>(s: *Server, r: Reader, w: Writer, ctx: C, handl
     }
     bufreader_free(b)
     free(b)
-    return (count, fail)
+    return (count, move(fail))
 }
 
 // Sets both socket timeouts to ms, so a peer that stops sending a request or stops
