@@ -11,6 +11,7 @@ On a `2.0.0-dev` build the default has not moved yet. `DUSK_OWN_DEFAULT=on` in t
 - [One line](#one-line)
 - [File by file](#file-by-file)
 - [The five common fixes](#the-five-common-fixes)
+- [Strings std.flags hands back](#strings-stdflags-hands-back)
 - [What still needs the line](#what-still-needs-the-line)
 
 ## One line
@@ -182,6 +183,36 @@ println(name)
 ```
 
 The other thread refusals read the same way: each names the value, the thread, and the join or the channel that makes it safe.
+
+## Strings std.flags hands back
+
+Through 1.17.3 a `Flags` kept the strings you handed it, your literals and the `argv` words, so the string `flag_get_str` or `flags_pos_at` handed back was your own and outlived `flags_free`. In 2.0 a `Flags` owns a copy of every string it keeps, and a getter hands back a view of that copy, which lasts until `flags_free`. A 1.x program that reads one after `flags_free` reads freed memory, and nothing at run time says so.
+
+The owner check refuses that read by name:
+
+```dusk
+name := flag_get_str(f, "name")
+flags_free(f)
+println(name)
+```
+
+```text
+error: 'name' views flag_get_str(f, "name"), and flags_free at line 2 may release it; read name before that, or copy it, as in str_dup(name) for a string
+```
+
+Copy the string with `str_dup` while the parser still holds it, and the copy is yours:
+
+```dusk
+name := str_dup(flag_get_str(f, "name"))
+flags_free(f)
+println(name)
+```
+
+A file under `@memory manual` and a `manual func` are not judged, so there the check cannot catch the read, and you look for it yourself: a string from `flag_get_str` or `flags_pos_at` read after `flags_free`. Run the program with `DUSK_HEAP_POISON=1` and the heap overwrites each block as it frees it, so a read like that prints poison in place of the old text:
+
+```sh
+DUSK_HEAP_POISON=1 dusk run main.dusk
+```
 
 ## What still needs the line
 
