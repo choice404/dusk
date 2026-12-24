@@ -386,3 +386,54 @@ export func gr_update_old(s: *GenFuncState, lhs: int64, p: Place) -> void {
     gr_release_old(s, lhs, p)
 }
 
+
+/** Zeroes what a failing try hands out of a binding this body owns, once the failure is
+ *  read and before the exit list releases the binding: the error, the whole Result, or
+ *  a tuple's error member, so the release of the binding leaves the result alone. The
+ *  success value of a named operand is a view of the binding, so the passing path moves
+ *  nothing, and an operand the plan classes a view, a static, or plain hands out nothing
+ *  this body releases. One inside a member of an owner is refused by name
+ *  @params s - The function state
+ *  @params id - The try expression
+ *  @params err_index - The tuple member that holds the error, or -1 for the whole value
+ *  @returns {void} - Emits the zero */
+export func gr_try_hand_out(s: *GenFuncState, id: int64, err_index: int64) -> void {
+    if !gr_on(s) { return }
+    a: *Ast = (*(*s).ctx).ast
+    operand: int64 = vec_get((*a).exprs, id).a
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    c: int64 = unwrap_or(map_get((*plan).expr, operand), rc_none())
+    if c != rc_owner_read() && c != rc_leaves() { return }
+    e: ExprNode = vec_get((*a).exprs, operand)
+    // A temporary's members are the try's own, released or handed out by its table
+    if e.kind != xk_ident() && c == rc_leaves() { return }
+    if e.kind != xk_ident() {
+        gr_fail_expr(s, operand, "automatic release does not lower a failing try that hands an error out of a member of a value this body owns yet")
+        return
+    }
+    found, lv := gs_lookup(s, ast_name(a, e.a))
+    if !found { return }
+    if c == rc_leaves() && !gr_error_leaf_owned(s, operand, lv.ty, err_index) { return }
+    if !gr_owns_slot(s, lv.op) {
+        gr_fail_expr(s, operand, "internal: automatic release and the release plan disagree on whether this try's operand is owned")
+        return
+    }
+    if err_index < 0 {
+        gr_zero(s, lv.ty, lv.op)
+        return
+    }
+    ctys: *CTyArena = genctx_ctys((*s).ctx)
+    gr_zero(s, cty_tuple_elem(ctys, lv.ty, err_index), field_ptr(s, lv.ty, lv.op, err_index))
+}
+
+// Whether the error leaf of a tuple operand whose classes are per leaf is read from an
+// owner; the leaves must be the tuple's members, one each
+func gr_error_leaf_owned(s: *GenFuncState, operand: int64, ty: int64, err_index: int64) -> bool {
+    leaves: *Vector<int64> = unwrap_or(map_get((*(*(*s).ctx).rel_plan).expr_leaves, operand), alloc(vec_new()))
+    members: int64 = vec_get(cty_nodes(genctx_ctys((*s).ctx)), ty).b
+    if err_index < 0 || vec_len(leaves) != members || err_index >= members {
+        gr_fail_expr(s, operand, "internal: the release plan's leaves of this try's operand do not match its members")
+        return false
+    }
+    return vec_get(leaves, err_index) == rc_owner_read()
+}
