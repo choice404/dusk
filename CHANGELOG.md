@@ -265,6 +265,7 @@ The awaiting branch.
 The tail's line.
 
 - The value a `match` arm or an `if` branch ends in names its own line in a fault, where it named the statement before it in the branch, and a fault later in a statement that holds an `if` or a `match` used as a value names that statement's line, where it named the last line of the branch lowered last, the branch not taken included. Every named fault takes the rule, an index, a dereference, a shift, and a division alike, and a `--heap-sites` report attributes an allocation the same way, a call in a branch's value naming its own line where it named the statement before it. Four examples' IR moves in a location string alone and no record's output changes, and the compiler's own IR does not move. `examples/fault_tail_line.dusk` faults in an arm's value, in a branch's value, and after a branch, each naming its line.
+- A `match` or an `if` used as a value whose branches each end in a void call, as a deferred one whose arms print, stores nothing into its value slot, where codegen wrote `store i64 , ptr` and clang refused the module, with and without the owner flags. `examples/defer_match_void.dusk` defers both forms, one over a temporary with an owning payload, and replays them at an early return and at the end.
 
 The frame view.
 
