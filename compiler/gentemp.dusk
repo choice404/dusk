@@ -40,6 +40,8 @@
 @import genstmt
 @import genexpr
 @import genexit
+@import genptr
+@import genplace
 @import ownplan
 
 /** Whether the body being lowered releases its temporaries. An async body's slots are
@@ -327,19 +329,76 @@ export func gt_set_reject(s: *GenFuncState, arg: int64, v: Val, added: string) -
     ctx: *GenCtx = (*s).ctx
     t: int64 = unwrap_or(map_get((*(*(*ctx).rel_plan).lowering).set_elements, arg), -1)
     if t < 0 || gg_kind(ctx, t) == rf_none() { return }
+    fb: *FuncBuilder = (*s).fb
+    dropped: string = next_tmp(fb)
+    op2(fb, dropped, "xor", "i1", added, "true")
+    gt_reject_unless(s, arg, t, v, dropped, "the element set_add did not keep")
+}
+
+// Releases v, of type t, on the path where dropped holds, the value a container's
+// insertion declined
+func gt_reject_unless(s: *GenFuncState, arg: int64, t: int64, v: Val, dropped: string, what: string) -> void {
+    ctx: *GenCtx = (*s).ctx
     ll: string = cty_ll(genctx_ctys(ctx), v.ty)
     if !str_eq(ll, gg_ll(ctx, t)) {
-        gr_fail_expr(s, arg, "internal: automatic release finds a set element whose value has the layout " + ll + " where its type has " + gg_ll(ctx, t))
+        gr_fail_expr(s, arg, "internal: automatic release finds a value a container declined whose layout is " + ll + " where its type has " + gg_ll(ctx, t))
         return
     }
     fb: *FuncBuilder = (*s).fb
     kept: int64 = fresh_label(fb)
-    dropped: int64 = fresh_label(fb)
-    br_cond(fb, added, branch_label(kept), branch_label(dropped))
-    place_label(fb, dropped)
-    gt_release_value(s, arg, t, v, "the element set_add did not keep")
+    released: int64 = fresh_label(fb)
+    br_cond(fb, dropped, branch_label(released), branch_label(kept))
+    place_label(fb, released)
+    gt_release_value(s, arg, t, v, what)
     br(fb, branch_label(kept))
     place_label(fb, kept)
+}
+
+/** The length of the map a map_put writes, read before the call when its key is an owned
+ *  value the map may decline, so the release can tell an overwrite from an insertion
+ *  @params s - The function state
+ *  @params arg - The key argument
+ *  @params m - The map pointer argument
+ *  @returns {string} - The length, empty when the key has nothing to release */
+export func gt_map_put_before(s: *GenFuncState, arg: int64, m: Val) -> string {
+    if !gr_on(s) || arg < 0 { return "" }
+    ctx: *GenCtx = (*s).ctx
+    t: int64 = unwrap_or(map_get((*(*(*ctx).rel_plan).lowering).set_elements, arg), -1)
+    if t < 0 || gg_kind(ctx, t) == rf_none() { return "" }
+    return gt_map_len(s, arg, m)
+}
+
+/** Releases the key a map_put did not keep: the length unchanged across the call means
+ *  the key was already in the map, which keeps its own key and overwrote only the value
+ *  @params s - The function state
+ *  @params arg - The key argument
+ *  @params key - The key's value
+ *  @params m - The map pointer argument
+ *  @params before - The length gt_map_put_before read, empty for none
+ *  @returns {void} - Emits the test and the release */
+export func gt_map_put_reject(s: *GenFuncState, arg: int64, key: Val, m: Val, before: string) -> void {
+    if str_len(before) == 0 { return }
+    after: string = gt_map_len(s, arg, m)
+    if str_len(after) == 0 { return }
+    fb: *FuncBuilder = (*s).fb
+    same: string = next_tmp(fb)
+    op2(fb, same, "icmp eq", "i64", after, before)
+    t: int64 = unwrap_or(map_get((*(*(*(*s).ctx).rel_plan).lowering).set_elements, arg), -1)
+    gt_reject_unless(s, arg, t, key, same, "the key map_put did not keep")
+}
+
+// The len field of the map a pointer argument names, through the generation check
+func gt_map_len(s: *GenFuncState, arg: int64, m: Val) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    n: CTyNode = vec_get(cty_nodes(c), m.ty)
+    mut index: int64 = -1
+    if n.kind == ctyk_ptr() { index = cty_struct_field(c, n.a, "len") }
+    if index < 0 {
+        gr_fail_expr(s, arg, "internal: automatic release finds a map_put whose map is not a pointer to a map")
+        return ""
+    }
+    data: string = fat_checked(s, m.op)
+    return gen_load_slot(s, cty_int(c, 64), field_ptr(s, n.a, data, index))
 }
 
 /** Releases a value no slot holds, through the glue of its type on a slot of its own
