@@ -18,8 +18,11 @@
 @import ownroot
 @import ownrec
 @import ownmode
+@import ownsumdata
+@import ownsumwalk
 @import ownodiag
 @import ownoread
+@import ownoview
 
 /** The way out an undecided result of a manual func adds to its sentence: owning
  *  vouches for the result, unless it is a tuple, which owning cannot mark
@@ -34,7 +37,7 @@ export func owno_owning_hint(files: *Vector<FileSrc>, module: *Ast, function: st
         f: FuncNode = vec_get((*module).funcs, i)
         if !str_eq(ast_name(module, f.name), function) { continue }
         if f.ret >= 0 && vec_get((*module).types, f.ret).kind == tk_tuple() { return "" }
-        return f"; or write 'manual owning func' to vouch that every return of {owno_fn_name(function)} is its caller's to release"
+        return f"; or write 'manual owning func' to vouch that every return of {owno_shown_fn(files, function)} is its caller's to release"
     }
     return ""
 }
@@ -64,14 +67,81 @@ export func owno_keep_boundary(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> bo
     if !owno_body_is_manual(ctx) { return false }
     name, ty := kept_param(ctx, value, leaf)
     if str_len(name) == 0 { return true }
-    fn: string = owno_fn_name((*ctx).node.name)
+    if is_part(ctx, value) {
+        keep_part(ctx, value, name)
+        return true
+    }
+    owno_keep_named(ctx, value, name, ty)
+    return true
+}
+
+// Whether a kept value is a part of what a parameter lends rather than the parameter
+// itself: a member or an element read off it, or a local that views it. A literal or a
+// call that holds the parameter is named by the parameter, which a move hands over
+func is_part(ctx: *OwnoCtx, value: int64) -> bool {
+    if owno_is_param(ctx, value) || owno_is_capture(ctx, value) { return false }
+    is_place, place := own_env_place((*ctx).env, value)
+    return is_place && str_len(place.root) > 0
+}
+
+// A kept part of a lent parameter, a member read through it or a value that views it,
+// whose fix moves the member out where a pointer reaches it, or stores a copy
+func keep_part(ctx: *OwnoCtx, value: int64, name: string) -> void {
+    fn: string = owno_boundary_fn(ctx)
+    text: string = owno_src(ctx, value)
+    copy: string = owno_copy_fix(ctx, value)
+    mut fix: string = f"store {copy}"
+    is_place, place := own_env_place((*ctx).env, value)
+    if is_place && vec_len(place.steps) > 0 && own_place_hops(place) > 0 { fix = f"write move({text}) there, which hands it over and zeroes it, or store {copy}" }
+    owno_boundary_report(ctx, value, f"{fn} keeps {text} ({owno_where_mark()}), which views '{name}', without taking it, so the caller would release a value {fn} still holds; {fix}")
+}
+
+/** Reports a lent parameter, named, that a manual body keeps without taking it: stored,
+ *  held on the heap, or collected
+ *  @params ctx - The body under judgment, on manual memory
+ *  @params at - Where the keep is written
+ *  @params name - The parameter as its function writes it
+ *  @params ty - Its type, or -1
+ *  @returns {void} - Reports the boundary refusal */
+export func owno_keep_named(ctx: *OwnoCtx, at: int64, name: string, ty: int64) -> void {
+    fn: string = owno_boundary_fn(ctx)
     mut copy: string = "an owned copy"
     if ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_str() { copy = f"str_dup({name})" }
-    msg: string = f"{fn} keeps '{name}' ({owno_where_mark()}) without taking it, so the caller would release a value {fn} still holds; write move({name}) there so callers hand it over, or store {copy}"
+    owno_boundary_report(ctx, at, f"{fn} keeps '{name}' ({owno_where_mark()}) without taking it, so the caller would release a value {fn} still holds; write move({name}) there so callers hand it over, or store {copy}")
+}
+
+/** The function a boundary sentence names: the body's own, or for a lambda on manual
+ *  memory the function written around it, whose checked callers lend what it captures
+ *  @params ctx - The body under judgment
+ *  @returns {string} - The name as the program writes it */
+export func owno_boundary_fn(ctx: *OwnoCtx) -> string {
+    if str_len((*ctx).outer) > 0 { return owno_shown_fn((*ctx).files, (*ctx).outer) }
+    return owno_shown_fn((*ctx).files, (*ctx).node.name)
+}
+
+/** One boundary refusal, recorded with the sentence its checked callers report and, in
+ *  a lambda, under the function around it, whose checked calls are the ones that reach it
+ *  @params ctx - The body under judgment, on manual memory
+ *  @params at - The refused expression
+ *  @params msg - The sentence, its line marked with owno_where_mark
+ *  @returns {bool} - true when the refusal is new */
+export func owno_boundary_report(ctx: *OwnoCtx, at: int64, msg: string) -> bool {
     before: int64 = vec_len((*ctx).diags)
-    owno_at(ctx, value, msg)
-    if vec_len((*ctx).diags) > before { map_put((*ctx).kinds, before, msg) }
+    owno_at(ctx, at, msg)
+    if vec_len((*ctx).diags) == before { return false }
+    map_put((*ctx).kinds, before, msg)
+    if str_len((*ctx).outer) > 0 { vec_set((*ctx).fns, before, (*ctx).outer) }
     return true
+}
+
+/** The lent parameter of the manual func around a lambda that one of the lambda's
+ *  captures reads, the parameter itself or a binding that views it
+ *  @params ctx - The lambda under judgment
+ *  @params key - The capture's key
+ *  @returns {string} - The parameter as the function writes it, "" for anything else */
+export func owno_capture_param(ctx: *OwnoCtx, key: string) -> string {
+    if str_len((*ctx).outer) == 0 { return "" }
+    return unwrap_or(map_get((*ctx).lent_captures, (*ctx).node.name + "|" + key), "")
 }
 
 /** Reports a value a manual body hands to a parameter that takes it while the value
@@ -89,11 +159,8 @@ export func owno_take_boundary(ctx: *OwnoCtx, value: int64, leaf: OwnMode, taker
     if !owno_body_is_manual(ctx) { return false }
     name: string = lent_param(ctx, value, leaf)
     if str_len(name) == 0 { return true }
-    fn: string = owno_fn_name((*ctx).node.name)
-    msg: string = f"{fn} hands {owno_subject(ctx, value)} ({owno_where_mark()}) to {taker}, but it views '{name}', which the caller of {fn} still owns and releases; {fix}"
-    before: int64 = vec_len((*ctx).diags)
-    owno_at(ctx, value, msg)
-    if vec_len((*ctx).diags) > before { map_put((*ctx).kinds, before, msg) }
+    fn: string = owno_boundary_fn(ctx)
+    owno_boundary_report(ctx, value, f"{fn} hands {owno_subject(ctx, value)} ({owno_where_mark()}) to {taker}, but it views '{name}', which the caller of {fn} still owns and releases; {fix}")
     return true
 }
 
@@ -107,33 +174,44 @@ export func owno_take_boundary(ctx: *OwnoCtx, value: int64, leaf: OwnMode, taker
 export func owno_owning_boundary(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> bool {
     name: string = lent_param(ctx, value, leaf)
     if str_len(name) == 0 { return false }
-    fn: string = owno_fn_name((*ctx).node.name)
-    msg: string = f"'{fn}' is marked owning, but this returns a view of '{name}' ({owno_where_mark()}), which the caller of {fn} still owns and releases, so the result would be released twice; return an owned copy, as in {owno_copy_fix(ctx, value)}, or remove the owning marker"
-    before: int64 = vec_len((*ctx).diags)
-    owno_at(ctx, value, msg)
-    if vec_len((*ctx).diags) > before { map_put((*ctx).kinds, before, msg) }
-    return vec_len((*ctx).diags) > before
+    fn: string = owno_boundary_fn(ctx)
+    return owno_boundary_report(ctx, value, f"'{fn}' is marked owning, but this returns a view of '{name}' ({owno_where_mark()}), which the caller of {fn} still owns and releases, so the result would be released twice; return an owned copy, as in {owno_copy_fix(ctx, value)}, or remove the owning marker")
 }
 
 // The name of the parameter a handed value is or views that the body's record does not
 // take; "" for a value that views only what the body owns or was handed over
 func lent_param(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> string {
-    names: *Vector<string> = (*ctx).node.names
-    mut index: int64 = -1
-    mut name: string = ""
-    if owno_is_param(ctx, value) {
-        name = owno_src(ctx, value)
-        for i in 0..vec_len(names) { if str_eq(vec_get(names, i), name) { index = i } }
-    }
+    if owno_is_param(ctx, value) { return param_name(ctx, key_index(ctx, value), owno_src(ctx, value), true) }
     for i in 0..vec_len(leaf.roots) {
         root: OwnRoot = vec_get(leaf.roots, i)
-        if str_len(name) > 0 || root.kind != rk_param() { continue }
-        index = root.idx
-        name = root.name
-        if index >= 0 && index < vec_len(names) { name = vec_get(names, index) }
+        if root.kind == rk_param() { return param_name(ctx, root.idx, root.name, true) }
     }
-    if str_len(name) == 0 || is_taken(ctx, index) { return "" }
-    return name
+    return ""
+}
+
+// The written name of the parameter at index, or the fallback past the names; "" for one
+// the record takes when asked. In a lambda on manual memory its own parameters are a
+// function value's, which manual code vouches for, and a capture names the lent
+// parameter of the function around it that the capture reads
+func param_name(ctx: *OwnoCtx, index: int64, fallback: string, is_take_checked: bool) -> string {
+    node: OwnSumNode = (*ctx).node
+    if node.lambda_id >= 0 && str_len((*ctx).outer) > 0 {
+        if index < node.written_count || index >= vec_len(node.keys) { return "" }
+        return owno_capture_param(ctx, vec_get(node.keys, index))
+    }
+    if index < 0 || index >= vec_len(node.names) { return fallback }
+    if is_take_checked && is_taken(ctx, index) { return "" }
+    return vec_get(node.names, index)
+}
+
+// The position of the parameter an identifier names among the body's keys, -1 for none
+func key_index(ctx: *OwnoCtx, id: int64) -> int64 {
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    keys: *Vector<string> = (*ctx).node.keys
+    for i in 0..vec_len(keys) {
+        if str_eq(vec_get(keys, i), key) { return i }
+    }
+    return -1
 }
 
 // Whether the record of the body under judgment takes parameter index
@@ -149,14 +227,96 @@ func is_taken(ctx: *OwnoCtx, index: int64) -> bool {
 // The name and type of the lent parameter a kept value is or views; "" for a value
 // that views only what the body itself owns
 func kept_param(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> (string, int64) {
-    if owno_is_param(ctx, value) { return (owno_src(ctx, value), owno_ty(ctx, value)) }
+    if owno_is_param(ctx, value) { return (param_name(ctx, key_index(ctx, value), owno_src(ctx, value), false), owno_ty(ctx, value)) }
     for i in 0..vec_len(leaf.roots) {
         root: OwnRoot = vec_get(leaf.roots, i)
         if root.kind != rk_param() { continue }
-        if root.idx >= 0 && root.idx < vec_len((*ctx).node.names) { return (vec_get((*ctx).node.names, root.idx), vec_get((*ctx).node.types, root.idx)) }
-        return (root.name, -1)
+        mut ty: int64 = -1
+        if root.idx >= 0 && root.idx < vec_len((*ctx).node.types) { ty = vec_get((*ctx).node.types, root.idx) }
+        return (param_name(ctx, root.idx, root.name, false), ty)
     }
     return ("", -1)
+}
+
+/** Records, for each lambda a manual func holds, the function around it and the lent
+ *  parameter of that function each capture reads: the parameter itself, or a binding
+ *  that views one where it is introduced. Every function is judged before any lambda,
+ *  so a lambda's judgment finds what its function recorded
+ *  @params ctx - The manual func under judgment
+ *  @params events - Its walk events, its lambdas' included
+ *  @params outer - Each lambda's function, filled here
+ *  @returns {void} - Fills outer and the context's lent_captures */
+export func owno_note_lambdas(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>, outer: *Map<string, string>) -> void {
+    node: OwnSumNode = (*ctx).node
+    if node.lambda_id >= 0 || !owno_body_is_manual(ctx) { return }
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_lambda() { continue }
+        lambda_name: string = own_sum_lambda_key(event.id)
+        map_put(outer, lambda_name, node.name)
+        keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, event.id), own_dset_empty())
+        for j in 0..vec_len(keys) {
+            name: string = captured_param(ctx, vec_get(keys, j))
+            if str_len(name) > 0 { map_put((*ctx).lent_captures, lambda_name + "|" + vec_get(keys, j), name) }
+        }
+    }
+}
+
+// The lent parameter a capture of one of the function's bindings reads, "" when the
+// binding is the function's own or a parameter its record takes
+func captured_param(ctx: *OwnoCtx, key: string) -> string {
+    node: OwnSumNode = (*ctx).node
+    for i in 0..node.written_count {
+        if !str_eq(vec_get(node.keys, i), key) { continue }
+        if is_taken(ctx, i) { return "" }
+        return vec_get(node.names, i)
+    }
+    modes: *Vector<OwnMode> = owno_binding_modes(ctx, key)
+    for i in 0..vec_len(modes) {
+        m: OwnMode = vec_get(modes, i)
+        if m.kind != om_borrowed() { continue }
+        name: string = lent_root(ctx, m)
+        if str_len(name) > 0 { return name }
+    }
+    return ""
+}
+
+/** Every mode a binding is declared or assigned with in the body, for a judgment made
+ *  once for the whole body rather than where the walk stands
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @returns {*Vector<OwnMode>} - The modes, none for a binding the summary never bound */
+export func owno_binding_modes(ctx: *OwnoCtx, key: string) -> *Vector<OwnMode> {
+    out: *Vector<OwnMode> = alloc(vec_new())
+    // Reads the declared mode: a judgment of the whole body joins the declaration with every assignment below
+    match owno_declared_mode(ctx, key) {
+        Some(m) => { vec_push(out, m) }
+        None => {}
+    }
+    match map_get((*ctx).assigns, key) {
+        Some(targets) => {
+            for i in 0..vec_len(targets) {
+                // Reads the declared mode: each whole assignment's mode, joined with the declaration above
+                match owno_assigned_mode(ctx, vec_get(targets, i)) {
+                    Some(m) => { vec_push(out, m) }
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    return out
+}
+
+// The first parameter a view is rooted at that the record does not take, "" for none
+func lent_root(ctx: *OwnoCtx, m: OwnMode) -> string {
+    node: OwnSumNode = (*ctx).node
+    for i in 0..vec_len(m.roots) {
+        root: OwnRoot = vec_get(m.roots, i)
+        if root.kind != rk_param() || root.idx < 0 || root.idx >= node.written_count { continue }
+        if !is_taken(ctx, root.idx) { return vec_get(node.names, root.idx) }
+    }
+    return ""
 }
 
 /** Where a boundary sentence names the line of the keep, filled in per checked call

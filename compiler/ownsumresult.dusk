@@ -196,6 +196,7 @@ func return_leaf(flow: *SumFlow, source: ExitSource, tree: OwnModeTree, index: i
     if mode.kind == om_borrowed() { return_view(flow, source, index, mode) }
     else { own_rec_join_result_mode((*flow).record, index, mode.kind) }
     if mode.kind == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
+    if mode.kind == om_refused() { vouched_mixed(flow, id, value) }
     if mode.share == sh_shared() || mode.share == sh_arrived() { own_rec_set_shared_result((*flow).record, index) }
     for j in 0..vec_len(value.allocators) { own_rec_add_allocs_from((*flow).record, index, vec_get(value.allocators, j)) }
     if own_rec_result((*flow).record, index).mode == om_refused() { own_sum_finding((*flow).effects, "S2", id) }
@@ -239,12 +240,34 @@ func return_view(flow: *SumFlow, source: ExitSource, index: int64, mode: OwnMode
         own_rec_add_result_view((*flow).record, index, own_sum_bound_path(route.path), route.is_near)
         if !vec_contains(routed, route.path.param) { vec_push(routed, route.path.param) }
     }
+    is_lazy: bool = holds_lazy_mint(flow, id, 0)
     for j in 0..vec_len(value.params) {
         parameter: int64 = vec_get(value.params, j)
         if vec_contains(routed, parameter) { continue }
+        // A lazy closure of the library holds what it captures as the argument itself
+        if is_lazy { own_rec_add_result_view((*flow).record, index, own_near_path(parameter, alloc(vec_new()), false), true); continue }
         // Missing routes widen provenance; they never remove a source
         own_rec_add_result_view((*flow).record, index, own_sum_unknown_path(parameter, own_sum_far_kind((*(*flow).env).ot, own_rec_result((*flow).record, index).ty)), false)
     }
+}
+
+// Whether a returned value holds, as itself or a literal's member, a collected closure
+// a library body mints over what it captures. Such a closure copies each capture whole
+// into its environment, so what the result views is each captured argument itself, at
+// no hop: a literal argument leaves it static, and a lent one is viewed as it is lent
+func holds_lazy_mint(flow: *SumFlow, id: int64, depth: int64) -> bool {
+    if id < 0 || depth > 4 { return false }
+    module: *Ast = (*(*flow).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_collect() { return map_has((*(*flow).env).lazy_mints, id) }
+    if s != xs_struct() { return false }
+    mut i: int64 = 0
+    while i < e.c {
+        if holds_lazy_mint(flow, vec_get((*module).kids, e.b + i + 1), depth + 1) { return true }
+        i = i + 2
+    }
+    return false
 }
 
 func result_origin(flow: *SumFlow, id: int64, path: string) -> OwnSumValue {
@@ -294,6 +317,22 @@ func vouch_owned(flow: *SumFlow) -> void {
         if !str_eq(rule, "S2") && !str_eq(rule, "V4") { vec_push(kept, vec_get(findings, j)) }
     }
     (*(*flow).effects).findings = kept
+}
+
+// An undecided return of a manual func written owning that derives from a parameter the
+// body does not take is no promise the body can keep: one path may hand back the
+// caller's own value, which the caller would release a second time, so the return is
+// refused as M4, naming the parameter, a refusal the checked callers report
+func vouched_mixed(flow: *SumFlow, id: int64, value: OwnSumValue) -> void {
+    node: OwnSumNode = (*flow).node
+    if node.function_id < 0 || !map_has((*(*flow).env).vouched, node.function_id) { return }
+    for i in 0..vec_len(value.params) {
+        index: int64 = vec_get(value.params, i)
+        if index < 0 || index >= node.written_count || vec_contains(value.taken, index) { continue }
+        if own_rec_param((*flow).record, index).take || own_sum_written_take(flow, index) { continue }
+        own_sum_finding_detail((*flow).effects, "M4", id, vec_get(node.names, index))
+        return
+    }
 }
 
 func needs_normalization(record: *OwnRec) -> bool {

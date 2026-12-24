@@ -9,11 +9,14 @@
 @import ownclass
 @import ownrec
 @import ownmode
+@import ownroot
 @import ownsumdata
 @import ownsumwalk
 @import ownodiag
 @import ownoview
 @import ownohanded
+@import ownoread
+@import ownoboundary
 
 // A collected closure lives on the collected heap past the body that makes it, so what
 // it captures must be its own: a value it copies, a value with no release to run, or an
@@ -21,14 +24,20 @@
 // not take or a binding that views another owner, is released by its owner while the
 // closure may still run, so a later call of the closure reads storage that is gone
 
-/** Refuses a collected closure that captures a value its body only borrows
+/** Refuses a collected closure that captures a value its body only borrows, and a
+ *  collected value that is a view or a copy of a named owner. In a body on manual memory
+ *  a lent parameter collected either way is a keep its checked callers refuse
  *  @params ctx - The body under judgment
  *  @params id - The collector<T>(...) expression
- *  @returns {void} - Reports one refusal per closure */
+ *  @returns {void} - Reports one refusal per mint */
 export func owno_mint_captures(ctx: *OwnoCtx, id: int64) -> void {
     module: *Ast = (*(*ctx).env).ast
     e: ExprNode = vec_get((*module).exprs, id)
-    if e.b < 0 || vec_get((*module).exprs, e.b).kind != xk_lambda() { return }
+    if e.b < 0 { return }
+    if vec_get((*module).exprs, e.b).kind != xk_lambda() {
+        if !is_slice_mint(ctx, id) { owno_mint_value(ctx, e.b) }
+        return
+    }
     keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, e.b), own_dset_empty())
     for i in 0..vec_len(keys) {
         key: string = vec_get(keys, i)
@@ -36,9 +45,71 @@ export func owno_mint_captures(ctx: *OwnoCtx, id: int64) -> void {
         if ty < 0 || is_glue_free((*(*ctx).env).ot, ty, 0) { continue }
         how: int64 = lent_kind(ctx, key)
         if how == 0 { continue }
+        if owno_body_is_manual(ctx) {
+            if mint_boundary(ctx, e.b, key, how, ty) { return }
+            continue
+        }
         owno_at(ctx, e.b, refusal(ctx, key, how, ty))
         return
     }
+}
+
+// In a body on manual memory a closure that captures a lent parameter keeps it past the
+// call, which its checked callers refuse; a capture of a lambda's body names the
+// parameter of the manual func around it that the capture reads
+func mint_boundary(ctx: *OwnoCtx, lambda_id: int64, key: string, how: int64, ty: int64) -> bool {
+    if how == 1 { owno_keep_named(ctx, lambda_id, owno_name(key), ty); return true }
+    if how != 3 { return false }
+    name: string = owno_capture_param(ctx, key)
+    if str_len(name) == 0 { return false }
+    owno_keep_named(ctx, lambda_id, name, ty)
+    return true
+}
+
+// A value collected whole lives in a cell the collector owns past this body, so it must
+// be the cell's own: a view is released by its owner while the cell is still read, and a
+// named owner would be released by its binding while the cell still holds it
+func owno_mint_value(ctx: *OwnoCtx, operand: int64) -> void {
+    if !owno_typed(ctx, operand) || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, operand)) { return }
+    is_view, leaf := owno_borrowed_leaf(ctx, operand)
+    if is_view {
+        if owno_keep_boundary(ctx, operand, leaf) { return }
+        owno_at(ctx, operand, mint_view_refusal(ctx, operand, leaf))
+        return
+    }
+    if owno_body_is_manual(ctx) { return }
+    named: string = owno_named_owner(ctx, operand)
+    if str_len(named) == 0 { return }
+    owno_at(ctx, operand, f"collecting '{named}' would copy the owner into a collected cell, and '{named}' would still release it while the cell is read; pass move({named}), or {owno_keep_fix(ctx, operand, named)}")
+}
+
+// A slice mint, collector<U[]>(e), copies the backing onto the collected heap, which
+// severs the cell from the source a view or an owner names
+func is_slice_mint(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    if t < 0 { return false }
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    n: TyNode = ty_get(arena, t)
+    return n.kind == tyk_collector() && n.a >= 0 && ty_get(arena, n.a).kind == tyk_slice()
+}
+
+func mint_view_refusal(ctx: *OwnoCtx, operand: int64, leaf: OwnMode) -> string {
+    text: string = owno_src(ctx, operand)
+    copy: string = owno_copy_fix(ctx, operand)
+    if owno_is_param(ctx, operand) {
+        return f"cannot collect '{text}': this function only borrows {text} from its caller, which may release it while the collected cell is still read; take it, as in k := move({text}), and collect k, so each caller hands it over with move(...), or collect {copy}"
+    }
+    views: string = owno_views_text(leaf)
+    if views_lent(leaf) { return f"cannot collect {text}: it views {views}, which this function borrows from its caller, and the caller may release it while the collected cell is still read; collect {copy}" }
+    return f"cannot collect {text}: it views {views}, which is released while the collected cell is still read; collect {copy}, or move the owner"
+}
+
+// Whether a view reads storage a parameter reaches, which its caller releases
+func views_lent(m: OwnMode) -> bool {
+    for i in 0..vec_len(m.roots) {
+        if vec_get(m.roots, i).kind == rk_param() { return true }
+    }
+    return false
 }
 
 // The type of a capture, read where the lambda's body names it, -1 when it names none

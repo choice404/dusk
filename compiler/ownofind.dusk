@@ -37,6 +37,14 @@ export struct OwnoSink {
     // sentence it reports, or "" for one that keeps its own and names the body
     kinds: *Map<int64, string>,
     view_params: *Map<string, bool>,
+    // Each lambda on manual memory's function written around it, and the lent parameter
+    // of that function each of its captures reads, by lambda|key
+    outer: *Map<string, string>,
+    lent_captures: *Map<string, string>,
+    // A manual body's conformance refusal its checked uses report rather than its calls,
+    // by index into diags: value#name for a function used as a value, or the dispatch
+    // key of the interface method it implements
+    relays: *Map<int64, string>,
 }
 
 /** An empty sink
@@ -46,7 +54,7 @@ export struct OwnoSink {
  *  @returns {*OwnoSink} - Nothing collected yet */
 export func owno_sink_new(files: *Vector<FileSrc>, module: *Ast, keep_std: bool) -> *OwnoSink {
     return alloc(OwnoSink { files: files, module: module, diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()),
-        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std, turns: owno_loop_turns(), valued: owno_valued_functions(module), sealed: alloc(map_new()), kinds: alloc(map_new()), view_params: alloc(map_new()) })
+        callers: alloc(map_new()), owners: alloc(map_new()), spans: alloc(map_new()), details: alloc(map_new()), keep_std: keep_std, turns: owno_loop_turns(), valued: owno_valued_functions(module), sealed: alloc(map_new()), kinds: alloc(map_new()), view_params: alloc(map_new()), outer: alloc(map_new()), lent_captures: alloc(map_new()), relays: alloc(map_new()) })
 }
 
 /** Records one call: which body makes it, and which callee it reaches
@@ -154,7 +162,15 @@ export func owno_findings(sink: *OwnoSink, result: *OwnSumModule) -> void {
         map_put((*sink).seen, key, 1)
         vec_push((*sink).diags, span_diag(finding.lo, finding.hi, msg))
         vec_push((*sink).fns, finding.function)
-        if is_boundary_finding(sink, finding) { map_put((*sink).kinds, vec_len((*sink).diags) - 1, "") }
+        // A release through a copy names its own line; any other names the body's
+        mut sentence: string = ""
+        if str_eq(finding.rule, "M3") || str_eq(finding.rule, "M4") { sentence = msg }
+        if is_boundary_finding(sink, finding) { map_put((*sink).kinds, vec_len((*sink).diags) - 1, sentence) }
+        relay: string = owno_relay_key(sink, (*result).graph, finding)
+        if str_len(relay) > 0 {
+            map_put((*sink).kinds, vec_len((*sink).diags) - 1, "")
+            map_put((*sink).relays, vec_len((*sink).diags) - 1, relay)
+        }
     }
 }
 
@@ -173,6 +189,49 @@ func is_judged_return(sink: *OwnoSink, finding: OwnSumFinding) -> bool {
 func is_boundary_finding(sink: *OwnoSink, finding: OwnSumFinding) -> bool {
     if !owno_in_manual(sink, finding.lo) { return false }
     return !str_eq(finding.rule, "V7") && !str_eq(finding.rule, "V7a") && !str_eq(finding.rule, "S6")
+}
+
+// The uses that report a conformance refusal of a manual body: a function value made of
+// it in checked code, or a checked call through the interface whose method it is. A
+// lambda written in manual code is a function value manual code made, which it vouches
+// for; "" for any finding its calls report or none does
+func owno_relay_key(sink: *OwnoSink, graph: *OwnSumGraph, finding: OwnSumFinding) -> string {
+    if !owno_in_manual(sink, finding.lo) || !map_has((*graph).indices, finding.function) { return "" }
+    if !str_eq(finding.rule, "V7") && !str_eq(finding.rule, "V7a") { return "" }
+    node: OwnSumNode = vec_get((*graph).nodes, unwrap_or(map_get((*graph).indices, finding.function), 0))
+    if node.lambda_id >= 0 || node.function_id < 0 { return "" }
+    if str_len(node.receiver) == 0 { return "value#" + node.name }
+    return dispatch_key((*sink).module, node)
+}
+
+// The key a call through an interface reaches a method by, Iface.method#dispatch, for
+// the interface the method's impl implements, or "" for an impl of the type itself
+func dispatch_key(module: *Ast, node: OwnSumNode) -> string {
+    for i in 0..vec_len((*module).impls) {
+        implementation: ImplNode = vec_get((*module).impls, i)
+        if implementation.iface < 0 || !str_eq(ast_name(module, implementation.ty), node.receiver) { continue }
+        for k in 0..implementation.methods_len {
+            if vec_get((*module).kids, implementation.methods_off + k) != node.function_id { continue }
+            method: string = ast_name(module, vec_get((*module).funcs, node.function_id).name)
+            return own_sum_method_key(ast_name(module, implementation.iface), method) + "#dispatch"
+        }
+    }
+    return ""
+}
+
+/** Records a function named as a value, rather than called, where it is named, so a
+ *  conformance refusal of a manual body reaches the checked code that made the value
+ *  @params sink - The module's sink
+ *  @params id - The identifier
+ *  @params name - The function it names
+ *  @returns {void} - Adds the use under value#name */
+export func owno_note_value(sink: *OwnoSink, id: int64, name: string) -> void {
+    key: string = "value#" + name
+    if !map_has((*sink).callers, key) { map_put((*sink).callers, key, alloc(vec_new())) }
+    match map_get((*sink).callers, key) {
+        Some(uses) => { vec_push(uses, id) }
+        None => {}
+    }
 }
 
 // How many returns share each cause of an undecided result
@@ -210,7 +269,7 @@ func frame_text(sink: *OwnoSink, finding: OwnSumFinding, name: string, text: str
 }
 
 func finding_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
-    name: string = owno_fn_name(finding.function)
+    name: string = owno_shown_fn((*sink).files, finding.function)
     text: string = owno_span_text((*sink).files, finding.lo, finding.hi)
     rule: string = finding.rule
     if str_eq(rule, "S2") { return result_text(sink, finding, name) + owno_owning_hint((*sink).files, (*sink).module, finding.function, finding.lo) }
@@ -220,6 +279,8 @@ func finding_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
     if str_eq(rule, "V7a") { return f"'{name}' writes an inline resource member of self, and a call through its interface runs it on the interface's copy of the value, releasing memory the source still owns; keep the member behind a pointer field, or move the method to an impl of the type itself" }
     if str_eq(rule, "S6") { return "a method borrows self; write a function that takes the value" }
     if str_eq(rule, "G1") { return copies_text(sink, finding) }
+    if str_eq(rule, "M3") { return copy_release_text(finding, name, text) }
+    if str_eq(rule, "M4") { return f"'{name}' is marked owning, but this return ({owno_where_mark()}) joins a view of '{finding.detail}' with an owned value, on another path or in another member, and the caller of {name} still owns '{finding.detail}', so releasing the result would release that view a second time; return an owned copy in each place, as in str_dup(...), or remove the owning marker" }
     return f"'{name}' breaks an ownership rule its summary cannot state; rewrite {text} so that every value it hands on has one owner"
 }
 
@@ -240,6 +301,18 @@ func conform_text(finding: OwnSumFinding, name: string) -> string {
         return "this lambda becomes a function value, so it must borrow every parameter, keep no view of one, and return the same kind of value on every path, owned or a view of what it was handed; borrow the parameter rather than taking it, or return an owned copy, as in str_dup(...), on every path"
     }
     return f"'{name}' is used as a function value or an interface method, so it must borrow every parameter, keep no view of one, and return the same kind of value on every path, owned or a view of what it was handed; borrow the parameter rather than taking it, or return an owned copy, as in str_dup(...), on every path"
+}
+
+// A body on manual memory frees or moves out a local that views a parameter's value,
+// which the caller still owns; detail is the verb and the parameter, free|b
+func copy_release_text(finding: OwnSumFinding, name: string, text: string) -> string {
+    cut: int64 = str_find(finding.detail, "|")
+    verb: string = substring(finding.detail, 0, cut)
+    param: string = substring(finding.detail, cut + 1, str_len(finding.detail))
+    head: string = f"which views what '{param}' holds, but the caller of {name} still owns '{param}' and releases that again"
+    where: string = owno_where_mark()
+    if str_eq(verb, "move") { return f"{name} moves out {text} ({where}), {head}; move it where '{param}' holds it, which zeroes it there or takes '{param}' from the caller, or move a copy of your own" }
+    return f"{name} frees {text} ({where}), {head}; free it where '{param}' holds it, or take it from there with move(...) first, which zeroes it there or takes '{param}' from the caller, or free a copy of your own"
 }
 
 func copies_text(sink: *OwnoSink, finding: OwnSumFinding) -> string {
@@ -287,11 +360,11 @@ export func owno_finish(sink: *OwnoSink) -> *Vector<SpanDiagnostic> {
         // A manual body's refusal reaches a caller only when it is a boundary one
         if owno_in_manual(sink, d.lo) && !map_has((*sink).kinds, i) { continue }
         sentence: string = unwrap_or(map_get((*sink).kinds, i), "")
-        sites: *Vector<int64> = outer_calls(sink, vec_get((*sink).fns, i))
+        sites: *Vector<int64> = outer_calls(sink, unwrap_or(map_get((*sink).relays, i), vec_get((*sink).fns, i)))
         for j in 0..vec_len(sites) {
             call: ExprNode = vec_get((*(*sink).module).exprs, vec_get(sites, j))
             where: string = owno_line((*sink).files, call.lo, d.lo)
-            keep(out, seen, span_diag(call.lo, call.hi, moved_text(d.msg, sentence, owno_fn_name(vec_get((*sink).fns, i)), where)), is_cause_on)
+            keep(out, seen, span_diag(call.lo, call.hi, moved_text(d.msg, sentence, owno_shown_fn((*sink).files, vec_get((*sink).fns, i)), where)), is_cause_on)
         }
     }
     return out

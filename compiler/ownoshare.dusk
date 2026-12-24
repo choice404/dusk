@@ -1,0 +1,243 @@
+// ownoshare: a body on manual memory that hands its caller one value twice. A local
+// owner the body stores where a parameter reaches, (*box).text = text, or hands to a
+// callee that keeps it there, and returns as well, reaches the caller once through what
+// it lent and once as the result, and the caller releases it at both. Neither the store
+// nor a move of the name zeroes the binding there, so the refusal is the checked
+// callers': each reports the return
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownsumidentity
+@import ownodiag
+@import ownoview
+@import ownoboundary
+
+/** Refuses a return of a body on manual memory that hands back a local owner the body
+ *  also stored where one of its parameters reaches
+ *  @params ctx - The function under judgment, its returns collected
+ *  @params events - Its walk events
+ *  @returns {void} - Reports the first such return as a boundary refusal */
+export func owno_shared_returns(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>) -> void {
+    if (*ctx).node.lambda_id >= 0 || vec_len((*ctx).returns) == 0 || !owno_body_is_manual(ctx) { return }
+    stored: *Map<string, string> = alloc(map_new())
+    values: *Map<string, *Vector<int64>> = alloc(map_new())
+    note_writes(ctx, events, stored, values)
+    if map_len(stored) == 0 { return }
+    for i in 0..vec_len((*ctx).returns) {
+        r: int64 = vec_get((*ctx).returns, i)
+        key: string = returned_owner(ctx, r, stored, values, 0)
+        if str_len(key) == 0 { continue }
+        name: string = owno_name(key)
+        param: string = unwrap_or(map_get(stored, key), "")
+        fn: string = owno_boundary_fn(ctx)
+        mut copy: string = "an owned copy"
+        if owno_is_string(ctx, r) { copy = f"str_dup({name})" }
+        owno_boundary_report(ctx, r, f"{fn} stores '{name}' where '{param}' reaches it and also returns it ({owno_where_mark()}), so the caller of {fn} holds the one value twice and releases it twice; return {copy}, or store move({name}) and return a value of its own")
+        return
+    }
+}
+
+// Each local owner the body stores where a parameter reaches, with that parameter, and
+// what each local is assigned, outside the lambdas the body holds
+func note_writes(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    mut depth: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { depth++ }
+        if event.kind == ev_leave_lambda() { depth-- }
+        if depth > 0 { continue }
+        if event.kind == ev_leave_expr() && own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() { note_handed(ctx, event.id, stored) }
+        if event.kind != ev_leave_stmt() { continue }
+        statement: StmtNode = vec_get((*module).stmts, event.id)
+        if statement.kind == sk_assign() { note_assignment(ctx, statement.a, statement.b, stored, values) }
+        if statement.kind == sk_dassign() { note_destructure(ctx, statement, stored, values) }
+    }
+}
+
+// A destructuring assignment writes each target with the member of the tuple written
+// beside it; a tuple no literal spells names no member the walk can follow
+func note_destructure(ctx: *OwnoCtx, statement: StmtNode, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    value: ExprNode = vec_get((*module).exprs, statement.a)
+    if own_expr_shape(value.kind) != xs_tuple() { return }
+    for i in 0..statement.c {
+        if i >= value.b { return }
+        note_assignment(ctx, vec_get((*module).kids, statement.b + i), vec_get((*module).kids, value.a + i), stored, values)
+    }
+}
+
+func note_assignment(ctx: *OwnoCtx, target: int64, value: int64, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    if own_expr_shape(vec_get((*module).exprs, target).kind) == xs_ident() {
+        key: string = unwrap_or(map_get((*(*ctx).env).idents, target), "")
+        if !map_has(values, key) { map_put(values, key, alloc(vec_new())) }
+        match map_get(values, key) {
+            Some(list) => { vec_push(list, value) }
+            None => {}
+        }
+        return
+    }
+    param: string = reached_param(ctx, target)
+    if str_len(param) > 0 { note_stored(ctx, value, param, stored, 0) }
+}
+
+// A call whose callee keeps a taken argument where another argument reaches, as
+// vec_push(v, text) keeps text in v: a local owner handed there is stored too
+func note_handed(ctx: *OwnoCtx, call: int64, stored: *Map<string, string>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    callee: string = own_callee_name(env, call)
+    if str_len(callee) == 0 { return }
+    match map_get((*env).recs, callee) {
+        Some(record) => {
+            for i in 0..own_rec_param_count(record) {
+                parameter: OwnParamRec = own_rec_param(record, i)
+                if !parameter.take { continue }
+                for j in 0..vec_len(parameter.dest_params) {
+                    holder: int64 = own_arg_for_param(env, call, vec_get(parameter.dest_params, j))
+                    if holder < 0 { continue }
+                    param: string = reached_param(ctx, holder)
+                    if str_len(param) > 0 { note_stored(ctx, own_arg_for_param(env, call, i), param, stored, 0) }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+// The parameter a place or a pointer reaches, through its root binding: the parameter
+// itself, or a local that views one; "" for what the body owns
+func reached_param(ctx: *OwnoCtx, id: int64) -> string {
+    is_place, place := own_env_place((*ctx).env, id)
+    if !is_place { return "" }
+    node: OwnSumNode = (*ctx).node
+    for i in 0..node.written_count {
+        if str_eq(vec_get(node.keys, i), place.root) { return vec_get(node.names, i) }
+    }
+    modes: *Vector<OwnMode> = owno_binding_modes(ctx, place.root)
+    for i in 0..vec_len(modes) {
+        m: OwnMode = vec_get(modes, i)
+        if m.kind != om_borrowed() { continue }
+        for j in 0..vec_len(m.roots) {
+            root: OwnRoot = vec_get(m.roots, j)
+            if root.kind == rk_param() && root.idx >= 0 && root.idx < node.written_count { return vec_get(node.names, root.idx) }
+        }
+    }
+    return ""
+}
+
+// Each local owner a stored value is, or holds as a literal's member. On manual memory
+// a move of a binding of the body's own frame keeps its place, so a name moved into the
+// store still holds the value stored
+func note_stored(ctx: *OwnoCtx, value: int64, param: string, stored: *Map<string, string>, depth: int64) -> void {
+    if value < 0 || depth > 8 { return }
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, value), "")
+        if is_owner(ctx, key) && !map_has(stored, key) { map_put(stored, key, param) }
+        return
+    }
+    if s == xs_call() {
+        if str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, value)), "move") { note_stored(ctx, own_arg_for_param(env, value, 0), param, stored, depth + 1) }
+        return
+    }
+    members: *Vector<int64> = literal_members(module, e, s)
+    for i in 0..vec_len(members) { note_stored(ctx, vec_get(members, i), param, stored, depth + 1) }
+}
+
+// The local owner a returned value hands back that the body also stored, or ""
+func returned_owner(ctx: *OwnoCtx, value: int64, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>, depth: int64) -> string {
+    if value < 0 || depth > 8 { return "" }
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return named_owner(ctx, unwrap_or(map_get((*env).idents, value), ""), stored, values, depth) }
+    if s == xs_call() {
+        // A move hands back the value it zeroes, the same one stored
+        if !str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, value)), "move") { return "" }
+        return returned_owner(ctx, own_arg_for_param(env, value, 0), stored, values, depth + 1)
+    }
+    if s == xs_ifexpr() { return first_owner(ctx, block_tails(module, e), stored, values, depth) }
+    if s == xs_match() { return first_owner(ctx, arm_tails(module, e), stored, values, depth) }
+    return first_owner(ctx, literal_members(module, e, s), stored, values, depth)
+}
+
+// A binding hands back a stored owner when it is one, or was initialized or assigned
+// from a value that hands one back
+func named_owner(ctx: *OwnoCtx, key: string, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>, depth: int64) -> string {
+    if map_has(stored, key) { return key }
+    found: string = returned_owner(ctx, unwrap_or(map_get((*ctx).origins, key), -1), stored, values, depth + 1)
+    if str_len(found) > 0 { return found }
+    match map_get(values, key) {
+        Some(list) => { return first_owner(ctx, list, stored, values, depth) }
+        None => {}
+    }
+    return ""
+}
+
+func first_owner(ctx: *OwnoCtx, ids: *Vector<int64>, stored: *Map<string, string>, values: *Map<string, *Vector<int64>>, depth: int64) -> string {
+    for i in 0..vec_len(ids) {
+        found: string = returned_owner(ctx, vec_get(ids, i), stored, values, depth + 1)
+        if str_len(found) > 0 { return found }
+    }
+    return ""
+}
+
+// The members of a struct, tuple, or array literal, none for any other expression
+func literal_members(module: *Ast, e: ExprNode, s: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    if s == xs_tuple() || s == xs_array() {
+        for i in 0..e.b { vec_push(out, vec_get((*module).kids, e.a + i)) }
+    }
+    if s == xs_struct() {
+        mut i: int64 = 0
+        while i < e.c {
+            vec_push(out, vec_get((*module).kids, e.b + i + 1))
+            i = i + 2
+        }
+    }
+    return out
+}
+
+func block_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, own_block_tail(module, e.b))
+    vec_push(out, own_block_tail(module, e.c))
+    return out
+}
+
+func arm_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+        vec_push(out, own_block_tail(module, arm.body))
+    }
+    return out
+}
+
+// Whether a binding key names an owner the body itself declares, no parameter
+func is_owner(ctx: *OwnoCtx, key: string) -> bool {
+    if str_len(key) == 0 || vec_contains((*ctx).node.keys, key) { return false }
+    // Reads the declared mode: a binding keeps the class it was declared with, since an owned binding receives only owned values
+    match owno_declared_mode(ctx, key) {
+        Some(m) => { return m.kind == om_owned() }
+        None => {}
+    }
+    return false
+}

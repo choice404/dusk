@@ -1,0 +1,97 @@
+// ownsummanual: a body on manual memory that releases a part of a parameter through a
+// copy. A free of the parameter's own place is seen: through a pointer the free zeroes
+// the caller's object, and a member of a parameter passed by value takes the parameter.
+// A free or a move of a local that views the parameter, t := (*b).text; free(t), zeroes
+// only the local, so the caller still holds the released value and releases it again.
+// The summary refuses such a release at the body, a refusal the checked callers report
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownsumstate
+@import ownsumtake
+
+/** Refuses a free, a debug_free, or a move written in a body on manual memory whose
+ *  operand views a parameter the body does not take, unless it is the parameter's own
+ *  place or a place reached through a pointer, where the release is seen and zeroed
+ *  @params flow - The body being summarized
+ *  @params id - A completed call
+ *  @returns {void} - Adds an M3 finding, its detail the verb and the parameter, free|b */
+export func own_sum_manual_release(flow: *SumFlow, id: int64) -> void {
+    env: *OwnModeEnv = (*flow).env
+    node: OwnSumNode = (*flow).node
+    if node.function_id < 0 || node.lambda_id >= 0 || !map_has((*env).manual, node.function_id) { return }
+    if (*flow).lambda_depth > 0 { return }
+    name: string = own_sum_builtin_name(node.builtin_names, own_callee_name(env, id))
+    if !str_eq(name, "free") && !str_eq(name, "debug_free") && !str_eq(name, "move") { return }
+    operand: int64 = own_arg_for_param(env, id, 0)
+    if operand < 0 || is_seen_place(flow, operand) { return }
+    mut m: OwnMode = own_mode_none()
+    match map_get((*flow).modes, operand) {
+        Some(tree) => { m = own_tree_whole(tree) }
+        None => { return }
+    }
+    if m.kind != om_borrowed() && m.kind != om_refused() { return }
+    value: OwnSumValue = own_sum_value_at((*flow).effects, operand)
+    lent: int64 = lent_source(flow, release_sources(m, value), value.taken)
+    if lent < 0 { return }
+    mut verb: string = "free"
+    if str_eq(name, "move") { verb = "move" }
+    own_sum_finding_detail((*flow).effects, "M3", operand, verb + "|" + vec_get(node.names, lent))
+}
+
+// A place the release is seen at: one reached through a pointer, whose free zeroes the
+// object every holder reads, or a member path of a parameter itself, which takes it
+func is_seen_place(flow: *SumFlow, operand: int64) -> bool {
+    is_place, place := own_env_place((*flow).env, operand)
+    if !is_place { return false }
+    if own_place_hops(place) > 0 { return true }
+    node: OwnSumNode = (*flow).node
+    for i in 0..node.written_count {
+        if str_eq(vec_get(node.keys, i), place.root) { return true }
+    }
+    return false
+}
+
+// The parameters a released value may read: a view names what it reads by its roots;
+// an undecided value, whose join kept no roots, every parameter it may derive from
+func release_sources(m: OwnMode, value: OwnSumValue) -> *Vector<int64> {
+    if m.kind == om_borrowed() { return param_roots(m) }
+    return value.params
+}
+
+// The parameters a view is rooted at
+func param_roots(m: OwnMode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len(m.roots) {
+        root: OwnRoot = vec_get(m.roots, i)
+        if root.kind == rk_param() && !vec_contains(out, root.idx) { vec_push(out, root.idx) }
+    }
+    return out
+}
+
+// The first of the parameters given that the body does not take and whose type a
+// release reaches, or -1
+func lent_source(flow: *SumFlow, sources: *Vector<int64>, taken: *Vector<int64>) -> int64 {
+    node: OwnSumNode = (*flow).node
+    ot: *OwnTypes = (*(*flow).env).ot
+    for i in 0..vec_len(sources) {
+        index: int64 = vec_get(sources, i)
+        if index < 0 || index >= node.written_count || vec_contains(taken, index) { continue }
+        declared: int64 = vec_get(node.types, index)
+        if declared < 0 || !own_has_mode(ot, declared) || own_class(ot, declared) == oc_raw() { continue }
+        if !own_sum_written_take(flow, index) { return index }
+    }
+    return -1
+}

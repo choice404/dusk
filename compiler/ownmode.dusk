@@ -54,6 +54,10 @@ export struct OwnModeEnv {
     // The functions on manual memory, whose free of a parameter's own member takes the
     // parameter as a move of it does
     manual: *Map<int64, int64>,
+    // The collector<T>(...) mints of the standard library's own bodies, by expression id:
+    // a lazy body there collects a closure over what its caller lends, so the collected
+    // value views those captures rather than standing static
+    lazy_mints: *Map<int64, int64>,
 }
 
 /** An empty environment over a module and its type table, with the builtin table the
@@ -69,7 +73,7 @@ export func own_env_new(ot: *OwnTypes, a: *Ast, expr_ty: *Map<int64, int64>) -> 
     captures: *Map<int64, *Vector<string>> = alloc(map_new())
     callees: *Map<int64, string> = alloc(map_new())
     tails: *Map<int64, OwnModeTree> = alloc(map_new())
-    return alloc(OwnModeEnv { ot: ot, ast: a, expr_ty: expr_ty, binds: binds, idents: idents, recs: recs, captures: captures, callees: callees, builtins: own_builtins_new(), tails: tails, vouched: alloc(map_new()), manual: alloc(map_new()) })
+    return alloc(OwnModeEnv { ot: ot, ast: a, expr_ty: expr_ty, binds: binds, idents: idents, recs: recs, captures: captures, callees: callees, builtins: own_builtins_new(), tails: tails, vouched: alloc(map_new()), manual: alloc(map_new()), lazy_mints: alloc(map_new()) })
 }
 
 /** The binding key an identifier expression names: its entry in idents, which the
@@ -140,7 +144,8 @@ export func own_judge(env: *OwnModeEnv, id: int64) -> OwnModeTree {
     ty: int64 = own_expr_ty(env, id)
     if s == xs_literal() || s == xs_sizeof() || s == xs_incdec() || s == xs_range() { return one(own_mode_none()) }
     // A string literal and a collected value are static
-    if s == xs_str() || s == xs_collect() { return one(moded(env, ty, om_static(), sh_none())) }
+    if s == xs_str() { return one(moded(env, ty, om_static(), sh_none())) }
+    if s == xs_collect() { return one(judge_collect(env, id, e, ty)) }
     // An f-string is a fresh owner, an await result an arrived one
     if s == xs_fstr() { return one(moded(env, ty, om_owned(), sh_fresh())) }
     if s == xs_await() { return judge_await(env, id, ty) }
@@ -150,6 +155,27 @@ export func own_judge(env: *OwnModeEnv, id: int64) -> OwnModeTree {
     if s == xs_call() { return own_judge_call(env, id, e, ty) }
     if s == xs_field() || s == xs_index() { return judge_member(env, id, e, ty) }
     return judge_rest(env, id, e, s, ty)
+}
+
+// A collected value is static, its cell outliving every frame. A mint of the standard
+// library's own bodies, whose closures the owner pass does not judge, views each capture
+// the body only borrows instead, so its caller keeps the lent value alive while the
+// collected closure can still run
+func judge_collect(env: *OwnModeEnv, id: int64, e: ExprNode, ty: int64) -> OwnMode {
+    mut m: OwnMode = moded(env, ty, om_static(), sh_none())
+    if !map_has((*env).lazy_mints, id) || e.b < 0 || m.kind == om_none() { return m }
+    keys: *Vector<string> = unwrap_or(map_get((*env).captures, e.b), no_names())
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        match map_get((*env).binds, key) {
+            Some(b) => {
+                r: OwnMode = own_read_binding(env, key, b)
+                if r.kind == om_borrowed() { m = own_mode_join(m, r) }
+            }
+            None => {}
+        }
+    }
+    return m
 }
 
 func judge_rest(env: *OwnModeEnv, id: int64, e: ExprNode, s: int64, ty: int64) -> OwnModeTree {
