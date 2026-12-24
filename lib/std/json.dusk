@@ -43,16 +43,17 @@ export enum Json {
     JObj(fields: *Map<string, *Json>),
 }
 
-// The parser's cursor over the source: s is the input, pos the current byte
-// offset, n the length (the NUL sits at n), and err the first error message, or
-// the empty string while parsing is still clean. A single JParser threads
-// through the recursive descent by pointer so every helper advances the one
-// shared position and records the first fault.
+// The parser's cursor over the source: data is the input's first byte, pos the
+// current byte offset, n the length, and err the code of the first fault, 0 while
+// parsing is still clean. A single JParser threads through the recursive descent by
+// pointer so every helper advances the one shared position and records the first
+// fault. It holds the input's bytes as a raw pointer rather than the string, so the
+// block json_parse allocates and frees views nothing of the caller's.
 struct JParser {
-    s: string,
+    data: *raw char,
     pos: int64,
     n: int64,
-    err: string,
+    err: int64,
     depth: int64,
 }
 
@@ -66,21 +67,50 @@ func json_max_depth() -> int64 {
 
 // Whether any fault has been recorded yet.
 func jp_has_err(p: *JParser) -> bool {
-    return str_len((*p).err) > 0
+    return (*p).err > 0
 }
 
-// Record msg as the fault, keeping only the first so the earliest, most
+// Record code as the fault, keeping only the first so the earliest, most
 // specific message survives to the caller.
-func jp_fail(p: *JParser, msg: string) -> void {
-    if str_len((*p).err) == 0 {
-        (*p).err = msg
+func jp_fail(p: *JParser, code: int64) -> void {
+    if (*p).err == 0 {
+        (*p).err = code
     }
 }
 
+// The message of a fault code jp_fail recorded
+func jp_message(code: int64) -> string {
+    if code == 1 { return "invalid literal" }
+    if code == 2 { return "invalid \\u escape: expected four hex digits" }
+    if code == 3 { return "invalid \\u escape in surrogate pair" }
+    if code == 4 { return "invalid escape sequence" }
+    if code == 5 { return "unterminated string" }
+    if code == 6 { return "invalid number" }
+    if code == 7 { return "invalid number: expected a digit after the decimal point" }
+    if code == 8 { return "invalid number: expected a digit in the exponent" }
+    if code == 9 { return "number out of range" }
+    if code == 10 { return "expected ',' or ']' in array" }
+    if code == 11 { return "expected a string key in object" }
+    if code == 12 { return "expected ':' after object key" }
+    if code == 13 { return "expected ',' or '}' in object" }
+    if code == 14 { return "nesting is too deep" }
+    if code == 15 { return "unexpected end of input" }
+    return "unexpected character"
+}
+
+// The byte at offset k, or 0 at or past the end of input, the read a string index
+// at its length gives
+func jp_at(p: *JParser, k: int64) -> int64 {
+    if k >= (*p).n {
+        return 0
+    }
+    return (*p).data[k]
+}
+
 // The current byte, or 0 at end of input. pos never runs past n, so this reads
-// the NUL terminator at worst and never wanders past it.
+// the end of input at worst and never wanders past it.
 func jp_peek(p: *JParser) -> int64 {
-    return (*p).s[(*p).pos]
+    return jp_at(p, (*p).pos)
 }
 
 func is_ws(c: int64) -> bool {
@@ -136,8 +166,8 @@ func jp_skip_ws(p: *JParser) -> void {
 func jp_expect_word(p: *JParser, w: string) -> bool {
     m: int64 = str_len(w)
     for i in 0..m {
-        if (*p).s[(*p).pos + i] != w[i] {
-            jp_fail(p, "invalid literal")
+        if jp_at(p, (*p).pos + i) != w[i] {
+            jp_fail(p, 1)
             return false
         }
     }
@@ -168,7 +198,7 @@ func jp_unicode(p: *JParser, sb: *StringBuilder) -> void {
     (*p).pos++
     hi: int64 = jp_hex4(p)
     if hi < 0 {
-        jp_fail(p, "invalid \\u escape: expected four hex digits")
+        jp_fail(p, 2)
         return
     }
     if hi >= 55296 && hi <= 56319 {
@@ -182,11 +212,11 @@ func jp_unicode(p: *JParser, sb: *StringBuilder) -> void {
 // Complete a surrogate pair whose high half hi is already read. A following
 // \uDC00..DFFF combines into the astral scalar; anything else appends U+FFFD.
 func jp_surrogate(p: *JParser, sb: *StringBuilder, hi: int64) -> void {
-    if jp_peek(p) == 92 && (*p).s[(*p).pos + 1] == 117 {
+    if jp_peek(p) == 92 && jp_at(p, (*p).pos + 1) == 117 {
         (*p).pos += 2
         lo: int64 = jp_hex4(p)
         if lo < 0 {
-            jp_fail(p, "invalid \\u escape in surrogate pair")
+            jp_fail(p, 3)
             return
         }
         if lo >= 56320 && lo <= 57343 {
@@ -240,7 +270,7 @@ func jp_escape(p: *JParser, sb: *StringBuilder) -> void {
     }
     c: int64 = escape_byte(e)
     if c < 0 {
-        jp_fail(p, "invalid escape sequence")
+        jp_fail(p, 4)
         return
     }
     sb_push_char(sb, char(c))
@@ -257,7 +287,7 @@ func jp_string_raw(p: *JParser) -> string {
     while !done {
         c: int64 = jp_peek(p)
         if c == 0 {
-            jp_fail(p, "unterminated string")
+            jp_fail(p, 5)
             done = true
         } else if c == 34 {
             (*p).pos++
@@ -292,7 +322,7 @@ func jp_number(p: *JParser) -> *Json {
         (*p).pos++
     } else {
         if !is_digit(c0) {
-            jp_fail(p, "invalid number")
+            jp_fail(p, 6)
             return alloc(Json.JNull)
         }
         while is_digit(jp_peek(p)) {
@@ -302,7 +332,7 @@ func jp_number(p: *JParser) -> *Json {
     if jp_peek(p) == 46 {
         (*p).pos++
         if !is_digit(jp_peek(p)) {
-            jp_fail(p, "invalid number: expected a digit after the decimal point")
+            jp_fail(p, 7)
             return alloc(Json.JNull)
         }
         while is_digit(jp_peek(p)) {
@@ -317,18 +347,18 @@ func jp_number(p: *JParser) -> *Json {
             (*p).pos++
         }
         if !is_digit(jp_peek(p)) {
-            jp_fail(p, "invalid number: expected a digit in the exponent")
+            jp_fail(p, 8)
             return alloc(Json.JNull)
         }
         while is_digit(jp_peek(p)) {
             (*p).pos++
         }
     }
-    tok: string = substring((*p).s, start, (*p).pos)
+    tok: string = str_copy_from(ptr_add((*p).data, start), (*p).pos - start)
     v, e := parse_float(tok)
     free(tok)
     if e.exists() {
-        jp_fail(p, "invalid number")
+        jp_fail(p, 6)
         return alloc(Json.JNull)
     }
     // A grammatically valid but overflowing magnitude, 1e400 among them, parses to
@@ -336,7 +366,7 @@ func jp_number(p: *JParser) -> *Json {
     // one would print "inf" or "nan" that the parser then rejects, so refuse it here
     // and keep the accepted set inside real, round-trippable JSON.
     if is_nan(v) || is_inf(v) {
-        jp_fail(p, "number out of range")
+        jp_fail(p, 9)
         return alloc(Json.JNull)
     }
     return alloc(Json.JNum(v))
@@ -350,15 +380,15 @@ func jp_array(p: *JParser) -> *Json {
     jp_skip_ws(p)
     if jp_peek(p) == 93 {
         (*p).pos++
-        return alloc(Json.JArr(items))
+        return alloc(Json.JArr(move(items)))
     }
     mut done: bool = false
     while !done {
         v: *Json = jp_value(p)
         // A failed value is still a tree, so the array keeps it for json_free
-        vec_push(items, v)
+        vec_push(items, move(v))
         if jp_has_err(p) {
-            return alloc(Json.JArr(items))
+            return alloc(Json.JArr(move(items)))
         }
         jp_skip_ws(p)
         c: int64 = jp_peek(p)
@@ -369,57 +399,52 @@ func jp_array(p: *JParser) -> *Json {
             (*p).pos++
             done = true
         } else {
-            jp_fail(p, "expected ',' or ']' in array")
+            jp_fail(p, 10)
             done = true
         }
     }
-    return alloc(Json.JArr(items))
+    return alloc(Json.JArr(move(items)))
 }
 
-// Parse one "key": value member into fields, advancing past the pair. Records a
-// fault when a key is not a string or the colon is missing. A repeated key needs
-// care: the map keeps its first key and overwrites the value in place, so a naive
-// put would orphan the previous value's whole subtree and this repeat key string,
-// and json_free, walking only the surviving tree, would never reclaim them. On a
-// duplicate key this frees the previous value's subtree and this now-redundant
-// repeat key, then overwrites, so the tree carries exactly one owned key and value
-// per member and a later json_free frees each exactly once.
-func jp_member(p: *JParser, fields: *Map<string, *Json>) -> void {
+// The position of key in the insertion order of fields, which holds it
+func jp_key_index(fields: *Map<string, *Json>, key: string) -> int64 {
+    for i in 0..map_len(fields) {
+        if str_eq(map_key_at(fields, i), key) {
+            return i
+        }
+    }
+    return -1
+}
+
+// Takes what node holds and leaves a JNull in its place
+func jp_take_node(node: *Json) -> Json {
+    old: Json = move(*node)
+    *node = Json.JNull
+    return old
+}
+
+// Parse one "key": value member, advancing past the pair, and hand back its key and
+// value. Records a fault when a key is not a string or the colon is missing; on a
+// fault the pair holds what was read so far, an empty key or a JNull standing where
+// nothing was, and the caller frees both.
+func jp_member(p: *JParser) -> (string, *Json) {
     if jp_peek(p) != 34 {
-        jp_fail(p, "expected a string key in object")
-        return
+        jp_fail(p, 11)
+        return (substring("", 0, 0), alloc(Json.JNull))
     }
     key: string = jp_string_raw(p)
     if jp_has_err(p) {
-        free(key)
-        return
+        return (move(key), alloc(Json.JNull))
     }
     jp_skip_ws(p)
     if jp_peek(p) != 58 {
-        jp_fail(p, "expected ':' after object key")
-        free(key)
-        return
+        jp_fail(p, 12)
+        return (move(key), alloc(Json.JNull))
     }
     (*p).pos++
     jp_skip_ws(p)
     v: *Json = jp_value(p)
-    // A failed member never reaches the map, so its key and its partial value go here
-    if jp_has_err(p) {
-        json_free(v)
-        free(key)
-        return
-    }
-    if map_has(fields, key) {
-        old: Maybe<*Json> = map_get(fields, key)
-        match old {
-            Some(ov) => json_free(ov),
-            None => {}
-        }
-        map_put(fields, key, v)
-        free(key)
-        return
-    }
-    map_put(fields, key, v)
+    return (move(key), move(v))
 }
 
 // Parse an object (the cursor sits on '{'): a possibly empty, comma separated
@@ -431,13 +456,31 @@ func jp_object(p: *JParser) -> *Json {
     jp_skip_ws(p)
     if jp_peek(p) == 125 {
         (*p).pos++
-        return alloc(Json.JObj(fields))
+        return alloc(Json.JObj(move(fields)))
     }
     mut done: bool = false
     while !done {
-        jp_member(p, fields)
+        key, v := jp_member(p)
+        // A failed member never reaches the map, so its key and its partial value go here
         if jp_has_err(p) {
-            return alloc(Json.JObj(fields))
+            free(key)
+            json_free(move(v))
+            return alloc(Json.JObj(move(fields)))
+        }
+        if !map_has(fields, key) {
+            map_put(fields, move(key), move(v))
+        } else {
+            // A repeated key keeps its first key and its place in the order, so the node
+            // the map holds takes the later value, the earlier one is freed as a tree of
+            // its own, and the repeat key is freed, never put
+            at: int64 = jp_key_index(fields, key)
+            value: Json = move(*v)
+            free(move(v))
+            old: Json = jp_take_node(map_val_at(fields, at))
+            node: *Json = map_val_at(fields, at)
+            *node = move(value)
+            json_free(alloc(move(old)))
+            free(move(key))
         }
         jp_skip_ws(p)
         c: int64 = jp_peek(p)
@@ -448,11 +491,11 @@ func jp_object(p: *JParser) -> *Json {
             (*p).pos++
             done = true
         } else {
-            jp_fail(p, "expected ',' or '}' in object")
+            jp_fail(p, 13)
             done = true
         }
     }
-    return alloc(Json.JObj(fields))
+    return alloc(Json.JObj(move(fields)))
 }
 
 // Parse one JSON value at the cursor, dispatching on its first byte. Records a
@@ -465,7 +508,7 @@ func jp_object(p: *JParser) -> *Json {
 func jp_value(p: *JParser) -> *Json {
     (*p).depth++
     if (*p).depth > json_max_depth() {
-        jp_fail(p, "nesting is too deep")
+        jp_fail(p, 14)
         (*p).depth--
         return alloc(Json.JNull)
     }
@@ -477,7 +520,7 @@ func jp_value(p: *JParser) -> *Json {
 func jp_value_inner(p: *JParser) -> *Json {
     c: int64 = jp_peek(p)
     if c == 0 {
-        jp_fail(p, "unexpected end of input")
+        jp_fail(p, 15)
         return alloc(Json.JNull)
     }
     if c == 123 {
@@ -488,7 +531,7 @@ func jp_value_inner(p: *JParser) -> *Json {
     }
     if c == 34 {
         s: string = jp_string_raw(p)
-        return alloc(Json.JStr(s))
+        return alloc(Json.JStr(move(s)))
     }
     if c == 116 {
         if jp_expect_word(p, "true") {
@@ -511,7 +554,7 @@ func jp_value_inner(p: *JParser) -> *Json {
     if c == 45 || is_digit(c) {
         return jp_number(p)
     }
-    jp_fail(p, "unexpected character")
+    jp_fail(p, 16)
     return alloc(Json.JNull)
 }
 
@@ -534,22 +577,21 @@ func jp_value_inner(p: *JParser) -> *Json {
  *  free(out)
  *  json_free(root) */
 export func json_parse(s: string) -> (*Json, error) {
-    p: *JParser = alloc(JParser { s: s, pos: 0, n: str_len(s), err: "", depth: 0 })
+    p: *JParser = alloc(JParser { data: str_ptr(s), pos: 0, n: str_len(s), err: 0, depth: 0 })
     jp_skip_ws(p)
     val: *Json = jp_value(p)
     jp_skip_ws(p)
-    // The parser block goes before any return; its message lives on in its own block
-    isFailed: bool = jp_has_err(p)
-    msg: string = (*p).err
+    // The parser block goes before any return; the message is a literal its code names
+    code: int64 = (*p).err
     isTrailing: bool = (*p).pos != (*p).n
     free(p)
-    if isFailed {
-        return (val, error { message: msg })
+    if code > 0 {
+        return (move(val), error { message: jp_message(code) })
     }
     if isTrailing {
-        return (val, error { message: "trailing characters after JSON value" })
+        return (move(val), error { message: "trailing characters after JSON value" })
     }
-    return (val, error {})
+    return (move(val), error {})
 }
 
 // Append s to sb as a quoted JSON string, escaping the characters JSON
@@ -676,24 +718,16 @@ func emit_value(sb: *StringBuilder, j: *Json) -> void {
 // Append an object's members to sb, keys in insertion order. Split out of
 // emit_value so the match arm stays shallow.
 func emit_object(sb: *StringBuilder, fs: *Map<string, *Json>) -> void {
-    keys: *Vector<string> = map_keys(fs)
     sb_push_char(sb, 123)
-    for i in 0..vec_len(keys) {
+    for i in 0..map_len(fs) {
         if i > 0 {
             sb_push_char(sb, 44)
         }
-        k: string = vec_get(keys, i)
-        emit_string(sb, k)
+        emit_string(sb, map_key_at(fs, i))
         sb_push_char(sb, 58)
-        mv: Maybe<*Json> = map_get(fs, k)
-        match mv {
-            Some(v) => emit_value(sb, v),
-            None => {}
-        }
+        emit_value(sb, map_val_at(fs, i))
     }
     sb_push_char(sb, 125)
-    vec_free(keys)
-    free(keys)
 }
 
 /** Emits j as a compact JSON string with no insignificant whitespace. Strings are re
