@@ -1,0 +1,121 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownhit
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownoread
+
+/** Judges the receiver of a method call against what the method does to self. A method
+ *  reaches its receiver through a pointer to the receiver's own slot, so one that writes,
+ *  moves, or frees an inline resource member of self, by its record, releases what that
+ *  slot holds. A receiver held by value that only views another owner's storage, a
+ *  borrowed parameter, a view binding, a binder, a capture, a slice's element, or a
+ *  call's result, would release a member the owner still holds and reads again
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params record - The callee's record
+ *  @returns {void} - Reports what it refuses */
+export func owno_receiver(ctx: *OwnoCtx, id: int64, record: *OwnRec) -> void {
+    receiver: int64 = receiver_of(ctx, id)
+    if receiver < 0 || !owno_typed(ctx, receiver) || !writes_inline_self(record) { return }
+    if !is_value_receiver(ctx, receiver) { return }
+    subject: string = borrowed_subject(ctx, receiver)
+    if str_len(subject) == 0 { return }
+    method: string = owno_bare_name((*record).name)
+    text: string = owno_src(ctx, receiver)
+    ty: string = owno_ty_text(ctx, receiver)
+    owno_at(ctx, receiver, f"{subject}, and '{method}' writes an inline resource member of self, so calling it on {text} would release a member {text} does not own; call it on an owned {ty} instead, or through a *{ty} that reaches the owner")
+}
+
+// The receiver a method call hands as self: the base of its callee field, -1 for a call
+// that hands none
+func receiver_of(ctx: *OwnoCtx, id: int64) -> int64 {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    if e.a < 0 { return -1 }
+    callee: ExprNode = vec_get((*module).exprs, e.a)
+    if own_expr_shape(callee.kind) != xs_field() { return -1 }
+    receiver: int64 = own_arg_for_param((*ctx).env, id, 0)
+    if receiver != callee.a { return -1 }
+    return receiver
+}
+
+// Whether a method's record names a release of a resource member of self's own
+// storage, a class at self's slot or inside it. A release the record cannot name, a
+// call through an interface or a foreign function, is no named member, and the
+// interface rule keeps an impl's writes off the value it is called on
+func writes_inline_self(record: *OwnRec) -> bool {
+    if own_rec_param_count(record) == 0 { return false }
+    first: OwnParamRec = own_rec_param(record, 0)
+    if !str_eq(first.name, "self") { return false }
+    for i in 0..vec_len(first.releases) {
+        release: OwnRelClass = vec_get(first.releases, i)
+        if release.anchor.kind == ak_inside() { return true }
+        is_inline: bool = release.anchor.kind == ak_unknown() || (release.anchor.kind == ak_param() && release.anchor.idx == 0)
+        if is_inline && (release.holder < 0 || release.holder == first.ty) { return true }
+    }
+    return false
+}
+
+// A receiver held by value: a pointer receiver writes the pointee its owner holds, and
+// an interface value's methods answer to the interface rule
+func is_value_receiver(ctx: *OwnoCtx, receiver: int64) -> bool {
+    t: int64 = owno_ty(ctx, receiver)
+    if t < 0 { return false }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, t).kind
+    if kind == tyk_ptr() || kind == tyk_rawptr() { return false }
+    if kind != tyk_named() { return true }
+    return !map_has((*(*(*(*ctx).env).ot).sigs).ifaces, ty_name((*(*(*ctx).env).ot).ty, t))
+}
+
+// What makes a receiver a view of storage it does not own, as the sentence opens, or ""
+// for one that owns its value: self's own storage is the caller's to judge, a place
+// behind a pointer or a raw slot is the owner's, and a binding judged owned or static
+// owns what it holds
+func borrowed_subject(ctx: *OwnoCtx, receiver: int64) -> string {
+    env: *OwnModeEnv = (*ctx).env
+    if own_slice_store_refused((*env).ot, (*env).ast, (*env).expr_ty, receiver) {
+        return f"'{slice_root(ctx, receiver)}' is a slice, which views its elements"
+    }
+    is_place, place := own_env_place(env, receiver)
+    if !is_place {
+        // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+        m: OwnMode = own_tree_whole(owno_mode(ctx, receiver))
+        if m.kind != om_borrowed() { return "" }
+        return f"{owno_src(ctx, receiver)} views {owno_views_text(m)}"
+    }
+    if str_eq(place.root, "self") || own_place_hops(place) > 0 { return "" }
+    for i in 0..vec_len(place.steps) { if vec_get(place.steps, i).kind == pe_raw() { return "" } }
+    root: int64 = owno_root_ident(ctx, receiver)
+    if root < 0 { return "" }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    if own_tree_whole(owno_mode(ctx, root)).kind != om_borrowed() { return "" }
+    return owno_view_subject(ctx, root)
+}
+
+// The slice an element receiver is read out of, as the program wrote it
+func slice_root(ctx: *OwnoCtx, receiver: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    mut cur: int64 = receiver
+    while cur >= 0 {
+        e: ExprNode = vec_get((*module).exprs, cur)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_index() {
+            t: int64 = owno_ty(ctx, e.a)
+            if t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_slice() { return owno_src(ctx, e.a) }
+        }
+        if s != xs_field() && s != xs_index() { return owno_src(ctx, receiver) }
+        cur = e.a
+    }
+    return owno_src(ctx, receiver)
+}
