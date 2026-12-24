@@ -45,8 +45,9 @@ func flag_kind_int() -> int64 {
  *  matches "--" + name and the getters look it up by the same bare name. Only the
  *  field for the flag's kind is meaningful: bval for a bool, sval for a str, ival
  *  for an int; the others hold their zero values. seen is set true the first time
- *  the flag appears on the command line and stays true across a repeat. The string
- *  fields are borrows of the caller's own literals and are never freed here. */
+ *  the flag appears on the command line and stays true across a repeat. Each string
+ *  field is a copy the spec owns, made at registration or at a bind, and flags_free
+ *  releases every one. */
 export struct FlagSpec {
     name: string,
     help: string,
@@ -62,9 +63,10 @@ export struct FlagSpec {
  *  the positional words in the order they appeared. prog and about are the program
  *  name and one line summary flags_usage prints. Build one on the heap with
  *  alloc(flags_new(...)) and pass it by pointer so registration and parsing
- *  persist. Flags stores only borrows: the caller's literals and the argv strings,
- *  both of process lifetime, so flags_free releases the two vectors and nothing
- *  else, and the caller frees the Flags allocation itself. */
+ *  persist. Flags owns a copy of every string it keeps, prog, about, each spec's
+ *  name, help, and value, and each positional word, so the caller's texts and argv
+ *  need not outlive it; flags_free releases the two vectors and every copy, and the
+ *  caller frees the Flags allocation itself. */
 export struct Flags {
     specs: *Vector<FlagSpec>,
     pos: *Vector<string>,
@@ -80,7 +82,9 @@ export struct Flags {
 export func flags_new(prog: string, about: string) -> Flags {
     sv: *Vector<FlagSpec> = alloc(vec_new())
     pv: *Vector<string> = alloc(vec_new())
-    return Flags { specs: sv, pos: pv, prog: prog, about: about }
+    name: string = str_dup(prog)
+    line: string = str_dup(about)
+    return Flags { specs: move(sv), pos: move(pv), prog: move(name), about: move(line) }
 }
 
 // The index of the flag registered under name, or -1 when none is. A plain linear
@@ -123,7 +127,7 @@ func flags_check_dup(f: *Flags, name: string) -> void {
  *  @param help the one line description flags_usage prints */
 export func flag_bool(f: *Flags, name: string, help: string) -> void {
     flags_check_dup(f, name)
-    vec_push((*f).specs, FlagSpec { name: name, help: help, kind: flag_kind_bool(), sval: "", ival: 0, bval: false, seen: false })
+    vec_push((*f).specs, flags_spec_new(name, help, flag_kind_bool(), "", 0))
 }
 
 /** Registers a string flag under name with a default. "--name value" and
@@ -134,7 +138,7 @@ export func flag_bool(f: *Flags, name: string, help: string) -> void {
  *  @param help the one line description flags_usage prints */
 export func flag_str(f: *Flags, name: string, def: string, help: string) -> void {
     flags_check_dup(f, name)
-    vec_push((*f).specs, FlagSpec { name: name, help: help, kind: flag_kind_str(), sval: def, ival: 0, bval: false, seen: false })
+    vec_push((*f).specs, flags_spec_new(name, help, flag_kind_str(), def, 0))
 }
 
 /** Registers an integer flag under name with a default. "--name value" and
@@ -146,7 +150,7 @@ export func flag_str(f: *Flags, name: string, def: string, help: string) -> void
  *  @param help the one line description flags_usage prints */
 export func flag_int(f: *Flags, name: string, def: int64, help: string) -> void {
     flags_check_dup(f, name)
-    vec_push((*f).specs, FlagSpec { name: name, help: help, kind: flag_kind_int(), sval: "", ival: def, bval: false, seen: false })
+    vec_push((*f).specs, flags_spec_new(name, help, flag_kind_int(), "", def))
 }
 
 // Builds a flag input error message from up to five parts, most passed the empty
@@ -162,37 +166,59 @@ func flags_error(p0: string, p1: string, p2: string, p3: string, p4: string) -> 
     out: string = substring(sb_cstr(sb), 0, sb_size(sb))
     sb_free(sb)
     free(sb)
-    return error { message: out }
+    return error { message: move(out) }
 }
 
-// Rewrites the spec at index i with seen set true and one value field updated,
-// returning a fresh spec the caller stores back with vec_set. The vector holds
-// specs by value, so an update is a whole-struct rewrite, never an in place poke.
-func flags_spec_seen(s: FlagSpec, sval: string, ival: int64, bval: bool) -> FlagSpec {
-    return FlagSpec { name: s.name, help: s.help, kind: s.kind, sval: sval, ival: ival, bval: bval, seen: true }
+// A fresh spec of kind that owns a copy of each of its texts, not yet seen
+func flags_spec_new(name: string, help: string, kind: int64, sval: string, ival: int64) -> FlagSpec {
+    n: string = str_dup(name)
+    h: string = str_dup(help)
+    v: string = str_dup(sval)
+    return FlagSpec { name: move(n), help: move(h), kind: kind, sval: move(v), ival: ival, bval: false, seen: false }
+}
+
+// Rewrites the spec at index idx as seen with its value fields updated, its string
+// value replaced by sval, a copy the spec then owns, when isText and kept otherwise.
+// The vector holds specs by value, so the spec comes off the vector with every one
+// after it, goes back rebuilt, and those after it go back behind it in their order;
+// the spec's own texts move across, and the string value it held is released once a
+// new one replaces it.
+func flags_spec_seen(f: *Flags, idx: int64, isText: bool, sval: string, ival: int64, bval: bool) -> void {
+    specs: *Vector<FlagSpec> = (*f).specs
+    later: *Vector<FlagSpec> = alloc(vec_new())
+    while vec_len(specs) > idx + 1 {
+        vec_push(later, vec_take(specs, vec_len(specs) - 1))
+    }
+    s: FlagSpec = vec_take(specs, idx)
+    mut value: string = move(s.sval)
+    if isText {
+        free(value)
+        value = str_dup(sval)
+    }
+    vec_push(specs, FlagSpec { name: move(s.name), help: move(s.help), kind: s.kind, sval: move(value), ival: ival, bval: bval, seen: true })
+    while vec_len(later) > 0 {
+        vec_push(specs, vec_take(later, vec_len(later) - 1))
+    }
+    vec_free(later)
+    free(later)
 }
 
 // Binds the value string val into the flag at index idx, returning an error only
 // when an int flag's value does not parse. val is read, never taken: a str flag
 // stores a fresh owned copy of it, so the caller keeps ownership of whatever it
-// passed and a seen str flag's sval is always a heap copy the set owns. A repeat
-// frees the prior owned copy before storing the next, so last-wins never leaks; an
-// int flag stores only the parsed number and keeps no string.
+// passed, and a repeat releases the prior copy before storing the next, so
+// last-wins never leaks; an int flag stores only the parsed number.
 func flags_bind_value(f: *Flags, idx: int64, name: string, val: string) -> error {
     s: FlagSpec = vec_get((*f).specs, idx)
     if s.kind == flag_kind_str() {
-        if s.seen {
-            free(s.sval)
-        }
-        owned: string = substring(val, 0, str_len(val))
-        vec_set((*f).specs, idx, flags_spec_seen(s, owned, 0, false))
+        flags_spec_seen(f, idx, true, val, 0, false)
         return error {}
     }
     n, e := parse_int(val)
     if e.exists() {
         return flags_error("flag '--", name, "' needs an integer, got '", val, "'")
     }
-    vec_set((*f).specs, idx, flags_spec_seen(s, "", n, false))
+    flags_spec_seen(f, idx, false, "", n, false)
     return error {}
 }
 
@@ -230,7 +256,7 @@ func flags_handle_flag(f: *Flags, tok: string, next: string, has_next: bool) -> 
             if has_eq {
                 result = flags_error("flag '--", fname, "' takes no value", "", "")
             } else {
-                vec_set((*f).specs, idx, flags_spec_seen(spec, "", 0, true))
+                flags_spec_seen(f, idx, false, "", 0, true)
             }
         } else if has_eq {
             result = flags_bind_value(f, idx, fname, inlineval)
@@ -245,7 +271,7 @@ func flags_handle_flag(f: *Flags, tok: string, next: string, has_next: bool) -> 
     if has_eq {
         free(inlineval)
     }
-    return (adv, result)
+    return (adv, move(result))
 }
 
 /** Parses argv from index start, filling the registered flags and collecting the
@@ -268,13 +294,13 @@ export func flags_parse(f: *Flags, argv: string[], start: int64) -> error {
     while i < argv.len {
         tok: string = argv[i]
         if only_pos {
-            vec_push((*f).pos, tok)
+            vec_push((*f).pos, str_dup(tok))
             i++
         } else if str_eq(tok, "--") {
             only_pos = true
             i++
         } else if !starts_with(tok, "--") {
-            vec_push((*f).pos, tok)
+            vec_push((*f).pos, str_dup(tok))
             i++
         } else {
             mut nexttok: string = ""
@@ -335,7 +361,7 @@ export func flag_get_bool(f: *Flags, name: string) -> bool {
  *  that is not a registered string flag is a Contract fault.
  *  @param f the parsed flag set
  *  @param name the flag name, without the leading dashes
- *  @return the flag's string value, borrowed from the caller's literal or argv */
+ *  @return the flag's string value, borrowed from f until flags_free */
 export func flag_get_str(f: *Flags, name: string) -> string {
     s: FlagSpec = flags_require(f, name, flag_kind_str(), "string")
     return s.sval
@@ -378,7 +404,7 @@ export func flags_pos_len(f: *Flags) -> int64 {
  *  out of bounds", the same bounds contract vec_get follows.
  *  @param f the parsed flag set
  *  @param i the positional index
- *  @return the positional word, borrowed from argv */
+ *  @return the positional word, borrowed from f until flags_free */
 export func flags_pos_at(f: *Flags, i: int64) -> string {
     p: *Vector<string> = (*f).pos
     if i < 0 || i >= vec_len(p) {
@@ -429,26 +455,29 @@ export func flags_usage(f: *Flags) -> string {
     return out
 }
 
-/** Frees the two vectors a Flags owns, its specs and its positionals, along with
- *  the owned value copy of each string flag that was set during parsing. A str
- *  flag that was never seen still holds the registration default, a borrowed
- *  literal, which is not freed; every other stored name, help text, and positional
- *  word is a borrow and is left alone. The caller frees the Flags allocation itself
- *  after this returns.
+/** Frees everything a Flags owns: each spec's name, help, and value copies, each
+ *  positional word, the two vectors that held them, and the program name and about
+ *  copies. The caller frees the Flags allocation itself after this returns.
  *  @param f the flag set to release */
 export func flags_free(f: *Flags) -> void {
-    sv: *Vector<FlagSpec> = (*f).specs
-    pv: *Vector<string> = (*f).pos
-    for i in 0..vec_len(sv) {
-        s: FlagSpec = vec_get(sv, i)
-        if s.kind == flag_kind_str() && s.seen {
-            free(s.sval)
-        }
+    while vec_len((*f).specs) > 0 {
+        s: FlagSpec = vec_take((*f).specs, vec_len((*f).specs) - 1)
+        free(s.name)
+        free(s.help)
+        free(s.sval)
     }
-    vec_free(sv)
-    free(sv)
+    vec_free((*f).specs)
+    free((*f).specs)
     (*f).specs = zero()
-    vec_free(pv)
-    free(pv)
+    while vec_len((*f).pos) > 0 {
+        w: string = vec_take((*f).pos, vec_len((*f).pos) - 1)
+        free(w)
+    }
+    vec_free((*f).pos)
+    free((*f).pos)
     (*f).pos = zero()
+    free((*f).prog)
+    (*f).prog = zero()
+    free((*f).about)
+    (*f).about = zero()
 }

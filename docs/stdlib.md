@@ -1386,7 +1386,7 @@ Added in 1.8.1. A small command line flag parser built as register then parse. A
 | `flags_pos_len(f: *Flags) -> int64`                           | The count of positional words collected.                        |
 | `flags_pos_at(f: *Flags, i: int64) -> string`                 | The positional word at index `i`, in order.                     |
 | `flags_usage(f: *Flags) -> string`                            | A fresh owned usage string, deterministic in the registered flags. |
-| `flags_free(f: *Flags) -> void`                               | Free the parser's two vectors; the caller frees the `Flags`.    |
+| `flags_free(f: *Flags) -> void`                               | Free every copy the parser holds and its two vectors; the caller frees the `Flags`. |
 
 ```text
 @paradigm procedural
@@ -1420,7 +1420,7 @@ The grammar reads `argv` from `start`, the index that skips the program name; a 
 
 Bad input on the command line is an error value the caller must handle, not a fault, so the library never prints and never exits on a user's typo. `flags_parse` returns an `error` naming the first bad token, one of `unknown flag '--frob'`, `flag '--timeout' needs a value`, `flag '--timeout' needs an integer, got 'abc'`, or `flag '--verbose' takes no value`, and the caller prints the message beside `flags_usage` and exits itself. A misuse of the library itself is a fault with a `fatal: flags:` prefix and no source location, the same contract `vec_get`'s bounds fault follows: a duplicate registration, `fatal: flags: flag '--verbose' already registered`, and a getter on an unregistered name or the wrong kind, `fatal: flags: no int flag named '--verbose'`, are `Contract` faults, status 113, and a positional index out of range, `fatal: flags: positional index out of bounds`, is a `Bounds` fault, 101.
 
-`flags_usage` returns a fresh heap string the caller owns and frees, the usage line, the about line, then one line per flag in registration order with a `<str>` or `<int>` marker and the flag's default. It is a pure function of the registered flags, so its output is deterministic and a golden pins it byte for byte. `Flags` stores only borrows, the caller's own literals and the `argv` strings, both of process lifetime, so `flags_free` releases the two vectors alone and the caller frees the `Flags` allocation itself.
+`flags_usage` returns a fresh heap string the caller owns and frees, the usage line, the about line, then one line per flag in registration order with a `<str>` or `<int>` marker and the flag's default. It is a pure function of the registered flags, so its output is deterministic and a golden pins it byte for byte. `Flags` owns a copy of every string it keeps, the program name and about line, each flag's name, help text, and default, each value a flag binds, and each positional word, so the caller's texts and `argv` need not outlive it. A string `flag_get_str` or `flags_pos_at` hands back is a view of the parser that lasts until `flags_free`, which releases every copy and the two vectors; the caller frees the `Flags` allocation itself.
 
 ## std.math
 
