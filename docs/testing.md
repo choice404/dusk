@@ -388,6 +388,12 @@ single run line. The special's name selects its handler.
   the flags its `args` name, and passes when the two are byte for byte the same. A
   standard library body promises that under the owner check and automatic release,
   and so does a body on manual memory that frees and moves only its own bindings.
+- `ir_default_off_equal` prints the IR of the record's `file` three times: with
+  `DUSK_OWN_DEFAULT` unset, under `DUSK_OWN_DEFAULT=on` with `--own=off`, and under
+  `DUSK_OWN_DEFAULT=on` alone. It passes when the first two are byte for byte the same
+  and the third differs, so the hidden switch reached the compiler and its off
+  spelling is the compiler without it. A file whose IR releases nothing under the
+  default fails the record, since the compare would then prove nothing.
 - `tree_uses_no_manual_marker` reads every source under `compiler/`, `lib/`, and
   `tests/runner/` and fails naming each line that declares `@memory` or writes
   `manual` at a func head, since the release before the tree builds all three and
