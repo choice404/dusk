@@ -1,0 +1,126 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import ownsumdata
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownoassign
+
+/** Holds the tail of a block an if or a match used as a value yields, as a hidden view
+ *  the block's exits may end, so a view of a binding the block releases is refused
+ *  where the value leaves it, as a returned view of one is at its return
+ *  @params f - The walk
+ *  @params holder - The if or match expression, -1 for a statement's block
+ *  @params body - The block
+ *  @returns {string} - The hidden view, "" when the tail holds no view */
+export func owno_hold_tail(f: *OwnoFlow, holder: int64, body: int64) -> string {
+    if holder < 0 || (*f).state.is_dead { return "" }
+    ctx: *OwnoCtx = (*f).ctx
+    tail: int64 = own_block_tail((*(*ctx).env).ast, body)
+    // A value a return hands back is judged at the return, after every exit it leaves
+    if tail < 0 || is_returned(ctx, holder) { return "" }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = owno_copied_view(f, tail, own_tree_whole(owno_mode(ctx, tail)))
+    if m.kind != om_borrowed() { return "" }
+    key: string = "__tail$@" + int_to_string(holder)
+    map_put((*f).origins, key, tail)
+    owno_bind_mode(f, key, m)
+    if map_has((*f).state.views, key) { return key }
+    map_remove((*f).origins, key)
+    return ""
+}
+
+/** Reads a held tail once every exit its value leaves has run: one those exits ended is
+ *  refused at the tail, and the hidden view is dropped either way
+ *  @params f - The walk
+ *  @params key - The hidden view, "" for none
+ *  @returns {void} - Reports what it refuses */
+export func owno_judge_tail(f: *OwnoFlow, key: string) -> void {
+    if str_len(key) == 0 { return }
+    tail: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if tail < 0 { owno_drop_held(f, key); return }
+    owno_close_held(f, tail, key)
+}
+
+/** The sentence for a tail whose view an exit of its block ended
+ *  @params ctx - The body under judgment
+ *  @params key - The hidden view, which names the if or the match
+ *  @params word - The event's state word
+ *  @params what - What the tail views, as a sentence names it
+ *  @params released - The binding the event released, "" when it names none
+ *  @params event - The event and its line, for an event other than the block's end
+ *  @params tail - The tail expression
+ *  @returns {string} - The sentence */
+export func owno_tail_text(ctx: *OwnoCtx, key: string, word: int64, what: string, released: string, event: string, tail: int64) -> string {
+    holder: string = holder_word(ctx, key)
+    mut copy: string = "yield an owned copy"
+    if owno_is_string(ctx, tail) { copy = f"yield a copy, as in str_dup({owno_src(ctx, tail)}) for a string" }
+    if owno_word_how(word) != ow_scope() || str_len(released) == 0 {
+        return f"this {holder} yields a view of {what}, and {event} before the value leaves its block; {copy}"
+    }
+    name: string = owno_name(released)
+    if is_pattern_binder(ctx, released) {
+        return f"this {holder} yields a view of {what}, and the binder '{name}' owns what it matched and is released at the end of its arm; bind the matched value to a name before the {holder} and match on that, or {copy}"
+    }
+    return f"this {holder} yields a view of {what}, and '{name}' is released at the end of the block that yields it; declare {name} before the {holder}, or {copy}"
+}
+
+// The word for the if or the match a hidden tail view names
+func holder_word(ctx: *OwnoCtx, key: string) -> string {
+    value: int64 = key_number(key)
+    if value < 0 || value >= vec_len((*(*(*ctx).env).ast).exprs) { return "if" }
+    if vec_get((*(*(*ctx).env).ast).exprs, value).kind == xk_match() { return "match" }
+    return "if"
+}
+
+// Whether a binding is a match pattern's binder: its declaration counts past the lets
+func is_pattern_binder(ctx: *OwnoCtx, key: string) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    declaration: int64 = key_number(key)
+    lets: int64 = vec_len((*module).binds)
+    return declaration >= lets && declaration < lets + vec_len((*module).patterns)
+}
+
+// The number after the last @ of a key, -1 for none
+func key_number(key: string) -> int64 {
+    mut cut: int64 = str_len(key) - 1
+    while cut >= 0 && !str_eq(substring(key, cut, cut + 1), "@") { cut-- }
+    if cut < 0 { return -1 }
+    value, e := parse_int(substring(key, cut + 1, str_len(key)))
+    if e.exists() { return -1 }
+    return value
+}
+
+// Whether a return hands back the value of an if or a match, directly or as the tail
+// of an arm of one it hands back
+func is_returned(ctx: *OwnoCtx, holder: int64) -> bool {
+    returns: *Vector<int64> = (*ctx).returns
+    for i in 0..vec_len(returns) {
+        if reaches(ctx, vec_get(returns, i), holder) { return true }
+    }
+    return false
+}
+
+func reaches(ctx: *OwnoCtx, value: int64, holder: int64) -> bool {
+    if value < 0 { return false }
+    if value == holder { return true }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    if e.kind == xk_ifexpr() {
+        return reaches(ctx, own_block_tail(module, e.b), holder) || reaches(ctx, own_block_tail(module, e.c), holder)
+    }
+    if e.kind != xk_match() { return false }
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+        if reaches(ctx, own_block_tail(module, arm.body), holder) { return true }
+    }
+    return false
+}
