@@ -1,0 +1,198 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+@import ownoread
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownoassign
+@import ownoflowexpr
+
+// A call reads its arguments once every one is evaluated, and an operator its left
+// operand once its right one has run, so what an earlier operand lends, a view or an
+// owner read by name, is in use while every later operand runs. Each lent operand is
+// held by a hidden view from where it is evaluated to where the call or the operator
+// reads it, so a later operand that assigns, updates, moves, frees, or stores over what
+// it lends, a statement of a value block among them, is refused where the earlier
+// operand stands. A call in a later operand that may release what an earlier operand
+// lends is the nested check's (ownonested), which names the parameter it goes through
+
+func lent_prefix() -> string { return "__lent$@" }
+
+// The call or the operator a lent operand's hidden view belongs to
+func reader_key(operand: int64) -> string { return "__lentby$@" + int_to_string(operand) }
+
+/** Walks a call's arguments in order, a method's receiver first, holding each operand
+ *  but the last while the later ones run
+ *  @params f - The walk
+ *  @params id - The call
+ *  @params receiver - The receiver a method call hands as self, -1 for none
+ *  @returns {void} - Advances the state */
+export func owno_flow_arguments(f: *OwnoFlow, id: int64, receiver: int64) -> void {
+    module: *Ast = (*(*(*f).ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    held: *Vector<string> = alloc(vec_new())
+    operands: *Vector<int64> = alloc(vec_new())
+    if receiver >= 0 && e.c > 0 {
+        vec_push(held, hold(f, id, receiver))
+        vec_push(operands, receiver)
+    }
+    for i in 0..e.c {
+        argument: int64 = vec_get((*module).kids, e.b + i)
+        owno_flow_expr(f, argument)
+        if i + 1 < e.c {
+            vec_push(held, hold(f, id, argument))
+            vec_push(operands, argument)
+        }
+    }
+    close_all(f, held, operands)
+}
+
+/** Walks a binary operator's operands, holding the left one while the right one runs
+ *  when it lends anything; && and || read their left operand before the right runs
+ *  @params f - The walk
+ *  @params id - The binary expression
+ *  @returns {void} - Advances the state */
+export func owno_flow_operands(f: *OwnoFlow, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*(*f).ctx).env).ast).exprs, id)
+    owno_flow_expr(f, e.b)
+    key: string = hold(f, id, e.b)
+    owno_flow_expr(f, e.c)
+    held: *Vector<string> = alloc(vec_new())
+    operands: *Vector<int64> = alloc(vec_new())
+    vec_push(held, key)
+    vec_push(operands, e.b)
+    close_all(f, held, operands)
+}
+
+// One refusal per call is enough; the rest are dropped unread
+func close_all(f: *OwnoFlow, held: *Vector<string>, operands: *Vector<int64>) -> void {
+    mut is_refused: bool = false
+    for j in 0..vec_len(held) {
+        key: string = vec_get(held, j)
+        operand: int64 = vec_get(operands, j)
+        if is_refused || is_call_event(f, key) || is_refused_at(f, operand) { drop(f, key, operand) }
+        else { is_refused = owno_close_held(f, operand, key) }
+        map_remove((*f).origins, reader_key(operand))
+    }
+}
+
+func drop(f: *OwnoFlow, key: string, operand: int64) -> void {
+    owno_drop_held(f, key)
+    map_remove((*f).origins, reader_key(operand))
+}
+
+// A call in a later operand that may release what an earlier one lends is judged by
+// the nested check, by the callee's record and the parameter the release goes through;
+// here a call's class test would refuse a read through a bodyless call as a release
+func is_call_event(f: *OwnoFlow, key: string) -> bool {
+    if str_len(key) == 0 || (*f).state.is_dead { return false }
+    word: int64 = unwrap_or(map_get((*f).state.ended, key), -1)
+    return word >= 0 && owno_word_how(word) == ow_call()
+}
+
+// The nested check runs before the walk, so an operand it refused already, a view a
+// later operand moves into a taking call among them, is not refused twice
+func is_refused_at(f: *OwnoFlow, operand: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    for i in 0..vec_len((*ctx).diags) {
+        d: SpanDiagnostic = vec_get((*ctx).diags, i)
+        if d.lo == e.lo && d.hi == e.hi { return true }
+    }
+    return false
+}
+
+// A hidden view of what an operand lends, bound as a name holding its value would be; an
+// owner read by name is held too, so an event on it ends the view
+func hold(f: *OwnoFlow, reader: int64, operand: int64) -> string {
+    if (*f).state.is_dead { return "" }
+    ctx: *OwnoCtx = (*f).ctx
+    if !is_ground(ctx, operand) || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, operand)) { return "" }
+    key: string = lent_prefix() + int_to_string(operand)
+    owno_bind(f, key, operand)
+    if !map_has((*f).state.views, key) {
+        map_remove((*f).origins, key)
+        return ""
+    }
+    map_put((*f).origins, reader_key(operand), reader)
+    return key
+}
+
+// Whether the type pass kept a ground type for an operand; a form it kept none for is
+// refused where the rules that judge it read it
+func is_ground(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && own_class((*(*ctx).env).ot, t) != oc_unground()
+}
+
+/** The sentence for a lent operand a later operand ended before the reader read it
+ *  @params f - The walk
+ *  @params operand - The earlier operand
+ *  @params word - The event's state word
+ *  @params event - The event and its line, as the sentence names them
+ *  @returns {string} - The refusal */
+export func owno_lent_text(f: *OwnoFlow, operand: int64, word: int64, event: string) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    module: *Ast = (*(*ctx).env).ast
+    reader: int64 = unwrap_or(map_get((*f).origins, reader_key(operand)), -1)
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    is_view: bool = own_tree_whole(owno_mode(ctx, operand)).kind == om_borrowed()
+    mut what: string = "it"
+    if is_view { what = "what it views" }
+    released: string = released_word(word, what)
+    is_move: bool = owno_word_how(word) == ow_move()
+    if reader >= 0 && own_expr_shape(vec_get((*module).exprs, reader).kind) == xs_binary() {
+        mut fix: string = f"compute the right operand on the line before, or use {owno_copy_fix(ctx, operand)}"
+        if is_move { fix = "move it in a statement after this one instead" }
+        return f"{lent_subject(ctx, operand, is_view, "the left operand of " + owno_src(ctx, reader))}, and {event} in its right operand {released} before the operator reads it; {fix}"
+    }
+    mut callee: string = "the call"
+    mut position: string = "an argument"
+    if reader >= 0 {
+        callee = owno_src(ctx, vec_get((*module).exprs, reader).a)
+        position = position_of(ctx, reader, operand)
+    }
+    mut fix: string = f"compute that argument on the line before the call, or pass {owno_copy_fix(ctx, operand)}"
+    if starts_with(position, "the receiver") { fix = f"compute that argument on the line before the call, or call it on {owno_copy_fix(ctx, operand)}" }
+    if is_move { fix = "move it in a statement after the call instead" }
+    return f"{lent_subject(ctx, operand, is_view, position)}, and {event} in a later argument {released} before {callee} reads it; {fix}"
+}
+
+// The operand, as a view or an owner read by name, and the place it is lent to
+func lent_subject(ctx: *OwnoCtx, operand: int64, is_view: bool, place: string) -> string {
+    subject: string = owno_subject(ctx, operand)
+    if starts_with(place, "argument") && is_view { return f"{subject} is a view passed as {place}" }
+    if starts_with(place, "argument") { return f"{subject} is passed as {place}" }
+    return f"{subject} is {place}"
+}
+
+// "the receiver" or "argument n", as the call writes the operand
+func position_of(ctx: *OwnoCtx, call: int64, operand: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, call)
+    callee: ExprNode = vec_get((*module).exprs, e.a)
+    if own_expr_shape(callee.kind) == xs_field() && callee.a == operand { return "the receiver of this call" }
+    for i in 0..e.c {
+        if vec_get((*module).kids, e.b + i) == operand { return "argument " + int_to_string(i + 1) }
+    }
+    return "an argument"
+}
+
+func released_word(word: int64, object: string) -> string {
+    if owno_word_how(word) == ow_call() { return "may release " + object }
+    if owno_word_how(word) == ow_move() && owno_word_sure(word) == os_maybe() { return "may have moved " + object + " away on one path" }
+    if owno_word_how(word) == ow_move() { return "moved " + object + " away" }
+    if owno_word_sure(word) == os_maybe() { return "may have released " + object + " on one path" }
+    return "released " + object
+}
