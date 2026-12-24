@@ -4,8 +4,10 @@
 
    A release is the free the compiler places at the end of an owner's block, where
    nothing in the program wrote one. The program's explicit free keeps its entries,
-   cool_gen_free_at above, and its meaning; a release differs in what it answers
-   for a value that is not a heap block the program owns. A binding owned by a join
+   cool_gen_free_at above, and its meaning under --own=off and in a manual body; in
+   a checked body under the releases an explicit free of a string takes the string
+   release below and one of a *T takes cool_free_begin. A release differs in what it
+   answers for a value that is not a heap block the program owns. A binding owned by a join
    may hold a literal on one path and a fresh block on another, so a release meets
    constants a free never should, and answers them with nothing to do rather than a
    fault:
