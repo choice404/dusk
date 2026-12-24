@@ -21,6 +21,7 @@
 @import ownsumcatalog
 @import ownsumfixed
 @import ownsumunknown
+@import ownsumtake
 
 /** Seeds fixed records using loader declaration provenance
  *  @params env - The resolved ground environment
@@ -119,10 +120,40 @@ func seed_call(env: *OwnModeEnv, graph: *OwnSumGraph, id: int64, is_unruled_body
         // Count the actual bodyless branch, after recognizing fixed builtin methods
         callee: int64 = vec_get((*(*env).ast).exprs, id).a
         own_sum_note_unknown((*graph).unknown, env, callee, "callee_bodyless")
-        if !map_has((*env).recs, name) { map_put((*env).recs, name, own_sum_opaque_record(env, name, parameters, result)) }
+        if !map_has((*env).recs, name) {
+            record: *OwnRec = own_sum_opaque_record(env, name, parameters, result)
+            if starts_with(name, "fnvalue#") { bound_value_params(env, callee, record, parameters) }
+            map_put((*env).recs, name, record)
+        }
         return
     }
     fault_raise(FaultClass.Internal, "internal: the summary call '" + name + "' has no body, foreign declaration, dispatch, or builtin rule")
+}
+
+// A call through a function value hands each argument over at the parameter type the
+// value declares, so whatever runs behind it, a named function, a lambda, or a closure,
+// reaches through that argument only what the type names. A managed pointer whose
+// type reaches no function value, interface value, future, thread, or raw pointer
+// releases at most the reach of its type: its object lives on the heap, where no store
+// leaves a view, so every slot the callee reaches through it owns what it holds, and a
+// view of the caller's that the callee could end has its holder in that reach. A value
+// passed whole may be a frame aggregate holding views, which reach past its type, so it
+// keeps the widest release with every other parameter. What a closure releases through
+// its captures is judged where the closure is passed or bound
+func bound_value_params(env: *OwnModeEnv, callee: int64, record: *OwnRec, parameters: *Vector<int64>) -> void {
+    ot: *OwnTypes = (*env).ot
+    callee_ty: int64 = unwrap_or(map_get((*env).expr_ty, callee), -1)
+    if callee_ty < 0 { return }
+    n: TyNode = ty_get((*ot).ty, callee_ty)
+    if n.kind != tyk_func() || n.len != vec_len(parameters) { return }
+    for i in 0..n.len {
+        declared: int64 = vec_get((*(*ot).ty).kids, n.off + i)
+        // An argument converted at the call, an array to a slice or a struct boxed into
+        // an interface, keeps the widest release
+        is_same: bool = declared == vec_get(parameters, i)
+        is_pointer: bool = ty_get((*ot).ty, declared).kind == tyk_ptr()
+        if is_same && is_pointer && own_rec_param(record, i).releases_top && own_sum_bounded_type(ot, declared) { own_rec_bound_releases(record, i, declared) }
+    }
 }
 
 // A method no body declares that every value answers, ignore and toString, and a call
