@@ -12,6 +12,7 @@
 @import ownmode
 @import owncall
 @import ownsumdata
+@import ownsumwalk
 @import ownsumunknown
 @import ownodiag
 @import ownoread
@@ -146,7 +147,7 @@ func judge_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string,
     name: string = owno_name(key)
     kind: int64 = ownx_capture_kind(ctx, key, ty)
     if kind == cx_unknown() {
-        owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': the check reads no type or mode for it, so it cannot tell what the other thread would hold; bind '{name}' with a declared type before the {base}")
+        unknown_capture(ctx, base, body_lambda, key)
         return
     }
     if kind == cx_lent() { lent_capture(ctx, base, body_lambda, name, ty); return }
@@ -156,7 +157,62 @@ func judge_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string,
     if kind == cx_copy() || kind == cx_static() { how = xc_copied() }
     reason: string = ownx_unsendable(ctx, ty, name, how)
     if str_len(reason) == 0 { return }
-    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': {reason}; send what the thread needs through a channel, or capture an owned value that holds none of it")
+    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': {reason}; {way_out(ctx, ty)}")
+}
+
+// A capture with no mode: the type its binding was given, or its first typed use,
+// says whether declaring it helps; a *void never does, and the sentence names the way out
+func unknown_capture(ctx: *OwnoCtx, base: string, body_lambda: int64, key: string) -> void {
+    name: string = owno_name(key)
+    init: int64 = unwrap_or(map_get((*ctx).origins, key), -1)
+    mut t: int64 = known_type(ctx, init)
+    if t < 0 { t = known_type(ctx, first_use(ctx, body_lambda, key)) }
+    if t < 0 {
+        owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': the check reads no type or mode for it, so it cannot tell what the other thread would hold; bind '{name}' with a declared type before the {base}")
+        return
+    }
+    shape: string = owno_fn_name(ty_src((*(*(*ctx).env).ot).ty, t))
+    reason: string = ownx_unsendable(ctx, t, name, xc_copied())
+    if str_len(reason) > 0 {
+        owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': {reason}, so declaring it as {name}: {shape} meets the same refusal; {way_out(ctx, t)}")
+        return
+    }
+    mut example: string = f"{name}: {shape}"
+    if init >= 0 && !str_contains(owno_src(ctx, init), "\n") { example = f"{name}: {shape} = {owno_src(ctx, init)}" }
+    owno_at(ctx, body_lambda, f"{base} cannot capture '{name}': the check reads no type or mode for it, so it cannot tell what the other thread would hold; declare its type, as in {example}, before the {base}")
+}
+
+// The ground type of an expression, -1 for none or one not yet ground
+func known_type(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return -1 }
+    t: int64 = owno_ty(ctx, id)
+    if own_sum_type_unknown((*(*ctx).env).ot, t) { return -1 }
+    return t
+}
+
+// The lambda's first use of a capture, -1 when it has none
+func first_use(ctx: *OwnoCtx, lambda_id: int64, key: string) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    events: *Vector<OwnSumEvent> = own_sum_expression_events(module, lambda_id)
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        if own_expr_shape(vec_get((*module).exprs, event.id).kind) != xs_ident() { continue }
+        if str_eq(unwrap_or(map_get((*env).idents, event.id), ""), key) { return event.id }
+    }
+    return -1
+}
+
+// What a refused capture can become: a channel or an owned value, and for a *void, which
+// names nothing the check can follow, hand written frees, the one way to keep it as it is
+func way_out(ctx: *OwnoCtx, ty: int64) -> string {
+    plain: string = "send what the thread needs through a channel, or capture an owned value that holds none of it"
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    if ty < 0 || (*ctx).node.lambda_id >= 0 { return plain }
+    n: TyNode = ty_get(arena, ty)
+    if n.kind != tyk_ptr() || n.a < 0 || ty_get(arena, n.a).kind != tyk_unit() { return plain }
+    return f"send what the thread needs through a channel, capture an owned value that holds none of it, or keep {owno_name((*ctx).node.name)} on hand written frees with 'manual func' at its head"
 }
 
 // A capture of the enclosing lambda is that lambda's borrow, which ends when the frame
