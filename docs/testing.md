@@ -275,7 +275,9 @@ single run line. The special's name selects its handler.
 - `lib_host_out` builds the record's `file` with `build --lib`, compiles the C host
   its `args` names against the archive and the generated header, runs the host with
   no arguments, and passes when it exits 0 and its stdout is the record's `out`, the
-  general form of `embed_c_lib`.
+  general form of `embed_c_lib`. Under `DUSK_OWN_DEFAULT=on` the library build takes
+  `--own=off`, since a special takes no `flags` to pin its example's hand written
+  frees, and with the switch unset the build is the one it was.
 - `lib_host_out_owned` is `lib_host_out` with the library built by
   `build --lib --own --release-bindings`, so a record holds an archive's exports to
   the releases they make whatever the default is.
@@ -290,7 +292,8 @@ single run line. The special's name selects its handler.
   function but the C entry and an `export "C"` function has internal linkage and
   that suffix.
 - `heap_sites_brackets` prints the record's `file`, and every further file its
-  `args` names, with `dusk ir --heap-sites` and reads the IR text. Every push of a
+  `args` names, with `dusk ir --heap-sites`, and `--own=off` under
+  `DUSK_OWN_DEFAULT=on`, and reads the IR text. Every push of a
   call site must be followed by exactly one call and then the pop, and every pop
   must close such a push and call, so a bracket is one call wide. The guard that
   faults on an empty function value or interface value sits before the push, so
@@ -331,7 +334,8 @@ single run line. The special's name selects its handler.
   by single spaces, with the record's `out`. A program whose output holds a NUL is
   checked this way, since a manifest value holds no raw NUL and an exact match of
   a capture holding one never passes.
-- `release_fault` builds the record's `file` with `build --release`, runs the
+- `release_fault` builds the record's `file` with `build --release`, and `--own=off`
+  under `DUSK_OWN_DEFAULT=on`, runs the
   binary with the record's `args` and no stdin, and requires a non zero exit, the
   record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name
   and its line at `-O2`, where `run` cannot build.
