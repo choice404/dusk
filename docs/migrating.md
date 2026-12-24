@@ -222,4 +222,4 @@ A few forms are refused because automatic release does not cover them yet, not b
 - a thread or a future consumed by `await`, `join`, or `detach`, and a thread or collected closure that captures an owner;
 - an import of a standard library module release does not cover yet, such as `std.io`, `std.fmt`, `std.fs`, or `std.net`, where the refusal lists every module it does cover.
 
-`dusk check` reports each of these as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a store into a tuple binding whose members differ in class, which `build` names the same way.
+`dusk check` reports each of these as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a failing `try` whose operand holds an owned value and a view in one member, which `build` names the same way.
