@@ -31,6 +31,8 @@
 @import manifestline
 @import manifest
 @import manifestlock
+@import loaderpkgmem
+@import loaderpkgfault
 
 /** One package taking part in a load: the root project at index 0, and a dependency
  *  for every alias reached after it. dir is the physical directory holding the
@@ -60,10 +62,12 @@ struct Pkg {
 
 /** Every package one load touches, with the lookup from alias to index. A root file
  *  with no package.dawn above it still gets a set, holding the one packageless entry
- *  the root itself is, and no alias to look up. */
+ *  the root itself is, and no alias to look up. manual holds the aliases a package.dawn
+ *  of the graph marks @memory manual. */
 export struct PkgSet {
     pkgs: *Vector<*Pkg>,
     by_alias: *Map<string, int64>,
+    manual: *Map<string, int64>,
 }
 
 /** The file a command with no file argument compiles, and the name it builds under.
@@ -90,6 +94,7 @@ func empty_manifest() -> Manifest {
     lv: *Vector<string> = alloc(vec_new())
     cv: *Vector<string> = alloc(vec_new())
     ev: *Vector<string> = alloc(vec_new())
+    mv: *Vector<*MemoryMark> = alloc(vec_new())
     return Manifest {
         path: "",
         dir: "",
@@ -101,6 +106,9 @@ func empty_manifest() -> Manifest {
         links: lv,
         csources: cv,
         errors: ev,
+        is_manual: false,
+        manual_line: 0,
+        manual_marks: mv,
     }
 }
 
@@ -162,84 +170,6 @@ func start_dir_of(root_path: string) -> string {
     return pkg_dir_of(root_path)
 }
 
-// The line a rendered fault names and the index its message starts at, given the path
-// the fault opens with. A manifest reader writes either "path:line: message" or
-// "path: message", so both are read back apart here rather than carried as one
-// sentence: a diagnostic that knows its file and its text apart is one a tool can act
-// on, and the human rendering is byte for byte what the reader wrote either way. ok is
-// false for text of any other shape, which no reader produces.
-func split_fault(path: string, fault: string) -> (int64, int64, bool) {
-    n: int64 = str_len(path)
-    m: int64 = str_len(fault)
-    if n >= m {
-        return (0, 0, false)
-    }
-    if !starts_with(fault, path) {
-        return (0, 0, false)
-    }
-    if fault[n] != 58 {
-        return (0, 0, false)
-    }
-    if fault[n + 1] == 32 {
-        return (0, n + 2, true)
-    }
-    mut line: int64 = 0
-    mut digits: int64 = 0
-    mut i: int64 = n + 1
-    mut scanning: bool = true
-    while scanning {
-        if i >= m {
-            scanning = false
-        } else {
-            c: int64 = fault[i]
-            if c < 48 {
-                scanning = false
-            } else if c > 57 {
-                scanning = false
-            } else {
-                line = line * 10 + (c - 48)
-                digits++
-                i++
-            }
-        }
-    }
-    if digits == 0 {
-        return (0, 0, false)
-    }
-    if i + 1 >= m {
-        return (0, 0, false)
-    }
-    if fault[i] != 58 {
-        return (0, 0, false)
-    }
-    if fault[i + 1] != 32 {
-        return (0, 0, false)
-    }
-    return (line, i + 2, true)
-}
-
-// Appends one already rendered fault under the file it belongs to. path is a copy that
-// outlives the manifest, since the diagnostic borrows it and the manifest is released
-// at the end of the load; the message is copied out of the fault for the same reason.
-func push_fault(errors: *Vector<LoadDiag>, real: string, shown: string, fault: string) -> void {
-    line, at, ok := split_fault(real, fault)
-    if !ok {
-        vec_push(errors, load_diag_plain(copy_string(fault), ""))
-        return
-    }
-    vec_push(errors, load_diag_at(shown, line, substring(fault, at, str_len(fault))))
-}
-
-// Appends every fault a manifest or a lock recorded, each under its own file. real is
-// the path the reader wrote them with and shown the spelling they are reported under,
-// which for a dependency's own files is manifest relative, so what a person reads is the
-// same on every machine however differently the checkout is laid out underneath.
-func push_faults(errors: *Vector<LoadDiag>, real: string, shown: string, faults: *Vector<string>) -> void {
-    for i in 0..vec_len(faults) {
-        push_fault(errors, real, shown, vec_get(faults, i))
-    }
-}
-
 // One sentence about a dependency: what is wrong with it and what closes it, with the
 // alias quoted the way every import fault quotes the name it is about. The result is a
 // fresh heap string the caller owns.
@@ -253,32 +183,6 @@ func dep_sentence(alias: string, tail: string) -> string {
     sb_free(b)
     free(b)
     return out
-}
-
-// Appends one disagreement between a manifest and what is on disk, under the
-// manifest's path, rendering the way a fault the manifest reader raised does. Both
-// strings are borrowed by the diagnostic and must outlive the load: path is the copy
-// the caller made and msg is the fresh sentence it built, so neither is freed after
-// this.
-func push_project_fault(errors: *Vector<LoadDiag>, path: string, msg: string) -> void {
-    vec_push(errors, load_diag_at(path, 0, msg))
-}
-
-// Every way the project is out of step with what is on disk, reported before a single
-// import is resolved, each sentence under the manifest that failed to hold. The reading
-// itself lives in manifestlock, so the compiler and dawn come to one verdict over one
-// manifest, one lock, and one set of checkouts rather than two readings that could
-// drift apart.
-//
-// The sentences are borrowed by the diagnostics and have to outlive the load the way
-// every other diagnostic string here does, so only the vector's own storage is released.
-func check_project(m: *Manifest, l: *Lock, path: string, errors: *Vector<LoadDiag>) -> void {
-    faults: *Vector<string> = verify_project(m, l)
-    for i in 0..vec_len(faults) {
-        push_project_fault(errors, path, vec_get(faults, i))
-    }
-    vec_free(faults)
-    free(faults)
 }
 
 /** Finds the package.dawn governing root_path and reads it with its lock, or reports
@@ -298,7 +202,7 @@ export func pkgset_discover(root_path: string, from_manifest: bool, errors: *Vec
     free(sd)
     if str_len(mpath) == 0 {
         vec_push(pkgs, new_pkg("", "", "", false, alloc(empty_manifest()), alloc(empty_lock()), "", true, false))
-        return alloc(PkgSet { pkgs: pkgs, by_alias: by_alias })
+        return alloc(PkgSet { pkgs: pkgs, by_alias: by_alias, manual: alloc(map_new()) })
     }
     m: *Manifest = manifest_read(mpath)
     free(mpath)
@@ -309,11 +213,20 @@ export func pkgset_discover(root_path: string, from_manifest: bool, errors: *Vec
     // the manifest and the lock are released at the end of the load.
     mown: string = copy_string((*m).path)
     lown: string = copy_string((*l).path)
-    push_faults(errors, mown, mown, (*m).errors)
-    push_faults(errors, lown, lown, (*l).errors)
-    check_project(m, l, mown, errors)
+    pkg_push_faults(errors, mown, mown, (*m).errors)
+    pkg_push_faults(errors, lown, lown, (*l).errors)
+    pkg_check_project(m, l, mown, errors)
     vec_push(pkgs, new_pkg("", copy_string((*m).dir), "", true, m, l, "", true, from_manifest))
-    return alloc(PkgSet { pkgs: pkgs, by_alias: by_alias })
+    return alloc(PkgSet { pkgs: pkgs, by_alias: by_alias, manual: pkg_memory_marks(m) })
+}
+
+/** Whether every file of the package at idx keeps hand written frees because a
+ *  package.dawn says so: the package's own @memory manual, or, for a dependency, an
+ *  @memory manual line of the graph that names its alias. */
+export func pkg_is_manual(ps: *PkgSet, idx: int64) -> bool {
+    p: *Pkg = vec_get((*ps).pkgs, idx)
+    if (*(*p).m).is_manual { return true }
+    return idx > 0 && map_has((*ps).manual, (*p).alias)
 }
 
 /** Whether seg names a dependency the package at idx declared. The alias set is the
@@ -481,7 +394,7 @@ func check_dep_floor(alias: string, m: *Manifest, errors: *Vector<LoadDiag>) -> 
     if str_len(fault) == 0 {
         return true
     }
-    push_project_fault(errors, pkg_file_display(alias, "package.dawn"), fault)
+    pkg_project_fault(errors, pkg_file_display(alias, "package.dawn"), fault)
     return false
 }
 
@@ -520,14 +433,14 @@ export func pkg_dep_index(ps: *PkgSet, from: int64, alias: string, importer: str
     // are the dependency's own, so they are reported under its own files, spelled manifest
     // relative like every other path a checkout contributes.
     if vec_len((*m).errors) > 0 {
-        push_faults(errors, (*m).path, pkg_file_display(alias, "package.dawn"), (*m).errors)
+        pkg_push_faults(errors, (*m).path, pkg_file_display(alias, "package.dawn"), (*m).errors)
         ok = false
     }
     if !check_dep_floor(alias, m, errors) {
         ok = false
     }
     if vec_len((*l).errors) > 0 {
-        push_faults(errors, (*l).path, pkg_file_display(alias, "dawn.lock"), (*l).errors)
+        pkg_push_faults(errors, (*l).path, pkg_file_display(alias, "dawn.lock"), (*l).errors)
         ok = false
     }
     mut rootf: string = ""
@@ -850,4 +763,6 @@ export func pkgset_free(ps: *PkgSet) -> void {
     free(pkgs)
     map_free((*ps).by_alias)
     free((*ps).by_alias)
+    map_free((*ps).manual)
+    free((*ps).manual)
 }

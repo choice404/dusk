@@ -438,6 +438,7 @@ DUSK_HOME=$PWD target/dusk-out/dusk build compiler/dawn.dusk
 | `dawn_cache_offline_get` | the first fetch of a source leaves a bare mirror under `DAWN_CACHE`, and with the fixture repository moved out of reach a second project requiring that same source still fetches, locks, and runs, which only the mirror can answer |
 | `dawn_tree_prints_graph` | `dawn tree` prints the package and its version, then every requirement at one step of indentation per level with the source, the ref, and the first twelve of the locked commit, marking a deleted checkout `(not fetched)` and a requirement no lock line pins `(not locked)` |
 | `dawn_tampered_checkout_refreshed` | a checkout edited under the tool, detached at another commit, or deleted outright is replaced by the next `get`, which says `refreshing <alias>` rather than reporting the tree as cached on the strength of its stamp |
+| `dawn_memory_manual` | a package whose own manifest declares `@memory manual` and one the project marks with `@memory manual <alias>` are both fetched and printed by `dawn tree` with `(manual memory)` at the end of their lines, the project builds and runs under `DUSK_OWN_DEFAULT=on` though both hold 1.x bodies the owner check refuses, and with the project's mark taken away the same build is refused inside the unmarked package |
 
 A refusal is read on stderr, where dawn and the compiler both put their error lines,
 and its exit code must be non zero. Two of the legs above are the compiler's side of

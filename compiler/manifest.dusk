@@ -9,6 +9,8 @@
  *      @require  alias source ref   a dependency, bound to a local alias
  *      @link     m             a library the linker adds
  *      @csource  vendor/x.c    a C source the build compiles in
+ *      @memory   manual [alias]   every file of this package, or of the dependency
+ *                              the alias names, keeps hand written frees
  *
  *  Nothing here fetches, clones, or builds: the reader turns a file into a value
  *  and a list of faults, and every fault reads "path:line: message" so a caller
@@ -38,9 +40,18 @@ export struct Require {
     line: int64,
 }
 
+/** One @memory manual line that names a dependency: the alias it marks and the line
+ *  it was written on, so a mark no @require line answers can point back at it. */
+export struct MemoryMark {
+    alias: string,
+    line: int64,
+}
+
 /** A read package.dawn. path is the file itself and dir the directory holding it,
  *  the base every relative path in the file resolves against. package, version,
- *  dusk_min, and root are empty when the file did not set them. errors holds every
+ *  dusk_min, and root are empty when the file did not set them. is_manual says the
+ *  file declared @memory manual for the package's own files, on manual_line, and
+ *  manual_marks holds each dependency it marked manual by alias. errors holds every
  *  fault the read found, already rendered. The Manifest owns all of it. */
 export struct Manifest {
     path: string,
@@ -53,6 +64,9 @@ export struct Manifest {
     links: *Vector<string>,
     csources: *Vector<string>,
     errors: *Vector<string>,
+    is_manual: bool,
+    manual_line: int64,
+    manual_marks: *Vector<*MemoryMark>,
 }
 
 /** The name of the directory a package's dependencies are checked out into, under
@@ -230,6 +244,7 @@ func manifest_new(path: string) -> *Manifest {
     lv: *Vector<string> = alloc(vec_new())
     cv: *Vector<string> = alloc(vec_new())
     ev: *Vector<string> = alloc(vec_new())
+    mv: *Vector<*MemoryMark> = alloc(vec_new())
     return alloc(Manifest {
         path: copy_string(path),
         dir: parent_of(path),
@@ -241,6 +256,9 @@ func manifest_new(path: string) -> *Manifest {
         links: lv,
         csources: cv,
         errors: ev,
+        is_manual: false,
+        manual_line: 0,
+        manual_marks: mv,
     })
 }
 
@@ -375,6 +393,67 @@ func apply_require(m: *Manifest, path: string, lineno: int64, args: *Vector<stri
     vec_push((*m).requires, r)
 }
 
+/** The index of the mark naming alias, or -1 when the manifest marks no such
+ *  dependency manual. */
+func memory_mark_index(marks: *Vector<*MemoryMark>, alias: string) -> int64 {
+    for i in 0..vec_len(marks) {
+        k: *MemoryMark = vec_get(marks, i)
+        if str_eq((*k).alias, alias) { return i }
+    }
+    return -1
+}
+
+/** Whether the manifest marks the dependency an alias names manual, by an
+ *  @memory manual line that names it.
+ *  @params m - The manifest
+ *  @params alias - The dependency's alias
+ *  @returns {bool} - true when a line marks it */
+export func manifest_marks_manual(m: *Manifest, alias: string) -> bool {
+    return memory_mark_index((*m).manual_marks, alias) >= 0
+}
+
+/** Records one @memory line. manual is the one mode: alone it keeps every file of
+ *  this package on hand written frees, and with an alias it keeps the files of the
+ *  dependency the alias names, a package its user cannot edit. Each is written once. */
+func apply_memory(m: *Manifest, path: string, lineno: int64, args: *Vector<string>) -> void {
+    mode: string = vec_get(args, 1)
+    if !str_eq(mode, "manual") {
+        u: string = quote_msg("unknown memory mode ", mode, "; the one mode is manual, as in @memory manual")
+        push_fault(m, path, lineno, u)
+        free(u)
+        return
+    }
+    if vec_len(args) == 2 {
+        if (*m).is_manual {
+            push_fault(m, path, lineno, "the package already declares @memory manual; write it once")
+            return
+        }
+        (*m).is_manual = true
+        (*m).manual_line = lineno
+        return
+    }
+    alias: string = vec_get(args, 2)
+    if memory_mark_index((*m).manual_marks, alias) >= 0 {
+        d: string = quote_msg("the package already marks ", alias, " @memory manual; write it once")
+        push_fault(m, path, lineno, d)
+        free(d)
+        return
+    }
+    vec_push((*m).manual_marks, alloc(MemoryMark { alias: copy_string(alias), line: lineno }))
+}
+
+/** Refuses each @memory manual line whose alias no @require line of the file
+ *  declares, once every line is read, since a require may follow the mark. */
+func check_memory_marks(m: *Manifest, path: string) -> void {
+    for mark in (*m).manual_marks {
+        if require_index((*m).requires, (*mark).alias) < 0 {
+            u: string = quote_msg("@memory manual names ", (*mark).alias, ", but no @require line declares that alias")
+            push_fault(m, path, (*mark).line, u)
+            free(u)
+        }
+    }
+}
+
 /** Records one scanned directive line, or the fault it earns. @lock is a real
  *  directive but belongs to dawn.lock, so it is named apart from a directive no
  *  dawn file knows at all. */
@@ -398,6 +477,10 @@ func apply_directive(m: *Manifest, path: string, lineno: int64, args: *Vector<st
     }
     if str_eq(name, "@require") {
         apply_require(m, path, lineno, args)
+        return
+    }
+    if str_eq(name, "@memory") {
+        apply_memory(m, path, lineno, args)
         return
     }
     apply_value(m, path, lineno, name, vec_get(args, 1))
@@ -446,6 +529,7 @@ export func manifest_read(path: string) -> *Manifest {
         pos = stop + 1
     }
     free(text)
+    check_memory_marks(m, path)
     return m
 }
 
@@ -599,4 +683,11 @@ export func manifest_free(m: *Manifest) -> void {
     }
     vec_free((*m).errors)
     free((*m).errors)
+    while vec_len((*m).manual_marks) > 0 {
+        k: *MemoryMark = vec_take((*m).manual_marks, vec_len((*m).manual_marks) - 1)
+        free((*k).alias)
+        free(k)
+    }
+    vec_free((*m).manual_marks)
+    free((*m).manual_marks)
 }

@@ -1,0 +1,147 @@
+// testrun dawnmem: the dawn check over a package.dawn that keeps packages on manual
+// memory. dawn_memory_manual fetches two packages written in 1.x style, one whose own
+// manifest declares @memory manual and one the project marks with @memory manual
+// <alias>, prints the graph with both marked, and builds and runs the project under
+// the hidden switch that puts the owner check and its releases on by default, which
+// passes only because both packages keep their hand written frees. With the project's
+// mark taken away, that same build is refused inside the unmarked package.
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import exec
+@import compare
+@import dawnfix
+@import dawnproj
+
+// A module written in 1.x style: line 7 copies a named owner onto the heap, which the
+// owner check refuses in a checked body. The type and prefix keep each package's
+// names its own
+func manual_module(type_name: string, prefix: string) -> string {
+    mut s: string = "@paradigm procedural\n\n"
+    s += "export struct " + type_name + " { name: string, n: int64 }\n\n"
+    s += "export func " + prefix + "_new(name: string, n: int64) -> *" + type_name + " {\n"
+    s += "    t := " + type_name + " { name: name + \"!\", n: n }\n"
+    s += "    return alloc(t)\n"
+    s += "}\n\n"
+    s += "export func " + prefix + "_n(t: *" + type_name + ") -> int64 {\n"
+    s += "    return (*t).n\n"
+    s += "}\n"
+    return s
+}
+
+// The consuming root: a checked body that calls both packages and lets the owner
+// check release what they hand back
+func manual_main() -> string {
+    mut s: string = "@paradigm procedural\n\n"
+    s += "@import m.mtag\n"
+    s += "@import n.ntag\n\n"
+    s += "func main() -> int32 {\n"
+    s += "    a := m_new(\"ab\", 3)\n"
+    s += "    b := n_new(\"cd\", 4)\n"
+    s += "    println(m_n(a) + n_n(b))\n"
+    s += "    return 0\n"
+    s += "}\n"
+    return s
+}
+
+// The line of the printed graph that opens, after its indentation, with an alias
+func graph_line_of(lines: *Vector<string>, alias: string) -> string {
+    for i in 0..vec_len(lines) {
+        line: string = trim(vec_get(lines, i))
+        if starts_with(line, alias + " ") { return line }
+    }
+    return ""
+}
+
+// The tree's lines, the root's first
+func tree_lines(out: string) -> *Vector<string> {
+    raw: *Vector<string> = str_split(out, "\n")
+    lines: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(raw) {
+        if str_len(vec_get(raw, i)) > 0 { vec_push(lines, vec_get(raw, i)) }
+    }
+    return lines
+}
+
+// Checks the printed graph: the root unmarked, both requirements marked
+func tree_marks_bad(out: string) -> string {
+    lines: *Vector<string> = tree_lines(out)
+    if vec_len(lines) != 3 {
+        return f"dawn tree printed {vec_len(lines)} lines for a root with two requirements, want 3: '{escape_show(out)}'"
+    }
+    if str_contains(vec_get(lines, 0), "(manual memory)") {
+        return f"the root's line reads '{escape_show(vec_get(lines, 0))}', but the project declares no @memory of its own"
+    }
+    mb: string = mark_bad(lines, "m")
+    if str_len(mb) > 0 { return mb }
+    return mark_bad(lines, "n")
+}
+
+// Checks that one requirement's line ends with the manual memory mark
+func mark_bad(lines: *Vector<string>, alias: string) -> string {
+    line: string = graph_line_of(lines, alias)
+    if !ends_with(line, "(manual memory)") {
+        return f"the line of '{alias}' reads '{escape_show(line)}', want it to end '(manual memory)'"
+    }
+    return ""
+}
+
+// The project's manifest, with or without its mark of n
+func app_requires(m: Repo, n: Repo, is_marked: bool) -> string {
+    mut s: string = req_line("m", m.source, "v0.1.0") + req_line("n", n.source, "v0.1.0")
+    if is_marked { s += "@memory manual n\n" }
+    return s
+}
+
+// dawn_memory_manual: the walk this file's header describes
+func memory_manual(bin: string) -> string {
+    c: Ctx = ctx_new("memory", bin)
+    if str_len(c.err) > 0 { return c.err }
+    m: Repo = module_repo(c, "m", "@memory manual\n", "mtag", manual_module("MTag", "m"), "v0.1.0")
+    if str_len(m.err) > 0 { return m.err }
+    n: Repo = module_repo(c, "n", "", "ntag", manual_module("NTag", "n"), "v0.1.0")
+    if str_len(n.err) > 0 { return n.err }
+    pe: string = app_project(c, app_requires(m, n, true), manual_main())
+    if str_len(pe) > 0 { return pe }
+    app: string = app_dir(c)
+    g: Shell = sh(c, app, dawn_cmd(c, "get"))
+    if g.code != 0 { return shell_detail("dawn get", g) }
+    t: Shell = sh(c, app, dawn_cmd(c, "tree"))
+    if t.code != 0 { return shell_detail("dawn tree", t) }
+    tb: string = tree_marks_bad(t.out)
+    if str_len(tb) > 0 { return tb }
+    r: Shell = sh(c, app, "DUSK_OWN_DEFAULT=on " + dawn_cmd(c, "run"))
+    if r.code != 0 { return shell_detail("dawn run under DUSK_OWN_DEFAULT=on", r) }
+    if !ends_with(r.out, "\n7\n") {
+        return f"dawn run under DUSK_OWN_DEFAULT=on printed '{escape_show(r.out)}', want the program's line '7' last"
+    }
+    me: string = put_file(app + "/package.dawn", pkg_text("app", app_requires(m, n, false)))
+    if str_len(me) > 0 { return me }
+    b: Shell = sh(c, app, "DUSK_OWN_DEFAULT=on " + dawn_cmd(c, "build"))
+    if b.code == 0 {
+        return "dawn build under DUSK_OWN_DEFAULT=on built the project with n unmarked, whose 1.x body the owner check refuses"
+    }
+    want: string = "dawn_modules/n/src/ntag.dusk: 7:18: error: alloc(t) would copy the owner 't' onto the heap; pass move(t)"
+    if !str_contains(b.err, want) {
+        return f"dawn build with n unmarked said '{escape_show(b.err)}', want '{want}'"
+    }
+    return ""
+}
+
+/** Whether a dawn special name belongs to this file.
+ *  @param name the record's special
+ *  @return whether run_dawn_mem takes it */
+export func is_dawn_mem_special(name: string) -> bool {
+    return str_eq(name, "dawn_memory_manual")
+}
+
+/** Dispatches the dawn checks this file owns.
+ *  @param name the record's special
+ *  @param bin the compiler under test
+ *  @return the empty string on success, else the reason */
+export func run_dawn_mem(name: string, bin: string) -> string {
+    if str_eq(name, "dawn_memory_manual") { return memory_manual(bin) }
+    return f"unknown dawn special '{name}'"
+}

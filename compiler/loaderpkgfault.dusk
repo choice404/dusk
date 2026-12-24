@@ -1,0 +1,121 @@
+/** loaderpkgfault: how the package layer of the loader reports what a manifest, a
+ *  lock, or the checkouts on disk got wrong. A reader renders each fault as
+ *  "path:line: message" or "path: message", and every one is read back apart into a
+ *  file, a line, and a message here, so a diagnostic knows its file and its text apart
+ *  whichever package earned it. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import diag
+@import manifest
+@import manifestlock
+
+func copy_string(s: string) -> string {
+    return substring(s, 0, str_len(s))
+}
+
+// The line a rendered fault names and the index its message starts at, given the path
+// the fault opens with. A manifest reader writes either "path:line: message" or
+// "path: message", so both are read back apart here rather than carried as one
+// sentence: a diagnostic that knows its file and its text apart is one a tool can act
+// on, and the human rendering is byte for byte what the reader wrote either way. ok is
+// false for text of any other shape, which no reader produces.
+func split_fault(path: string, fault: string) -> (int64, int64, bool) {
+    n: int64 = str_len(path)
+    m: int64 = str_len(fault)
+    if n >= m {
+        return (0, 0, false)
+    }
+    if !starts_with(fault, path) {
+        return (0, 0, false)
+    }
+    if fault[n] != 58 {
+        return (0, 0, false)
+    }
+    if fault[n + 1] == 32 {
+        return (0, n + 2, true)
+    }
+    mut line: int64 = 0
+    mut digits: int64 = 0
+    mut i: int64 = n + 1
+    mut scanning: bool = true
+    while scanning {
+        if i >= m {
+            scanning = false
+        } else {
+            c: int64 = fault[i]
+            if c < 48 {
+                scanning = false
+            } else if c > 57 {
+                scanning = false
+            } else {
+                line = line * 10 + (c - 48)
+                digits++
+                i++
+            }
+        }
+    }
+    if digits == 0 {
+        return (0, 0, false)
+    }
+    if i + 1 >= m {
+        return (0, 0, false)
+    }
+    if fault[i] != 58 {
+        return (0, 0, false)
+    }
+    if fault[i + 1] != 32 {
+        return (0, 0, false)
+    }
+    return (line, i + 2, true)
+}
+
+// Appends one already rendered fault under the file it belongs to. path is a copy that
+// outlives the manifest, since the diagnostic borrows it and the manifest is released
+// at the end of the load; the message is copied out of the fault for the same reason.
+func push_fault(errors: *Vector<LoadDiag>, real: string, shown: string, fault: string) -> void {
+    line, at, ok := split_fault(real, fault)
+    if !ok {
+        vec_push(errors, load_diag_plain(copy_string(fault), ""))
+        return
+    }
+    vec_push(errors, load_diag_at(shown, line, substring(fault, at, str_len(fault))))
+}
+
+// Appends every fault a manifest or a lock recorded, each under its own file. real is
+// the path the reader wrote them with and shown the spelling they are reported under,
+// which for a dependency's own files is manifest relative, so what a person reads is the
+// same on every machine however differently the checkout is laid out underneath.
+export func pkg_push_faults(errors: *Vector<LoadDiag>, real: string, shown: string, faults: *Vector<string>) -> void {
+    for i in 0..vec_len(faults) {
+        push_fault(errors, real, shown, vec_get(faults, i))
+    }
+}
+
+// Appends one disagreement between a manifest and what is on disk, under the
+// manifest's path, rendering the way a fault the manifest reader raised does. Both
+// strings are borrowed by the diagnostic and must outlive the load: path is the copy
+// the caller made and msg is the fresh sentence it built, so neither is freed after
+// this.
+export func pkg_project_fault(errors: *Vector<LoadDiag>, path: string, msg: string) -> void {
+    vec_push(errors, load_diag_at(path, 0, msg))
+}
+
+// Every way the project is out of step with what is on disk, reported before a single
+// import is resolved, each sentence under the manifest that failed to hold. The reading
+// itself lives in manifestlock, so the compiler and dawn come to one verdict over one
+// manifest, one lock, and one set of checkouts rather than two readings that could
+// drift apart.
+//
+// The sentences are borrowed by the diagnostics and have to outlive the load the way
+// every other diagnostic string here does, so only the vector's own storage is released.
+export func pkg_check_project(m: *Manifest, l: *Lock, path: string, errors: *Vector<LoadDiag>) -> void {
+    faults: *Vector<string> = verify_project(m, l)
+    for i in 0..vec_len(faults) {
+        pkg_project_fault(errors, path, vec_get(faults, i))
+    }
+    vec_free(faults)
+    free(faults)
+}

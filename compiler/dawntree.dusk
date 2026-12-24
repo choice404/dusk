@@ -16,18 +16,25 @@
  *  and one the lock pins with no matching checkout on disk prints "(not fetched)" after
  *  it. Both are states a build refuses, and each names the fetch that clears it, so
  *  tree reports them rather than failing on them: the command answers what the project
- *  looks like right now, and exits 0 whatever that turns out to be. */
+ *  looks like right now, and exits 0 whatever that turns out to be.
+ *
+ *  A package whose files keep hand written frees because a package.dawn says so prints
+ *  "(manual memory)" at the end of its line: the root when its own manifest declares
+ *  @memory manual, and a requirement when its own manifest does, or a manifest of the
+ *  graph marks its alias, the same reading a build makes. */
 
 @paradigm procedural
 
 @import std.string
 @import std.vector
+@import std.map
 @import home
 @import source
 @import manifest
 @import manifestlock
 @import dawnout
 @import dawnpkg
+@import loaderpkgmem
 
 func copy_string(s: string) -> string {
     return substring(s, 0, str_len(s))
@@ -59,11 +66,38 @@ func root_line(m: *Manifest) -> string {
         name = dir_name((*m).dir)
     }
     if str_len((*m).version) == 0 {
-        return name
+        bare: string = with_memory(name, (*m).is_manual)
+        free(name)
+        return bare
     }
     out: string = f"{name} {(*m).version}"
     free(name)
-    return out
+    line: string = with_memory(out, (*m).is_manual)
+    free(out)
+    return line
+}
+
+// A new graph line, with the manual memory mark at its end when the package keeps
+// hand written frees
+func with_memory(line: string, is_manual: bool) -> string {
+    if !is_manual {
+        return copy_string(line)
+    }
+    return f"{line} (manual memory)"
+}
+
+// Whether a fetched dependency's own package.dawn declares @memory manual; one that is
+// not on disk or does not read declares nothing
+func dep_declares_manual(m: *Manifest, alias: string) -> bool {
+    dir: string = dep_dir(m, alias)
+    mpath: string = path_join(dir, "package.dawn")
+    free(dir)
+    dm: *Manifest = manifest_read(mpath)
+    free(mpath)
+    is_manual: bool = vec_len((*dm).errors) == 0 && (*dm).is_manual
+    manifest_free(dm)
+    free(dm)
+    return is_manual
 }
 
 /** Whether the lock pins exactly this alias at this source and ref. A lock line under
@@ -122,8 +156,9 @@ func status_tail(m: *Manifest, l: *Lock, r: *Require) -> string {
     return out
 }
 
-/** One requirement's line, indented one step per level of the graph. */
-func require_line(m: *Manifest, l: *Lock, r: *Require, depth: int64) -> string {
+/** One requirement's line, indented one step per level of the graph, with the manual
+ *  memory mark when the dependency keeps hand written frees. */
+func require_line(m: *Manifest, l: *Lock, r: *Require, depth: int64, marked: *Map<string, int64>) -> string {
     pad: string = repeat("  ", depth)
     tail: string = status_tail(m, l, r)
     b: *StringBuilder = alloc(sb_new())
@@ -140,7 +175,10 @@ func require_line(m: *Manifest, l: *Lock, r: *Require, depth: int64) -> string {
     free(b)
     free(pad)
     free(tail)
-    return out
+    is_manual: bool = map_has(marked, (*r).alias) || dep_declares_manual(m, (*r).alias)
+    line: string = with_memory(out, is_manual)
+    free(out)
+    return line
 }
 
 /** Whether this alias has already been printed with whatever it requires under it. */
@@ -157,14 +195,14 @@ func already(seen: *Vector<string>, alias: string) -> bool {
  *  inside its checkout. A dependency with no manifest requires nothing, which is what a
  *  plain repository of dusk files looks like, and a manifest that does not read is not
  *  this project's fault to report here, so both simply print nothing under it. */
-func walk_dep(m: *Manifest, l: *Lock, alias: string, depth: int64, seen: *Vector<string>) -> void {
+func walk_dep(m: *Manifest, l: *Lock, alias: string, depth: int64, seen: *Vector<string>, marked: *Map<string, int64>) -> void {
     dir: string = dep_dir(m, alias)
     mpath: string = path_join(dir, "package.dawn")
     free(dir)
     if source_is_file(mpath) {
         dm: *Manifest = manifest_read(mpath)
         if vec_len((*dm).errors) == 0 {
-            walk(m, l, (*dm).requires, depth, seen)
+            walk(m, l, (*dm).requires, depth, seen, marked)
         }
         manifest_free(dm)
         free(dm)
@@ -176,14 +214,14 @@ func walk_dep(m: *Manifest, l: *Lock, alias: string, depth: int64, seen: *Vector
  *  turn. The lock and the checkouts are the root project's throughout, since every
  *  package in the graph lands in one flat dawn_modules however deep it was required
  *  from. */
-func walk(m: *Manifest, l: *Lock, rs: *Vector<*Require>, depth: int64, seen: *Vector<string>) -> void {
+func walk(m: *Manifest, l: *Lock, rs: *Vector<*Require>, depth: int64, seen: *Vector<string>, marked: *Map<string, int64>) -> void {
     for r in rs {
-        line: string = require_line(m, l, r, depth)
+        line: string = require_line(m, l, r, depth, marked)
         println(line)
         free(line)
         if !already(seen, (*r).alias) {
             vec_push(seen, copy_string((*r).alias))
-            walk_dep(m, l, (*r).alias, depth + 1, seen)
+            walk_dep(m, l, (*r).alias, depth + 1, seen, marked)
         }
     }
 }
@@ -219,13 +257,16 @@ export func dawn_cmd_tree(argv: string[]) -> int32 {
     println(head)
     free(head)
     seen: *Vector<string> = alloc(vec_new())
-    walk(m, l, (*m).requires, 1, seen)
+    marked: *Map<string, int64> = pkg_memory_marks(m)
+    walk(m, l, (*m).requires, 1, seen, marked)
     while vec_len(seen) > 0 {
         s: string = vec_take(seen, vec_len(seen) - 1)
         free(s)
     }
     vec_free(seen)
     free(seen)
+    map_free(marked)
+    free(marked)
     lock_free(l)
     free(l)
     manifest_free(m)
