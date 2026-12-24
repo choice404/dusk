@@ -15,6 +15,8 @@
 @import ownmode
 @import owncall
 @import ownsumdata
+@import ownsumidentity
+@import tcown
 @import ownodiag
 @import ownoread
 @import ownoflowdata
@@ -25,13 +27,91 @@
  *  a view of each argument, keyed by what each one reads and by its type, whose reach
  *  stands in for what the body reads through it; a release of any of it before the
  *  await ends the future
+ *  await ends the future. A future moved out of another binding carries that binding's
+ *  view along, so the task stays tied to what it was lent wherever the future goes
  *  @params f - The walk
  *  @params value - The value bound
  *  @params m - The mode the binding takes from it
  *  @returns {OwnMode} - The mode, a view of the handed arguments for a future */
 export func owno_future_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode {
     ctx: *OwnoCtx = (*f).ctx
-    if value < 0 || !owno_is_async_call(ctx, value) { return m }
+    if value < 0 { return m }
+    if owno_mints_future(ctx, value) { return handed_view(ctx, value, m) }
+    return joined(m, carried_whole(f, value))
+}
+
+// What a value of a future's own type carries: a moved or a read future binding's view,
+// or the join of what the tails of an if or a match used as a value carry
+func carried_whole(f: *OwnoFlow, value: int64) -> OwnMode {
+    ctx: *OwnoCtx = (*f).ctx
+    if value < 0 { return own_mode_none() }
+    if owno_mints_future(ctx, value) { return handed_view(ctx, value, own_mode_none()) }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    mut out: OwnMode = own_mode_none()
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for j in 0..branch_count(module, e) { out = joined(out, carried_whole(f, branch_tail_at(module, e, j))) }
+        return out
+    }
+    return unwrap_or(map_get((*f).state.views, owno_future_binding(ctx, value)), own_mode_none())
+}
+
+/** What a value carries of a future whose task may read what a call lent it: the view
+ *  the future of a call takes of what the call was handed, the view a future binding
+ *  holds when the value names it or moves it, and every such view a tuple literal's
+ *  members, or the tails of an if or a match used as a value, carry
+ *  @params f - The walk
+ *  @params value - The value
+ *  @returns {OwnMode} - A view of what the task may read, or a mode of none */
+export func owno_future_carried(f: *OwnoFlow, value: int64) -> OwnMode {
+    ctx: *OwnoCtx = (*f).ctx
+    if value < 0 { return own_mode_none() }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    if own_expr_shape(e.kind) != xs_tuple() { return carried_whole(f, value) }
+    mut out: OwnMode = own_mode_none()
+    for i in 0..e.b { out = joined(out, owno_future_carried(f, vec_get((*module).kids, e.a + i))) }
+    return out
+}
+
+/** Whether a value is a future, by its type
+ *  @params ctx - The body under judgment
+ *  @params value - The expression
+ *  @returns {bool} - true for a value of a future type */
+export func owno_is_future_value(ctx: *OwnoCtx, value: int64) -> bool {
+    t: int64 = owno_ty(ctx, value)
+    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_future()
+}
+
+/** The future binding a value reads whole or moves out, "" for any other value
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @returns {string} - The binding's key */
+export func owno_future_binding(ctx: *OwnoCtx, value: int64) -> string {
+    env: *OwnModeEnv = (*ctx).env
+    mut read: int64 = value
+    if is_move(ctx, value) { read = own_arg_for_param(env, value, 0) }
+    if read < 0 || own_expr_shape(vec_get((*(*env).ast).exprs, read).kind) != xs_ident() { return "" }
+    if !owno_is_future_value(ctx, read) { return "" }
+    return unwrap_or(map_get((*env).idents, read), "")
+}
+
+func is_move(ctx: *OwnoCtx, value: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, value).kind) != xs_call() { return false }
+    return str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, value)), "move")
+}
+
+// Two modes joined as one view, a mode of none adding nothing
+func joined(a: OwnMode, b: OwnMode) -> OwnMode {
+    if b.kind != om_borrowed() { return a }
+    if a.kind != om_borrowed() { return own_mode_borrowed(b.d, b.roots, b.key) }
+    return own_mode_borrowed(own_dset_union(a.d, b.d), own_roots_union(a.roots, b.roots), own_key_join(a.key, b.key))
+}
+
+// A call's future as a view of each argument it was handed, joined with the mode the
+// binding takes from the call
+func handed_view(ctx: *OwnoCtx, value: int64, m: OwnMode) -> OwnMode {
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
     d: *Vector<string> = alloc(vec_new())
     roots: *Vector<OwnRoot> = alloc(vec_new())
@@ -89,7 +169,10 @@ export func owno_mints_future(ctx: *OwnoCtx, value: int64) -> bool {
     if own_expr_shape(vec_get((*(*env).ast).exprs, value).kind) != xs_call() { return false }
     t: int64 = owno_ty(ctx, value)
     if t < 0 || ty_get((*(*env).ot).ty, t).kind != tyk_future() { return false }
-    return !is_library_function(ctx, own_callee_name(env, value))
+    callee: string = own_callee_name(env, value)
+    // A builtin, move among them, hands back a future it was handed and starts no task
+    if str_len(own_sum_builtin_name((*ctx).node.builtin_names, callee)) > 0 { return false }
+    return !is_library_function(ctx, callee)
 }
 
 // Whether a callee is a function a standard library file declares
