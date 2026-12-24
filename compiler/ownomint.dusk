@@ -1,0 +1,131 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownrec
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoview
+@import ownohanded
+
+// A collected closure lives on the collected heap past the body that makes it, so what
+// it captures must be its own: a value it copies, a value with no release to run, or an
+// owner the body hands it. A capture the body only borrows, a parameter its record does
+// not take or a binding that views another owner, is released by its owner while the
+// closure may still run, so a later call of the closure reads storage that is gone
+
+/** Refuses a collected closure that captures a value its body only borrows
+ *  @params ctx - The body under judgment
+ *  @params id - The collector<T>(...) expression
+ *  @returns {void} - Reports one refusal per closure */
+export func owno_mint_captures(ctx: *OwnoCtx, id: int64) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    if e.b < 0 || vec_get((*module).exprs, e.b).kind != xk_lambda() { return }
+    keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, e.b), own_dset_empty())
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        ty: int64 = capture_type(ctx, e.b, key)
+        if ty < 0 || is_glue_free((*(*ctx).env).ot, ty, 0) { continue }
+        how: int64 = lent_kind(ctx, key)
+        if how == 0 { continue }
+        owno_at(ctx, e.b, refusal(ctx, key, how, ty))
+        return
+    }
+}
+
+// The type of a capture, read where the lambda's body names it, -1 when it names none
+func capture_type(ctx: *OwnoCtx, lambda_id: int64, key: string) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    events: *Vector<OwnSumEvent> = own_sum_expression_events(module, lambda_id)
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_expr() { continue }
+        if own_expr_shape(vec_get((*module).exprs, event.id).kind) != xs_ident() { continue }
+        if !str_eq(unwrap_or(map_get((*env).idents, event.id), ""), key) { continue }
+        return owno_ty(ctx, event.id)
+    }
+    return -1
+}
+
+// 1 for a parameter the body's record does not take, 2 for a binding that views another
+// owner, 3 for a capture of a lambda's body, 0 for a capture the closure may keep
+func lent_kind(ctx: *OwnoCtx, key: string) -> int64 {
+    index: int64 = key_index(ctx, key)
+    if index >= 0 {
+        match map_get((*(*ctx).env).recs, (*ctx).node.name) {
+            Some(record) => {
+                if index < own_rec_param_count(record) && own_rec_param(record, index).take { return 0 }
+            }
+            None => {}
+        }
+        if owno_declared_index(ctx, key) < 0 { return 3 }
+        return 1
+    }
+    match owno_declared_mode(ctx, key) {
+        Some(m) => { if m.kind == om_borrowed() { return 2 } }
+        None => {}
+    }
+    return 0
+}
+
+// The index of a key among the body's parameters and captures, -1 for a local
+func key_index(ctx: *OwnoCtx, key: string) -> int64 {
+    keys: *Vector<string> = (*ctx).node.keys
+    for i in 0..vec_len(keys) {
+        if str_eq(vec_get(keys, i), key) { return i }
+    }
+    return -1
+}
+
+func refusal(ctx: *OwnoCtx, key: string, how: int64, ty: int64) -> string {
+    name: string = owno_name(key)
+    is_string: bool = ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_str()
+    mut copy: string = "capture an owned copy of it"
+    if is_string { copy = f"copy it first, as in k := str_dup({name}), and capture k" }
+    if how == 1 {
+        return f"cannot collect a closure that captures '{name}': this function only borrows {name} from its caller, which may release it while the closure can still run; take it, as in k := move({name}), and capture k, so each caller hands it over with move(...), or {copy}"
+    }
+    if !is_string { copy = copy + " instead" }
+    if how == 3 {
+        return f"cannot collect a closure that captures '{name}': this lambda only borrows {name} from the function that made it, which releases it while the closure can still run; {copy}"
+    }
+    return f"cannot collect a closure that captures '{name}': {name} views a value another binding owns, which is released while the closure can still run; {copy}"
+}
+
+// Whether a value of a type has no release to run: a copy, a raw pointer, a view, a
+// function value, a handle the runtime keeps, or an aggregate of those
+func is_glue_free(ot: *OwnTypes, ty: int64, depth: int64) -> bool {
+    if ty < 0 || depth > 16 { return false }
+    c: int64 = own_class(ot, ty)
+    if c == oc_copy() || c == oc_raw() || c == oc_view() || c == oc_func() { return true }
+    if c == oc_unground() { return false }
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    if n.kind == tyk_collector() || n.kind == tyk_future() || n.kind == tyk_thread() { return true }
+    if n.kind == tyk_array() { return is_glue_free(ot, n.a, depth + 1) }
+    if n.kind != tyk_tuple() && (n.kind != tyk_named() || own_name_has_drop(ot, ty_name(arena, ty))) { return false }
+    members: *Vector<int64> = members_of(ot, ty)
+    for i in 0..vec_len(members) {
+        if !is_glue_free(ot, vec_get(members, i), depth + 1) { return false }
+    }
+    return true
+}
+
+// The members of a tuple or of a declared struct or enum
+func members_of(ot: *OwnTypes, ty: int64) -> *Vector<int64> {
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    if n.kind != tyk_tuple() { return own_member_types(ot, ty_name(arena, ty)) }
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..n.len { vec_push(out, vec_get((*arena).kids, n.off + i)) }
+    return out
+}
