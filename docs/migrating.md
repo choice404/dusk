@@ -220,6 +220,7 @@ A few forms are refused because automatic release does not cover them yet, not b
 
 - a body that uses `try`, `automatic release does not lower a body that uses try yet`;
 - a thread or a future consumed by `await`, `join`, or `detach`, and a thread or collected closure that captures an owner;
-- an import of a standard library module release does not cover yet, such as `std.io`, `std.fmt`, `std.fs`, or `std.net`, where the refusal lists every module it does cover.
+- a call of `http_serve_stream` over a `Reader` other than `fd_reader(fd)` or `stdin_reader()`, `automatic release does not cover http_serve_stream of std.net.http.server yet`, since the server never releases what that `Reader` holds; a `manual func` around the call is enough here;
+- a serve of `std.net.http.server` whose context is a pointer, which the owner check refuses at the call, since it reads the handler as a function value that may release through each argument it is handed; keep that file on `@memory manual`, since the refusal moves out through a `manual func` to the checked call that reaches it.
 
 `dusk check` reports each of these as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a failing `try` whose operand holds an owned value and a view in one member, which `build` names the same way.

@@ -185,7 +185,11 @@ sanitizer and still hand the program the words after the file, or check with
 sets one variable as a shell assignment ahead of `timeout`, `KEY='VALUE'`, so the
 compiler and the program `run` starts both see it, `DUSK_HEAP_SIGNAL` and `DUSK_HEAP_POISON` among them,
 and a compiler path holding `=` stays the command where `env(1)` would read it as
-one more assignment. A `code` field on
+one more assignment. `DUSK_OWN_UNCOVERED` is the compiler's own: it names modules
+separated by commas that the gate in front of automatic release reads as not covered,
+so the records that show that refusal, `release_import_fail` and
+`release_use_manual_fail` among them, still have a module to refuse now that the gate
+covers every module of the standard library. A `code` field on
 `run_raw` pins the exact status a program that ends on purpose exits with, beside
 the clean bit `ok` already checks.
 

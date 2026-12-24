@@ -2784,7 +2784,7 @@ func read_request(b: *BufReader) -> (*Request, error) {
 
 text := "POST /submit?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello"
 c: *StringReader = alloc(string_reader_new(text))
-b := bufreader_new(string_reader(c), 4096)
+b := bufreader_new(Reader.Str(move(c)), 4096)   // the reader takes the cursor
 req, e := read_request(b)
 if e.exists() {
     println(e)
@@ -2796,7 +2796,6 @@ request_free(req)
 free(req)
 bufreader_free(b)
 free(b)
-free(c)
 
 resp := response_new(200)
 response_set_body(resp, "ok")
@@ -2937,7 +2936,7 @@ export struct Server {
 | `http_serve<C>(s: *Server, ctx: C, handler: (*Request, C) -> *Response) -> error` | The accept loop: accept, serve the connection to its end, accept again, until an accept failure says the listener is stopped or gone; that error. |
 | `http_serve_one<C>(s: *Server, ctx: C, handler: (*Request, C) -> *Response) -> error` | One accept and one connection served to its end; the accept's error or the connection's. |
 | `http_serve_conn<C>(s: *Server, cfd: int64, ctx: C, handler: (*Request, C) -> *Response) -> error` | One accepted descriptor served to its end with `TCP_NODELAY` and both timeouts set, then closed. |
-| `http_serve_stream<C>(s: *Server, r: Reader, w: Writer, ctx: C, handler: (*Request, C) -> *Response) -> (int64, error)` | The request loop over any stream; the count of requests the handler answered and the error that ended it. Closes nothing. |
+| `http_serve_stream<C>(s: *Server, r: Reader, w: Writer, ctx: C, handler: (*Request, C) -> *Response) -> (int64, error)` | The request loop over any stream; the count of requests the handler answered and the error that ended it. Closes nothing, and takes `r` under the owner check. |
 | `http_read_request(b: *BufReader, s: *Server) -> (*Request, int64, error)` | One request read under the limits of `s`; the request, the status a failure maps to, and the wire error. |
 
 The handler is a parameter of every serve function and never a field: a named top level function, or a lambda with no captures, of the shape `(*Request, C) -> *Response`. `handler(req, ctx)` borrows `req` for the length of the call and the server frees it afterwards, so nothing from it survives the return except what the handler copied. It returns a fresh `Response` built with `response_new`, which the server finishes, writes, and frees, so the handler never frees it and never keeps it. State lives behind `ctx`, the same value on every call: a scalar, or a managed pointer the program owns and frees once the serve has returned. A stateless handler passes `0`. A closure value cannot cross a `spawn`, while a named function written inside a spawned lambda is a plain reference, so the handler arrives by name and the context carries the state, and the capture rule that refuses `h := handle` captured into a spawned lambda stays in force at the one place a program would reach for it.
@@ -3037,6 +3036,8 @@ free(out)
 free(c)
 free(srv)
 ```
+
+Under automatic release the serve takes the `Reader`, since the `BufReader` it reads through takes it, and the server's own body frees that `BufReader` by hand, which releases nothing a cursor behind the `Reader` holds. So a checked call of `http_serve_stream` is covered only over `fd_reader(fd)` or `stdin_reader()`, and a serve over a cursor, like the one above, is written in a `manual func` that keeps the cursor and frees it once the serve returns. A serve whose context is a pointer is refused by the owner check at the call, since the check reads the handler as a function value that may release through each argument it is handed; a scalar context is covered, and a program that serves a pointer context keeps its file on `@memory manual`.
 
 ### Ownership and lifetime
 

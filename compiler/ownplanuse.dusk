@@ -13,6 +13,7 @@
 @import std.vector
 @import std.map
 @import std.functional.maybe
+@import std.os
 @import ast
 @import ty
 @import tysigs
@@ -25,11 +26,46 @@
 
 /** The standard library modules automatic release covers: the containers and the
  *  functional types, and the modules whose bodies pass the owner check as a program's
- *  own and whose standard library imports are covered too
+ *  own and whose standard library imports are covered too. DUSK_OWN_UNCOVERED, a
+ *  hidden switch for the records that hold the gate now that it covers every module,
+ *  names modules separated by commas that the gate reads as not covered
  *  @returns {*Vector<string>} - The module paths */
 export func own_plan_covered_modules() -> *Vector<string> {
-    names: string = "std.string std.vector std.map std.set std.functional.maybe std.functional.result std.math std.rand std.unicode std.time std.memory.heap std.logging std.os std.term std.fmtfloat std.fmtbig std.process std.url std.async.future std.concurrent.channel std.async.loop std.async.time std.concurrent.pool std.concurrent.sync std.concurrent.thread std.concurrent.atomic std.io std.fmt std.fs std.net.addr std.net std.net.udp std.async.io std.async.net std.linuxflags std.linux std.functional.io std.memory.collector std.fault std.signal std.command std.functional.either std.flags std.json std.bytes std.bytes.io std.net.http std.bufio std.net.http.wirebody std.net.http.wire std.memory.allocator std.memory.arena"
-    return str_split(names, " ")
+    names: string = "std.string std.vector std.map std.set std.functional.maybe std.functional.result std.math std.rand std.unicode std.time std.memory.heap std.logging std.os std.term std.fmtfloat std.fmtbig std.process std.url std.async.future std.concurrent.channel std.async.loop std.async.time std.concurrent.pool std.concurrent.sync std.concurrent.thread std.concurrent.atomic std.io std.fmt std.fs std.net.addr std.net std.net.udp std.async.io std.async.net std.linuxflags std.linux std.functional.io std.memory.collector std.fault std.signal std.command std.functional.either std.flags std.json std.bytes std.bytes.io std.net.http std.bufio std.net.http.wirebody std.net.http.wire std.net.http.client std.net.http.server std.memory.allocator std.memory.arena"
+    all: *Vector<string> = str_split(names, " ")
+    if !env_has("DUSK_OWN_UNCOVERED") { return all }
+    held: *Vector<string> = str_split(env("DUSK_OWN_UNCOVERED"), ",")
+    out: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(all) {
+        if !own_plan_names(held, vec_get(all, i)) { vec_push(out, vec_get(all, i)) }
+    }
+    return out
+}
+
+/** Why automatic release does not cover a function of a covered module yet, or "" when
+ *  it covers the function with its module. http_serve_stream takes the Reader it serves
+ *  into a BufReader its own body frees by hand, which releases nothing the Reader holds,
+ *  so a cursor handed to it would stay live; a call over fd_reader or stdin_reader is
+ *  covered, since such a Reader holds only a descriptor
+ *  @params module - The module path
+ *  @params name - The function's name
+ *  @returns {string} - The reason, or "" */
+export func own_plan_held_reason(module: string, name: string) -> string {
+    if str_eq(module, "std.net.http.server") && str_eq(name, "http_serve_stream") {
+        return "which takes the Reader it serves and never releases what the Reader holds; serve a Reader from fd_reader, or make the call from a manual func"
+    }
+    return ""
+}
+
+/** Whether a list of module paths names one
+ *  @params names - The module paths
+ *  @params module - The module path
+ *  @returns {bool} - Whether one of names is module */
+export func own_plan_names(names: *Vector<string>, module: string) -> bool {
+    for i in 0..vec_len(names) {
+        if str_eq(vec_get(names, i), module) { return true }
+    }
+    return false
 }
 
 // What one walk needs: the plan, the environment, the covered list, the declarations
@@ -90,20 +126,30 @@ func is_uncovered_at(files: *Vector<FileSrc>, covered: *Vector<string>, lo: int6
 }
 
 // The functions of the graph and the foreign functions declared in an uncovered
-// library file, by the name a call's record carries
+// library file, by the name a call's record carries, with the functions of a covered
+// module it does not cover yet
 func uncovered_functions(module: *Ast, graph: *OwnSumGraph, files: *Vector<FileSrc>, covered: *Vector<string>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
     for i in 0..vec_len((*graph).nodes) {
         node: OwnSumNode = vec_get((*graph).nodes, i)
         if node.function_id < 0 { continue }
         lo: int64 = vec_get((*module).funcs, node.function_id).lo
-        if is_uncovered_at(files, covered, lo) { map_put(out, node.name, lo) }
+        if is_uncovered_at(files, covered, lo) || is_held_at(files, lo, node.name) { map_put(out, node.name, lo) }
     }
     for i in 0..vec_len((*module).foreign_funcs) {
         f: ForeignFuncNode = vec_get((*module).foreign_funcs, i)
         if is_uncovered_at(files, covered, f.lo) { map_put(out, ast_name(module, f.name), f.lo) }
     }
     return out
+}
+
+// Whether a function a library file declares is one its covered module holds back
+func is_held_at(files: *Vector<FileSrc>, lo: int64, name: string) -> bool {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return false }
+    file: FileSrc = vec_get(files, at)
+    if !file.is_std { return false }
+    return str_len(own_plan_held_reason(file.module, own_plan_key_name(name))) > 0
 }
 
 // The structs, enums, and interfaces declared in an uncovered library file, by name
@@ -124,13 +170,30 @@ func uncovered_types(module: *Ast, files: *Vector<FileSrc>, covered: *Vector<str
     return out
 }
 
-// A call whose callee an uncovered library file declares
+// A call whose callee an uncovered library file declares, or a held function of a
+// covered module, unless it serves a Reader that holds only a descriptor
 func note_call(walk: *UseWalk, id: int64) -> void {
     name: string = own_callee_name((*walk).env, id)
     match map_get((*walk).functions, name) {
-        Some(lo) => { push_use(walk, id, lo, name, "this calls") }
+        Some(lo) => {
+            if is_held_at((*walk).files, lo, name) && serves_descriptor(walk, id) { return }
+            push_use(walk, id, lo, name, "this calls")
+        }
         None => {}
     }
+}
+
+// Whether the Reader a serve reads is the call fd_reader or stdin_reader, which makes
+// one over a descriptor and nothing the serve would have to release
+func serves_descriptor(walk: *UseWalk, id: int64) -> bool {
+    exprs: *Vector<ExprNode> = (*(*(*walk).env).ast).exprs
+    arg: int64 = own_arg_for_param((*walk).env, id, 1)
+    if arg < 0 { return false }
+    e: ExprNode = vec_get(exprs, arg)
+    if own_expr_shape(e.kind) != xs_call() { return false }
+    if own_expr_shape(vec_get(exprs, e.a).kind) != xs_ident() { return false }
+    maker: string = own_callee_name((*walk).env, arg)
+    return str_eq(maker, "fd_reader") || str_eq(maker, "stdin_reader")
 }
 
 // A value whose type reaches a type an uncovered library file declares
