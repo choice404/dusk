@@ -1,0 +1,124 @@
+// ownoasync: what a task lends outlives. A future runs its task on the event loop from
+// the call that makes it until an await finishes it, and the task reads what the call
+// lent it whenever it runs. A temporary the statement lends it is released at the end of
+// that statement, so only a call the statement itself awaits, or runs to its end with
+// async_run, may lend one
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownrec
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownsumidentity
+@import ownodiag
+@import ownoread
+@import ownotemp
+@import ownofuture
+
+/** The calls a statement finishes before it ends: the operand of an await, and the
+ *  argument of async_run or of the await builtin, which pump the loop until the task
+ *  is done
+ *  @params env - The environment
+ *  @params node - The body
+ *  @params events - The body's walk events
+ *  @returns {*Map<int64, int64>} - The finished calls, by expression */
+export func owno_awaited_calls(env: *OwnModeEnv, node: OwnSumNode, events: *Vector<OwnSumEvent>) -> *Map<int64, int64> {
+    out: *Map<int64, int64> = alloc(map_new())
+    module: *Ast = (*env).ast
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_leave_expr() { continue }
+        e: ExprNode = vec_get((*module).exprs, event.id)
+        if e.kind == xk_await() && e.a >= 0 { map_put(out, e.a, 1) }
+        if own_expr_shape(e.kind) != xs_call() { continue }
+        base: string = own_sum_builtin_name(node.builtin_names, own_callee_name(env, event.id))
+        if !str_eq(base, "async_run") && !str_eq(base, "await") { continue }
+        argument: int64 = own_arg_for_param(env, event.id, 0)
+        if argument >= 0 { map_put(out, argument, 1) }
+    }
+    return out
+}
+
+/** Judges what a call that makes a future lends its task: a temporary of this statement
+ *  that a parameter only borrows is released at the statement's end, before the task
+ *  reads it, unless the statement awaits the call
+ *  @params ctx - The body under judgment
+ *  @params awaited - The calls their statements finish, owno_awaited_calls
+ *  @params id - The call
+ *  @returns {void} - Reports what it refuses */
+export func owno_lent_temporaries(ctx: *OwnoCtx, awaited: *Map<int64, int64>, id: int64) -> void {
+    if map_has(awaited, id) || !owno_mints_future(ctx, id) { return }
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, id)
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument < 0 || is_taken(env, name, i) { continue }
+        held: int64 = lent_temporary(ctx, argument)
+        if held < 0 { continue }
+        owno_at(ctx, argument, temporary_text(ctx, owno_fn_name(name), argument, held))
+        return
+    }
+}
+
+// The sentence for a lent temporary: the value itself, a view of one, or a moved owner
+func temporary_text(ctx: *OwnoCtx, callee: string, argument: int64, held: int64) -> string {
+    text: string = owno_src(ctx, held)
+    tail: string = "is a temporary released at the end of this statement while the task may still read it"
+    moved: string = moved_name(ctx, held)
+    if str_len(moved) > 0 {
+        return f"{callee} only borrows what {text} hands it, so the moved value {tail}; pass '{moved}' without move, or await the call in this statement"
+    }
+    if held == argument {
+        return f"{callee} lends {text} to the task its future runs, and {text} {tail}; bind {text} to a name first and pass that name, or await the call in this statement"
+    }
+    return f"{callee} lends {owno_src(ctx, argument)}, a view of {text}, to the task its future runs, and {text} {tail}; bind {text} to a name first and view that, or await the call in this statement"
+}
+
+// The binding a move(x) temporary takes its value from, "" for any other temporary
+func moved_name(ctx: *OwnoCtx, held: int64) -> string {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, held).kind) != xs_call() { return "" }
+    if !str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, held)), "move") { return "" }
+    operand: int64 = own_arg_for_param(env, held, 0)
+    if operand < 0 || own_expr_shape(vec_get((*(*env).ast).exprs, operand).kind) != xs_ident() { return "" }
+    return owno_src(ctx, operand)
+}
+
+// Whether the callee's record takes the parameter, so the task owns what it is handed
+func is_taken(env: *OwnModeEnv, name: string, index: int64) -> bool {
+    match map_get((*env).recs, name) {
+        Some(record) => {
+            if index >= own_rec_param_count(record) { return false }
+            return own_rec_param(record, index).take
+        }
+        None => {}
+    }
+    return false
+}
+
+// The temporary an argument holds or views, -1 for none: an owned value no binding holds,
+// the result of a move among them, or a view the summary roots in a temporary
+func lent_temporary(ctx: *OwnoCtx, argument: int64) -> int64 {
+    // A form the type pass left untyped is refused where the other rules meet it
+    t: int64 = owno_ty(ctx, argument)
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if t < 0 || own_class(ot, t) == oc_unground() || !own_has_mode(ot, t) { return -1 }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_tree_whole(owno_mode(ctx, argument))
+    if m.kind == om_borrowed() { return owno_released_temporary(ctx, m) }
+    if m.kind != om_owned() { return -1 }
+    ok, place := own_env_place((*ctx).env, argument)
+    if ok && str_len(place.root) > 0 { return -1 }
+    return argument
+}
