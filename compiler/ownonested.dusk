@@ -13,6 +13,7 @@
 @import ownsumdata
 @import ownsumidentity
 @import ownsumwalk
+@import ownsumdisplay
 @import ownclass
 @import ownohit
 @import ownoevent
@@ -67,11 +68,16 @@ export func owno_nested_overlap_all(ctx: *OwnoCtx, id: int64) -> void {
 export func owno_nested_overlaps(ctx: *OwnoCtx, id: int64, i: int64, view: OwnMode, j: int64) -> bool {
     other: int64 = own_arg_for_param((*ctx).env, id, i)
     if other < 0 { return false }
-    call: int64 = first_release(ctx, other, view)
+    call, is_formatted := first_release(ctx, other, view)
     if call < 0 { return false }
     exprs: *Vector<ExprNode> = (*(*(*ctx).env).ast).exprs
     view_arg: int64 = own_arg_for_param((*ctx).env, id, j)
     callee: string = owno_src(ctx, vec_get(exprs, id).a)
+    if is_formatted {
+        shown: string = owno_subject(ctx, call)
+        owno_at(ctx, view_arg, f"{owno_subject(ctx, view_arg)} is a view passed as {owno_arg_position(ctx, id, j)}, and {owno_arg_position(ctx, id, i)} formats {shown} with {display_name(ctx, call)} before {callee} reads it, which may release what it views; pass {owno_copy_fix(ctx, view_arg)} instead, or format {shown} before the view is taken")
+        return true
+    }
     nested: string = owno_src(ctx, vec_get(exprs, call).a)
     through: string = through_text(ctx, nested_release(ctx, call, view))
     owno_at(ctx, view_arg, f"{owno_subject(ctx, view_arg)} is a view passed as {owno_arg_position(ctx, id, j)}, and {nested} in {owno_arg_position(ctx, id, i)} runs before {callee} reads it and may release what it views{through}; pass {owno_copy_fix(ctx, view_arg)} instead, or call {nested} before the view is taken")
@@ -91,8 +97,13 @@ export func owno_operand_overlap(ctx: *OwnoCtx, id: int64) -> void {
     // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
     view: OwnMode = own_tree_whole(owno_mode(ctx, e.b))
     if view.kind != om_borrowed() { return }
-    call: int64 = first_release(ctx, e.c, view)
+    call, is_formatted := first_release(ctx, e.c, view)
     if call < 0 { return }
+    if is_formatted {
+        shown: string = owno_subject(ctx, call)
+        owno_at(ctx, e.b, f"{owno_subject(ctx, e.b)} is a view that {owno_src(ctx, id)} reads after its right operand runs, and that operand formats {shown} with {display_name(ctx, call)}, which may release what it views; use {owno_copy_fix(ctx, e.b)} instead, or format {shown} before the view is taken")
+        return
+    }
     nested: string = owno_src(ctx, vec_get((*(*(*ctx).env).ast).exprs, call).a)
     through: string = through_text(ctx, nested_release(ctx, call, view))
     owno_at(ctx, e.b, f"{owno_subject(ctx, e.b)} is a view that {owno_src(ctx, id)} reads after its right operand runs, and {nested} there may release what it views{through}; use {owno_copy_fix(ctx, e.b)} instead, or call {nested} before the view is taken")
@@ -100,10 +111,11 @@ export func owno_operand_overlap(ctx: *OwnoCtx, id: int64) -> void {
 
 // The first call an expression runs where it is evaluated that may release what a view
 // reaches, -1 for none. A lambda it only builds runs none of its calls there, one it
-// calls on the spot runs them
-func first_release(ctx: *OwnoCtx, other: int64, view: OwnMode) -> int64 {
+// calls on the spot runs them. The toString a print or an f-string runs for a struct
+// operand is a call no source spells, so that operand stands for it, with true
+func first_release(ctx: *OwnoCtx, other: int64, view: OwnMode) -> (int64, bool) {
     module: *Ast = (*(*ctx).env).ast
-    if own_expr_shape(vec_get((*module).exprs, other).kind) == xs_ident() { return -1 }
+    if own_expr_shape(vec_get((*module).exprs, other).kind) == xs_ident() { return (-1, false) }
     events: *Vector<OwnSumEvent> = own_sum_expression_events(module, other)
     callees: *Map<int64, int64> = alloc(map_new())
     mut skipped: int64 = 0
@@ -113,11 +125,54 @@ func first_release(ctx: *OwnoCtx, other: int64, view: OwnMode) -> int64 {
         if event.kind == ev_leave_lambda() && skipped > 0 { skipped = skipped - 1 }
         if skipped > 0 || event.kind != ev_enter_expr() { continue }
         nested: ExprNode = vec_get((*module).exprs, event.id)
-        if own_expr_shape(nested.kind) != xs_call() { continue }
-        map_put(callees, nested.a, 1)
-        if nested_release(ctx, event.id, view) != -2 { return event.id }
+        shape: int64 = own_expr_shape(nested.kind)
+        if shape != xs_call() && shape != xs_fstr() { continue }
+        if shape == xs_call() { map_put(callees, nested.a, 1) }
+        if shape == xs_call() && nested_release(ctx, event.id, view) != -2 { return (event.id, false) }
+        formatted: int64 = display_release(ctx, event.id, view)
+        if formatted >= 0 { return (formatted, true) }
+    }
+    return (-1, false)
+}
+
+// The first operand of a print call or an f-string whose toString may release what a
+// view reaches, -1 for none
+func display_release(ctx: *OwnoCtx, id: int64, view: OwnMode) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    if own_expr_shape(e.kind) == xs_call() && !own_sum_is_print(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))) { return -1 }
+    operands: *Vector<int64> = own_sum_display_operands(env, id)
+    for i in 0..vec_len(operands) {
+        operand: int64 = vec_get(operands, i)
+        if operand >= 0 && display_releases(ctx, operand, view) { return operand }
     }
     return -1
+}
+
+// Whether the toString an operand runs may release what a view reaches, judged as the
+// call written out, x.toString(), would be with no site the walk observed
+func display_releases(ctx: *OwnoCtx, operand: int64, view: OwnMode) -> bool {
+    match map_get((*(*ctx).env).recs, own_sum_display_key((*ctx).env, operand)) {
+        Some(record) => {
+            if (*record).pumps && !owno_is_frame_view(view) { return true }
+            if own_rec_param_count(record) == 0 { return false }
+            p: OwnParamRec = own_rec_param(record, 0)
+            if !p.releases_top && vec_len(p.releases) == 0 && vec_len(p.releases_reach) == 0 { return false }
+            anchors: *Vector<OwnAnchor> = alloc(vec_new())
+            holders: *Vector<int64> = alloc(vec_new())
+            is_hit: bool = owno_hits(ctx, view.key, OwnoRelease.ReleaseParam(record, 0, anchors, holders))
+            if !is_hit && !(owno_key_vague(view.key) && owno_derives(ctx, operand, view)) { return false }
+            if owno_is_frame_view(view) && !owno_derives(ctx, operand, view) { return false }
+            return !owno_sealed_argument(ctx, operand, view)
+        }
+        None => {}
+    }
+    return false
+}
+
+// The toString an operand runs, as a sentence names it
+func display_name(ctx: *OwnoCtx, operand: int64) -> string {
+    return owno_fn_name(own_sum_display_key((*ctx).env, operand))
 }
 
 // The argument a release goes through, as a sentence closes on it
