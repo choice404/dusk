@@ -1,0 +1,133 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownrec
+@import ownleaf
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownsumdisplay
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoevent
+@import ownocall
+@import ownoassign
+@import ownosealed
+@import ownoflowexpr
+
+/** A struct printed by println, print, or printerr, or written into an f-string hole,
+ *  runs the toString its Display impl declares, a call no source spells. Each one ends
+ *  what the call written out, x.toString(), would end, where the program runs it: a
+ *  print formats its operands in order, and an f-string formats each hole as it runs,
+ *  so a later operand that views what an earlier toString released is refused. */
+
+/** Judges the toString each struct operand of a print call runs, after its operands
+ *  were read: an operand formatted after one whose toString may release what it views
+ *  is refused, and so is a later read of anything such a toString released
+ *  @params f - The walk, past the arguments
+ *  @params id - The call
+ *  @returns {void} - Ends the views each toString releases */
+export func owno_display_print(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, id))
+    if !own_sum_is_print(base) || (*f).state.is_dead { return }
+    operands: *Vector<int64> = own_sum_display_operands((*ctx).env, id)
+    if !has_display(ctx, operands) { return }
+    keys: *Vector<string> = alloc(vec_new())
+    for i in 0..vec_len(operands) { vec_push(keys, hold_printed(f, vec_get(operands, i), i)) }
+    // One refusal per call is enough; the rest are dropped unread
+    mut is_refused: bool = false
+    for j in 0..vec_len(operands) {
+        operand: int64 = vec_get(operands, j)
+        if is_refused { owno_drop_held(f, vec_get(keys, j)) }
+        else { is_refused = owno_close_held(f, operand, vec_get(keys, j)) }
+        run_display(f, operand, f"the {display_name(ctx, operand)} that {base} runs for {owno_subject(ctx, operand)}")
+    }
+}
+
+/** Walks an f-string: each hole runs and is formatted, its toString among it, before
+ *  the next hole runs
+ *  @params f - The walk
+ *  @params id - The f-string
+ *  @returns {void} - Advances the state */
+export func owno_flow_fstr(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    operands: *Vector<int64> = own_sum_display_operands((*ctx).env, id)
+    for i in 0..vec_len(operands) {
+        hole: int64 = vec_get(operands, i)
+        owno_flow_expr(f, hole)
+        if str_len(display_name(ctx, hole)) > 0 { run_display(f, hole, f"the {display_name(ctx, hole)} that the interpolation of {owno_subject(ctx, hole)} runs") }
+    }
+}
+
+func has_display(ctx: *OwnoCtx, operands: *Vector<int64>) -> bool {
+    for i in 0..vec_len(operands) { if str_len(display_name(ctx, vec_get(operands, i))) > 0 { return true } }
+    return false
+}
+
+// The toString an operand runs as a sentence names it, "" when it runs none the check
+// has a record of
+func display_name(ctx: *OwnoCtx, operand: int64) -> string {
+    key: string = own_sum_display_key((*ctx).env, operand)
+    if str_len(key) == 0 || !map_has((*(*ctx).env).recs, key) { return "" }
+    return owno_fn_name(key)
+}
+
+// A hidden view of what a later operand views, held while the toString of each earlier
+// operand runs; the first operand is formatted before any
+func hold_printed(f: *OwnoFlow, operand: int64, index: int64) -> string {
+    if index == 0 || operand < 0 { return "" }
+    key: string = "__printed$@" + int_to_string(operand)
+    owno_bind(f, key, operand)
+    if map_has((*f).state.views, key) { return key }
+    map_remove((*f).origins, key)
+    return ""
+}
+
+// The views one operand's toString ends, as the call written out ends them: one that
+// runs other tasks ends every view other code may reach
+func run_display(f: *OwnoFlow, operand: int64, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if (*f).state.is_dead || operand < 0 { return }
+    key: string = own_sum_display_key((*ctx).env, operand)
+    if str_len(key) == 0 { return }
+    match map_get((*(*ctx).env).recs, key) {
+        Some(record) => {
+            if (*record).pumps { end_shared(f, operand, cause); return }
+            if own_rec_param_count(record) == 0 { return }
+            p: OwnParamRec = own_rec_param(record, 0)
+            if !p.releases_top && vec_len(p.releases) == 0 && vec_len(p.releases_reach) == 0 { return }
+            owno_end_hit(f, operand, record, 0, operand, empty_site(), cause)
+        }
+        None => {}
+    }
+}
+
+// Every view another task may release, past one of this frame's roots the operand
+// does not derive from
+func end_shared(f: *OwnoFlow, operand: int64, cause: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    views: *Map<string, OwnMode> = (*f).state.views
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    for j in 0..map_len(views) {
+        view: OwnMode = map_val_at(views, j)
+        if owno_frame_only(f, view) && !owno_derives(ctx, operand, view) { continue }
+        owno_end(f, map_key_at(views, j), "", owno_word(e.hi - 1, ow_call(), os_sure()), cause)
+    }
+}
+
+// No call was observed for the toString, so its anchors are unknown and every class
+// it releases is read as reaching anything of its holder's type
+func empty_site() -> OwnSumSite {
+    anchors: *Vector<OwnAnchor> = alloc(vec_new())
+    holders: *Vector<int64> = alloc(vec_new())
+    classes: *Vector<OwnRelClass> = alloc(vec_new())
+    return OwnSumSite { anchors: anchors, holders: holders, classes: classes, is_top: false }
+}
