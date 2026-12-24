@@ -198,7 +198,7 @@ record holding an `env` field stays in the suite, and the differential leaves it
 out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
 the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
-`check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`,
+`check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`, `lib_host_out_owned`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
 `declsig_std`, `wasm_std_symbols`, `export_table_runtime`, `plan_reads_no_flow`, `ir_flags_equal`, and `tree_uses_no_manual_marker` among them. Run it
@@ -276,6 +276,9 @@ single run line. The special's name selects its handler.
   its `args` names against the archive and the generated header, runs the host with
   no arguments, and passes when it exits 0 and its stdout is the record's `out`, the
   general form of `embed_c_lib`.
+- `lib_host_out_owned` is `lib_host_out` with the library built by
+  `build --lib --own --release-bindings`, so a record holds an archive's exports to
+  the releases they make whatever the default is.
 - `symbols_internal` builds the record's `file` and a baseline program that
   defines `main` alone, lists both binaries' defined external symbols with
   `llvm-nm --defined-only --extern-only`, and passes when `main` is an external
