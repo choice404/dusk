@@ -11,7 +11,8 @@
  *  the slots are frame slots, zeroed where the poll function first starts, and a
  *  temporary an await statement keeps is released once the statement resumes. A member
  *  of a destructured temporary a `_` target drops is kept in the statement's frame too,
- *  and so is a struct a method reads as its receiver, whose slot the method is passed.
+ *  and so is a struct a method reads as its receiver, whose slot the method is passed,
+ *  and the owned text of a toString call that printing or an f-string makes for a value.
  *
  *  Each site that consumes a value says what it does with it. A site that only reads
  *  the value lowers it through gen_lent, one that keeps it or hands it on through
@@ -215,6 +216,27 @@ export func gt_noted(s: *GenFuncState, id: int64, v: Val) -> Val {
     return v
 }
 
+/** Keeps the result of a call codegen makes for an expression, a Display's toString,
+ *  in the statement's frame when the callee's record says the result is owned, so the
+ *  statement's end releases it; the site that made the call reads it
+ *  @params s - The function state
+ *  @params callee - The callee, as codegen names it
+ *  @params id - The expression the call is made for
+ *  @params v - The call's result
+ *  @returns {void} - Emits the slot, or records the build error */
+export func gt_made_call(s: *GenFuncState, callee: string, id: int64, v: Val) -> void {
+    if !gt_on(s) { return }
+    lowering: *RelLowering = (*(*(*s).ctx).rel_plan).lowering
+    frames: *Vector<*Vector<TempSlot>> = (*(*s).rel).temps
+    if !map_has((*lowering).rec_takes, callee) || vec_len(frames) == 0 {
+        gr_fail_expr(s, id, "internal: automatic release finds no record of " + callee + ", which this expression calls")
+        return
+    }
+    t: int64 = unwrap_or(map_get((*lowering).rec_results, callee), -2)
+    if t == -1 { gr_fail_expr(s, id, "automatic release does not lower a call of " + callee + " here, whose result the owner check cannot class") }
+    if t >= 0 { gt_slot(s, id, t, v, vec_get(frames, vec_len(frames) - 1), true) }
+}
+
 // The slot of one temporary, when its type releases something and its value has the
 // layout of that type. A string or a managed pointer is a handle, whose consumer sees
 // the value the slot holds; an aggregate held by value is kept here only when a
@@ -254,9 +276,14 @@ func gt_release_frame(s: *GenFuncState, frame: *Vector<TempSlot>) -> void {
 // One temporary's release: the glue of its type on its slot, tested inline for a
 // string or a managed pointer, with a location at the expression that made it, then zero
 func gt_release(s: *GenFuncState, temp: TempSlot) -> void {
+    gt_release_as(s, temp, "the release of a temporary")
+}
+
+// A slot's release, the fault location naming what is released
+func gt_release_as(s: *GenFuncState, temp: TempSlot, what: string) -> void {
     ctx: *GenCtx = (*s).ctx
     e: ExprNode = vec_get((*(*ctx).ast).exprs, temp.expr)
-    text: string = genctx_loc_text(ctx, e.lo) + " (the release of a temporary)"
+    text: string = genctx_loc_text(ctx, e.lo) + " (" + what + ")"
     loc: string = emit_loc((*s).module, text)
     call: string = gg_call_text((*s).module, ctx, temp.ty, temp.slot, loc)
     if str_len(call) == 0 {
@@ -271,6 +298,46 @@ func gt_release(s: *GenFuncState, temp: TempSlot) -> void {
     if is_tested { gr_null_close(s, done) }
     ll: string = gg_ll(ctx, temp.ty)
     store((*s).fb, ll, gen_zero_text(ll), temp.slot)
+}
+
+/** Releases the element a call of std's set_add was handed when the set already holds
+ *  an equal one, which the call answers with false and keeps nothing
+ *  @params s - The function state
+ *  @params arg - The element argument
+ *  @params v - Its value as the call was handed it
+ *  @params added - The call's result
+ *  @returns {void} - Emits the test and the release, or nothing */
+export func gt_set_reject(s: *GenFuncState, arg: int64, v: Val, added: string) -> void {
+    if !gr_on(s) || arg < 0 { return }
+    ctx: *GenCtx = (*s).ctx
+    t: int64 = unwrap_or(map_get((*(*(*ctx).rel_plan).lowering).set_elements, arg), -1)
+    if t < 0 || gg_kind(ctx, t) == rf_none() { return }
+    ll: string = cty_ll(genctx_ctys(ctx), v.ty)
+    if !str_eq(ll, gg_ll(ctx, t)) {
+        gr_fail_expr(s, arg, "internal: automatic release finds a set element whose value has the layout " + ll + " where its type has " + gg_ll(ctx, t))
+        return
+    }
+    fb: *FuncBuilder = (*s).fb
+    kept: int64 = fresh_label(fb)
+    dropped: int64 = fresh_label(fb)
+    br_cond(fb, added, branch_label(kept), branch_label(dropped))
+    place_label(fb, dropped)
+    gt_release_value(s, arg, t, v, "the element set_add did not keep")
+    br(fb, branch_label(kept))
+    place_label(fb, kept)
+}
+
+/** Releases a value no slot holds, through the glue of its type on a slot of its own
+ *  @params s - The function state
+ *  @params id - The expression the fault location names
+ *  @params t - Its type in the owner's arena
+ *  @params v - The value
+ *  @params what - What the fault location says is released
+ *  @returns {void} - Emits the store and the release */
+export func gt_release_value(s: *GenFuncState, id: int64, t: int64, v: Val, what: string) -> void {
+    slot: string = gen_alloca(s, v.ty)
+    store((*s).fb, cty_ll(genctx_ctys((*s).ctx), v.ty), v.op, slot)
+    gt_release_as(s, TempSlot { slot: slot, ty: t, expr: id, is_stated: true }, what)
 }
 
 /** The site only reads the value
