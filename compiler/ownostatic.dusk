@@ -1,0 +1,150 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownodiag
+
+/** Whether a call of a static function value leaves what argument j views alone. A
+ *  static value of a function type captures nothing, since a capturing lambda is a view
+ *  of its environment and a collected one has a collector type, so it is a named
+ *  function or a lambda with no captures, and the conformance rule makes its body
+ *  borrow every parameter and keep no view of one. Such a body reaches this frame only
+ *  through its arguments. When the argument names no function value and no interface,
+ *  at any depth, the body calls nothing this frame handed it, so what it does to that
+ *  argument its own judgment already covers; and when every other argument is plain or
+ *  a static string, no other path reaches what the view reads. An async function value
+ *  is left out, since its task reads the arguments after the call returns.
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params value - The function value called
+ *  @params j - The view argument's parameter position
+ *  @returns {bool} - true when the call cannot release what the view reads */
+export func owno_static_lends(ctx: *OwnoCtx, id: int64, value: int64, j: int64) -> bool {
+    if !is_static_function(ctx, value) { return false }
+    env: *OwnModeEnv = (*ctx).env
+    view_arg: int64 = own_arg_for_param(env, id, j)
+    if view_arg < 0 || may_call((*env).ot, owno_ty(ctx, view_arg), alloc(vec_new())) { return false }
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for k in 0..e.c + 1 {
+        other: int64 = own_arg_for_param(env, id, k)
+        if k == j || other < 0 || other == value || is_holder(ctx, value, other) { continue }
+        if !holds_nothing(ctx, other) { return false }
+    }
+    return true
+}
+
+// The value a function field is read from, which the call numbers first but never hands
+// to the function
+func is_holder(ctx: *OwnoCtx, value: int64, other: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
+    return own_expr_shape(e.kind) == xs_field() && e.a == other
+}
+
+/** Whether a function value is static, a named function or a lambda with no captures,
+ *  and no future's maker
+ *  @params ctx - The body under judgment
+ *  @params value - The function value called
+ *  @returns {bool} - true for a static synchronous function value */
+export func owno_static_call(ctx: *OwnoCtx, value: int64) -> bool {
+    return is_static_function(ctx, value)
+}
+
+/** Whether a call of a static function value hands it any argument through which a body
+ *  that borrows every parameter can release storage: one whose type holds a pointer, an
+ *  interface, a function value, a collected value, or a task at any depth. A number, a
+ *  string, and a slice or a struct of those reach nothing a borrowed parameter may write
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params value - The function value called
+ *  @returns {bool} - true when some argument reaches storage */
+export func owno_static_reaches(ctx: *OwnoCtx, id: int64, value: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for k in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, k)
+        if argument < 0 || argument == value || is_holder(ctx, value, argument) { continue }
+        if reaches_storage((*env).ot, owno_ty(ctx, argument), alloc(vec_new())) { return true }
+    }
+    return false
+}
+
+// Whether a borrowed value of the type leads to storage a body could write: a pointer of
+// any kind, or anything may_call names
+func reaches_storage(ot: *OwnTypes, ty: int64, seen: *Vector<string>) -> bool {
+    if ty < 0 { return true }
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    if n.kind == tyk_ptr() || n.kind == tyk_rawptr() { return true }
+    if n.kind == tyk_slice() || n.kind == tyk_array() { return reaches_storage(ot, n.a, seen) }
+    if n.kind == tyk_tuple() {
+        for i in 0..n.len { if reaches_storage(ot, vec_get((*arena).kids, n.off + i), seen) { return true } }
+        return false
+    }
+    if n.kind != tyk_named() { return may_call(ot, ty, seen) }
+    name: string = ty_name(arena, ty)
+    if map_has((*(*ot).sigs).ifaces, name) { return true }
+    if vec_contains(seen, name) { return false }
+    vec_push(seen, name)
+    members: *Vector<int64> = own_member_types(ot, name)
+    for i in 0..vec_len(members) { if reaches_storage(ot, vec_get(members, i), seen) { return true } }
+    return false
+}
+
+// A value of a function type, not a future's maker, whose mode is static
+func is_static_function(ctx: *OwnoCtx, value: int64) -> bool {
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    t: int64 = owno_ty(ctx, value)
+    if t < 0 { return false }
+    n: TyNode = ty_get(arena, t)
+    if n.kind != tyk_func() { return false }
+    if n.a >= 0 && ty_get(arena, n.a).kind == tyk_future() { return false }
+    // Reads the declared mode: a static leaf joins only named functions and lambdas with no captures, every value the names it reads were given before it
+    return own_tree_whole(owno_mode(ctx, value)).kind == om_static()
+}
+
+// A plain value, or a string a literal gives, through which nothing can be released
+func holds_nothing(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    if t < 0 { return false }
+    if own_is_plainish((*(*ctx).env).ot, t) { return true }
+    if !owno_is_string(ctx, id) { return false }
+    // Reads the declared mode: a static leaf holds only literals, every value the names it reads were given before it
+    return own_tree_whole(owno_mode(ctx, id)).kind == om_static()
+}
+
+// Whether a value of the type can lead a body to code this frame chose: a function
+// value, a collected one, an interface, a task, or a raw pointer, at any depth; a
+// declared type already on the walk adds nothing new
+func may_call(ot: *OwnTypes, ty: int64, seen: *Vector<string>) -> bool {
+    if ty < 0 { return true }
+    arena: *TyArena = (*ot).ty
+    n: TyNode = ty_get(arena, ty)
+    k: int64 = n.kind
+    if k == tyk_int() || k == tyk_float() || k == tyk_bool() || k == tyk_char() || k == tyk_rune() { return false }
+    if k == tyk_str() || k == tyk_unit() || k == tyk_error() { return false }
+    if k == tyk_ptr() {
+        if n.a < 0 || ty_get(arena, n.a).kind == tyk_unit() { return true }
+        return may_call(ot, n.a, seen)
+    }
+    if k == tyk_slice() || k == tyk_array() { return may_call(ot, n.a, seen) }
+    if k == tyk_tuple() {
+        for i in 0..n.len { if may_call(ot, vec_get((*arena).kids, n.off + i), seen) { return true } }
+        return false
+    }
+    if k != tyk_named() { return true }
+    name: string = ty_name(arena, ty)
+    if map_has((*(*ot).sigs).ifaces, name) { return true }
+    if vec_contains(seen, name) { return false }
+    vec_push(seen, name)
+    members: *Vector<int64> = own_member_types(ot, name)
+    for i in 0..vec_len(members) { if may_call(ot, vec_get(members, i), seen) { return true } }
+    return false
+}
