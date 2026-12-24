@@ -1461,12 +1461,12 @@ A command the owner check refused ends with one line after the refusals, which n
 help: the owner check refused 2 places in parse.dusk, and each error above names its fix; to keep a function on hand written frees instead, write 'manual func' at its head, or '@memory manual' at the top of its file, where nothing is released automatically
 ```
 
-Under `--release-bindings` a `free` in a manual body of a member, an element, or a pointer's target writes zero over that place after the free 1.x lowers, and a `move` of a string or a managed pointer out of one does too, so checked code that releases the object later finds nothing there to free a second time: `free((*r).name)` in a manual func, then the release of `r` in its checked caller, frees each block once. A free or a move of a binding of the manual body's own frame lowers as 1.x, and so does one of a place codegen cannot address; the zero never fails a build.
+Under `--release-bindings` a `free` or a `move` in a manual body of a member, an element, or a pointer's target writes the zero of the place's type over the whole place once the value is read, whenever that value has a release: a string, a managed pointer, or a struct, an enum, a tuple, or an array that holds one. Checked code that releases the object later finds nothing there to free a second time: `free((*r).name)` or `move((*box).inner)` in a manual func, then the release of `r` or `box` in its checked caller, frees each block once. A value with no release, a number or a struct of numbers, keeps its place as in 1.x, and so does a free or a move of a binding of the manual body's own frame, or of a place codegen cannot address; the zero never fails a build.
 
 The author of a manual body vouches for what the check does not judge:
 
 - The body keeps no lent value through a route the check does not see: a raw slot, a `*void`, or a local alias of a member.
-- A member freed through a local alias, `n := (*r).name; free(n)`, is zeroed or refilled by hand before checked code releases the object.
+- A member freed or moved out through a local copy, `n := (*r).name; free(n)` or `c := (*box).inner; t := move(c.text)`, is zeroed or refilled by hand before checked code releases the object, since the zero lands on the copy and not on the member.
 - A function value or an interface method made in manual code borrows its arguments and returns owned or static values.
 - A local owner is not both stored and returned.
 - A container whose layout fields the body wrote is still one its release can walk.
