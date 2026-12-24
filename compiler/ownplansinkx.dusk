@@ -462,8 +462,61 @@ func sink_compound(ctx: *PlanCtx, id: int64, e: ExprNode, shape: int64) -> void 
     }
     if shape == xs_await() { sink_consume(ctx, e.a); return }
     if shape == xs_collect() { sink_mint(ctx, e.b); return }
-    if shape == xs_try() { sink_try(ctx, e.a); return }
+    if shape == xs_try() { sink_try(ctx, id, e.a); return }
     own_plan_fail(ctx, e.lo, e.hi, "internal: the release plan met an expression shape it has no sink for")
+}
+
+// The type of each member of a try's tuple operand that the try takes and owns, which
+// its failing path releases: -1 for a view, a static, a plain value, or a member of a
+// literal the statement lends and releases itself, and -2 for a member that holds an
+// owned value and a view both
+func try_members(ctx: *PlanCtx, operand: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    ty: int64 = own_plan_expr_type(ctx, operand)
+    if ty < 0 || ty_get(arena, ty).kind != tyk_tuple() { return out }
+    n: int64 = ty_get(arena, ty).len
+    types: *Vector<int64> = member_types(ctx, operand, n)
+    for i in 0..n {
+        c: int64 = try_member_class(ctx, operand, i)
+        if c == -2 { vec_push(out, -2) }
+        else if own_plan_is_temp_class(c) { vec_push(out, vec_get(types, i)) }
+        else { vec_push(out, -1) }
+    }
+    return out
+}
+
+// The class of member i of a try's operand when the try takes it: a literal's member by
+// its own verdict, a value of one class by that class, and a value of mixed leaves by
+// the leaves under the member, -2 when they mix an owned value with a view
+func try_member_class(ctx: *PlanCtx, operand: int64, i: int64) -> int64 {
+    if is_tuple_literal(ctx, operand) {
+        e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+        return taken_class(ctx, vec_get((*(*(*ctx).env).ast).kids, e.a + i))
+    }
+    c: int64 = taken_class(ctx, operand)
+    if c != rc_leaves() { return c }
+    classes: *Vector<int64> = unwrap_or(map_get((*(*ctx).plan).expr_leaves, operand), alloc(vec_new()))
+    tree: OwnModeTree = own_plan_tree_at((*ctx).modes, operand)
+    prefix: string = int_to_string(i)
+    mut has_owned: bool = false
+    mut has_view: bool = false
+    for j in 0..vec_len(tree.paths) {
+        path: string = vec_get(tree.paths, j)
+        if j >= vec_len(classes) || (!str_eq(path, prefix) && !starts_with(path, prefix + ".")) { continue }
+        leaf: int64 = vec_get(classes, j)
+        if own_plan_is_temp_class(leaf) { has_owned = true }
+        if leaf == rc_view() || leaf == rc_owner_read() { has_view = true }
+    }
+    if has_owned && has_view { return -2 }
+    if has_owned { return rc_temp() }
+    return rc_none()
+}
+
+// An expression's class when the plan's verdict for it is taken, and no class otherwise
+func taken_class(ctx: *PlanCtx, id: int64) -> int64 {
+    if unwrap_or(map_get((*(*ctx).plan).consumer, id), 0) != cv_taken() { return rc_none() }
+    return own_plan_class_of(ctx, id)
 }
 
 func sink_list(ctx: *PlanCtx, offset: int64, count: int64, stride: int64, sink: int64) -> void {
@@ -510,9 +563,11 @@ func sink_mint(ctx: *PlanCtx, operand: int64) -> void {
 }
 
 // try over an operand rooted in a binding moves the error out of it on the failing
-// path, at any depth of the place
-func sink_try(ctx: *PlanCtx, operand: int64) -> void {
+// path, at any depth of the place; the members of the operand the failing path
+// releases are kept for codegen
+func sink_try(ctx: *PlanCtx, id: int64, operand: int64) -> void {
     own_plan_sink_expr(ctx, operand, snk_try())
+    if operand >= 0 { map_put((*(*(*ctx).plan).lowering).try_members, id, try_members(ctx, operand)) }
     if operand >= 0 && names_binding(ctx, own_plan_place_root(ctx, operand)) {
         e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
         own_plan_note_taker(ctx, tkr_try_named(), e.lo, e.hi)
@@ -554,13 +609,42 @@ func sink_call(ctx: *PlanCtx, id: int64, e: ExprNode) -> void {
         sink: int64 = argument_sink(ctx, id, name, base, i)
         if i == 0 && argument >= 0 && is_table_free(name) { map_put((*(*(*ctx).plan).lowering).expr_ty, argument, own_plan_expr_type(ctx, argument)) }
         if i == 1 && argument >= 0 && str_eq(base, "set_add") { map_put((*(*(*ctx).plan).lowering).set_elements, argument, own_plan_expr_type(ctx, argument)) }
-        own_plan_sink_expr(ctx, argument, sink)
+        if i == 1 && argument >= 0 && is_seeded(base) { sink_seed(ctx, argument, argument, sink) }
+        else { own_plan_sink_expr(ctx, argument, sink) }
         if is_named { own_plan_note_plain_argument(ctx, argument) }
         if i >= shift { vec_push(takes, takes_argument(ctx, argument, sink)) }
         note_argument_takers(ctx, base, argument, sink)
     }
     map_put((*(*ctx).plan).call_take, id, takes)
     vec_push((*ctx).body.calls, id)
+}
+
+// The library's folds, whose argument 1 is the seed
+func is_seeded(base: string) -> bool {
+    return str_eq(base, "fold") || str_eq(base, "vec_fold")
+}
+
+// The seed of a fold is its result over an empty collection, and the owner check
+// counts an owned temporary seed as the result's own, so the call takes it, a member
+// of a tuple literal seed the same way; a seed of mixed leaves is refused, and any
+// other goes to the parameter's sink
+func sink_seed(ctx: *PlanCtx, seed: int64, id: int64, sink: int64) -> void {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    if is_tuple_literal(ctx, id) {
+        for i in 0..e.b { sink_seed(ctx, seed, vec_get((*(*(*ctx).env).ast).kids, e.a + i), sink) }
+        return
+    }
+    c: int64 = own_plan_class_of(ctx, id)
+    if c == rc_leaves() {
+        own_plan_fail(ctx, e.lo, e.hi, "automatic release does not lower a fold whose seed holds an owned value and a view yet; bind the owned part, or fold over a seed of one kind")
+        return
+    }
+    if !own_plan_is_temp_class(c) {
+        own_plan_sink_expr(ctx, id, sink)
+        return
+    }
+    own_plan_sink_expr(ctx, id, snk_take_arg())
+    map_put((*(*(*ctx).plan).lowering).seed_takes, seed, true)
 }
 
 // A std container's free function, by its name without type arguments, whose first
