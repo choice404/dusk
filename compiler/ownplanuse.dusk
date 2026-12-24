@@ -1,0 +1,230 @@
+/** ownplanuse: what the checked bodies of a program use from a standard library module
+ *  automatic release does not cover yet. The callee of each call and each named type a
+ *  value, a binding, or a parameter of the body has, with the types it reaches through
+ *  pointers, elements, members, and payloads, are traced to their declarations; one in a library file of a
+ *  module the list does not cover is a use the gate in front of automatic release
+ *  refuses, wherever the program imported the module from, a file on manual memory
+ *  among them. A body on manual memory and a library body are not read, since
+ *  automatic release lowers nothing in them. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import diag
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownplan
+
+/** The standard library modules automatic release covers: the containers and the
+ *  functional types, and the modules whose bodies pass the owner check as a program's
+ *  own and whose standard library imports are covered too
+ *  @returns {*Vector<string>} - The module paths */
+export func own_plan_covered_modules() -> *Vector<string> {
+    names: string = "std.string std.vector std.map std.set std.functional.maybe std.functional.result std.math std.rand std.unicode std.time std.memory.heap std.logging std.os std.term std.fmtfloat std.fmtbig std.process std.url std.async.future std.concurrent.channel std.async.loop std.async.time std.concurrent.pool std.concurrent.sync std.concurrent.thread std.concurrent.atomic std.io std.fmt std.fs std.net.addr std.net std.net.udp std.async.io std.async.net std.linuxflags std.linux std.functional.io std.memory.collector std.bytes std.bytes.io std.net.http"
+    return str_split(names, " ")
+}
+
+// What one walk needs: the plan, the environment, the covered list, the declarations
+// in an uncovered library file by name, and the first such type each type reaches
+struct UseWalk {
+    plan: *RelPlan,
+    env: *OwnModeEnv,
+    files: *Vector<FileSrc>,
+    functions: *Map<string, int64>,
+    types: *Map<string, int64>,
+    reached: *Map<int64, string>,
+}
+
+/** Notes each use a checked body of the plan makes of a declaration in a standard
+ *  library file of a module the list does not cover
+ *  @params plan - The plan, its bodies built
+ *  @params env - The judgment environment the plan read
+ *  @params module - The ground module
+ *  @params graph - The summary graph
+ *  @params files - The loader's file table
+ *  @returns {void} - Fills the plan's uses */
+export func own_plan_note_uses(plan: *RelPlan, env: *OwnModeEnv, module: *Ast, graph: *OwnSumGraph, files: *Vector<FileSrc>) -> void {
+    covered: *Vector<string> = own_plan_covered_modules()
+    walk: *UseWalk = alloc(UseWalk {
+        plan: plan, env: env, files: files, functions: uncovered_functions(module, graph, files, covered),
+        types: uncovered_types(module, files, covered), reached: alloc(map_new()),
+    })
+    for i in 0..vec_len((*plan).bodies) {
+        body: RelBody = vec_get((*plan).bodies, i)
+        if body.is_inert { continue }
+        for j in 0..vec_len(body.calls) { note_call(walk, vec_get(body.calls, j)) }
+        for j in 0..vec_len(body.exprs) { note_value(walk, vec_get(body.exprs, j)) }
+        note_names(walk, body)
+    }
+}
+
+// The bindings and the parameters of a body, at the binding and at the body's head
+func note_names(walk: *UseWalk, body: RelBody) -> void {
+    lowering: *RelLowering = (*(*walk).plan).lowering
+    for j in 0..vec_len(body.decls) {
+        decl: RelDecl = vec_get(body.decls, j)
+        note_type(walk, unwrap_or(map_get((*lowering).bind_ty, decl.key), -1), decl.lo, decl.lo + str_len(decl.name), "this binding holds")
+    }
+    params: *Vector<int64> = unwrap_or(map_get((*lowering).param_ty, body.name), alloc(vec_new()))
+    for j in 0..vec_len(params) { note_type(walk, vec_get(params, j), body.lo, body.lo + 4, "a parameter of this function holds") }
+}
+
+// Whether a declaration sits in a library file of a module the list does not cover
+func is_uncovered_at(files: *Vector<FileSrc>, covered: *Vector<string>, lo: int64) -> bool {
+    at: int64 = file_for_span(files, lo)
+    if at < 0 { return false }
+    file: FileSrc = vec_get(files, at)
+    if !file.is_std { return false }
+    for i in 0..vec_len(covered) {
+        if str_eq(vec_get(covered, i), file.module) { return false }
+    }
+    return true
+}
+
+// The functions of the graph and the foreign functions declared in an uncovered
+// library file, by the name a call's record carries
+func uncovered_functions(module: *Ast, graph: *OwnSumGraph, files: *Vector<FileSrc>, covered: *Vector<string>) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.function_id < 0 { continue }
+        lo: int64 = vec_get((*module).funcs, node.function_id).lo
+        if is_uncovered_at(files, covered, lo) { map_put(out, node.name, lo) }
+    }
+    for i in 0..vec_len((*module).foreign_funcs) {
+        f: ForeignFuncNode = vec_get((*module).foreign_funcs, i)
+        if is_uncovered_at(files, covered, f.lo) { map_put(out, ast_name(module, f.name), f.lo) }
+    }
+    return out
+}
+
+// The structs, enums, and interfaces declared in an uncovered library file, by name
+func uncovered_types(module: *Ast, files: *Vector<FileSrc>, covered: *Vector<string>) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    for i in 0..vec_len((*module).structs) {
+        s: StructNode = vec_get((*module).structs, i)
+        if is_uncovered_at(files, covered, s.lo) { map_put(out, ast_name(module, s.name), s.lo) }
+    }
+    for i in 0..vec_len((*module).enums) {
+        e: EnumNode = vec_get((*module).enums, i)
+        if is_uncovered_at(files, covered, e.lo) { map_put(out, ast_name(module, e.name), e.lo) }
+    }
+    for i in 0..vec_len((*module).interfaces) {
+        f: InterfaceNode = vec_get((*module).interfaces, i)
+        if is_uncovered_at(files, covered, f.lo) { map_put(out, ast_name(module, f.name), f.lo) }
+    }
+    return out
+}
+
+// A call whose callee an uncovered library file declares
+func note_call(walk: *UseWalk, id: int64) -> void {
+    name: string = own_callee_name((*walk).env, id)
+    match map_get((*walk).functions, name) {
+        Some(lo) => { push_use(walk, id, lo, name, "this calls") }
+        None => {}
+    }
+}
+
+// A value whose type reaches a type an uncovered library file declares
+func note_value(walk: *UseWalk, id: int64) -> void {
+    e: ExprNode = vec_get((*(*(*walk).env).ast).exprs, id)
+    note_type(walk, own_expr_ty((*walk).env, id), e.lo, e.hi, "this value holds")
+}
+
+// A type at a span, when it reaches a type an uncovered library file declares
+func note_type(walk: *UseWalk, ty: int64, lo: int64, hi: int64, how: string) -> void {
+    if ty < 0 { return }
+    name: string = reached_type(walk, ty)
+    if str_len(name) == 0 { return }
+    push_span(walk, lo, hi, unwrap_or(map_get((*walk).types, name), -1), name, how)
+}
+
+func push_use(walk: *UseWalk, id: int64, decl: int64, name: string, how: string) -> void {
+    e: ExprNode = vec_get((*(*(*walk).env).ast).exprs, id)
+    push_span(walk, e.lo, e.hi, decl, name, how)
+}
+
+func push_span(walk: *UseWalk, lo: int64, hi: int64, decl: int64, name: string, how: string) -> void {
+    at: int64 = file_for_span((*walk).files, decl)
+    if at < 0 { return }
+    module: string = vec_get((*walk).files, at).module
+    vec_push((*(*walk).plan).uses, RelUse { lo: lo, hi: hi, module: module, name: own_plan_key_name(name), how: how })
+}
+
+// The first type an uncovered library file declares that ty reaches, or "" for none,
+// kept per type, so a type the walk is already inside answers "" while it is open
+func reached_type(walk: *UseWalk, ty: int64) -> string {
+    match map_get((*walk).reached, ty) {
+        Some(name) => { return name }
+        None => {}
+    }
+    map_put((*walk).reached, ty, "")
+    name: string = reach_from(walk, ty)
+    map_put((*walk).reached, ty, name)
+    return name
+}
+
+func reach_from(walk: *UseWalk, ty: int64) -> string {
+    arena: *TyArena = (*(*(*walk).env).ot).ty
+    n: TyNode = ty_get(arena, ty)
+    k: int64 = n.kind
+    if k == tyk_ptr() || k == tyk_rawptr() || k == tyk_slice() || k == tyk_array() || k == tyk_collector() || k == tyk_future() {
+        return reached_type(walk, n.a)
+    }
+    if k == tyk_tuple() || k == tyk_func() {
+        if k == tyk_func() && n.a >= 0 {
+            ret: string = reached_type(walk, n.a)
+            if str_len(ret) > 0 { return ret }
+        }
+        return first_kid(walk, arena, n.off, n.len)
+    }
+    if k != tyk_named() { return "" }
+    name: string = ty_name(arena, ty)
+    if map_has((*walk).types, name) { return name }
+    return named_members(walk, name)
+}
+
+// The first uncovered type one of a list of type ids reaches
+func first_kid(walk: *UseWalk, arena: *TyArena, off: int64, len: int64) -> string {
+    for i in 0..len {
+        found: string = reached_type(walk, vec_get((*arena).kids, off + i))
+        if str_len(found) > 0 { return found }
+    }
+    return ""
+}
+
+// The first uncovered type a struct's fields or an enum's payloads reach
+func named_members(walk: *UseWalk, name: string) -> string {
+    sigs: *TypeSigs = (*(*(*walk).env).ot).sigs
+    if map_has((*sigs).structs, name) {
+        sig: StructSig = sig_struct(sigs, name)
+        for i in 0..sig.len {
+            found: string = reached_type(walk, vec_get((*sigs).fields, sig.off + i).ty)
+            if str_len(found) > 0 { return found }
+        }
+        return ""
+    }
+    match map_get((*sigs).enums, name) {
+        Some(en) => { return variant_members(walk, sigs, en) }
+        None => { return "" }
+    }
+}
+
+func variant_members(walk: *UseWalk, sigs: *TypeSigs, en: EnumSig) -> string {
+    for i in 0..en.len {
+        v: VariantSig = sig_variant_at(sigs, en.off + i)
+        for j in 0..v.len {
+            found: string = reached_type(walk, vec_get((*sigs).tys, v.off + j))
+            if str_len(found) > 0 { return found }
+        }
+    }
+    return ""
+}

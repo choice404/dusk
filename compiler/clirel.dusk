@@ -11,11 +11,12 @@
 @import std.string
 @import std.vector
 @import std.map
+@import std.functional.maybe
 @import ast
 @import diag
-@import prescan
 @import ownplan
 @import ownplantaker
+@import ownplanuse
 
 /** The refusals of a release plan: each totality failure, then each taker kind codegen
  *  does not lower yet at its first site
@@ -26,82 +27,43 @@ export func release_plan_refusals(plan: *RelPlan) -> *Vector<SpanDiagnostic> {
     return own_plan_taker_refusals(plan)
 }
 
-/** The refusals of a program that imports a standard library module automatic release
- *  does not cover yet: a module is covered once each function a program can call in it
- *  keeps the contract its record states, and until then a release could reach a value
- *  the module's own body still holds. The first import of such a module in each
- *  program file is refused, at its directive
+/** The refusals of a program whose checked bodies use a standard library module
+ *  automatic release does not cover yet: a module is covered once each function a
+ *  program can call in it keeps the contract its record states, and until then a
+ *  release could reach a value the module's own body still holds. A use is a call of a
+ *  function the module declares, or a value whose type reaches a type it declares,
+ *  wherever the program imported it from; a body on manual memory makes none. The
+ *  first use in each program file is refused, at the call or the value
+ *  @params plan - The plan, its uses noted
  *  @params files - The loader's file table
  *  @returns {*Vector<SpanDiagnostic>} - The refusals, or none */
-export func release_import_refusals(files: *Vector<FileSrc>) -> *Vector<SpanDiagnostic> {
+export func release_use_refusals(plan: *RelPlan, files: *Vector<FileSrc>) -> *Vector<SpanDiagnostic> {
     out: *Vector<SpanDiagnostic> = alloc(vec_new())
-    for i in 0..vec_len(files) {
-        file: FileSrc = vec_get(files, i)
-        if !file.is_std && !file.is_manual { import_refusal(files, file, out) }
+    first: *Map<int64, int64> = alloc(map_new())
+    uses: *Vector<RelUse> = (*plan).uses
+    for i in 0..vec_len(uses) {
+        at: int64 = file_for_span(files, vec_get(uses, i).lo)
+        if at < 0 { continue }
+        mut is_first: bool = true
+        match map_get(first, at) {
+            Some(j) => { is_first = vec_get(uses, i).lo < vec_get(uses, j).lo }
+            None => {}
+        }
+        if is_first { map_put(first, at, i) }
     }
-    return out
-}
-
-// The standard library modules automatic release covers: the containers and the
-// functional types, and the modules whose bodies pass the owner check as a program's
-// own and whose standard library imports are covered too
-func covered_modules() -> *Vector<string> {
-    out: *Vector<string> = alloc(vec_new())
-    vec_push(out, "std.string")
-    vec_push(out, "std.vector")
-    vec_push(out, "std.map")
-    vec_push(out, "std.set")
-    vec_push(out, "std.functional.maybe")
-    vec_push(out, "std.functional.result")
-    vec_push(out, "std.math")
-    vec_push(out, "std.rand")
-    vec_push(out, "std.unicode")
-    vec_push(out, "std.time")
-    vec_push(out, "std.memory.heap")
-    vec_push(out, "std.logging")
-    vec_push(out, "std.os")
-    vec_push(out, "std.term")
-    vec_push(out, "std.fmtfloat")
-    vec_push(out, "std.fmtbig")
-    vec_push(out, "std.process")
-    vec_push(out, "std.url")
-    vec_push(out, "std.async.future")
-    vec_push(out, "std.concurrent.channel")
-    vec_push(out, "std.async.loop")
-    vec_push(out, "std.async.time")
-    vec_push(out, "std.concurrent.pool")
-    vec_push(out, "std.concurrent.sync")
-    vec_push(out, "std.concurrent.thread")
-    vec_push(out, "std.concurrent.atomic")
-    vec_push(out, "std.io")
-    vec_push(out, "std.fmt")
-    vec_push(out, "std.fs")
-    vec_push(out, "std.net.addr")
-    vec_push(out, "std.net")
-    vec_push(out, "std.net.udp")
-    vec_push(out, "std.async.io")
-    vec_push(out, "std.async.net")
-    vec_push(out, "std.linuxflags")
-    vec_push(out, "std.linux")
-    vec_push(out, "std.functional.io")
-    vec_push(out, "std.memory.collector")
-    return out
-}
-
-// The first import of one program file that names a standard library module the list
-// does not cover
-func import_refusal(files: *Vector<FileSrc>, file: FileSrc, out: *Vector<SpanDiagnostic>) -> void {
-    scan: Prescan = prescan(file.src, file.len)
-    covered: *Vector<string> = covered_modules()
-    for i in 0..vec_len(scan.imports) {
-        path: string = import_path(vec_get(scan.imports, i))
-        if starts_with(path, "std.") && !is_covered(covered, path, is_std_module(files, path)) {
-            lo: int64 = file.base + directive_at(file.src, path)
-            msg: string = "automatic release does not cover a program that imports " + path + " yet; it covers " + covered_text(covered)
-            vec_push(out, span_diag(lo, lo + 7, msg))
-            return
+    covered: string = covered_text(own_plan_covered_modules())
+    for i in 0..vec_len(files) {
+        match map_get(first, i) {
+            Some(j) => { vec_push(out, use_refusal(vec_get(uses, j), covered)) }
+            None => {}
         }
     }
+    return out
+}
+
+// The refusal of one use, naming the module and what of it the use reaches
+func use_refusal(u: RelUse, covered: string) -> SpanDiagnostic {
+    return span_diag(u.lo, u.hi, "automatic release does not cover " + u.module + " yet, whose " + u.name + " " + u.how + "; it covers " + covered)
 }
 
 // The covered modules as a list in prose, the last after "and"
@@ -118,48 +80,4 @@ func covered_text(covered: *Vector<string>) -> string {
     sb_free(b)
     free(b)
     return out
-}
-
-// An import directive's module path, without an alias after it
-func import_path(text: string) -> string {
-    space: int64 = str_find(text, " ")
-    if space < 0 { return text }
-    return substring(text, 0, space)
-}
-
-// Whether a path names a covered module, or an item inside one. A path the loader read
-// a module file for is a module of its own, std.net.http under std.net among them, and
-// is covered only by its own name
-func is_covered(covered: *Vector<string>, path: string, is_module: bool) -> bool {
-    for i in 0..vec_len(covered) {
-        name: string = vec_get(covered, i)
-        if str_eq(path, name) { return true }
-        if !is_module && starts_with(path, name + ".") { return true }
-    }
-    return false
-}
-
-// Whether the loader read a standard library file for a module path
-func is_std_module(files: *Vector<FileSrc>, path: string) -> bool {
-    for i in 0..vec_len(files) {
-        file: FileSrc = vec_get(files, i)
-        if file.is_std && str_eq(file.module, path) { return true }
-    }
-    return false
-}
-
-// The offset of the directive that imports a path, or 0 when no line spells it
-func directive_at(src: string, path: string) -> int64 {
-    mut from: int64 = 0
-    while from < str_len(src) {
-        rest: string = substring(src, from, str_len(src))
-        at: int64 = str_find(rest, "@import")
-        if at < 0 { return 0 }
-        line_end: int64 = str_find(substring(rest, at, str_len(rest)), "\n")
-        mut text: string = substring(rest, at, str_len(rest))
-        if line_end >= 0 { text = substring(rest, at, at + line_end) }
-        if str_contains(text, path) { return from + at }
-        from = from + at + 7
-    }
-    return 0
 }
