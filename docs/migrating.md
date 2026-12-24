@@ -1,0 +1,194 @@
+# Migrating to 2.0
+
+## About
+
+dusk 2.0 checks ownership by default and releases what each binding owns when its scope ends, so most of the `free` calls a 1.x program writes are no longer needed, and a few of them, along with some copies 1.x let through, are refused at check. This page gets a 1.x program building on 2.0 with one line, then walks you through taking that line back out file by file, with the five fixes that cover most of what the check asks for.
+
+On a `2.0.0-dev` build the default has not moved yet. `DUSK_OWN_DEFAULT=on` in the environment runs the 2.0 default today, so every command below works now with that set.
+
+## Contents
+
+- [One line](#one-line)
+- [File by file](#file-by-file)
+- [The five common fixes](#the-five-common-fixes)
+- [What still needs the line](#what-still-needs-the-line)
+
+## One line
+
+A file that declares `@memory manual` beside its `@paradigm` keeps 1.x memory: the owner check does not judge it, nothing in it is released automatically, and every `free` it writes means what it meant in 1.x.
+
+```dusk
+@paradigm procedural
+@memory manual
+
+struct Rec { name: string, id: int64 }
+
+func main() -> int32 {
+    r := Rec { name: f"rec{7}", id: 7 }
+    n := r.name
+    println(n)
+    free(n)
+    return 0
+}
+```
+
+```sh
+dusk run rec.dusk
+```
+
+For a package, write the line once in `package.dawn` instead and every file of the package is kept on hand written frees, as if each declared it. `dusk check` names the line once so it never goes unnoticed:
+
+```text
+@package app
+@version 0.1.0
+@root src/main.dusk
+@memory manual
+```
+
+```text
+package.dawn:4: warning: @memory manual keeps every file of this package on hand written frees, so the owner check judges none of them and releases nothing in them automatically
+```
+
+A dependency that is still 1.x is kept the same way by its alias, `@memory manual <alias>` naming the alias its `@require` line declares, so your own files move to 2.0 without waiting for it. A `package.dawn` line that names an alias no `@require` declares is refused.
+
+## File by file
+
+Once the program builds, take the line back out a piece at a time. For a package, drop the `package.dawn` line and put `@memory manual` at the head of each file, then remove it from one file and check:
+
+```sh
+dusk check
+```
+
+Every refusal names the place and the fix, and the list ends with a line that counts them and names their files:
+
+```text
+rec.dusk: 9:10: error: cannot free 'n': it views r.name, which 'r' owns; release it with free(r.name), or take it with move(r.name)
+      free(n)
+           ^
+help: the owner check refused 1 place in rec.dusk, and the error above names its fix; to keep a function on hand written frees instead, write 'manual func' at its head, or '@memory manual' at the top of its file, where nothing is released automatically
+```
+
+Fix what it names, check again, and move to the next file. A function you cannot fix yet keeps 1.x memory on its own with `manual func` at its head, while the rest of its file moves on:
+
+```dusk
+manual func legacy_parse(line: string) -> Rec {
+    // hand written frees, as in 1.x
+}
+```
+
+## The five common fixes
+
+### Hand an owner over with move
+
+A copy of a value that owns something is refused, since two names would then release one block. `move(...)` hands the value over and the old name is used no more.
+
+```dusk
+r := Rec { name: "a" + "b", id: 1 }
+p := alloc(r)
+```
+
+```text
+error: alloc(r) would copy the owner 'r' onto the heap; pass move(r)
+```
+
+```dusk
+p := alloc(move(r))
+```
+
+### Keep a copy with str_dup
+
+When you still need the value after a store, store a copy of your own instead. A store into a field takes its value, so the name it came from would release it a second time.
+
+```dusk
+s := "a" + "b"
+(*b).label = s
+println(s)
+```
+
+```text
+error: a store into (*b).label takes its value, and 's' is a named owner; store move(s), or str_dup(s) to keep 's'
+```
+
+```dusk
+(*b).label = str_dup(s)
+println(s)
+```
+
+### Drop a hand free
+
+A `free` of something its owner already releases is refused, so delete it. Here `n` views the name `r` owns, and `r` releases it at the end of `main`.
+
+```dusk
+r := Rec { name: f"rec{7}", id: 7 }
+n := r.name
+println(n)
+free(n)
+```
+
+```text
+error: cannot free 'n': it views r.name, which 'r' owns; release it with free(r.name), or take it with move(r.name)
+```
+
+```dusk
+r := Rec { name: f"rec{7}", id: 7 }
+n := r.name
+println(n)
+```
+
+A `free` of a binding you own outright still works and releases it early, and the check then refuses any later read of it, `'s' was released by free at line 6; it has no value here`.
+
+### Bind the temporary first
+
+A value a call returns and nothing names is a temporary, released at the end of its statement. A name that views into one would outlive it, so bind the call's result first and view that, or copy what you need.
+
+```dusk
+s := make(1).a
+```
+
+```text
+error: 's' would view make(1).a, and make(1) is a temporary released at the end of this statement; bind make(1) to a name first and view that, or copy it with s := str_dup(make(1).a)
+```
+
+```dusk
+p := make(1)
+s := p.a
+```
+
+### Follow the thread rules
+
+A value a thread captures is the thread's from then on, so the frame that started it cannot read it again, and a thread that still holds something its frame owns is joined before that frame releases it. Capture an owned copy when both sides need the value.
+
+```dusk
+name := "a" + "b"
+t, e := spawn(lambda () -> void {
+    println(name)
+})
+e.ignore()
+println(name)
+```
+
+```text
+error: 'name' was moved into the thread at line 7, which holds it from then on; use it inside the thread, or capture an owned copy and keep 'name' here
+```
+
+```dusk
+name := "a" + "b"
+copy := str_dup(name)
+t, e := spawn(lambda () -> void {
+    println(copy)
+})
+e.ignore()
+println(name)
+```
+
+The other thread refusals read the same way: each names the value, the thread, and the join or the channel that makes it safe.
+
+## What still needs the line
+
+A few forms are refused because automatic release does not cover them yet, not because the program is wrong, and the refusal says so with `yet`. Keep the files that hold them on `@memory manual` for now:
+
+- a body that uses `try`, `automatic release does not lower a body that uses try yet`;
+- a thread or a future consumed by `await`, `join`, or `detach`, and a thread or collected closure that captures an owner;
+- an import of a standard library module release does not cover yet, such as `std.io`, `std.fmt`, `std.fs`, or `std.net`, where the refusal lists every module it does cover.
+
+`dusk check` reports each of these as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a store into a tuple binding whose members differ in class, which `build` names the same way.
