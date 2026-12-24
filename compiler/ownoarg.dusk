@@ -84,6 +84,7 @@ func take_argument(ctx: *OwnoCtx, record: *OwnRec, index: int64, argument: int64
     callee: string = owno_bare_name((*record).name)
     position: string = argument_text(record, index)
     is_view, leaf := owno_borrowed_leaf(ctx, argument)
+    if owno_body_is_manual(ctx) && hand_boundary(ctx, argument, is_view, leaf, f"{callee}, which takes {position}") { return }
     if is_view && owno_is_param(ctx, argument) {
         name: string = owno_src(ctx, argument)
         owno_at(ctx, argument, f"{callee} takes {position}, and '{name}' is borrowed from {owno_lender(ctx, argument)}; pass {owno_copy_fix(ctx, argument)}, or take '{name}' with move({name})")
@@ -111,6 +112,49 @@ func is_live_wait(ctx: *OwnoCtx, callee: string, argument: int64) -> bool {
 
 // The parameter numbering as a call writes it: a receiver is index 0, so a method's written
 // arguments count from 1 and any other call's from index 0
+// A manual body that hands a taking parameter a view of a parameter it borrows, or a
+// move of one no zero reaches, a call's view or a binding's, is refused at the boundary;
+// a move of a member reached through a pointer zeroes it and hands it over
+func hand_boundary(ctx: *OwnoCtx, argument: int64, is_view: bool, leaf: OwnMode, taker: string) -> bool {
+    mut value: int64 = argument
+    mut m: OwnMode = leaf
+    mut is_handed_view: bool = is_view
+    operand: int64 = moved_operand(ctx, argument)
+    if operand >= 0 {
+        ok, place := own_env_place((*ctx).env, operand)
+        if ok && vec_len(place.steps) > 0 && own_place_hops(place) > 0 { return is_view && owno_take_boundary(ctx, argument, leaf, taker, hand_fix(ctx, argument)) }
+        is_operand_view, operand_leaf := owno_borrowed_leaf(ctx, operand)
+        value = operand
+        m = operand_leaf
+        is_handed_view = is_view || is_operand_view
+    }
+    if !is_handed_view { return false }
+    return owno_take_boundary(ctx, value, m, taker, hand_fix(ctx, value))
+}
+
+// The operand of a call of the move builtin, or -1 for any other value
+func moved_operand(ctx: *OwnoCtx, argument: int64) -> int64 {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) != xs_call() || e.c != 1 { return -1 }
+    if !str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, argument)), "move") { return -1 }
+    return own_arg_for_param((*ctx).env, argument, 0)
+}
+
+// The way out for a view a manual body hands to a taking parameter: a member reached
+// through a pointer is moved out, which zeroes it where it lies, an element is taken out
+// of its container, and anything else is copied
+func hand_fix(ctx: *OwnoCtx, argument: int64) -> string {
+    copy: string = owno_copy_fix(ctx, argument)
+    ok, place := own_env_place((*ctx).env, argument)
+    if ok && vec_len(place.steps) > 0 && own_place_hops(place) > 0 {
+        text: string = owno_src(ctx, argument)
+        return f"write move({text}) there, which hands it over and zeroes it, or pass {copy}"
+    }
+    fix: string = take_out_fix(ctx, argument)
+    if str_len(fix) > 0 { return f"{fix}, or pass {copy}" }
+    return f"pass {copy}"
+}
+
 func argument_text(record: *OwnRec, index: int64) -> string {
     is_method: bool = own_rec_param_count(record) > 0 && str_eq(own_rec_param(record, 0).name, "self")
     if is_method && index == 0 { return "its receiver" }
@@ -351,13 +395,20 @@ func move_call(ctx: *OwnoCtx, argument: int64, m: OwnMode) -> void {
 }
 
 func owner_fix(ctx: *OwnoCtx, argument: int64) -> string {
-    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
-    if own_expr_shape(e.kind) == xs_call() {
-        callee: string = owno_bare_name(own_callee_name((*ctx).env, argument))
-        if str_eq(callee, "vec_get") { return "vec_take(v, i) removes the element as its owner" }
-        if str_eq(callee, "map_get") { return "map_take(m, k) removes the value as its owner" }
-    }
+    fix: string = take_out_fix(ctx, argument)
+    if str_len(fix) > 0 { return fix }
     return "free or move the place that owns it"
+}
+
+// The call that removes an element from its container as its owner, for a view a
+// reader of the container hands back; "" for any other value
+func take_out_fix(ctx: *OwnoCtx, argument: int64) -> string {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, argument)
+    if own_expr_shape(e.kind) != xs_call() { return "" }
+    callee: string = owno_bare_name(own_callee_name((*ctx).env, argument))
+    if str_eq(callee, "vec_get") { return "vec_take(v, i) removes the element as its owner" }
+    if str_eq(callee, "map_get") { return "map_take(m, k) removes the value as its owner" }
+    return ""
 }
 
 /** Judges alloc(e): a value holding a view cannot live on the heap, and a named owner
