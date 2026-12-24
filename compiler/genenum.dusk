@@ -20,6 +20,7 @@
 @import genplace
 @import genstmt
 @import genground
+@import genrel
 
 func ge_variant(a: *Ast, enum_id: int64, name: string) -> (int64, int64) {
     if enum_id < 0 { return (-1, -1) }
@@ -292,7 +293,8 @@ func ge_bind_payload(s: *GenFuncState, ename: string, pat: PatternNode, addr: st
     free(ll)
 }
 
-// Whether every binder the arms make holds a plain value, a string, or a pointer
+// Whether every binder the arms make holds a plain value, a string, or a pointer, or
+// takes what it binds out of the header
 func ge_binders_ok(s: *GenFuncState, ename: string, arms_off: int64, arms_len: int64, ety: int64) -> bool {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
@@ -301,25 +303,62 @@ func ge_binders_ok(s: *GenFuncState, ename: string, arms_off: int64, arms_len: i
         pat: PatternNode = vec_get((*a).patterns, arm.pat)
         if pat.kind == pk_ident() || pat.kind == pk_variant() {
             vid, tag := ge_variant(a, cty_enum_id(c, ename), ast_name(a, pat.a))
-            if pat.kind == pk_ident() && (vid < 0 || tag < 0) && !gt_binder_ok(s, ety) { return false }
-            if pat.kind == pk_variant() && vid >= 0 && !ge_payload_ok(s, pat, vec_get((*a).variants, vid)) { return false }
+            is_whole: bool = pat.kind == pk_ident() && (vid < 0 || tag < 0)
+            if is_whole && !gt_binder_ok(s, ety) && !gr_binder_owned(s, arm.pat, ast_name(a, pat.a)) { return false }
+            if pat.kind == pk_variant() && vid >= 0 && !ge_payload_ok(s, arm.pat, pat, vec_get((*a).variants, vid)) { return false }
         }
     }
     return true
 }
 
-// Whether each payload a variant pattern binds by name holds a safe binder type
-func ge_payload_ok(s: *GenFuncState, pat: PatternNode, v: VariantNode) -> bool {
+// Whether each payload a variant pattern binds by name holds a safe binder type or is
+// taken by its binder
+func ge_payload_ok(s: *GenFuncState, pat_id: int64, pat: PatternNode, v: VariantNode) -> bool {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     for i in 0..pat.c {
-        is_named: bool = !str_eq(ast_name(a, vec_get((*a).kids, pat.b + i)), "_")
-        if i < v.fields_len && is_named {
+        name: string = ast_name(a, vec_get((*a).kids, pat.b + i))
+        if i < v.fields_len && !str_eq(name, "_") {
             f: FieldNode = vec_get((*a).fields, vec_get((*a).kids, v.fields_off + i))
-            if !gt_binder_ok(s, cty_lower_ast(c, a, f.ty)) { return false }
+            if !gt_binder_ok(s, cty_lower_ast(c, a, f.ty)) && !gr_binder_owned(s, pat_id, name) { return false }
         }
     }
     return true
+}
+
+// Joins each binder of an arm that owns what it binds to the arm's list and writes zero
+// over the payload in the kept header, so the header's release at its block's end skips
+// what the binder took; with no header kept nothing else holds it
+func ge_take_binders(s: *GenFuncState, ename: string, pat_id: int64, header: string, ety: int64) -> void {
+    if !gr_on(s) || (*s).terminated { return }
+    a: *Ast = (*(*s).ctx).ast
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    pat: PatternNode = vec_get((*a).patterns, pat_id)
+    if pat.kind != pk_ident() && pat.kind != pk_variant() { return }
+    vid, tag := ge_variant(a, cty_enum_id(c, ename), ast_name(a, pat.a))
+    if pat.kind == pk_ident() {
+        whole: string = ast_name(a, pat.a)
+        if (vid >= 0 && tag >= 0) || !gr_binder_owned(s, pat_id, whole) { return }
+        gr_join_binder(s, pat_id, whole)
+        if str_len(header) > 0 { ge_zero_at(s, ety, header) }
+        return
+    }
+    if vid < 0 || tag < 0 { return }
+    v: VariantNode = vec_get((*a).variants, vid)
+    offsets: *Vector<int64> = ge_field_offsets(c, v)
+    for i in 0..pat.c {
+        name: string = ast_name(a, vec_get((*a).kids, pat.b + i))
+        if i < v.fields_len && gr_binder_owned(s, pat_id, name) {
+            gr_join_binder(s, pat_id, name)
+            f: FieldNode = vec_get((*a).fields, vec_get((*a).kids, v.fields_off + i))
+            if str_len(header) > 0 { ge_zero_at(s, cty_lower_ast(c, a, f.ty), ge_field_ptr(s, ge_payload_ptr(s, cty_ll(c, ety), header), vec_get(offsets, i))) }
+        }
+    }
+}
+
+func ge_zero_at(s: *GenFuncState, ty: int64, ptr: string) -> void {
+    ll: string = cty_ll(genctx_ctys((*s).ctx), ty)
+    store((*s).fb, ll, gen_zero_text(ll), ptr)
 }
 
 func ge_arm_body(s: *GenFuncState, block_id: int64, result_ty: int64, result_slot: string) -> void {
@@ -364,7 +403,7 @@ export func gen_match(s: *GenFuncState, scrut: int64, arms_off: int64, arms_len:
         emit_error((*s).module, "unsupported non-enum match")
         return
     }
-    gt_header(s, scrut, sv, ge_binders_ok(s, n.text, arms_off, arms_len, sv.ty))
+    header: string = gt_header_kept(s, scrut, sv, ge_binders_ok(s, n.text, arms_off, arms_len, sv.ty))
     ll: string = cty_ll(c, sv.ty)
     tp: string = next_tmp((*s).fb)
     b: *StringBuilder = alloc(sb_new())
@@ -446,14 +485,20 @@ export func gen_match(s: *GenFuncState, scrut: int64, arms_off: int64, arms_len:
         pat3: PatternNode = vec_get((*a).patterns, arm3.pat)
         place_label((*s).fb, vec_get(labels, k))
         (*s).terminated = false
-        gx_enter_at(s, xe_block(), arm3.body)
+        // A body that releases its bindings gives the binders a scope of their own around
+        // the arm's block, so the binders are released after the block's own list
+        is_split: bool = gr_on(s)
+        if is_split { gx_enter_at(s, xe_construct(), arm3.pat) } else { gx_enter_at(s, xe_block(), arm3.body) }
         ge_bind_payload(s, n.text, pat3, slot, sv.ty)
         if pat3.kind == pk_ident() {
             vid3, tag3 := ge_variant(a, cty_enum_id(c, n.text), ast_name(a, pat3.a))
             if vid3 < 0 || tag3 < 0 { gs_bind(s, gs_copy(ast_name(a, pat3.a)), LocalVal { ty: sv.ty, op: slot }) }
         }
+        ge_take_binders(s, n.text, arm3.pat, header, sv.ty)
+        if is_split { gx_enter_at(s, xe_block(), arm3.body) }
         ge_arm_body(s, arm3.body, result_ty, result_slot)
         gx_leave(s)
+        if is_split { gx_leave(s) }
         if !(*s).terminated { br((*s).fb, branch_label(end)) }
     }
     place_label((*s).fb, end)
