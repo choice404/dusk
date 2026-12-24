@@ -205,12 +205,18 @@ if [[ ! -x "$builder" ]]; then
     exit 2
 fi
 
+# The package tool builds with --own=off under the hidden switch, see
+# tools/stage-flags.sh; the builds it makes of the fixtures follow the switch
+# shellcheck source=tools/stage-flags.sh
+source "$script_dir/stage-flags.sh"
+own_words=$(stage_own_words "$builder")
 echo "building dawn (compiler/dawn.dusk) ..."
+# shellcheck disable=SC2086
 timeout 400 bash -c '
     ulimit -v 25165824
     ulimit -t 900
-    exec nice -n 19 "$0" build compiler/dawn.dusk
-' "$builder" >/dev/null 2>"$work/build.err" || {
+    exec nice -n 19 "$0" build "$@" compiler/dawn.dusk
+' "$builder" $own_words >/dev/null 2>"$work/build.err" || {
     echo "dawn-smoke: dawn failed to build" >&2
     cat "$work/build.err" >&2
     exit 1

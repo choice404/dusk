@@ -46,6 +46,8 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
 # shellcheck source=tools/seed-chain-lib.sh
 source "$script_dir/seed-chain-lib.sh"
+# shellcheck source=tools/stage-flags.sh
+source "$script_dir/stage-flags.sh"
 CHAIN_CALLER_PWD=$original_pwd
 
 chain_load "$repo_root/tools/seed-chain" || { echo "ratchet: tools/seed-chain does not read; fix the lines above" >&2; exit 2; }
@@ -100,16 +102,19 @@ esac
 
 # Every self build runs caged: 24GB address space, a CPU ceiling, lowest
 # priority, and an outer wall clock timeout, so a runaway build cannot take
-# the machine down.
+# the machine down. A seed that reads --own=off takes it under the hidden switch,
+# see tools/stage-flags.sh.
 caged_build() {
     local builder=$1
     local source=$2
+    local own_words
+    own_words=$(stage_own_words "$builder")
     # shellcheck disable=SC2086
     timeout 600 bash -c '
         ulimit -v 25165824
         ulimit -t 900
         exec nice -n 19 "$0" build "$@"
-    ' "$builder" $tree_flags "$source"
+    ' "$builder" $tree_flags $own_words "$source"
 }
 
 # The source path is passed absolute: fault location strings embed the path

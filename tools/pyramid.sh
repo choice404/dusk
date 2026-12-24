@@ -19,6 +19,10 @@ fi
 original_pwd=$(pwd)
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
+# The compiler, the package tool, and the runner build with --own=off under the
+# hidden switch, through stage_own_words
+# shellcheck source=tools/stage-flags.sh
+source "$script_dir/stage-flags.sh"
 
 abs_path() {
     case "$1" in
@@ -61,13 +65,14 @@ mkdir -p "$work/bin" "$work/ll" "$work/logs" "$work/examples/stage1" "$work/exam
 # cached seed builds the compiler root plainly, with the tree line's flags.
 if [[ "$chain_mode" == "yes" ]]; then
     tree_flags=$(chain_flag_words "$TREE_FLAGS")
+    seed_own=$(stage_own_words "$chain_seed")
     echo "stage 0: $TREE_BUILDER from the seed cache builds the dusk compiler source"
     # shellcheck disable=SC2086
     if ! DUSK_HOME="$repo_root" timeout 600 bash -c '
         ulimit -v 25165824
         ulimit -t 900
         exec nice -n 19 "$0" build "$@"
-    ' "$chain_seed" $tree_flags "$compiler_root"; then
+    ' "$chain_seed" $tree_flags $seed_own "$compiler_root"; then
         fail "the seed $TREE_BUILDER failed while building $compiler_root"
     fi
     stage0="$repo_root/target/dusk-out/$(basename "$compiler_root" .dusk)"
@@ -154,8 +159,10 @@ build_compiler_stage() {
     local emitted_bin
     local emitted_ll
     local release_flag=""
+    local own_words
 
     stem=$(stem_of "$compiler_root")
+    own_words=$(stage_own_words "$builder")
     emitted_bin="$repo_root/target/dusk-out/$stem"
     emitted_ll="$repo_root/target/dusk-out/$stem.ll"
 
@@ -171,6 +178,7 @@ build_compiler_stage() {
     else
         echo "$label"
     fi
+    [[ -z "$own_words" ]] || echo "$label builds with $own_words"
     # Every self build runs caged: 24GB address space, a CPU ceiling, lowest
     # priority, an outer wall clock timeout.
     # shellcheck disable=SC2086
@@ -178,7 +186,7 @@ build_compiler_stage() {
         ulimit -v 25165824
         ulimit -t 900
         exec nice -n 19 "$0" build "$@"
-    ' "$builder" $release_flag "$compiler_root"; then
+    ' "$builder" $release_flag $own_words "$compiler_root"; then
         fail "$label failed while building $compiler_root"
     fi
 
@@ -314,8 +322,9 @@ runner_release_flag=""
 if supports_release "$stage0"; then
     runner_release_flag="--release"
 fi
+runner_own=$(stage_own_words "$stage0")
 # shellcheck disable=SC2086
-if ! DUSK_HOME="$repo_root" "$stage0" build $runner_release_flag tests/runner/testrun.dusk; then
+if ! DUSK_HOME="$repo_root" "$stage0" build $runner_release_flag $runner_own tests/runner/testrun.dusk; then
     fail "the stage0 compiler failed to build the test runner"
 fi
 testrun="$repo_root/target/dusk-out/testrun"
@@ -326,6 +335,8 @@ build_dawn_with() {
     local builder=$1
     local dest=$2
     local release_flag=""
+    local own_words
+    own_words=$(stage_own_words "$builder")
     rm -f "$repo_root/target/dusk-out/dawn"
     if supports_release "$builder"; then
         release_flag="--release"
@@ -335,7 +346,7 @@ build_dawn_with() {
         ulimit -v 25165824
         ulimit -t 900
         exec nice -n 19 "$0" build "$@"
-    ' "$builder" $release_flag "$repo_root/compiler/dawn.dusk"; then
+    ' "$builder" $release_flag $own_words "$repo_root/compiler/dawn.dusk"; then
         fail "$(basename "$builder") failed to build the package tool"
     fi
     [[ -x "$repo_root/target/dusk-out/dawn" ]] || fail "$(basename "$builder") produced no package tool"

@@ -75,7 +75,7 @@ expect_absent() {
 
 # The fake repository: the tools under test, two commits, and a root tag and an
 # alpha tag on different commits.
-for tool in bootstrap.sh ratchet.sh pyramid.sh seed-chain-lib.sh; do
+for tool in bootstrap.sh ratchet.sh pyramid.sh seed-chain-lib.sh stage-flags.sh; do
     cp "$ROOT/tools/$tool" "$REPO/tools/$tool"
 done
 git_in() {

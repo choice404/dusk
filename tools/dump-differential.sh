@@ -102,6 +102,18 @@ run_one() { # <bin> <cmd...> -> stdout+stderr file, exit code appended
   echo "exit=$?" >> "$WORK/out"
 }
 
+# Under the hidden switch the new side's check and ir carry --own=off, the 1.x
+# reading the two older compilers give every source, see tools/stage-flags.sh
+# shellcheck source=tools/stage-flags.sh
+source "$ROOT/tools/stage-flags.sh"
+NEW_OWN=$(stage_own_words "$NEW")
+new_words() { # <cmd>: the new side's spelling of one command
+  case "$1" in
+    check|"check --json"|ir|"ir --target=wasm32") echo "$1${NEW_OWN:+ $NEW_OWN}" ;;
+    *) echo "$1" ;;
+  esac
+}
+
 COMMANDS=(lex scan parse load desugar check "check --json" mono esc ir "ir --target=wasm32" doc "doc --json")
 if [[ "$NO_IR" == 1 ]]; then
   COMMANDS=(lex scan parse load desugar check "check --json" mono esc doc "doc --json")
@@ -116,7 +128,7 @@ while read -r f; do
     # shellcheck disable=SC2086
     run_one "$OLD" $cmd "$f"; mv "$WORK/out" "$WORK/old"
     # shellcheck disable=SC2086
-    run_one "$NEW" $cmd "$f"; mv "$WORK/out" "$WORK/new"
+    run_one "$NEW" $(new_words "$cmd") "$f"; mv "$WORK/out" "$WORK/new"
     grep -qx 'exit=0' "$WORK/new" && okruns=$((okruns+1))
     normalize "$WORK/old" "$cmd"; normalize "$WORK/new" "$cmd"
     # A source the old compiler's check refuses inside lib/std/ is one it cannot read

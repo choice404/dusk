@@ -198,7 +198,7 @@ record holding an `env` field stays in the suite, and the differential leaves it
 out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
 the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
-`check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`, `lib_host_out_owned`,
+`check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`, `lib_host_out_owned`, `tree_ir_off_has_no_release`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
 `declsig_std`, `wasm_std_symbols`, `export_table_runtime`, `plan_reads_no_flow`, `ir_flags_equal`, and `tree_uses_no_manual_marker` among them. Run it
@@ -397,6 +397,13 @@ single run line. The special's name selects its handler.
   and the third differs, so the hidden switch reached the compiler and its off
   spelling is the compiler without it. A file whose IR releases nothing under the
   default fails the record, since the compare would then prove nothing.
+- `tree_ir_off_has_no_release` prints the IR of the record's `file`, a root of the
+  tree's own code, with `DUSK_OWN_DEFAULT` unset and again under
+  `DUSK_OWN_DEFAULT=on` with `--own=off`, the word the scripts build such a root
+  with under the switch, and passes when the two are byte for byte the same and
+  neither declares nor calls a release entry. It first prints
+  `examples/release_scope_exits.dusk` under `--own --release-bindings` and fails
+  when that IR calls none, so the test is seen to find a release where one is.
 - `tree_uses_no_manual_marker` reads every source under `compiler/`, `lib/`, and
   `tests/runner/` and fails naming each line that declares `@memory` or writes
   `manual` at a func head, since the release before the tree builds all three and

@@ -67,6 +67,8 @@ script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo_root=$(cd "$script_dir/.." && pwd)
 # shellcheck source=tools/seed-chain-lib.sh
 source "$script_dir/seed-chain-lib.sh"
+# shellcheck source=tools/stage-flags.sh
+source "$script_dir/stage-flags.sh"
 CHAIN_CALLER_PWD=$original_pwd
 
 case "$artifact_arg" in
@@ -200,19 +202,22 @@ supports_release() {
 # directory, so the compiler finds the stdlib and runtime of the tree it builds.
 # The source path is passed absolute because fault location strings embed the path
 # as spelled, and the stage ladder builds absolute; a relative spelling here would
-# emit different IR. The builder takes --release whenever it knows the flag.
+# emit different IR. The builder takes --release whenever it knows the flag, and
+# --own=off under the hidden switch whenever it reads that, see tools/stage-flags.sh.
 caged_build() {
     local builder=$1 dir=$2 flags=$3
     local release_flag=""
+    local own_words
     if supports_release "$builder"; then
         release_flag="--release"
     fi
+    own_words=$(stage_own_words "$builder")
     # shellcheck disable=SC2086
     (cd "$dir" && DUSK_HOME="$dir" timeout 600 bash -c '
         ulimit -v 25165824
         ulimit -t 900
         exec nice -n 19 "$0" build "$@"
-    ' "$builder" $release_flag $flags "$dir/compiler/dusk.dusk")
+    ' "$builder" $release_flag $flags $own_words "$dir/compiler/dusk.dusk")
 }
 
 # Copies a binary into the seed cache under its tag, with an origin file whose

@@ -21,8 +21,13 @@ if [ ! -x "$DUSK" ]; then
     exit 1
 fi
 
+# The runner builds with --own=off under the hidden switch, see tools/stage-flags.sh
+. "$ROOT/tools/stage-flags.sh"
+OWN_WORDS=$(stage_own_words "$DUSK")
+
 echo "selftest: building the runner"
-DUSK_HOME="$ROOT" "$DUSK" build tests/runner/testrun.dusk >/dev/null
+# shellcheck disable=SC2086
+DUSK_HOME="$ROOT" "$DUSK" build $OWN_WORDS tests/runner/testrun.dusk >/dev/null
 
 OUT=$(mktemp)
 trap 'rm -f "$OUT"' EXIT

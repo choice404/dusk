@@ -23,7 +23,12 @@ git archive "$TAG" lib runtime | tar x -C "$WORK/old"
 OLDRUN="$WORK/old/target/dusk-out/testrun"
 mkdir -p "$WORK/new/tests" "$WORK/new/target/dusk-out"
 cp -r tests/runner "$WORK/new/tests/runner"
-( cd "$WORK/new" && DUSK_HOME="$ROOT" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build tests/runner/testrun.dusk' "$BIN" ) || { echo "runner-differential: FAIL: the new runner does not build"; exit 1; }
+# The new runner builds with --own=off under the hidden switch, see tools/stage-flags.sh
+# shellcheck source=tools/stage-flags.sh
+source "$ROOT/tools/stage-flags.sh"
+OWN_WORDS=$(stage_own_words "$BIN")
+# shellcheck disable=SC2016,SC2086
+( cd "$WORK/new" && DUSK_HOME="$ROOT" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build "$@" tests/runner/testrun.dusk' "$BIN" $OWN_WORDS ) || { echo "runner-differential: FAIL: the new runner does not build"; exit 1; }
 NEWRUN="$WORK/new/target/dusk-out/testrun"
 # Fields the previous runner's lint does not know, so a record holding one cannot be
 # compared: the 1.17.3 runner reads test, mode, file, args, stdin, out, ok, err_has,

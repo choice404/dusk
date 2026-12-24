@@ -14,7 +14,8 @@
 # line is built by the line before it. A hop pins the commit its tag names, 40
 # lowercase hex digits, and the sha256 of its release binary and of its release
 # dusk.ll, 64 lowercase hex digits each. The last line is the tree, this checkout,
-# with - in all three. Flags are - for none or --own.
+# with - in all three. Flags are - for none, --own, or --own=off, the word a
+# builder whose default is the owner check takes to build the tree's own code.
 
 # The fixed runtime list of the root release, whose driver named its sources in
 # code rather than in runtime/SOURCES. Only v1.17.3 takes it; any later tag carries
@@ -71,7 +72,7 @@ chain_lint_fields() {
     if [[ "$tag" != "tree" ]] && ! [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
         echo "$where: '$tag' is not a release or alpha tag such as v2.0.0-alpha.2"
     fi
-    [[ "$flags" == "-" || "$flags" == "--own" ]] || echo "$where: flags are - or --own, not '$flags'"
+    [[ "$flags" == "-" || "$flags" == "--own" || "$flags" == "--own=off" ]] || echo "$where: flags are -, --own, or --own=off, not '$flags'"
     [[ -n "$reason" && "$reason" != "-" ]] || echo "$where: the reason names why the hop exists"
     return 0
 }
