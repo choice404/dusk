@@ -431,8 +431,8 @@ expression of its own is placed `after` the last expression the block evaluates.
 `release refuses` line names a
 kind of taking site the lowering does not handle yet, at the first site of each kind
 in the body, with the sentence a build asking for automatic release refuses it with:
-an owning payload binder, a `move` of one, and a thread or minted capture. A handle
-consumed by `await`, `join`, or `detach` and a `try` over a named operand are
+an owning payload binder, a `move` of one, and a minted capture. A handle consumed by
+`await`, `join`, or `detach`, a `try` over a named operand, and a thread capture are
 lowered and print no line.
 
 The trailer, `joins checked: {n}`, counts the binding leaves whose plan class was

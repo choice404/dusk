@@ -5,6 +5,11 @@
 @import std.string
 @import std.vector
 @import gentemp
+@import genstmt
+@import genrel
+@import ownplan
+@import std.functional.maybe
+@import std.map
 @import ast
 @import cty
 @import emit
@@ -20,7 +25,20 @@ func gt_thread_ty(c: *CTyArena) -> int64 {
     return cty_intern(c, ctyk_thread(), 0, 0, "")
 }
 
-func gt_task_env(s: *GenFuncState, e: ExprNode) -> (string, string) {
+// Whether a spawn or submit lambda's capture of name is an owner the plan moves into the
+// task, whose binding the spawning body zeroes once the value is in the task's env
+func gt_moved_capture(s: *GenFuncState, eid: int64, name: string) -> bool {
+    if !gr_on(s) { return false }
+    plan: *RelPlan = (*(*s).ctx).rel_plan
+    keys: *Vector<string> = unwrap_or(map_get((*plan).capture_keys, eid), alloc(vec_new()))
+    classes: *Vector<int64> = unwrap_or(map_get((*plan).capture, eid), alloc(vec_new()))
+    for i in 0..vec_len(keys) {
+        if i < vec_len(classes) && str_eq(own_plan_key_name(vec_get(keys, i)), name) { return vec_get(classes, i) == cc_moved_in() }
+    }
+    return false
+}
+
+func gt_task_env(s: *GenFuncState, eid: int64, e: ExprNode) -> (string, string) {
     c: *CTyArena = genctx_ctys((*s).ctx)
     if e.kind != xk_lambda() {
         emit_error((*s).module, "unsupported thread task expression")
@@ -86,6 +104,10 @@ func gt_task_env(s: *GenFuncState, e: ExprNode) -> (string, string) {
             free(gt)
             gs_note_slot(s, slot, cap.ty)
             gen_store_slot(s, cap.ty, v, slot)
+            if gt_moved_capture(s, eid, cap.op) {
+                ll: string = cty_ll(c, lv.ty)
+                store((*s).fb, ll, gen_zero_text(ll), lv.op)
+            }
         }
     }
     clos_emit_lambda(s, e, name, env_ty, caps)
@@ -128,7 +150,7 @@ export func gen_spawn(s: *GenFuncState, off: int64, len: int64) -> Val {
         }
         return Val { ty: tty, op: gs_copy("zeroinitializer") }
     }
-    fname, env := gt_task_env(s, e)
+    fname, env := gt_task_env(s, eid, e)
     rec: string = next_tmp((*s).fb)
     b0: *StringBuilder = alloc(sb_new())
     sb_push(b0, rec)
@@ -204,14 +226,15 @@ export func gen_submit(s: *GenFuncState, off: int64, len: int64) -> Val {
     a: *Ast = (*(*s).ctx).ast
     c: *CTyArena = genctx_ctys((*s).ctx)
     if len <= 0 { return Val { ty: cty_error(c), op: err_none(s) } }
-    e: ExprNode = vec_get((*a).exprs, vec_get((*a).kids, off))
+    eid: int64 = vec_get((*a).kids, off)
+    e: ExprNode = vec_get((*a).exprs, eid)
     if e.kind != xk_lambda() {
         for i in 0..len {
             gen_expr(s, vec_get((*a).kids, off + i))
         }
         return Val { ty: cty_error(c), op: err_none(s) }
     }
-    fname, env := gt_task_env(s, e)
+    fname, env := gt_task_env(s, eid, e)
     rc: string = next_tmp((*s).fb)
     b0: *StringBuilder = alloc(sb_new())
     sb_push(b0, rc)
