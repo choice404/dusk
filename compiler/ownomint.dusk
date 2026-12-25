@@ -35,7 +35,8 @@ export func owno_mint_captures(ctx: *OwnoCtx, id: int64) -> void {
     e: ExprNode = vec_get((*module).exprs, id)
     if e.b < 0 { return }
     if vec_get((*module).exprs, e.b).kind != xk_lambda() {
-        if !is_slice_mint(ctx, id) { owno_mint_value(ctx, e.b) }
+        if is_slice_mint(ctx, id) { mint_slice(ctx, id, e.b); return }
+        owno_mint_value(ctx, e.b)
         return
     }
     keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, e.b), own_dset_empty())
@@ -83,8 +84,50 @@ func owno_mint_value(ctx: *OwnoCtx, operand: int64) -> void {
     owno_at(ctx, operand, f"collecting '{named}' would copy the owner into a collected cell, and '{named}' would still release it while the cell is read; pass move({named}), or {owno_keep_fix(ctx, operand, named)}")
 }
 
-// A slice mint, collector<U[]>(e), copies the backing onto the collected heap, which
-// severs the cell from the source a view or an owner names
+// A slice mint, collector<U[]>(e), copies the backing onto the collected heap one level
+// deep. That severs the cell from the storage the slice views, but an element that owns
+// storage, a string or a struct holding one, is then held by the cell and by the source,
+// which releases it while the cell is still read. Only a slice of elements with no
+// release stands whatever it views
+func mint_slice(ctx: *OwnoCtx, id: int64, operand: int64) -> void {
+    arena: *TyArena = (*(*(*ctx).env).ot).ty
+    element: int64 = ty_get(arena, ty_get(arena, owno_ty(ctx, id)).a).a
+    if element >= 0 && !own_has_mode((*(*ctx).env).ot, element) { return }
+    if !owno_typed(ctx, operand) || holds_statics(ctx, operand) { return }
+    is_view, leaf := owno_borrowed_leaf(ctx, operand)
+    if is_view {
+        if owno_keep_boundary(ctx, operand, leaf) { return }
+        owno_at(ctx, operand, slice_refusal(ctx, operand, leaf))
+        return
+    }
+    if owno_body_is_manual(ctx) { return }
+    named: string = owno_named_owner(ctx, operand)
+    if str_len(named) == 0 { return }
+    owno_at(ctx, operand, f"cannot collect '{named}': the collected slice copies each element but not the storage it owns, and '{named}' still releases that storage while the collected cell is read; pass move({named}), so the cell holds the elements alone")
+}
+
+// Whether a slice is taken of an array that holds only static values, literals that no
+// release frees, so its elements are no one's to release
+func holds_statics(ctx: *OwnoCtx, operand: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    if own_expr_shape(e.kind) != xs_index() || e.a < 0 { return false }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    m: OwnMode = own_tree_whole(owno_mode(ctx, e.a))
+    return m.kind == om_static()
+}
+
+func slice_refusal(ctx: *OwnoCtx, operand: int64, leaf: OwnMode) -> string {
+    text: string = owno_src(ctx, operand)
+    fix: string = "collect an array moved in whole, as in collector<T[]>(move(xs)), or a slice whose elements own nothing"
+    if owno_is_param(ctx, operand) {
+        return f"cannot collect '{text}': the collected slice copies each element of {text} but not the storage it owns, and this function only borrows {text} from its caller, which may release that storage while the collected cell is still read; {fix}"
+    }
+    views: string = owno_views_text(leaf)
+    if views_lent(leaf) { return f"cannot collect {text}: the collected slice copies each element but not the storage it owns, and that storage is reached through {views}, which this function borrows from its caller, so the caller may release it while the collected cell is still read; {fix}" }
+    return f"cannot collect {text}: the collected slice copies each element but not the storage it owns, and a release through {views} frees that storage while the collected cell is still read; {fix}"
+}
+
+// Whether a mint is a slice mint, collector<U[]>(e)
 func is_slice_mint(ctx: *OwnoCtx, id: int64) -> bool {
     t: int64 = owno_ty(ctx, id)
     if t < 0 { return false }
