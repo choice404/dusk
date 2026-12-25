@@ -1,0 +1,314 @@
+// ownosource: what each binding of a body was bound or assigned with, for a rule that
+// follows a value back to where it came from. A binding holds the value a let or an
+// assignment gives it whole, the member of a tuple literal written beside it, a part of
+// the subject a pattern or a for binds it to, and every value stored into one of its own
+// members or elements. A rule that cannot tell which member a read takes counts them all
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownsumidentity
+@import ownodiag
+
+/** A value and the path a binding takes of it: a source the binding holds that part of,
+ *  or a part of the binding that holds the value, by the side it is recorded on */
+export struct OwnoPart { value: int64, steps: *Vector<OwnStep> }
+
+/** What each binding of a body holds: the values it was bound or assigned with, each with
+ *  the part of it the binding takes, and the values stored into its own members */
+export struct OwnoSources { values: *Map<string, *Vector<OwnoPart>>, parts: *Map<string, *Vector<OwnoPart>> }
+
+/** Collects the sources of every binding a body introduces or assigns, its lambdas'
+ *  included
+ *  @params ctx - The body under judgment
+ *  @params events - Its walk events
+ *  @returns {*OwnoSources} - The sources by binding key */
+export func owno_sources(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>) -> *OwnoSources {
+    src: *OwnoSources = alloc(OwnoSources { values: alloc(map_new()), parts: alloc(map_new()) })
+    module: *Ast = (*(*ctx).env).ast
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_pattern() { note_pattern(module, event.id, event.aux, src) }
+        if event.kind == ev_for() { note_for(module, event.id, src) }
+        if event.kind != ev_leave_stmt() { continue }
+        statement: StmtNode = vec_get((*module).stmts, event.id)
+        if statement.kind == sk_let() { note_let(module, statement, src) }
+        if statement.kind == sk_assign() { note_assign(ctx, statement.a, statement.b, src) }
+        if statement.kind == sk_dassign() { note_dassign(ctx, statement, src) }
+    }
+    return src
+}
+
+/** The values a binding was bound or assigned with, each with the part it takes
+ *  @params src - The sources
+ *  @params key - The binding
+ *  @returns {*Vector<OwnoPart>} - The values, none for a binding with no source */
+export func owno_values_of(src: *OwnoSources, key: string) -> *Vector<OwnoPart> {
+    return unwrap_or(map_get((*src).values, key), owno_no_parts())
+}
+
+/** The values stored into a binding's members or elements, each at the path written
+ *  @params src - The sources
+ *  @params key - The binding
+ *  @returns {*Vector<OwnoPart>} - The stores, none for a binding never stored into */
+export func owno_parts_of(src: *OwnoSources, key: string) -> *Vector<OwnoPart> {
+    return unwrap_or(map_get((*src).parts, key), owno_no_parts())
+}
+
+/** An empty list of parts.
+ *  @returns {*Vector<OwnoPart>} - The list */
+export func owno_no_parts() -> *Vector<OwnoPart> {
+    return alloc(vec_new())
+}
+
+/** An empty path.
+ *  @returns {*Vector<OwnStep>} - The path */
+export func owno_no_steps() -> *Vector<OwnStep> {
+    return alloc(vec_new())
+}
+
+// A name a let binds holds its value, or the member of a tuple literal written beside
+// it, or the whole tuple it destructures
+func note_let(module: *Ast, statement: StmtNode, src: *OwnoSources) -> void {
+    if statement.c < 0 { return }
+    value: ExprNode = vec_get((*module).exprs, statement.c)
+    is_literal: bool = statement.b > 1 && own_expr_shape(value.kind) == xs_tuple()
+    for i in 0..statement.b {
+        bind_id: int64 = vec_get((*module).kids, statement.a + i)
+        binding: BindNode = vec_get((*module).binds, bind_id)
+        if is_discard(module, binding.name) { continue }
+        mut source: int64 = statement.c
+        if is_literal && i < value.b { source = vec_get((*module).kids, value.a + i) }
+        add_value(src, own_sum_bind_key(module, ast_name(module, binding.name), 0, bind_id), source, owno_no_steps())
+    }
+}
+
+// A name a pattern binds holds a part of what the pattern matches, so it counts as bound
+// to the whole subject
+func note_pattern(module: *Ast, id: int64, subject: int64, src: *OwnoSources) -> void {
+    if subject < 0 { return }
+    names: *Vector<string> = own_sum_pattern_names(module, id)
+    for i in 0..vec_len(names) { add_value(src, own_sum_bind_key(module, vec_get(names, i), 1, id), subject, owno_no_steps()) }
+}
+
+// A for binder holds an element of what it walks, one the walk cannot name
+func note_for(module: *Ast, id: int64, src: *OwnoSources) -> void {
+    statement: StmtNode = vec_get((*module).stmts, id)
+    if statement.b < 0 { return }
+    element: *Vector<OwnStep> = alloc(vec_new())
+    vec_push(element, OwnStep { kind: pe_elem(), name: "", idx: -1 })
+    add_value(src, own_sum_bind_key(module, ast_name(module, statement.a), 2, id), statement.b, element)
+    if statement.d != 0 { add_value(src, own_sum_bind_key(module, ast_name(module, statement.d - 1), 2, id), statement.b, element) }
+}
+
+// An assignment to a name gives it the value whole; one to a member or an element of a
+// local that no pointer leads to stores the value into that part of the local
+func note_assign(ctx: *OwnoCtx, target: int64, value: int64, src: *OwnoSources) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, target).kind) == xs_ident() {
+        add_value(src, unwrap_or(map_get((*env).idents, target), ""), value, owno_no_steps())
+        return
+    }
+    is_place, place := own_env_place(env, target)
+    if !is_place || own_place_hops(place) > 0 || vec_len(place.steps) == 0 { return }
+    add_part(src, place.root, value, place.steps)
+}
+
+// A destructuring assignment writes each target with the member of the tuple literal
+// written beside it, or with the whole tuple when no literal spells it
+func note_dassign(ctx: *OwnoCtx, statement: StmtNode, src: *OwnoSources) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    value: ExprNode = vec_get((*module).exprs, statement.a)
+    is_literal: bool = own_expr_shape(value.kind) == xs_tuple()
+    for j in 0..statement.c {
+        mut source: int64 = statement.a
+        if is_literal && j >= value.b { continue }
+        if is_literal { source = vec_get((*module).kids, value.a + j) }
+        note_assign(ctx, vec_get((*module).kids, statement.b + j), source, src)
+    }
+}
+
+func add_value(src: *OwnoSources, key: string, value: int64, steps: *Vector<OwnStep>) -> void {
+    if str_len(key) == 0 { return }
+    push_part((*src).values, key, OwnoPart { value: value, steps: steps })
+}
+
+func add_part(src: *OwnoSources, key: string, value: int64, steps: *Vector<OwnStep>) -> void {
+    if str_len(key) == 0 { return }
+    push_part((*src).parts, key, OwnoPart { value: value, steps: steps })
+}
+
+func push_part(into: *Map<string, *Vector<OwnoPart>>, key: string, part: OwnoPart) -> void {
+    if !map_has(into, key) { map_put(into, key, alloc(vec_new())) }
+    match map_get(into, key) {
+        Some(list) => { vec_push(list, part) }
+        None => {}
+    }
+}
+
+/** The values a binding may hold, followed back through the names, the moves, and the
+ *  arms of an if or a match it was bound or assigned with, and the values stored into
+ *  its members: every expression reached that is no such step, and every identifier
+ *  reached, the identifiers first named on the way
+ *  @params ctx - The body under judgment
+ *  @params src - The body's sources
+ *  @params key - The binding
+ *  @returns {*Vector<int64>} - The expressions reached */
+export func owno_reached_values(ctx: *OwnoCtx, src: *OwnoSources, key: string) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    seen: *Map<string, bool> = alloc(map_new())
+    pending: *Vector<string> = alloc(vec_new())
+    vec_push(pending, key)
+    map_put(seen, key, true)
+    mut at: int64 = 0
+    while at < vec_len(pending) && at < 64 {
+        current: string = vec_get(pending, at)
+        at++
+        values: *Vector<OwnoPart> = owno_values_of(src, current)
+        for i in 0..vec_len(values) { reach_value(ctx, vec_get(values, i).value, out, seen, pending, 0) }
+        parts: *Vector<OwnoPart> = owno_parts_of(src, current)
+        for i in 0..vec_len(parts) { reach_value(ctx, vec_get(parts, i).value, out, seen, pending, 0) }
+    }
+    return out
+}
+
+func reach_value(ctx: *OwnoCtx, value: int64, out: *Vector<int64>, seen: *Map<string, bool>, pending: *Vector<string>, depth: int64) -> void {
+    if value < 0 || depth > 8 { return }
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    k: int64 = own_expr_shape(e.kind)
+    if k == xs_call() && owno_is_move(ctx, value) {
+        operand: int64 = own_arg_for_param(env, value, 0)
+        if !is_taken_out(env, operand) { reach_value(ctx, operand, out, seen, pending, depth + 1) }
+        return
+    }
+    if k == xs_ifexpr() { reach_all(ctx, owno_block_tails(module, e), out, seen, pending, depth); return }
+    if k == xs_match() { reach_all(ctx, owno_arm_tails(module, e), out, seen, pending, depth); return }
+    vec_push(out, value)
+    if k != xs_ident() { return }
+    key: string = unwrap_or(map_get((*env).idents, value), "")
+    if str_len(key) == 0 || map_has(seen, key) { return }
+    map_put(seen, key, true)
+    vec_push(pending, key)
+}
+
+// A move of a place reached through a pointer zeroes it where it lies, so the value
+// moved out is the binding's own and reads nothing further back
+func is_taken_out(env: *OwnModeEnv, operand: int64) -> bool {
+    is_place, place := own_env_place(env, operand)
+    return is_place && own_place_hops(place) > 0
+}
+
+func reach_all(ctx: *OwnoCtx, tails: *Vector<int64>, out: *Vector<int64>, seen: *Map<string, bool>, pending: *Vector<string>, depth: int64) -> void {
+    for i in 0..vec_len(tails) { reach_value(ctx, vec_get(tails, i), out, seen, pending, depth + 1) }
+}
+
+/** Whether an expression is a call of the move builtin
+ *  @params ctx - The body under judgment
+ *  @params call - The expression
+ *  @returns {bool} - true for move(...) */
+export func owno_is_move(ctx: *OwnoCtx, call: int64) -> bool {
+    if call < 0 || own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, call).kind) != xs_call() { return false }
+    return str_eq(own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, call)), "move")
+}
+
+/** The written parameters of every lambda a body holds, by binding key, each with its
+ *  name as written
+ *  @params module - The module
+ *  @params events - The body's walk events
+ *  @returns {*Map<string, string>} - The parameters */
+export func owno_lambda_params(module: *Ast, events: *Vector<OwnSumEvent>) -> *Map<string, string> {
+    out: *Map<string, string> = alloc(map_new())
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_lambda() { continue }
+        written: ExprNode = vec_get((*module).exprs, event.id)
+        for j in 0..written.b {
+            id: int64 = vec_get((*module).kids, written.a + j)
+            name: string = ast_name(module, vec_get((*module).params, id).name)
+            map_put(out, own_sum_bind_key(module, name, 3, id), name)
+        }
+    }
+    return out
+}
+
+/** The members of a struct, tuple, or array literal, none for any other expression
+ *  @params module - The module
+ *  @params e - The expression
+ *  @params s - Its shape
+ *  @returns {*Vector<int64>} - The member expressions */
+export func owno_literal_members(module: *Ast, e: ExprNode, s: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    if s == xs_tuple() || s == xs_array() {
+        for i in 0..e.b { vec_push(out, vec_get((*module).kids, e.a + i)) }
+    }
+    if s == xs_struct() {
+        mut i: int64 = 0
+        while i < e.c {
+            vec_push(out, vec_get((*module).kids, e.b + i + 1))
+            i = i + 2
+        }
+    }
+    return out
+}
+
+/** The member of a literal one step of a path selects: a struct literal's field by name,
+ *  a tuple literal's member by its index, an array literal's element at a known index
+ *  @params module - The module
+ *  @params e - The literal
+ *  @params s - Its shape
+ *  @params step - The step
+ *  @returns {int64} - The member expression, -1 when the step names none of them */
+export func owno_literal_member(module: *Ast, e: ExprNode, s: int64, step: OwnStep) -> int64 {
+    if s == xs_struct() && step.kind == pe_field() {
+        mut i: int64 = 0
+        while i < e.c {
+            if str_eq(ast_name(module, vec_get((*module).kids, e.b + i)), step.name) { return vec_get((*module).kids, e.b + i + 1) }
+            i = i + 2
+        }
+        return -1
+    }
+    if s == xs_tuple() && step.kind == pe_field() {
+        for i in 0..e.b {
+            if str_eq(int_to_string(i), step.name) { return vec_get((*module).kids, e.a + i) }
+        }
+        return -1
+    }
+    if s == xs_array() && step.kind == pe_elem() && step.idx >= 0 && step.idx < e.b { return vec_get((*module).kids, e.a + step.idx) }
+    return -1
+}
+
+/** The tail value of each block of an if expression
+ *  @params module - The module
+ *  @params e - The if expression
+ *  @returns {*Vector<int64>} - The two tails */
+export func owno_block_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, own_block_tail(module, e.b))
+    vec_push(out, own_block_tail(module, e.c))
+    return out
+}
+
+/** The tail value of each arm of a match expression
+ *  @params module - The module
+ *  @params e - The match expression
+ *  @returns {*Vector<int64>} - One tail per arm */
+export func owno_arm_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+        vec_push(out, own_block_tail(module, arm.body))
+    }
+    return out
+}

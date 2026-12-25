@@ -10,6 +10,7 @@
 @import std.functional.maybe
 @import tysigs
 @import ownclass
+@import ownroot
 @import ownrec
 @import ownmode
 @import owncall
@@ -17,9 +18,10 @@
 @import ownodiag
 @import ownoboundary
 
-/** One place a local owner reaches: where it is written, what reaches it, and for a
- *  store or a keep the parameter that reaches the place, for a call the callee */
-export struct OwnoPlace { at: int64, kind: int64, param: string, callee: string }
+/** One place a local owner reaches: where it is written, what reaches it, the part of
+ *  the owner it hands on, and for a store or a keep the name of what reaches the place,
+ *  "" when the store's target names none, for a call the callee */
+export struct OwnoPlace { at: int64, kind: int64, param: string, callee: string, path: OwnPlace, target: int64, is_again: bool }
 
 /** A store where a parameter reaches.
  *  @returns {int64} - The place kind */
@@ -36,6 +38,16 @@ export func pk_take() -> int64 { return 4 }
 /** A return.
  *  @returns {int64} - The place kind */
 export func pk_return() -> int64 { return 5 }
+/** A collected cell, which outlives the body.
+ *  @returns {int64} - The place kind */
+export func pk_collect() -> int64 { return 6 }
+
+/** The mark at the head of a step that names the member of a call's result a part of
+ *  an owner was read through, a name no field carries
+ *  @returns {string} - The mark */
+export func owno_via_mark() -> string {
+    return "#via#"
+}
 
 /** An empty list of places.
  *  @returns {*Vector<OwnoPlace>} - The list */
@@ -49,25 +61,43 @@ export func owno_no_ids() -> *Vector<int64> {
     return alloc(vec_new())
 }
 
-/** Reports the second place one local owner reaches when either of the first two
- *  reaches the caller: a store or a keep where a parameter reaches, or a return
+/** Reports the first place of one local owner that hands on a part an earlier place
+ *  handed on too, when either of the two reaches the caller: a store or a keep where a
+ *  parameter reaches, a store no parameter names, a collected cell, or a return
  *  @params ctx - The function under judgment, on manual memory
- *  @params name - The owner as the body writes it
- *  @params list - The places it reaches, in the order the body reaches them
+ *  @params list - The places the owner reaches, in the order the body reaches them
+ *  @params is_whole - Whether only places that hand the owner on whole count
  *  @returns {bool} - true when it was reported */
-export func owno_share_report(ctx: *OwnoCtx, name: string, list: *Vector<OwnoPlace>) -> bool {
-    if vec_len(list) < 2 { return false }
-    first: OwnoPlace = vec_get(list, 0)
-    second: OwnoPlace = vec_get(list, 1)
-    if !reaches_caller(first) && !reaches_caller(second) { return false }
+export func owno_share_report(ctx: *OwnoCtx, list: *Vector<OwnoPlace>, is_whole: bool) -> bool {
+    for j in 1..vec_len(list) {
+        second: OwnoPlace = vec_get(list, j)
+        for i in 0..j {
+            first: OwnoPlace = vec_get(list, i)
+            if is_whole && (vec_len(first.path.steps) > 0 || vec_len(second.path.steps) > 0) { continue }
+            if !own_places_overlap(first.path, second.path) { continue }
+            if !reaches_caller(first) && !reaches_caller(second) { continue }
+            return report_pair(ctx, first, second)
+        }
+    }
+    return false
+}
+
+func report_pair(ctx: *OwnoCtx, first: OwnoPlace, second: OwnoPlace) -> bool {
+    name: string = shown_name(first.path, second.path)
     fn: string = owno_boundary_fn(ctx)
     mut copy: string = "an owned copy"
-    if owno_is_string(ctx, first.at) || owno_is_string(ctx, second.at) { copy = f"str_dup({name})" }
+    if owno_is_string(ctx, first.at) || owno_is_string(ctx, second.at) { copy = f"str_dup({copied(ctx, name, second.at)})" }
     where: string = owno_where_mark()
+    if first.at == second.at && first.kind == second.kind && first.kind != pk_return() && second.is_again {
+        return owno_boundary_report(ctx, second.at, f"{fn} hands '{name}' on more than once: it {place_text(ctx, name, second)} ({where}) in a loop or a lambda, which may run it again, so the one value has two owners and is released twice or read after its release; hand {copy} there each time, so each holds a value of its own")
+    }
+    if first.at == second.at && first.kind == second.kind && first.kind != pk_return() {
+        return owno_boundary_report(ctx, second.at, f"{fn} hands '{name}' on twice in one value: it {place_text(ctx, owno_src(ctx, second.at), second)} ({where}), which holds {name} twice, so the one value has two owners and is released twice or read after its release; hand {copy} in one of the two places")
+    }
     if first.kind == pk_return() && second.kind == pk_return() {
         return owno_boundary_report(ctx, second.at, f"{fn} returns '{name}' twice in one value ({where}), so the caller of {fn} holds the one value twice and releases it twice; return {copy} in one of the two places")
     }
-    if (first.kind == pk_store() || first.kind == pk_keep()) && second.kind == pk_return() {
+    if (first.kind == pk_store() || first.kind == pk_keep()) && str_len(first.param) > 0 && second.kind == pk_return() {
         return owno_boundary_report(ctx, second.at, f"{fn} stores '{name}' where '{first.param}' reaches it and also returns it ({where}), so the caller of {fn} holds the one value twice and releases it twice; return {copy}, or store move({name}) and return a value of its own")
     }
     head: string = f"{fn} hands '{name}' on twice: it {place_text(ctx, name, first)}, and then {place_text(ctx, name, second)} ({where}), so the one value has two owners and is released twice or read after its release"
@@ -75,24 +105,58 @@ export func owno_share_report(ctx: *OwnoCtx, name: string, list: *Vector<OwnoPla
 }
 
 func reaches_caller(p: OwnoPlace) -> bool {
-    return p.kind == pk_store() || p.kind == pk_keep() || p.kind == pk_return()
+    return p.kind == pk_store() || p.kind == pk_keep() || p.kind == pk_return() || p.kind == pk_collect()
+}
+
+// The part both places hand on, as the body writes it: the longer of the two paths, up
+// to an element whose index the check does not know
+func shown_name(a: OwnPlace, b: OwnPlace) -> string {
+    mut longer: OwnPlace = a
+    if vec_len(b.steps) >= vec_len(a.steps) { longer = b }
+    steps: *Vector<OwnStep> = alloc(vec_new())
+    for i in 0..vec_len(longer.steps) {
+        step: OwnStep = vec_get(longer.steps, i)
+        is_unknown: bool = (step.kind != pe_field() && step.idx < 0) || starts_with(step.name, owno_via_mark())
+        if is_unknown { return own_place_text(OwnPlace { root: owno_name(longer.root), steps: steps }) }
+        vec_push(steps, step)
+    }
+    return own_place_text(OwnPlace { root: owno_name(longer.root), steps: steps })
+}
+
+// What a copy is made of: the owner as named, or the value written at the place when
+// it reads a part of the owner the name stops short of
+func copied(ctx: *OwnoCtx, name: string, at: int64) -> string {
+    text: string = owno_src(ctx, at)
+    if is_part_of(text, name) { return text }
+    return name
+}
+
+// Whether written text reads a member or an element of a name, as xs[i] of xs
+func is_part_of(text: string, name: string) -> bool {
+    if str_len(text) <= str_len(name) || !starts_with(text, name) { return false }
+    next: string = substring(text, str_len(name), str_len(name) + 1)
+    return str_eq(next, ".") || str_eq(next, "[")
 }
 
 func place_text(ctx: *OwnoCtx, name: string, p: OwnoPlace) -> string {
     if p.kind == pk_return() { return f"returns {name}" }
     text: string = owner_text(ctx, name, p.at)
     if p.kind == pk_free() { return f"frees {text}" }
+    if p.kind == pk_collect() { return f"collects {text}" }
     mut pause: string = ""
-    if !str_eq(text, name) { pause = "," }
+    if !str_eq(text, name) && !is_part_of(text, name) { pause = "," }
+    if p.kind == pk_store() && str_len(p.param) == 0 { return f"stores {text}{pause} into {owno_src(ctx, p.target)}" }
     if p.kind == pk_store() { return f"stores {text}{pause} where '{p.param}' reaches" }
+    if p.kind == pk_keep() && str_len(p.param) == 0 { return f"hands {text}{pause} to {p.callee}, which keeps it" }
     if p.kind == pk_keep() { return f"hands {text}{pause} to {p.callee}, which keeps it where '{p.param}' reaches" }
     return f"hands {text}{pause} to {p.callee}, which takes it"
 }
 
-// The written value, and the owner it hands on when the two read differently
+// The written value, and the owner it hands on when the two read differently and the
+// value is no part of the owner
 func owner_text(ctx: *OwnoCtx, name: string, at: int64) -> string {
     text: string = owno_src(ctx, at)
-    if str_eq(text, name) { return name }
+    if str_eq(text, name) || is_part_of(text, name) { return text }
     return f"{text}, which holds {name}"
 }
 
@@ -100,6 +164,7 @@ func fix_text(name: string, copy: string, second: OwnoPlace) -> string {
     if second.kind == pk_free() { return f"remove the free of {name}, since the place it went to first owns it now, or hand {copy} there instead" }
     if second.kind == pk_take() { return f"hand {copy} to {second.callee} instead, since the place it went to first owns {name} now" }
     if second.kind == pk_return() { return f"return {copy}, so the caller's result is a value of its own" }
+    if second.kind == pk_collect() { return f"collect {copy} instead, since the place it went to first owns {name} now" }
     return f"hand {copy} to one of them, so each holds a value of its own"
 }
 
@@ -146,48 +211,4 @@ func is_handed_back(record: *OwnRec, i: int64) -> bool {
 func last_part(name: string) -> string {
     cut: int64 = str_rfind(name, ".")
     return substring(name, cut + 1, str_len(name))
-}
-
-/** The members of a struct, tuple, or array literal, none for any other expression
- *  @params module - The module
- *  @params e - The expression
- *  @params s - Its shape
- *  @returns {*Vector<int64>} - The member expressions */
-export func owno_literal_members(module: *Ast, e: ExprNode, s: int64) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    if s == xs_tuple() || s == xs_array() {
-        for i in 0..e.b { vec_push(out, vec_get((*module).kids, e.a + i)) }
-    }
-    if s == xs_struct() {
-        mut i: int64 = 0
-        while i < e.c {
-            vec_push(out, vec_get((*module).kids, e.b + i + 1))
-            i = i + 2
-        }
-    }
-    return out
-}
-
-/** The tail value of each block of an if expression
- *  @params module - The module
- *  @params e - The if expression
- *  @returns {*Vector<int64>} - The two tails */
-export func owno_block_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    vec_push(out, own_block_tail(module, e.b))
-    vec_push(out, own_block_tail(module, e.c))
-    return out
-}
-
-/** The tail value of each arm of a match expression
- *  @params module - The module
- *  @params e - The match expression
- *  @returns {*Vector<int64>} - One tail per arm */
-export func owno_arm_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    for i in 0..e.c {
-        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
-        vec_push(out, own_block_tail(module, arm.body))
-    }
-    return out
 }
