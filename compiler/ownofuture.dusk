@@ -21,6 +21,7 @@
 @import ownoread
 @import ownoflowdata
 @import ownsumenter
+@import ownoraw
 
 /** The mode a binding of an async call's future takes in the walk: the future runs its
  *  task on the loop, and the task reads what the call handed it, so until an await
@@ -36,7 +37,7 @@
 export func owno_future_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode {
     ctx: *OwnoCtx = (*f).ctx
     if value < 0 { return m }
-    if owno_mints_future(ctx, value) { return handed_view(ctx, value, m) }
+    if owno_mints_future(ctx, value) { return handed_view(f, value, m) }
     return joined(m, carried_whole(f, value))
 }
 
@@ -45,7 +46,7 @@ export func owno_future_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode 
 func carried_whole(f: *OwnoFlow, value: int64) -> OwnMode {
     ctx: *OwnoCtx = (*f).ctx
     if value < 0 { return own_mode_none() }
-    if owno_mints_future(ctx, value) { return handed_view(ctx, value, own_mode_none()) }
+    if owno_mints_future(ctx, value) { return handed_view(f, value, own_mode_none()) }
     module: *Ast = (*(*ctx).env).ast
     e: ExprNode = vec_get((*module).exprs, value)
     mut out: OwnMode = own_mode_none()
@@ -126,7 +127,8 @@ func joined(a: OwnMode, b: OwnMode) -> OwnMode {
 
 // A call's future as a view of each argument it was handed, joined with the mode the
 // binding takes from the call
-func handed_view(ctx: *OwnoCtx, value: int64, m: OwnMode) -> OwnMode {
+func handed_view(f: *OwnoFlow, value: int64, m: OwnMode) -> OwnMode {
+    ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
     d: *Vector<string> = alloc(vec_new())
     roots: *Vector<OwnRoot> = alloc(vec_new())
@@ -134,8 +136,8 @@ func handed_view(ctx: *OwnoCtx, value: int64, m: OwnMode) -> OwnMode {
     if m.kind == om_borrowed() { add_names(d, m.d); add_roots(roots, m.roots); key = m.key }
     for i in 0..e.c + 1 {
         argument: int64 = own_arg_for_param((*ctx).env, value, i)
-        if argument < 0 || is_copied(ctx, argument) { continue }
-        sources: *Vector<int64> = owno_raw_sources(ctx, argument)
+        if argument < 0 || owno_is_copied(ctx, argument) { continue }
+        sources: *Vector<int64> = owno_raw_sources(f, argument)
         for j in 0..vec_len(sources) {
             source: int64 = vec_get(sources, j)
             root: int64 = owno_root_ident(ctx, source)
@@ -151,60 +153,6 @@ func handed_view(ctx: *OwnoCtx, value: int64, m: OwnMode) -> OwnMode {
     }
     if vec_len(d) == 0 { return m }
     return own_mode_borrowed(d, roots, key)
-}
-
-/** The values a raw pointer an argument makes points into. cptr(s), str_ptr(s),
- *  void_to_raw(v), and ptr_add(p, k) point into what their first operand holds, an if,
- *  a ternary, or a match points into what each arm's tail points into, and any other
- *  call that hands back a raw pointer, a generic one passing its argument through among
- *  them, may point into anything it is handed, so each argument counts as read; any
- *  other argument is its own source
- *  @params ctx - The body under judgment
- *  @params argument - The argument
- *  @returns {*Vector<int64>} - The values the pointer may be read from, the argument itself for any other */
-export func owno_raw_sources(ctx: *OwnoCtx, argument: int64) -> *Vector<int64> {
-    out: *Vector<int64> = alloc(vec_new())
-    if argument < 0 { return out }
-    raw_sources_into(ctx, out, argument, true)
-    return out
-}
-
-func raw_sources_into(ctx: *OwnoCtx, out: *Vector<int64>, id: int64, is_top: bool) -> void {
-    if id < 0 { return }
-    if !is_top && is_copied(ctx, id) { return }
-    if !is_raw_value(ctx, id) { vec_push(out, id); return }
-    module: *Ast = (*(*ctx).env).ast
-    e: ExprNode = vec_get((*module).exprs, id)
-    if e.kind == xk_ifexpr() || e.kind == xk_match() {
-        for j in 0..branch_count(module, e) { raw_sources_into(ctx, out, branch_tail_at(module, e, j), false) }
-        return
-    }
-    if own_expr_shape(e.kind) != xs_call() { vec_push(out, id); return }
-    env: *OwnModeEnv = (*ctx).env
-    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))
-    if str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "void_to_raw") || str_eq(base, "ptr_add") {
-        raw_sources_into(ctx, out, own_arg_for_param(env, id, 0), false)
-        return
-    }
-    // The pointer a call hands back is named by nothing the check follows, so the call views every value it reads
-    vec_push(out, id)
-    for i in 0..e.c + 1 { raw_sources_into(ctx, out, own_arg_for_param(env, id, i), false) }
-}
-
-// Whether a value is a raw pointer, by its type
-func is_raw_value(ctx: *OwnoCtx, id: int64) -> bool {
-    t: int64 = owno_ty(ctx, id)
-    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_rawptr()
-}
-
-// A number, a bool, a char, or a rune reaches the task as a copy made at the call, so
-// the task reads nothing of where it came from; a handle such as a channel is copied
-// too, but the object it names is the frame's, so it stays in the view
-func is_copied(ctx: *OwnoCtx, argument: int64) -> bool {
-    t: int64 = owno_ty(ctx, argument)
-    if t < 0 { return false }
-    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, t).kind
-    return kind == tyk_int() || kind == tyk_float() || kind == tyk_bool() || kind == tyk_char() || kind == tyk_rune()
 }
 
 // The future's key joined with what one handed argument reads, a view's own key, and

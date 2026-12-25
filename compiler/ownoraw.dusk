@@ -1,0 +1,147 @@
+/** ownoraw: what a raw pointer the owner walk meets may point into. A pointer read
+ *  out of a value points into that value, one an if, a ternary, or a match chooses
+ *  into what each arm's pointer points into, one a call hands back into anything the
+ *  call is handed, and one a raw binding holds into what each value bound or assigned
+ *  to it pointed into, so a task handed the pointer reads each of those. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import owncall
+@import ownsumidentity
+@import tcown
+@import ownodiag
+@import ownoflowdata
+
+/** The values a raw pointer an argument makes may point into. cptr(s), str_ptr(s),
+ *  void_to_raw(v), and ptr_add(p, k) point into what their first operand holds, an if,
+ *  a ternary, or a match points into what each arm's tail points into, a raw binding
+ *  into what each value the walk saw bound or assigned to it pointed into, and any
+ *  other call that hands back a raw pointer, a generic one passing its argument through
+ *  among them, may point into anything it is handed, so each argument counts as read;
+ *  any other argument is its own source
+ *  @params f - The walk
+ *  @params argument - The argument
+ *  @returns {*Vector<int64>} - The values the pointer may be read from, the argument itself among them for a name or a call */
+export func owno_raw_sources(f: *OwnoFlow, argument: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    if argument < 0 { return out }
+    sources_into(f, out, argument, true)
+    return out
+}
+
+func sources_into(f: *OwnoFlow, out: *Vector<int64>, id: int64, is_top: bool) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    if id < 0 { return }
+    if !is_top && owno_is_copied(ctx, id) { return }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    shape: int64 = own_expr_shape(e.kind)
+    // A binding given a raw pointer, a *void one among them, points where that pointer did
+    if shape == xs_ident() { add_source(out, id); add_bound(f, out, id); return }
+    if !is_raw_value(ctx, id) { add_source(out, id); return }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for j in 0..branch_count(module, e) { sources_into(f, out, branch_tail_at(module, e, j), false) }
+        return
+    }
+    if shape != xs_call() { add_source(out, id); return }
+    env: *OwnModeEnv = (*ctx).env
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))
+    if str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "void_to_raw") || str_eq(base, "ptr_add") {
+        sources_into(f, out, own_arg_for_param(env, id, 0), false)
+        return
+    }
+    // The pointer a call hands back is named by nothing the check follows, so the call views every value it reads
+    add_source(out, id)
+    for i in 0..e.c + 1 { sources_into(f, out, own_arg_for_param(env, id, i), false) }
+}
+
+// What a raw binding was given so far, each value the walk saw bound or assigned to it
+func add_bound(f: *OwnoFlow, out: *Vector<int64>, id: int64) -> void {
+    key: string = unwrap_or(map_get((*(*(*f).ctx).env).idents, id), "")
+    if str_len(key) == 0 { return }
+    match map_get((*f).raw_sources, key) {
+        Some(sources) => { for i in 0..vec_len(sources) { add_source(out, vec_get(sources, i)) } }
+        None => {}
+    }
+}
+
+// Adds a source once
+func add_source(out: *Vector<int64>, id: int64) -> void {
+    for i in 0..vec_len(out) { if vec_get(out, i) == id { return } }
+    vec_push(out, id)
+}
+
+/** Records what a raw binding is given, by a let or a whole assignment: each value
+ *  the new pointer may point into joins what the binding was given before, so a
+ *  reassignment widens what a task later handed the binding reads
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params value - The value bound or assigned
+ *  @returns {void} - Updates the walk */
+export func owno_raw_note(f: *OwnoFlow, key: string, value: int64) -> void {
+    if str_len(key) == 0 || value < 0 || !is_raw_value((*f).ctx, value) { return }
+    sources: *Vector<int64> = owno_raw_sources(f, value)
+    if !map_has((*f).raw_sources, key) { map_put((*f).raw_sources, key, alloc(vec_new())) }
+    match map_get((*f).raw_sources, key) {
+        Some(kept) => {
+            for i in 0..vec_len(sources) {
+                source: int64 = vec_get(sources, i)
+                if !str_eq(unwrap_or(map_get((*(*(*f).ctx).env).idents, source), ""), key) { add_source(kept, source) }
+            }
+        }
+        None => {}
+    }
+}
+
+/** The raw bindings a raw binding was bound or assigned from, whose buffer a free of
+ *  it releases too
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {*Vector<string>} - Their keys, without the binding's own */
+export func owno_raw_copied_from(f: *OwnoFlow, key: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    ctx: *OwnoCtx = (*f).ctx
+    match map_get((*f).raw_sources, key) {
+        Some(sources) => {
+            for i in 0..vec_len(sources) {
+                source: int64 = vec_get(sources, i)
+                if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, source).kind) != xs_ident() || !is_raw_value(ctx, source) { continue }
+                name: string = unwrap_or(map_get((*(*ctx).env).idents, source), "")
+                if str_len(name) > 0 && !str_eq(name, key) && !has_name(out, name) { vec_push(out, name) }
+            }
+        }
+        None => {}
+    }
+    return out
+}
+
+func has_name(names: *Vector<string>, name: string) -> bool {
+    for i in 0..vec_len(names) { if str_eq(vec_get(names, i), name) { return true } }
+    return false
+}
+
+// Whether a value is a raw pointer, by its type
+func is_raw_value(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_rawptr()
+}
+
+/** Whether a value reaches a task as a copy made at the call: a number, a bool, a
+ *  char, or a rune, so the task reads nothing of where it came from; a handle such as
+ *  a channel is copied too, but the object it names is the frame's, so it stays read
+ *  @params ctx - The body under judgment
+ *  @params argument - The value
+ *  @returns {bool} - true for a plain scalar */
+export func owno_is_copied(ctx: *OwnoCtx, argument: int64) -> bool {
+    t: int64 = owno_ty(ctx, argument)
+    if t < 0 { return false }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, t).kind
+    return kind == tyk_int() || kind == tyk_float() || kind == tyk_bool() || kind == tyk_char() || kind == tyk_rune()
+}
