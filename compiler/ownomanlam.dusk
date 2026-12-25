@@ -1,0 +1,181 @@
+@paradigm procedural
+
+// The release a lambda on manual memory makes. A lambda borrows every argument, so it
+// takes nothing: a free or a move in its body of what it captures from a lent parameter,
+// of its own parameter, or of a value that views either, releases storage that a caller
+// outside still owns and releases again. Each such release is refused at the checked
+// calls of the manual func the lambda is written in. A place reached through a pointer is
+// released where it lies, and the release zeroes it there, so it stands
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownroot
+@import ownleaf
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoview
+@import ownoboundary
+
+/** Refuses a free or a move in a lambda on manual memory of a value that views a lent
+ *  parameter of the function around it, or the lambda's own parameter, or a parameter
+ *  of a lambda around it
+ *  @params ctx - The body under judgment
+ *  @params argument - The released operand
+ *  @params verb - "free" or "move"
+ *  @returns {bool} - true when it was reported */
+export func owno_lambda_release(ctx: *OwnoCtx, argument: int64, verb: string) -> bool {
+    if !is_manual_lambda(ctx) || !is_released_here(ctx, argument) { return false }
+    how, name := released_source(ctx, argument)
+    if how == 0 { return false }
+    fn: string = owno_boundary_fn(ctx)
+    text: string = owno_src(ctx, argument)
+    where: string = owno_where_mark()
+    if how == 1 { return owno_boundary_report(ctx, argument, capture_sentence(fn, text, name, verb, where)) }
+    mut did: string = "frees"
+    mut redo: string = "free it in a named manual func, which takes what it frees, or free a copy of your own"
+    if str_eq(verb, "move") {
+        did = "moves out"
+        redo = "move it out in a named manual func, which takes what it moves, or move a copy of your own"
+    }
+    return owno_boundary_report(ctx, argument, f"{fn} holds a lambda that {did} {subject(text, name)} ({where}), but a function value borrows every argument, so whoever calls the lambda still owns what it passed as '{name}' and releases it again; {redo}")
+}
+
+/** Refuses a value a lambda on manual memory hands to a taking parameter while it views
+ *  the lambda's own parameter or a parameter of a lambda around it, which the lambda
+ *  borrows from whoever calls it
+ *  @params ctx - The body under judgment
+ *  @params value - The handed value
+ *  @params taker - The callee and the parameter, as in "consume, which takes argument 1"
+ *  @params fix - The way out the sentence names
+ *  @returns {bool} - true when it was reported */
+export func owno_lambda_hand(ctx: *OwnoCtx, value: int64, taker: string, fix: string) -> bool {
+    if !is_manual_lambda(ctx) { return false }
+    how, name := released_source(ctx, value)
+    if how != 2 { return false }
+    fn: string = owno_boundary_fn(ctx)
+    text: string = owno_src(ctx, value)
+    return owno_boundary_report(ctx, value, f"{fn} holds a lambda that hands {subject(text, name)} ({owno_where_mark()}) to {taker}, but a function value borrows every argument, so whoever calls the lambda still owns what it passed as '{name}' and releases it again; hand it over in a named manual func, which takes what it hands over, or {fix}")
+}
+
+/** Records, for each lambda a lambda on manual memory holds, the captures that read the
+ *  holder's own parameter or a lent parameter of the function around both, so a release
+ *  in the inner lambda follows the capture to the parameter. A lambda is judged before
+ *  the lambdas it holds, so the inner judgment finds what the holder recorded
+ *  @params ctx - The holding lambda under judgment
+ *  @params events - Its walk events, its inner lambdas' included
+ *  @returns {void} - Fills the context's lent_captures */
+export func owno_note_inner_lambdas(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>) -> void {
+    if !is_manual_lambda(ctx) { return }
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind != ev_enter_lambda() || event.id == (*ctx).node.lambda_id { continue }
+        inner: string = own_sum_lambda_key(event.id)
+        keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, event.id), own_dset_empty())
+        for j in 0..vec_len(keys) { note_inner_capture(ctx, inner, vec_get(keys, j)) }
+    }
+}
+
+// The key a capture of an inner lambda is recorded under when it reads a parameter of a
+// lambda around it
+func lambda_param_key(lambda_name: string, key: string) -> string {
+    return "lambda param|" + lambda_name + "|" + key
+}
+
+func note_inner_capture(ctx: *OwnoCtx, inner: string, key: string) -> void {
+    how, name := key_source(ctx, key)
+    if how == 1 && !map_has((*ctx).lent_captures, inner + "|" + key) { map_put((*ctx).lent_captures, inner + "|" + key, name) }
+    if how == 2 { map_put((*ctx).lent_captures, lambda_param_key(inner, key), name) }
+}
+
+// What a binding of the lambda under judgment reads: 1 and the lent parameter of the
+// function around it, 2 and a lambda's parameter, or 0 for neither
+func key_source(ctx: *OwnoCtx, key: string) -> (int64, string) {
+    index: int64 = key_position(ctx, key)
+    if index >= 0 { return param_source(ctx, index) }
+    modes: *Vector<OwnMode> = owno_binding_modes(ctx, key)
+    for i in 0..vec_len(modes) {
+        how, name := mode_source(ctx, vec_get(modes, i))
+        if how > 0 { return (how, name) }
+    }
+    return (0, "")
+}
+
+// A body on manual memory that is a lambda written in a manual func
+func is_manual_lambda(ctx: *OwnoCtx) -> bool {
+    return (*ctx).node.lambda_id >= 0 && str_len((*ctx).outer) > 0 && owno_body_is_manual(ctx)
+}
+
+// Whether a released operand owns storage and is released here rather than through a
+// pointer, where the release zeroes the slot it lies in
+func is_released_here(ctx: *OwnoCtx, argument: int64) -> bool {
+    if argument < 0 || !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, argument)) { return false }
+    ok, place := own_env_place((*ctx).env, argument)
+    return !(ok && vec_len(place.steps) > 0 && own_place_hops(place) > 0)
+}
+
+// What a value of the lambda under judgment views: the parameter its place is rooted at,
+// else each borrowed leaf's parameter root
+func released_source(ctx: *OwnoCtx, value: int64) -> (int64, string) {
+    ok, place := own_env_place((*ctx).env, value)
+    if ok {
+        index: int64 = key_position(ctx, place.root)
+        if index >= 0 { return param_source(ctx, index) }
+    }
+    // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+    tree: OwnModeTree = owno_mode(ctx, value)
+    for i in 0..vec_len(tree.leaves) {
+        how, name := mode_source(ctx, vec_get(tree.leaves, i))
+        if how > 0 { return (how, name) }
+    }
+    return (0, "")
+}
+
+func mode_source(ctx: *OwnoCtx, m: OwnMode) -> (int64, string) {
+    if m.kind != om_borrowed() { return (0, "") }
+    for i in 0..vec_len(m.roots) {
+        root: OwnRoot = vec_get(m.roots, i)
+        if root.kind != rk_param() || root.idx < 0 || root.idx >= vec_len((*ctx).node.keys) { continue }
+        how, name := param_source(ctx, root.idx)
+        if how > 0 { return (how, name) }
+    }
+    return (0, "")
+}
+
+// A parameter of the lambda under judgment: one it declares is its own, and a capture
+// reads a lent parameter of the function around it or a parameter of a lambda around it
+func param_source(ctx: *OwnoCtx, index: int64) -> (int64, string) {
+    node: OwnSumNode = (*ctx).node
+    if index < node.written_count { return (2, vec_get(node.names, index)) }
+    key: string = vec_get(node.keys, index)
+    lent: string = owno_capture_param(ctx, key)
+    if str_len(lent) > 0 { return (1, lent) }
+    name: string = unwrap_or(map_get((*ctx).lent_captures, lambda_param_key(node.name, key)), "")
+    if str_len(name) > 0 { return (2, name) }
+    return (0, "")
+}
+
+func key_position(ctx: *OwnoCtx, key: string) -> int64 {
+    if str_len(key) == 0 { return -1 }
+    keys: *Vector<string> = (*ctx).node.keys
+    for i in 0..vec_len(keys) {
+        if str_eq(vec_get(keys, i), key) { return i }
+    }
+    return -1
+}
+
+func subject(text: string, name: string) -> string {
+    if str_eq(text, name) { return f"its parameter '{name}'" }
+    return f"{text}, which views its parameter '{name}'"
+}
+
+func capture_sentence(fn: string, text: string, param: string, verb: string, where: string) -> string {
+    head: string = f"which views what '{param}' holds, but the caller of {fn} still owns '{param}' and releases that again"
+    if str_eq(verb, "move") { return f"{fn} moves out {text} ({where}) inside a lambda, {head}; move it out in {fn} itself, where a move of what '{param}' holds zeroes it there or takes '{param}' from the caller, or move a copy of your own" }
+    return f"{fn} frees {text} ({where}) inside a lambda, {head}; free it in {fn} itself, after taking it with move(...), which zeroes it where '{param}' holds it or takes '{param}' from the caller, or free a copy of your own"
+}
