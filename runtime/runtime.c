@@ -1049,9 +1049,15 @@ int64_t cool_dir_open(const char *path, int64_t *out_handle) {
    read error (errno set): POSIX folds both cases into one NULL return from
    readdir and tells them apart only through whether errno moved, so this
    shim clears errno before the call and checks it after, same as
-   cool_dir_next's caller would have to if this were left to dusk itself. */
+   cool_dir_next's caller would have to if this were left to dusk itself. The zero
+   handle an open that failed leaves its caller names no stream, so it answers the
+   read error with errno EINVAL, where readdir would read through a null DIR*. */
 int64_t cool_dir_next(int64_t handle_bits, char *buf, int64_t cap) {
     DIR *d = (DIR *)(intptr_t)handle_bits;
+    if (!d) {
+        errno = EINVAL;
+        return -2;
+    }
     errno = 0;
     struct dirent *ent = readdir(d);
     if (!ent) {
@@ -1069,9 +1075,14 @@ int64_t cool_dir_next(int64_t handle_bits, char *buf, int64_t cap) {
 }
 
 /* Closes a directory stream opened by cool_dir_open. 0 on success, -1 on
-   failure with errno set. */
+   failure with errno set, EINVAL for the zero handle, which only some C libraries'
+   closedir refuses on its own. */
 int64_t cool_dir_close(int64_t handle_bits) {
     DIR *d = (DIR *)(intptr_t)handle_bits;
+    if (!d) {
+        errno = EINVAL;
+        return -1;
+    }
     if (closedir(d) != 0) {
         return -1;
     }

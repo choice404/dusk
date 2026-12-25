@@ -1503,7 +1503,7 @@ Every descriptor `open_file` opens is close on exec, as `read_file` and `write_f
 | `move_file(old_path: string, new_path: string) -> error`    | Renames or moves `old_path` to `new_path`.                         |
 | `file_stat(path: string) -> (FileStat, error)`              | `size`, `mode`, and `mtime` (seconds since the epoch, UTC).         |
 | `dir_open(path: string) -> (Dir, error)`                    | Opens `path` for directory iteration.                              |
-| `dir_next(d: Dir) -> (string, bool)`                        | The next entry's bare name, skipping `.` and `..`; `false` once the stream is exhausted. |
+| `dir_next(d: Dir) -> (string, bool)`                        | The next entry's bare name, skipping `.` and `..`; `false` once the stream is exhausted, and at once for the `Dir` of an open that failed. |
 | `dir_close(d: Dir) -> error`                                | Closes a directory stream.                                         |
 | `path_join(dir: string, name: string) -> string`            | Joins with a single `/`, collapsing any trailing separators on `dir`. |
 | `path_dirname(p: string) -> string`                         | Everything up to the last `/`, or `"."` when there is none.        |
