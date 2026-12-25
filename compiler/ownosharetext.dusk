@@ -1,0 +1,193 @@
+// ownosharetext: the places ownoshare counts and the sentence a checked caller reports
+// for a manual body that hands one owner on to two of them
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import ast
+@import std.functional.maybe
+@import tysigs
+@import ownclass
+@import ownrec
+@import ownmode
+@import owncall
+@import ownsumidentity
+@import ownodiag
+@import ownoboundary
+
+/** One place a local owner reaches: where it is written, what reaches it, and for a
+ *  store or a keep the parameter that reaches the place, for a call the callee */
+export struct OwnoPlace { at: int64, kind: int64, param: string, callee: string }
+
+/** A store where a parameter reaches.
+ *  @returns {int64} - The place kind */
+export func pk_store() -> int64 { return 1 }
+/** A callee that keeps what it takes where another argument reaches.
+ *  @returns {int64} - The place kind */
+export func pk_keep() -> int64 { return 2 }
+/** A free in the body.
+ *  @returns {int64} - The place kind */
+export func pk_free() -> int64 { return 3 }
+/** A callee that takes the value whole.
+ *  @returns {int64} - The place kind */
+export func pk_take() -> int64 { return 4 }
+/** A return.
+ *  @returns {int64} - The place kind */
+export func pk_return() -> int64 { return 5 }
+
+/** An empty list of places.
+ *  @returns {*Vector<OwnoPlace>} - The list */
+export func owno_no_places() -> *Vector<OwnoPlace> {
+    return alloc(vec_new())
+}
+
+/** An empty list of expressions.
+ *  @returns {*Vector<int64>} - The list */
+export func owno_no_ids() -> *Vector<int64> {
+    return alloc(vec_new())
+}
+
+/** Reports the second place one local owner reaches when either of the first two
+ *  reaches the caller: a store or a keep where a parameter reaches, or a return
+ *  @params ctx - The function under judgment, on manual memory
+ *  @params name - The owner as the body writes it
+ *  @params list - The places it reaches, in the order the body reaches them
+ *  @returns {bool} - true when it was reported */
+export func owno_share_report(ctx: *OwnoCtx, name: string, list: *Vector<OwnoPlace>) -> bool {
+    if vec_len(list) < 2 { return false }
+    first: OwnoPlace = vec_get(list, 0)
+    second: OwnoPlace = vec_get(list, 1)
+    if !reaches_caller(first) && !reaches_caller(second) { return false }
+    fn: string = owno_boundary_fn(ctx)
+    mut copy: string = "an owned copy"
+    if owno_is_string(ctx, first.at) || owno_is_string(ctx, second.at) { copy = f"str_dup({name})" }
+    where: string = owno_where_mark()
+    if first.kind == pk_return() && second.kind == pk_return() {
+        return owno_boundary_report(ctx, second.at, f"{fn} returns '{name}' twice in one value ({where}), so the caller of {fn} holds the one value twice and releases it twice; return {copy} in one of the two places")
+    }
+    if (first.kind == pk_store() || first.kind == pk_keep()) && second.kind == pk_return() {
+        return owno_boundary_report(ctx, second.at, f"{fn} stores '{name}' where '{first.param}' reaches it and also returns it ({where}), so the caller of {fn} holds the one value twice and releases it twice; return {copy}, or store move({name}) and return a value of its own")
+    }
+    head: string = f"{fn} hands '{name}' on twice: it {place_text(ctx, name, first)}, and then {place_text(ctx, name, second)} ({where}), so the one value has two owners and is released twice or read after its release"
+    return owno_boundary_report(ctx, second.at, f"{head}; {fix_text(name, copy, second)}")
+}
+
+func reaches_caller(p: OwnoPlace) -> bool {
+    return p.kind == pk_store() || p.kind == pk_keep() || p.kind == pk_return()
+}
+
+func place_text(ctx: *OwnoCtx, name: string, p: OwnoPlace) -> string {
+    if p.kind == pk_return() { return f"returns {name}" }
+    text: string = owner_text(ctx, name, p.at)
+    if p.kind == pk_free() { return f"frees {text}" }
+    mut pause: string = ""
+    if !str_eq(text, name) { pause = "," }
+    if p.kind == pk_store() { return f"stores {text}{pause} where '{p.param}' reaches" }
+    if p.kind == pk_keep() { return f"hands {text}{pause} to {p.callee}, which keeps it where '{p.param}' reaches" }
+    return f"hands {text}{pause} to {p.callee}, which takes it"
+}
+
+// The written value, and the owner it hands on when the two read differently
+func owner_text(ctx: *OwnoCtx, name: string, at: int64) -> string {
+    text: string = owno_src(ctx, at)
+    if str_eq(text, name) { return name }
+    return f"{text}, which holds {name}"
+}
+
+func fix_text(name: string, copy: string, second: OwnoPlace) -> string {
+    if second.kind == pk_free() { return f"remove the free of {name}, since the place it went to first owns it now, or hand {copy} there instead" }
+    if second.kind == pk_take() { return f"hand {copy} to {second.callee} instead, since the place it went to first owns {name} now" }
+    if second.kind == pk_return() { return f"return {copy}, so the caller's result is a value of its own" }
+    return f"hand {copy} to one of them, so each holds a value of its own"
+}
+
+/** The arguments of a call its result may hold: each payload of a variant, and an
+ *  argument the callee hands back, taken into the result or viewed by it
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @returns {*Vector<int64>} - The argument expressions */
+export func owno_result_arguments(ctx: *OwnoCtx, call: int64) -> *Vector<int64> {
+    env: *OwnModeEnv = (*ctx).env
+    out: *Vector<int64> = alloc(vec_new())
+    callee: string = own_callee_name(env, call)
+    if str_len(callee) == 0 { return out }
+    e: ExprNode = vec_get((*(*env).ast).exprs, call)
+    if str_len(variant_owner((*(*env).ot).sigs, last_part(callee))) > 0 {
+        for i in 0..e.c {
+            argument: int64 = own_arg_for_param(env, call, i)
+            if argument >= 0 { vec_push(out, argument) }
+        }
+        return out
+    }
+    match map_get((*env).recs, callee) {
+        Some(record) => {
+            for i in 0..own_rec_param_count(record) {
+                argument: int64 = own_arg_for_param(env, call, i)
+                if argument >= 0 && is_handed_back(record, i) { vec_push(out, argument) }
+            }
+        }
+        None => {}
+    }
+    return out
+}
+
+func is_handed_back(record: *OwnRec, i: int64) -> bool {
+    parameter: OwnParamRec = own_rec_param(record, i)
+    if parameter.take && parameter.dest_result { return true }
+    for j in 0..vec_len((*record).results) {
+        if vec_contains(vec_get((*record).results, j).views, i) { return true }
+    }
+    return false
+}
+
+// The name after the last dot of a qualified name, as Full in Opt.Full
+func last_part(name: string) -> string {
+    cut: int64 = str_rfind(name, ".")
+    return substring(name, cut + 1, str_len(name))
+}
+
+/** The members of a struct, tuple, or array literal, none for any other expression
+ *  @params module - The module
+ *  @params e - The expression
+ *  @params s - Its shape
+ *  @returns {*Vector<int64>} - The member expressions */
+export func owno_literal_members(module: *Ast, e: ExprNode, s: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    if s == xs_tuple() || s == xs_array() {
+        for i in 0..e.b { vec_push(out, vec_get((*module).kids, e.a + i)) }
+    }
+    if s == xs_struct() {
+        mut i: int64 = 0
+        while i < e.c {
+            vec_push(out, vec_get((*module).kids, e.b + i + 1))
+            i = i + 2
+        }
+    }
+    return out
+}
+
+/** The tail value of each block of an if expression
+ *  @params module - The module
+ *  @params e - The if expression
+ *  @returns {*Vector<int64>} - The two tails */
+export func owno_block_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, own_block_tail(module, e.b))
+    vec_push(out, own_block_tail(module, e.c))
+    return out
+}
+
+/** The tail value of each arm of a match expression
+ *  @params module - The module
+ *  @params e - The match expression
+ *  @returns {*Vector<int64>} - One tail per arm */
+export func owno_arm_tails(module: *Ast, e: ExprNode) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*module).arms, vec_get((*module).kids, e.b + i))
+        vec_push(out, own_block_tail(module, arm.body))
+    }
+    return out
+}
