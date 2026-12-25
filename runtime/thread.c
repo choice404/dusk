@@ -23,6 +23,7 @@ extern void cool_loop_kick(void);
 extern void *cool_future_new(int64_t elem_size);
 extern int64_t cool_future_gen(void *f);
 extern int64_t cool_future_complete_c(void *f, int64_t gen, void *elem, const char *msg);
+extern int64_t cool_future_complete_if_running(void *f, int64_t gen, void *elem, const char *msg);
 
 /* Gauges for the event loop's deadlock check: how many spawned threads are
    alive and how many accepted pool tasks have not finished. Each count drops
@@ -314,7 +315,17 @@ int64_t cool_atomic_cas(int64_t *p, int64_t expect, int64_t desired) {
 /* Bounded channels as the textbook monitor: one mutex, two condition
    variables, a ring of cap * elem_size bytes, a closed flag, and a count of
    threads blocked inside a wait. The condvars run on CLOCK_MONOTONIC so the
-   timed receive cannot be confused by a wall clock step. */
+   timed receive cannot be confused by a wall clock step.
+
+   bridges counts the awaitable receives whose helper thread has not left the
+   channel yet. The program can neither see nor join such a helper, so unlike a
+   waiter it never makes a free fatal: the free marks the channel freed and closed
+   and wakes the helpers, and the last one to leave releases the storage. The
+   invariant, all under mu: a helper is counted from before its thread exists until
+   its last touch of the channel, is_freed is set once, and the storage is released
+   once, by the thread that leaves is_freed set with bridges at zero, the free
+   itself or the last helper out. mu is taken under no other runtime lock and no
+   lock is taken under it. */
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t not_full;
@@ -325,7 +336,9 @@ typedef struct {
     int64_t len;
     int64_t head;
     int64_t waiters;
+    int64_t bridges;
     int closed;
+    int is_freed;
 } cool_chan;
 
 /* A fault of the thread layer, of class cls: a misuse of a thread, a channel, a
@@ -361,7 +374,9 @@ void *cool_chan_new(int64_t elem_size, int64_t cap) {
     c->len = 0;
     c->head = 0;
     c->waiters = 0;
+    c->bridges = 0;
     c->closed = 0;
+    c->is_freed = 0;
     pthread_condattr_t ca;
     if (pthread_mutex_init(&c->mu, NULL) != 0 || pthread_condattr_init(&ca) != 0
         || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
@@ -513,32 +528,75 @@ void cool_chan_close(void *ch) {
     pthread_mutex_unlock(&c->mu);
 }
 
+/* Gives up mu, which the caller holds, and releases the storage when the channel is
+   freed and no helper is left in it. The caller touches the channel no more. */
+static void cool_chan_leave(cool_chan *c) {
+    int is_last = c->is_freed && c->bridges == 0;
+    pthread_mutex_unlock(&c->mu);
+    if (!is_last) {
+        return;
+    }
+    pthread_cond_destroy(&c->not_full);
+    pthread_cond_destroy(&c->not_empty);
+    pthread_mutex_destroy(&c->mu);
+    free(c->buf);
+    free(c);
+}
+
 /* The awaitable channel receive bridge. A blocking bounded channel receive is
    made awaitable on the event loop without stalling the loop thread: a detached
-   helper thread parks in cool_chan_recv off the loop thread and completes a
-   loop future from off-thread when a value or the drained close arrives. The
-   live-thread gauge is raised before the helper is created and dropped strictly
-   after the completion returns, then the loop is kicked, exactly the
-   cool_thread_tramp discipline, so the deadlock gate never fires against a recv
+   helper thread parks in cool_chan_bridge_recv off the loop thread and completes a
+   loop future from off-thread when a value, the drained close, or the channel's
+   free arrives. The live-thread gauge is raised before the helper is created and
+   dropped strictly after the completion returns, then the loop is kicked, exactly
+   the cool_thread_tramp discipline, so the deadlock gate never fires against a recv
    still in flight nor races the completion the helper performed.
 
    The dusk side foreign signature this backs (added in a later milestone):
      func cool_chan_recv_future(ch: *void, elem_size: int64) -> *void */
 typedef struct {
-    void *ch;
+    cool_chan *ch;
     void *fut;
     int64_t gen;
     int64_t elem_size;
 } cool_recv_bridge;
 
-/* Runs off the loop thread. Blocks in cool_chan_recv, then completes the loop
-   future with the received bytes and an error: the closed-and-drained message
-   on the closed sentinel (cool_chan_recv returns 1), else none. The message is a
-   C string handed to cool_future_complete_c, which measures it into the future's
-   error. The completion is refusal tolerant, so a freed or already taken
-   awaiter loses quietly with no fault, the racing completer rule. The gauge is
-   dropped strictly after the completion returns and the loop kicked, so the
-   completion is visible under the loop lock before the count can reach zero. */
+/* The helper's receive: cool_chan_recv, but a free of the channel ends the wait
+   too, and the helper leaves the channel's bridge count on the way out. Returns 0
+   on success, 1 when the channel is closed and drained, and 2 when it was freed,
+   zeroing the out buffer on both refusals. A freed channel answers 2 even with
+   elements buffered, since the free drops those. The channel may be gone when this
+   returns, so the caller touches it no more. */
+static int64_t cool_chan_bridge_recv(cool_chan *c, void *out) {
+    int64_t rc = 0;
+    pthread_mutex_lock(&c->mu);
+    while (c->len == 0 && !c->closed) {
+        pthread_cond_wait(&c->not_empty, &c->mu);
+    }
+    if (c->is_freed || c->len == 0) {
+        rc = c->is_freed ? 2 : 1;
+        memset(out, 0, (size_t)c->elem_size);
+    } else {
+        memcpy(out, c->buf + c->head * c->elem_size, (size_t)c->elem_size);
+        c->head = (c->head + 1) % c->cap;
+        c->len--;
+        pthread_cond_signal(&c->not_full);
+    }
+    c->bridges--;
+    cool_chan_leave(c);
+    return rc;
+}
+
+/* Runs off the loop thread. Blocks in cool_chan_bridge_recv, then completes the
+   loop future with the received bytes and an error: the closed-and-drained message
+   cool_chan_recv's caller reads, the freed one, or none. The message is a C string
+   the completion measures into the future's error. The completion is refusal
+   tolerant, so a freed or already taken awaiter loses quietly with no fault, the
+   racing completer rule, and so does a loop already stopped: the program cannot
+   join this thread, so a free of the channel and then of the loop may both come
+   before it runs. The gauge is dropped strictly after the completion returns and
+   the loop kicked, so the completion is visible under the loop lock before the
+   count can reach zero. */
 static void *cool_chan_recv_bridge_main(void *arg) {
     cool_recv_bridge b = *(cool_recv_bridge *)arg;
     free(arg);
@@ -546,12 +604,14 @@ static void *cool_chan_recv_bridge_main(void *arg) {
     if (!buf) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
-    int64_t rc = cool_chan_recv(b.ch, buf);
+    int64_t rc = cool_chan_bridge_recv(b.ch, buf);
     const char *err = NULL;
     if (rc == 1) {
         err = "receive on a closed, drained channel";
+    } else if (rc == 2) {
+        err = "receive on a freed channel";
     }
-    cool_future_complete_c(b.fut, b.gen, buf, err);
+    cool_future_complete_if_running(b.fut, b.gen, buf, err);
     free(buf);
     __atomic_fetch_sub(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
     cool_loop_kick();
@@ -559,23 +619,29 @@ static void *cool_chan_recv_bridge_main(void *arg) {
 }
 
 /* Called on the loop thread from chan_recv_async. Mints the pending future,
-   spawns the detached helper blocked in cool_chan_recv, and returns the future
-   handle for the caller to await. On a create failure the raised gauge is
-   dropped back and the future is completed with an error so the awaiter is
-   never left parked on a recv that will never run; no awaiter can be parked yet
-   at that point since the handle has not been returned, so the drop-then-complete
-   order cannot false-fire the deadlock gate. */
+   counts the helper into the channel, spawns it detached and blocked in
+   cool_chan_bridge_recv, and returns the future handle for the caller to await.
+   The count rises here and not in the helper, so a free that runs before the
+   helper's first instruction still sees it. On a create failure the raised gauge
+   and the count are dropped back and the future is completed with an error so the
+   awaiter is never left parked on a recv that will never run; no awaiter can be
+   parked yet at that point since the handle has not been returned, so the
+   drop-then-complete order cannot false-fire the deadlock gate. */
 void *cool_chan_recv_future(void *ch, int64_t elem_size) {
+    cool_chan *c = (cool_chan *)ch;
     void *fut = cool_future_new(elem_size);
     int64_t gen = cool_future_gen(fut);
     cool_recv_bridge *b = malloc(sizeof *b);
     if (!b) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
-    b->ch = ch;
+    b->ch = c;
     b->fut = fut;
     b->gen = gen;
     b->elem_size = elem_size;
+    pthread_mutex_lock(&c->mu);
+    c->bridges++;
+    pthread_mutex_unlock(&c->mu);
     // Raised before the create so the count can never dip below the number of
     // recvs in flight; a refused create takes it right back.
     __atomic_fetch_add(&cool_live_threads_n, 1, __ATOMIC_SEQ_CST);
@@ -589,6 +655,9 @@ void *cool_chan_recv_future(void *ch, int64_t elem_size) {
         cool_future_complete_c(fut, gen, zero, "channel receive could not start a helper thread");
         free(zero);
         free(b);
+        pthread_mutex_lock(&c->mu);
+        c->bridges--;
+        cool_chan_leave(c);
         return fut;
     }
     pthread_detach(t);
@@ -803,7 +872,10 @@ void cool_cond_free(void *cv) {
 
 /* Frees the channel. Freeing while a thread is blocked inside a send or recv
    is fatal, caught best effort under the monitor lock. The sanctioned order
-   is close, then join every thread that touches the channel, then free. */
+   is close, then join every thread that touches the channel, then free. An
+   awaitable receive still outstanding is no such thread: its helper is woken, its
+   future completes with an error, and the storage lives until the helper has left.
+   A second free that arrives while a helper still holds the storage is fatal. */
 void cool_chan_free(void *ch) {
     cool_chan *c = (cool_chan *)ch;
     pthread_mutex_lock(&c->mu);
@@ -811,12 +883,14 @@ void cool_chan_free(void *ch) {
         pthread_mutex_unlock(&c->mu);
         cool_thread_fatal(COOL_F_THREAD, "channel freed while threads wait on it");
     }
-    pthread_mutex_unlock(&c->mu);
-    pthread_cond_destroy(&c->not_full);
-    pthread_cond_destroy(&c->not_empty);
-    pthread_mutex_destroy(&c->mu);
-    free(c->buf);
-    free(c);
+    if (c->is_freed) {
+        pthread_mutex_unlock(&c->mu);
+        cool_thread_fatal(COOL_F_THREAD, "channel freed twice");
+    }
+    c->is_freed = 1;
+    c->closed = 1;
+    pthread_cond_broadcast(&c->not_empty);
+    cool_chan_leave(c);
 }
 
 /* The global thread pool, a process singleton with a fixed worker count and
