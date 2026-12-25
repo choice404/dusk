@@ -135,37 +135,66 @@ func handed_view(ctx: *OwnoCtx, value: int64, m: OwnMode) -> OwnMode {
     for i in 0..e.c + 1 {
         argument: int64 = own_arg_for_param((*ctx).env, value, i)
         if argument < 0 || is_copied(ctx, argument) { continue }
-        source: int64 = owno_raw_source(ctx, argument)
-        root: int64 = owno_root_ident(ctx, source)
-        if root >= 0 { add_name(d, unwrap_or(map_get((*(*ctx).env).idents, root), "")) }
-        // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
-        a: OwnMode = own_tree_whole(owno_mode(ctx, source))
-        add_names(d, a.d)
-        add_name(d, a.named)
-        add_roots(roots, a.roots)
-        key = handed_key(ctx, key, source, a)
-        if source != argument { key = handed_key(ctx, key, argument, own_mode_none()) }
+        sources: *Vector<int64> = owno_raw_sources(ctx, argument)
+        for j in 0..vec_len(sources) {
+            source: int64 = vec_get(sources, j)
+            root: int64 = owno_root_ident(ctx, source)
+            if root >= 0 { add_name(d, unwrap_or(map_get((*(*ctx).env).idents, root), "")) }
+            // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
+            a: OwnMode = own_tree_whole(owno_mode(ctx, source))
+            add_names(d, a.d)
+            add_name(d, a.named)
+            add_roots(roots, a.roots)
+            key = handed_key(ctx, key, source, a)
+        }
+        if vec_len(sources) != 1 || vec_get(sources, 0) != argument { key = handed_key(ctx, key, argument, own_mode_none()) }
     }
     if vec_len(d) == 0 { return m }
     return own_mode_borrowed(d, roots, key)
 }
 
-/** The value a raw pointer an argument makes points into: cptr(s), str_ptr(s),
- *  void_to_raw(v), and ptr_add(p, k) each point into what their first operand holds,
- *  so a task handed one reads that value's storage; any other argument is its own
+/** The values a raw pointer an argument makes points into. cptr(s), str_ptr(s),
+ *  void_to_raw(v), and ptr_add(p, k) point into what their first operand holds, an if,
+ *  a ternary, or a match points into what each arm's tail points into, and any other
+ *  call that hands back a raw pointer, a generic one passing its argument through among
+ *  them, may point into anything it is handed, so each argument counts as read; any
+ *  other argument is its own source
  *  @params ctx - The body under judgment
  *  @params argument - The argument
- *  @returns {int64} - The value the pointer was read from, or the argument */
-export func owno_raw_source(ctx: *OwnoCtx, argument: int64) -> int64 {
-    if argument < 0 { return argument }
+ *  @returns {*Vector<int64>} - The values the pointer may be read from, the argument itself for any other */
+export func owno_raw_sources(ctx: *OwnoCtx, argument: int64) -> *Vector<int64> {
+    out: *Vector<int64> = alloc(vec_new())
+    if argument < 0 { return out }
+    raw_sources_into(ctx, out, argument, true)
+    return out
+}
+
+func raw_sources_into(ctx: *OwnoCtx, out: *Vector<int64>, id: int64, is_top: bool) -> void {
+    if id < 0 { return }
+    if !is_top && is_copied(ctx, id) { return }
+    if !is_raw_value(ctx, id) { vec_push(out, id); return }
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    if e.kind == xk_ifexpr() || e.kind == xk_match() {
+        for j in 0..branch_count(module, e) { raw_sources_into(ctx, out, branch_tail_at(module, e, j), false) }
+        return
+    }
+    if own_expr_shape(e.kind) != xs_call() { vec_push(out, id); return }
     env: *OwnModeEnv = (*ctx).env
-    if own_expr_shape(vec_get((*(*env).ast).exprs, argument).kind) != xs_call() { return argument }
-    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, argument))
-    is_pointer_of: bool = str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "void_to_raw") || str_eq(base, "ptr_add")
-    if !is_pointer_of { return argument }
-    inner: int64 = own_arg_for_param(env, argument, 0)
-    if inner < 0 { return argument }
-    return owno_raw_source(ctx, inner)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name(env, id))
+    if str_eq(base, "cptr") || str_eq(base, "str_ptr") || str_eq(base, "void_to_raw") || str_eq(base, "ptr_add") {
+        raw_sources_into(ctx, out, own_arg_for_param(env, id, 0), false)
+        return
+    }
+    // The pointer a call hands back is named by nothing the check follows, so the call views every value it reads
+    vec_push(out, id)
+    for i in 0..e.c + 1 { raw_sources_into(ctx, out, own_arg_for_param(env, id, i), false) }
+}
+
+// Whether a value is a raw pointer, by its type
+func is_raw_value(ctx: *OwnoCtx, id: int64) -> bool {
+    t: int64 = owno_ty(ctx, id)
+    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_rawptr()
 }
 
 // A number, a bool, a char, or a rune reaches the task as a copy made at the call, so
