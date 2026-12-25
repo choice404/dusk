@@ -563,17 +563,19 @@ typedef struct {
 
 /* The helper's receive: cool_chan_recv, but a free of the channel ends the wait
    too, and the helper leaves the channel's bridge count on the way out. Returns 0
-   on success, 1 when the channel is closed and drained, and 2 when it was freed,
-   zeroing the out buffer on both refusals. A freed channel answers 2 even with
-   elements buffered, since the free drops those. The channel may be gone when this
-   returns, so the caller touches it no more. */
+   on success, 1 when the channel is closed and drained, and 2 when it was freed and
+   is drained, zeroing the out buffer on both refusals. An element buffered at the
+   free still goes to a helper counted then, one each, so whether the helper ran
+   before the free or after it changes nothing; the count keeps the ring alive to
+   read. The channel may be gone when this returns, so the caller touches it no
+   more. */
 static int64_t cool_chan_bridge_recv(cool_chan *c, void *out) {
     int64_t rc = 0;
     pthread_mutex_lock(&c->mu);
     while (c->len == 0 && !c->closed) {
         pthread_cond_wait(&c->not_empty, &c->mu);
     }
-    if (c->is_freed || c->len == 0) {
+    if (c->len == 0) {
         rc = c->is_freed ? 2 : 1;
         memset(out, 0, (size_t)c->elem_size);
     } else {
@@ -874,7 +876,8 @@ void cool_cond_free(void *cv) {
    is fatal, caught best effort under the monitor lock. The sanctioned order
    is close, then join every thread that touches the channel, then free. An
    awaitable receive still outstanding is no such thread: its helper is woken, its
-   future completes with an error, and the storage lives until the helper has left.
+   future completes with an element still buffered or, when none is left, with an
+   error, and the storage lives until the helper has left.
    A second free that arrives while a helper still holds the storage is fatal. */
 void cool_chan_free(void *ch) {
     cool_chan *c = (cool_chan *)ch;
