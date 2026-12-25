@@ -40,11 +40,13 @@
  *  @returns {void} - Reports the first such place as a boundary refusal */
 export func owno_shared_returns(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>) -> void {
     if (*ctx).node.lambda_id >= 0 || !owno_body_is_manual(ctx) { return }
-    s: *OwnoShare = alloc(OwnoShare { places: alloc(map_new()), src: owno_sources(ctx, events), paths: alloc(map_new()), lambda_params: owno_lambda_params((*(*ctx).env).ast, events), varies: alloc(map_new()) })
+    s: *OwnoShare = alloc(OwnoShare { places: alloc(map_new()), src: owno_sources(ctx, events), paths: alloc(map_new()), lambda_params: owno_lambda_params((*(*ctx).env).ast, events), varies: alloc(map_new()), active: alloc(map_new()), walked: 0, cut_at: -1 })
     note_places(ctx, events, s)
     note_returns(ctx, s)
-    if report_places(ctx, s, true) { return }
-    report_places(ctx, s, false)
+    if report_places(ctx, s, true) || report_places(ctx, s, false) { return }
+    // A walk too long to finish may have missed a second place, so the first value it
+    // could not count is refused
+    if (*s).cut_at >= 0 { owno_boundary_report(ctx, (*s).cut_at, owno_share_cut_text(ctx, (*s).cut_at)) }
 }
 
 // The first owner handed on twice, by places that hand it on whole when is_whole, so a
@@ -60,13 +62,33 @@ func report_places(ctx: *OwnoCtx, s: *OwnoShare, is_whole: bool) -> bool {
 
 // The places each local owner reaches, in the order the body reaches them, what each
 // binding holds, the part of an owner each counted key names, and the parameters of the
-// body's lambdas
+// body's lambdas. A walk that counts what a value holds marks each binding it is inside,
+// so a binding met again inside its own walk adds nothing, and counts its steps: one
+// too long to finish stops at walk_limit, and cut_at names the first value it stopped on
 struct OwnoShare {
     places: *Map<string, *Vector<OwnoPlace>>,
     src: *OwnoSources,
     paths: *Map<string, OwnPlace>,
     lambda_params: *Map<string, string>,
     varies: *Map<string, bool>,
+    active: *Map<string, bool>,
+    walked: int64,
+    cut_at: int64,
+}
+
+// The steps a body's walks may take in all
+func walk_limit() -> int64 { return 200000 }
+
+// One more step of a walk, false once the body's walks have taken walk_limit steps
+func spend(s: *OwnoShare) -> bool {
+    if (*s).walked >= walk_limit() { return false }
+    (*s).walked = (*s).walked + 1
+    return true
+}
+
+// Notes the value a walk was counting for when the walk stopped short
+func note_cut(s: *OwnoShare, at: int64) -> void {
+    if (*s).walked >= walk_limit() && (*s).cut_at < 0 { (*s).cut_at = at }
 }
 
 // Each store where a parameter reaches, each call that keeps, takes, or frees a local
@@ -195,7 +217,8 @@ func note_collect(ctx: *OwnoCtx, id: int64, s: *OwnoShare, times: int64) -> void
     }
     keys: *Vector<string> = unwrap_or(map_get((*env).captures, operand), own_dset_empty())
     for i in 0..vec_len(keys) {
-        owners: *Vector<string> = owners_of(ctx, s, vec_get(keys, i), 0)
+        owners: *Vector<string> = owners_of(ctx, s, vec_get(keys, i))
+        note_cut(s, operand)
         for j in 0..vec_len(owners) {
             for k in 0..times { push_place(s, vec_get(owners, j), OwnoPlace { at: place.at, kind: place.kind, param: "", callee: "", path: place.path, target: -1, is_again: times > 1 }, own_place_root(vec_get(owners, j))) }
         }
@@ -227,7 +250,8 @@ func kept_where(ctx: *OwnoCtx, s: *OwnoShare, call: int64, parameter: OwnParamRe
 // name, xs[i] or a for binder, may be another element each run, so it counts once a run
 func add_places(ctx: *OwnoCtx, s: *OwnoShare, value: int64, place: OwnoPlace, times: int64) -> void {
     map_put((*s).varies, "", false)
-    counts: *Map<string, int64> = owners_in(ctx, s, value, owno_no_steps(), 0)
+    counts: *Map<string, int64> = owners_in(ctx, s, value, owno_no_steps())
+    note_cut(s, place.at)
     mut runs: int64 = times
     if unwrap_or(map_get((*s).varies, ""), false) { runs = 1 }
     again: OwnoPlace = OwnoPlace { at: place.at, kind: place.kind, param: place.param, callee: place.callee, path: place.path, target: place.target, is_again: runs > 1 }
@@ -253,7 +277,8 @@ func note_returns(ctx: *OwnoCtx, s: *OwnoShare) -> void {
     at: *Map<string, int64> = alloc(map_new())
     for i in 0..vec_len((*ctx).returns) {
         r: int64 = vec_get((*ctx).returns, i)
-        counts: *Map<string, int64> = owners_in(ctx, s, r, owno_no_steps(), 0)
+        counts: *Map<string, int64> = owners_in(ctx, s, r, owno_no_steps())
+        note_cut(s, r)
         for j in 0..map_len(counts) {
             key: string = map_key_at(counts, j)
             n: int64 = unwrap_or(map_get(counts, key), 0)
@@ -278,27 +303,27 @@ func note_returns(ctx: *OwnoCtx, s: *OwnoShare) -> void {
 // match holds. steps is the part of the value the place takes, read from the value's
 // own head inward. A call's result holds every argument it may hand back, whole; a
 // collected cell is the collector's own; a value behind a pointer is the heap's
-func owners_in(ctx: *OwnoCtx, s: *OwnoShare, value: int64, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+func owners_in(ctx: *OwnoCtx, s: *OwnoShare, value: int64, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
-    if value < 0 || depth > 12 { return out }
+    if value < 0 || !spend(s) { return out }
     env: *OwnModeEnv = (*ctx).env
     module: *Ast = (*env).ast
     e: ExprNode = vec_get((*module).exprs, value)
     k: int64 = own_expr_shape(e.kind)
-    if k == xs_field() { return owners_in(ctx, s, e.a, with_head(OwnStep { kind: pe_field(), name: ast_name(module, e.b), idx: -1 }, steps), depth + 1) }
-    if k == xs_index() { return index_owners(ctx, s, e, steps, depth) }
+    if k == xs_field() { return owners_in(ctx, s, e.a, with_head(OwnStep { kind: pe_field(), name: ast_name(module, e.b), idx: -1 }, steps)) }
+    if k == xs_index() { return index_owners(ctx, s, e, steps) }
     if k == xs_ident() {
         key: string = unwrap_or(map_get((*env).idents, value), "")
-        owners: *Vector<string> = owners_of(ctx, s, key, 0)
+        owners: *Vector<string> = owners_of(ctx, s, key)
         for i in 0..vec_len(owners) { add_count(out, part_key(s, vec_get(owners, i), steps), 1) }
-        add_counts(out, held_by(ctx, s, key, steps, depth + 1))
+        add_counts(out, held_by(ctx, s, key, steps))
         return out
     }
-    if k == xs_call() && owno_is_move(ctx, value) { return owners_in(ctx, s, own_arg_for_param(env, value, 0), steps, depth + 1) }
-    if k == xs_call() { return result_owners(ctx, s, value, steps, depth) }
-    if k == xs_ifexpr() { return most_of(ctx, s, owno_block_tails(module, e), steps, depth) }
-    if k == xs_match() { return most_of(ctx, s, owno_arm_tails(module, e), steps, depth) }
-    return literal_owners(ctx, s, e, k, steps, depth)
+    if k == xs_call() && owno_is_move(ctx, value) { return owners_in(ctx, s, own_arg_for_param(env, value, 0), steps) }
+    if k == xs_call() { return result_owners(ctx, s, value, steps) }
+    if k == xs_ifexpr() { return most_of(ctx, s, owno_block_tails(module, e), steps) }
+    if k == xs_match() { return most_of(ctx, s, owno_arm_tails(module, e), steps) }
+    return literal_owners(ctx, s, e, k, steps)
 }
 
 // A call's result holds every argument the callee may hand back. Which member of the
@@ -306,13 +331,13 @@ func owners_in(ctx: *OwnoCtx, s: *OwnoShare, value: int64, steps: *Vector<OwnSte
 // holds each argument whole, behind a step that names the call and the member: two
 // reads of one member share it, two reads of different members do not, and the
 // argument itself overlaps both
-func result_owners(ctx: *OwnoCtx, s: *OwnoShare, call: int64, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+func result_owners(ctx: *OwnoCtx, s: *OwnoShare, call: int64, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
     handed: *Vector<int64> = owno_result_arguments(ctx, call)
     mut via: string = ""
     if vec_len(steps) > 0 { via = owno_via_mark() + int_to_string(call) + own_place_text(OwnPlace { root: "", steps: steps_to(steps, 1) }) }
     for i in 0..vec_len(handed) {
-        counts: *Map<string, int64> = owners_in(ctx, s, vec_get(handed, i), owno_no_steps(), depth + 1)
+        counts: *Map<string, int64> = owners_in(ctx, s, vec_get(handed, i), owno_no_steps())
         for j in 0..map_len(counts) {
             key: string = map_key_at(counts, j)
             n: int64 = unwrap_or(map_get(counts, key), 0)
@@ -342,7 +367,7 @@ func steps_to(steps: *Vector<OwnStep>, index: int64) -> *Vector<OwnStep> {
 // An element read takes the element at its index of what the base holds, any element
 // when the index is not a literal; a slice takes elements too. An index through a raw
 // pointer reads the heap
-func index_owners(ctx: *OwnoCtx, s: *OwnoShare, e: ExprNode, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+func index_owners(ctx: *OwnoCtx, s: *OwnoShare, e: ExprNode, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     env: *OwnModeEnv = (*ctx).env
     base_ty: int64 = own_expr_ty(env, e.a)
     if base_ty >= 0 && ty_get((*(*env).ot).ty, base_ty).kind == tyk_rawptr() { return alloc(map_new()) }
@@ -350,31 +375,35 @@ func index_owners(ctx: *OwnoCtx, s: *OwnoShare, e: ExprNode, steps: *Vector<OwnS
     mut idx: int64 = -1
     if index.kind == xk_int() { idx = index.a }
     if idx < 0 { map_put((*s).varies, "", true) }
-    return owners_in(ctx, s, e.a, with_head(OwnStep { kind: pe_elem(), name: "", idx: idx }, steps), depth + 1)
+    return owners_in(ctx, s, e.a, with_head(OwnStep { kind: pe_elem(), name: "", idx: idx }, steps))
 }
 
 // A literal holds what its members hold; a path into it takes the member its first step
 // names, or the most any member holds when the step names none the check can tell
-func literal_owners(ctx: *OwnoCtx, s: *OwnoShare, e: ExprNode, k: int64, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+func literal_owners(ctx: *OwnoCtx, s: *OwnoShare, e: ExprNode, k: int64, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
     module: *Ast = (*(*ctx).env).ast
     members: *Vector<int64> = owno_literal_members(module, e, k)
     if vec_len(steps) == 0 {
-        for i in 0..vec_len(members) { add_counts(out, owners_in(ctx, s, vec_get(members, i), steps, depth + 1)) }
+        for i in 0..vec_len(members) { add_counts(out, owners_in(ctx, s, vec_get(members, i), steps)) }
         return out
     }
     member: int64 = owno_literal_member(module, e, k, vec_get(steps, 0))
-    if member >= 0 { return owners_in(ctx, s, member, steps_from(steps, 1), depth + 1) }
-    return most_of(ctx, s, members, steps_from(steps, 1), depth)
+    if member >= 0 { return owners_in(ctx, s, member, steps_from(steps, 1)) }
+    return most_of(ctx, s, members, steps_from(steps, 1))
 }
 
 // What a binding holds through what it was bound or assigned with, the part steps names
 // of each, and through the values stored into its members: a stored value inside the
 // part read gives the rest of the path into it, and one around the part read gives it
-// whole
-func held_by(ctx: *OwnoCtx, s: *OwnoShare, key: string, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+// whole. A binding met again inside its own walk, as a = b.x after b.x = a, adds
+// nothing new
+func held_by(ctx: *OwnoCtx, s: *OwnoShare, key: string, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
-    if depth > 12 || str_len(key) == 0 { return out }
+    if str_len(key) == 0 || !spend(s) { return out }
+    mark: string = "held|" + own_place_text(OwnPlace { root: key, steps: steps })
+    if map_has((*s).active, mark) { return out }
+    map_put((*s).active, mark, true)
     env: *OwnModeEnv = (*ctx).env
     values: *Vector<OwnoPart> = owno_values_of((*s).src, key)
     for i in 0..vec_len(values) {
@@ -385,20 +414,21 @@ func held_by(ctx: *OwnoCtx, s: *OwnoShare, key: string, steps: *Vector<OwnStep>,
         path: *Vector<OwnStep> = steps_join(part.steps, steps)
         if has_unknown_element(part.steps) { map_put((*s).varies, "", true) }
         if own_expr_shape(vec_get((*(*env).ast).exprs, source).kind) != xs_ident() {
-            add_counts(out, owners_in(ctx, s, source, path, depth + 1))
+            add_counts(out, owners_in(ctx, s, source, path))
             continue
         }
         named: string = unwrap_or(map_get((*env).idents, source), "")
-        if vec_len(part.steps) > 0 { add_counts(out, owners_in(ctx, s, source, path, depth + 1)) }
-        else { add_counts(out, held_by(ctx, s, named, path, depth + 1)) }
+        if vec_len(part.steps) > 0 { add_counts(out, owners_in(ctx, s, source, path)) }
+        else { add_counts(out, held_by(ctx, s, named, path)) }
     }
     parts: *Vector<OwnoPart> = owno_parts_of((*s).src, key)
     for i in 0..vec_len(parts) {
         part: OwnoPart = vec_get(parts, i)
         if !own_places_overlap(OwnPlace { root: "", steps: part.steps }, OwnPlace { root: "", steps: steps }) { continue }
-        if vec_len(part.steps) <= vec_len(steps) { add_counts(out, owners_in(ctx, s, part.value, steps_from(steps, vec_len(part.steps)), depth + 1)) }
-        else { add_counts(out, owners_in(ctx, s, part.value, owno_no_steps(), depth + 1)) }
+        if vec_len(part.steps) <= vec_len(steps) { add_counts(out, owners_in(ctx, s, part.value, steps_from(steps, vec_len(part.steps)))) }
+        else { add_counts(out, owners_in(ctx, s, part.value, owno_no_steps())) }
     }
+    map_remove((*s).active, mark)
     return out
 }
 
@@ -410,10 +440,10 @@ func has_unknown_element(steps: *Vector<OwnStep>) -> bool {
     return false
 }
 
-func most_of(ctx: *OwnoCtx, s: *OwnoShare, ids: *Vector<int64>, steps: *Vector<OwnStep>, depth: int64) -> *Map<string, int64> {
+func most_of(ctx: *OwnoCtx, s: *OwnoShare, ids: *Vector<int64>, steps: *Vector<OwnStep>) -> *Map<string, int64> {
     out: *Map<string, int64> = alloc(map_new())
     for i in 0..vec_len(ids) {
-        counts: *Map<string, int64> = owners_in(ctx, s, vec_get(ids, i), steps, depth + 1)
+        counts: *Map<string, int64> = owners_in(ctx, s, vec_get(ids, i), steps)
         for j in 0..map_len(counts) {
             key: string = map_key_at(counts, j)
             n: int64 = unwrap_or(map_get(counts, key), 0)
@@ -466,10 +496,13 @@ func steps_join(a: *Vector<OwnStep>, b: *Vector<OwnStep>) -> *Vector<OwnStep> {
 
 // The local owners a binding names: each owner a name or a move of one it was bound or
 // assigned with whole names, as u := t names t, and the binding itself when it is an
-// owner the body declares and something else gave it a value of its own
-func owners_of(ctx: *OwnoCtx, s: *OwnoShare, key: string, depth: int64) -> *Vector<string> {
+// owner the body declares and something else gave it a value of its own. A name met
+// again inside its own walk, as a = b after b = a, adds nothing new
+func owners_of(ctx: *OwnoCtx, s: *OwnoShare, key: string) -> *Vector<string> {
     out: *Vector<string> = alloc(vec_new())
-    if str_len(key) == 0 || depth > 8 { return out }
+    if str_len(key) == 0 || !spend(s) { return out }
+    mark: string = "owners|" + key
+    map_put((*s).active, mark, true)
     env: *OwnModeEnv = (*ctx).env
     values: *Vector<OwnoPart> = owno_values_of((*s).src, key)
     mut has_own: bool = vec_len(values) == 0
@@ -482,13 +515,16 @@ func owners_of(ctx: *OwnoCtx, s: *OwnoShare, key: string, depth: int64) -> *Vect
             has_own = true
             continue
         }
-        named: *Vector<string> = owners_of(ctx, s, unwrap_or(map_get((*env).idents, source), ""), depth + 1)
+        named_key: string = unwrap_or(map_get((*env).idents, source), "")
+        if map_has((*s).active, "owners|" + named_key) { continue }
+        named: *Vector<string> = owners_of(ctx, s, named_key)
         if vec_len(named) == 0 { has_own = true }
         for j in 0..vec_len(named) {
             if !vec_contains(out, vec_get(named, j)) { vec_push(out, vec_get(named, j)) }
         }
     }
     if has_own && is_owner(ctx, key) && !vec_contains(out, key) { vec_push(out, key) }
+    map_remove((*s).active, mark)
     return out
 }
 
