@@ -16,25 +16,27 @@
 @import ownoexit
 @import ownxstd
 @import ownxhandle
+@import ownxrelplace
+@import ownxrelhit
+@import ownxrelmark
+@import ownxpump
+@import tysigs
 
 /** A channel, a mutex, a condvar, or an atomic its own free released, and a directory
  *  stream its close released. A call of a table entry that releases one, chan_free and
- *  the rest, or a free of a member of one, marks
- *  the place it was handed, a binding or a member path out of one, as freed in the
- *  walk's state, so the mark travels with the binding's value as a spawn's does: where
- *  two paths meet with the free on one only, it is only maybe there. Any later read of a
- *  freed binding, a capture of it, a read of a freed member anywhere it is not handed to
- *  a call, the value that holds one read whole as a value, and a call handed a freed
- *  member or the value that holds it is refused; an assignment to the place, or a store
- *  over it, gives it a new value and drops the mark. A copy taken before the free names
- *  the same runtime object and is not followed. */
-
-func marker() -> string { return "__freed@any" }
-
-// The hidden key of a freed place: the binding, then the member path after it
-func freed_key(key: string, path: string) -> string { return "__freed@" + key + "#" + path }
-
-func freed_prefix(key: string) -> string { return "__freed@" + key + "#" }
+ *  the rest, or a free of a member of one, marks the place it was handed, a binding or a
+ *  member path out of one, a dereference among the steps, as freed in the walk's state,
+ *  so the mark travels with the binding's value as a spawn's does: where two paths meet
+ *  with the free on one only, it is only maybe there. A call of another body marks what
+ *  that body's release summary records, through its operands and the caller's captured
+ *  bindings, and a lambda that releases what it captures marks it where it is handed on
+ *  as a value; an async function's task marks it at the next point that runs other
+ *  tasks. A copy of the place, or the place it was copied from, is marked with it. Any
+ *  later read of a freed binding, a capture of it, a read of a freed member anywhere it
+ *  is not handed to a call, the value that holds one read whole as a value, and a call
+ *  handed a freed member, the value that holds it, or a pointer that leads to it is
+ *  refused; an assignment to the place, or a store over it, gives it a new value and
+ *  drops the mark. */
 
 // The hidden keys of an operand a call is handed and of a member read's base
 func operand_key(id: int64) -> string { return "__freedop$@" + int_to_string(id) }
@@ -48,7 +50,7 @@ func base_key(id: int64) -> string { return "__freedbase$@" + int_to_string(id) 
  *  @params id - The call
  *  @returns {void} - Updates the walk's hidden keys */
 export func ownx_freed_operands(f: *OwnoFlow, id: int64) -> void {
-    if !map_has((*f).origins, marker()) { return }
+    if !map_has((*f).origins, ownx_rel_marker()) { return }
     ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     map_put((*f).origins, operand_key(e.a), id)
@@ -63,7 +65,7 @@ export func ownx_freed_operands(f: *OwnoFlow, id: int64) -> void {
  *  @params id - The base
  *  @returns {void} - Updates the walk's hidden keys */
 export func ownx_freed_base(f: *OwnoFlow, id: int64) -> void {
-    if map_has((*f).origins, marker()) { map_put((*f).origins, base_key(id), 1) }
+    if map_has((*f).origins, ownx_rel_marker()) { map_put((*f).origins, base_key(id), 1) }
 }
 
 /** Judges a read of a place as a value, a binding or a member path out of one, anywhere
@@ -74,13 +76,13 @@ export func ownx_freed_base(f: *OwnoFlow, id: int64) -> void {
  *  @params id - The read
  *  @returns {void} - Reports what it refuses */
 export func ownx_freed_value(f: *OwnoFlow, id: int64) -> void {
-    if !map_has((*f).origins, marker()) || map_has((*f).origins, operand_key(id)) { return }
+    if !map_has((*f).origins, ownx_rel_marker()) || map_has((*f).origins, operand_key(id)) { return }
     ctx: *OwnoCtx = (*f).ctx
     key: string = owno_root_key(ctx, id)
-    path: string = place_path(ctx, id)
+    path: string = ownx_place_path(ctx, id)
     if str_len(key) == 0 || str_eq(path, "?") { return }
     is_base: bool = map_has((*f).origins, base_key(id))
-    prefix: string = freed_prefix(key)
+    prefix: string = ownx_rel_freed_prefix(key)
     moved: *Map<string, int64> = (*f).state.moved
     for i in 0..map_len(moved) {
         entry: string = map_key_at(moved, i)
@@ -104,7 +106,7 @@ func is_value_overlap(path: string, freed: string, is_base: bool) -> bool {
 // The freed place as a read names it: the member itself, a part of it, or the value
 // that holds it
 func value_subject(ctx: *OwnoCtx, id: int64, key: string, path: string, freed: string) -> string {
-    name: string = owno_name(key) + freed
+    name: string = ownx_place_shown(owno_name(key), freed)
     if str_eq(path, freed) { return f"'{name}'" }
     if starts_with(path, freed + ".") { return f"{owno_subject(ctx, id)} is a part of '{name}', which" }
     return f"{owno_subject(ctx, id)} holds '{name}', which"
@@ -117,8 +119,20 @@ func value_subject(ctx: *OwnoCtx, id: int64, key: string, path: string, freed: s
  *  @params key - The binding
  *  @returns {void} - Reports what it refuses */
 export func ownx_freed_read(f: *OwnoFlow, id: int64, key: string) -> void {
-    if !map_has((*f).origins, marker()) || str_len(key) == 0 { return }
-    whole: string = freed_key(key, "")
+    // The future an await reads lets the tasks waiting run
+    if map_has((*f).origins, ownx_rel_task_prefix()) && unwrap_or(map_get(ownx_rel_body((*f).ctx).awaits, id), 0) == 2 { ownx_rel_run_tasks(f) }
+    judge_read(f, id, key)
+    // A lambda that releases what it captures, handed on from here, may release it
+    if !map_has((*(*f).ctx).releases, "#captures") { return }
+    hits: *Vector<OwnxRelHit> = ownx_rel_value_hits((*f).ctx, id, key)
+    ownx_rel_mark_hits(f, id, hits)
+    vec_free(hits)
+    free(hits)
+}
+
+func judge_read(f: *OwnoFlow, id: int64, key: string) -> void {
+    if !map_has((*f).origins, ownx_rel_marker()) || str_len(key) == 0 { return }
+    whole: string = ownx_rel_freed_key(key, "")
     match map_get((*f).state.moved, whole) {
         Some(word) => {
             refuse(f, id, key, "", "", word)
@@ -128,7 +142,7 @@ export func ownx_freed_read(f: *OwnoFlow, id: int64, key: string) -> void {
         None => {}
     }
     if vec_get((*(*(*(*f).ctx).env).ast).exprs, id).kind != xk_lambda() { return }
-    overlap(f, id, key, "")
+    overlap(f, id, key, "", true)
 }
 
 /** Judges a call's operands against what was freed, then marks what the call frees:
@@ -139,40 +153,71 @@ export func ownx_freed_read(f: *OwnoFlow, id: int64, key: string) -> void {
  *  @returns {void} - Updates the state and reports what it refuses */
 export func ownx_freed_call(f: *OwnoFlow, id: int64) -> void {
     ctx: *OwnoCtx = (*f).ctx
-    if map_has((*f).origins, marker()) {
+    if map_has((*f).origins, ownx_rel_marker()) {
         e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
-        for i in 0..e.c + 1 { operand_overlap(f, own_arg_for_param((*ctx).env, id, i)) }
+        // A free of a pointer releases its storage and reads nothing it points at
+        base: string = own_sum_builtin_name((*ctx).node.builtin_names, own_callee_name((*ctx).env, id))
+        is_through: bool = !str_eq(base, "free") && !str_eq(base, "debug_free")
+        for i in 0..e.c + 1 { operand_overlap(f, own_arg_for_param((*ctx).env, id, i), is_through) }
     }
-    argument: int64 = released_operand(ctx, id)
-    if argument < 0 { return }
-    key: string = owno_root_key(ctx, argument)
-    path: string = place_path(ctx, argument)
-    if str_len(key) == 0 || str_eq(path, "?") { return }
+    // A point that runs other tasks lets the releases their tasks make take effect
+    if map_has((*f).origins, ownx_rel_task_prefix()) && runs_tasks(f, id) { ownx_rel_run_tasks(f) }
     at: int64 = vec_get((*(*(*ctx).env).ast).exprs, id).lo
-    map_put((*f).origins, marker(), id)
-    map_put((*f).origins, freed_key(key, path), id)
-    map_put((*f).state.moved, freed_key(key, path), owno_word(at, ow_free(), os_sure()))
+    argument: int64 = ownx_released_operand(ctx, id)
+    if argument >= 0 {
+        key: string = owno_root_key(ctx, argument)
+        path: string = ownx_place_path(ctx, argument)
+        if str_len(key) > 0 && !str_eq(path, "?") { ownx_rel_mark(f, key, path, id, owno_word(at, ow_free(), os_sure()), "") }
+        return
+    }
+    memo: *Map<int64, string> = alloc(map_new())
+    hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
+    // An async function's body runs as a task, at the await written around the call or at
+    // the next point that runs other tasks
+    is_task: bool = vec_len(hits) > 0 && is_async_call(ctx, id) && unwrap_or(map_get(ownx_rel_body(ctx).awaits, id), 0) != 1
+    ownx_rel_mark_hits_as(f, id, hits, is_task)
+    vec_free(hits)
+    free(hits)
+    map_free(memo)
+    free(memo)
 }
 
-func operand_overlap(f: *OwnoFlow, argument: int64) -> void {
+func is_async_call(ctx: *OwnoCtx, id: int64) -> bool {
+    name: string = own_callee_name((*ctx).env, id)
+    sigs: *TypeSigs = (*(*(*ctx).env).ot).sigs
+    return sig_has_fn(sigs, name) && sig_fn(sigs, name).is_async
+}
+
+// An await written as a call, a call written as an await's operand, and a call whose
+// body runs the event loop each let other tasks run
+func runs_tasks(f: *OwnoFlow, id: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = own_callee_name((*ctx).env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "await") || str_eq(base, "await_timeout") { return true }
+    if unwrap_or(map_get(ownx_rel_body(ctx).awaits, id), 0) == 1 { return true }
+    return ownx_pumps(f, id, name)
+}
+
+func operand_overlap(f: *OwnoFlow, argument: int64, is_through: bool) -> void {
     if argument < 0 { return }
     ctx: *OwnoCtx = (*f).ctx
     key: string = owno_root_key(ctx, argument)
-    path: string = place_path(ctx, argument)
+    path: string = ownx_place_path(ctx, argument)
     if str_len(key) == 0 || str_eq(path, "?") { return }
-    overlap(f, argument, key, path)
+    overlap(f, argument, key, path, is_through)
 }
 
-// Refuses the first freed member that lies inside the place read or holds it; a freed
-// binding read whole was refused at its read
-func overlap(f: *OwnoFlow, id: int64, key: string, path: string) -> void {
-    prefix: string = freed_prefix(key)
+// Refuses the first freed member that lies inside the place read or holds it, or that
+// a pointer handed on leads to; a freed binding read whole was refused at its read
+func overlap(f: *OwnoFlow, id: int64, key: string, path: string, is_through: bool) -> void {
+    prefix: string = ownx_rel_freed_prefix(key)
     moved: *Map<string, int64> = (*f).state.moved
     for i in 0..map_len(moved) {
         entry: string = map_key_at(moved, i)
         if !starts_with(entry, prefix) { continue }
         freed: string = substring(entry, str_len(prefix), str_len(entry))
-        if str_len(freed) == 0 || !is_overlap(path, freed) { continue }
+        if str_len(freed) == 0 || !is_overlap(path, freed, is_through) { continue }
         word: int64 = map_val_at(moved, i)
         refuse(f, id, key, path, freed, word)
         map_remove(moved, entry)
@@ -180,8 +225,9 @@ func overlap(f: *OwnoFlow, id: int64, key: string, path: string) -> void {
     }
 }
 
-func is_overlap(path: string, freed: string) -> bool {
-    return str_eq(path, freed) || starts_with(freed, path + ".") || starts_with(path, freed + ".")
+func is_overlap(path: string, freed: string, is_through: bool) -> bool {
+    if is_through && starts_with(freed, path + "*") { return true }
+    return str_eq(path, freed) || starts_with(freed, path + ".") || starts_with(path, freed + ".") || starts_with(path, freed + "*")
 }
 
 /** Forgets every free of a binding and its members: it was given a new value
@@ -189,72 +235,49 @@ func is_overlap(path: string, freed: string) -> bool {
  *  @params key - The binding
  *  @returns {void} - Updates the state */
 export func ownx_freed_forget(f: *OwnoFlow, key: string) -> void {
-    if !map_has((*f).origins, marker()) || str_len(key) == 0 { return }
+    if !map_has((*f).origins, ownx_rel_marker()) || str_len(key) == 0 { return }
     forget_within(f, key, "")
 }
 
 /** Forgets the frees a store writes over: an assignment to the binding drops them all,
- *  and a store into a member drops that member's and those inside it. A store through an
- *  element or a dereference names no member path and drops none
+ *  and a store into a member, or through a dereference, drops that place's and those
+ *  inside it. A store through an element names no member path and drops none, and a
+ *  method's receiver keeps what the method's own call released
  *  @params f - The walk
  *  @params target - The place written
  *  @returns {void} - Updates the state */
 export func ownx_freed_store(f: *OwnoFlow, target: int64) -> void {
-    if !map_has((*f).origins, marker()) { return }
+    if !map_has((*f).origins, ownx_rel_marker()) { return }
     ctx: *OwnoCtx = (*f).ctx
     key: string = owno_root_key(ctx, target)
-    path: string = place_path(ctx, target)
+    path: string = ownx_place_path(ctx, target)
     if str_len(key) == 0 || str_eq(path, "?") { return }
-    forget_within(f, key, path)
+    // A method may store into its receiver, but not undo what its own call released
+    kept: int64 = unwrap_or(map_get(ownx_rel_body(ctx).receivers, target), -1)
+    forget_kept(f, key, path, kept)
 }
 
 func forget_within(f: *OwnoFlow, key: string, path: string) -> void {
-    prefix: string = freed_prefix(key)
+    forget_kept(f, key, path, -1)
+}
+
+func forget_kept(f: *OwnoFlow, key: string, path: string, kept: int64) -> void {
+    prefix: string = ownx_rel_freed_prefix(key)
+    waiting: string = ownx_rel_task_prefix() + key + "#"
     moved: *Map<string, int64> = (*f).state.moved
     stale: *Vector<string> = alloc(vec_new())
     for i in 0..map_len(moved) {
         entry: string = map_key_at(moved, i)
-        if !starts_with(entry, prefix) { continue }
-        freed: string = substring(entry, str_len(prefix), str_len(entry))
-        if str_eq(freed, path) || starts_with(freed, path + ".") { vec_push(stale, entry) }
+        mut freed: string = ""
+        if starts_with(entry, prefix) { freed = substring(entry, str_len(prefix), str_len(entry)) }
+        else if starts_with(entry, waiting) { freed = substring(entry, str_len(waiting), str_len(entry)) }
+        else { continue }
+        if kept >= 0 && unwrap_or(map_get((*f).origins, entry), -1) == kept { continue }
+        if ownx_path_under(freed, path) { vec_push(stale, entry) }
     }
     for j in 0..vec_len(stale) { map_remove(moved, vec_get(stale, j)) }
     vec_free(stale)
     free(stale)
-}
-
-// The member path of a place below its root binding, "" for the binding itself, a
-// "." and the member's name per field, and "?" through an element or a dereference
-func place_path(ctx: *OwnoCtx, id: int64) -> string {
-    module: *Ast = (*(*ctx).env).ast
-    e: ExprNode = vec_get((*module).exprs, id)
-    s: int64 = own_expr_shape(e.kind)
-    if s == xs_ident() { return "" }
-    if s != xs_field() { return "?" }
-    inner: string = place_path(ctx, e.a)
-    if str_eq(inner, "?") { return inner }
-    return inner + "." + ast_name(module, e.b)
-}
-
-// The operand a release entry of the table frees: what chan_free and the rest are
-// handed, and what free is handed when it is a member of a handle, -1 for any other call
-func released_operand(ctx: *OwnoCtx, id: int64) -> int64 {
-    name: string = own_callee_name((*ctx).env, id)
-    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
-    is_free: bool = str_eq(base, "free") || str_eq(base, "debug_free")
-    if !is_free && !is_release_name(owno_bare_name(name)) { return -1 }
-    argument: int64 = own_arg_for_param((*ctx).env, id, 0)
-    // A free of anything but a member of a handle never searches the table
-    if is_free && !ownx_part_of_handle(ctx, argument) { return -1 }
-    entry: OwnxStdCall = ownx_std_call(ctx, name)
-    if str_len(entry.name) == 0 || !entry.releases { return -1 }
-    return argument
-}
-
-// A name spelled like a release entry, so only such a call searches the table
-func is_release_name(name: string) -> bool {
-    if str_eq(name, "chan_free") || str_eq(name, "mutex_free") || str_eq(name, "cond_free") || str_eq(name, "atomic_free") { return true }
-    return str_eq(name, "cool_chan_free") || str_eq(name, "cool_mutex_free") || str_eq(name, "cool_cond_free") || str_eq(name, "dir_close")
 }
 
 // One sentence per read, as the base read rule keeps one
@@ -275,8 +298,10 @@ func freed_text(f: *OwnoFlow, id: int64, key: string, freed: string, word: int64
     ctx: *OwnoCtx = (*f).ctx
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     line: string = owno_line((*ctx).files, e.lo, owno_word_at(word))
+    why: string = ownx_rel_why(f, key, freed)
+    if str_len(why) > 0 { return ownx_rel_text(f, id, word, subject, why) }
     kind: string = kind_of(f, key, freed)
-    verb: string = release_verb(kind)
+    verb: string = ownx_rel_verb(kind)
     if owno_word_at(word) > e.lo && vec_len((*f).loops) > 0 {
         return f"{subject} is used after its {verb} at {line} in the previous turn of this loop, and the {kind} it names is released; {verb} it after the loop, or give it a new {kind} in each turn"
     }
@@ -286,33 +311,21 @@ func freed_text(f: *OwnoFlow, id: int64, key: string, freed: string, word: int64
     return f"{subject} is used after its {verb} at {line}, and the {kind} it names is released; {verb} it after its last use"
 }
 
-// A directory stream is closed, every other handle freed
-func release_verb(kind: string) -> string {
-    if str_eq(kind, "directory stream") { return "close" }
-    return "free"
-}
-
 // The freed place as the sentence names it: read itself, captured by a lambda, held in
 // the value a call is handed, or holding the member a call is handed
 func subject_text(ctx: *OwnoCtx, id: int64, key: string, path: string, freed: string) -> string {
-    name: string = owno_name(key) + freed
+    name: string = ownx_place_shown(owno_name(key), freed)
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
     if e.kind == xk_lambda() && str_len(freed) == 0 { return f"the lambda written here captures '{name}', which" }
     if e.kind == xk_lambda() { return f"the lambda written here captures '{owno_name(key)}', and '{name}' in it" }
     if str_eq(path, freed) { return f"'{name}'" }
-    if starts_with(freed, path + ".") { return f"this call is handed {owno_subject(ctx, id)}, and '{name}' in it" }
+    if starts_with(freed, path + ".") || starts_with(freed, path + "*") { return f"this call is handed {owno_subject(ctx, id)}, and '{name}' in it" }
     return f"{owno_subject(ctx, id)} is a part of '{name}', which"
 }
 
 // What the release named: the kind of handle the freeing call takes
 func kind_of(f: *OwnoFlow, key: string, freed: string) -> string {
-    call: int64 = unwrap_or(map_get((*f).origins, freed_key(key, freed)), -1)
+    call: int64 = unwrap_or(map_get((*f).origins, ownx_rel_freed_key(key, freed)), -1)
     if call < 0 { return "handle" }
-    name: string = owno_bare_name(own_callee_name((*(*f).ctx).env, call))
-    if str_contains(name, "chan") { return "channel" }
-    if str_contains(name, "mutex") { return "mutex" }
-    if str_contains(name, "cond") { return "condvar" }
-    if str_contains(name, "atomic") { return "atomic" }
-    if str_contains(name, "dir") { return "directory stream" }
-    return "handle"
+    return ownx_release_kind(own_callee_name((*(*f).ctx).env, call))
 }

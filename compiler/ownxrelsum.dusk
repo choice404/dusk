@@ -1,0 +1,309 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoexit
+@import ownxrelplace
+@import ownxrelhit
+@import ownxstd
+
+/** The release summaries: for each body that is handed or captures a value that may
+ *  hold a handle, which of those values, and which member path inside each, the body
+ *  may release. A call of a library release names its operand; a call of another body,
+ *  by name, through a binding that holds it, or through an interface, releases what
+ *  that body's summary records; a call the rule cannot follow may release every handle
+ *  its operands hold; a lambda that releases what it captures may release it where it
+ *  is handed on as a value. A local the body copied one of its parameters or captures
+ *  into stands for that value. The summaries are found callee first over the call
+ *  graph's components, a component that calls itself until none changes, and one that
+ *  has not settled after twelve rounds is taken to release every handle its bodies are
+ *  handed or capture. */
+
+/** Fills the summaries of every body that may hold a handle, by body name
+ *  @params env - The module environment
+ *  @params graph - The summary graph and its callee first components
+ *  @params files - The loader's file table
+ *  @params releases - The map the summaries go into
+ *  @returns {void} - Fills releases */
+export func ownx_rel_summarize(env: *OwnModeEnv, graph: *OwnSumGraph, files: *Vector<FileSrc>, releases: *Map<string, *Vector<OwnxRelEntry>>) -> void {
+    if vec_len((*graph).nodes) == 0 { return }
+    memo: *Map<int64, string> = alloc(map_new())
+    candidates: *Map<int64, bool> = alloc(map_new())
+    blank: *OwnoCtx = probe(env, files, vec_get((*graph).nodes, 0), releases)
+    for i in 0..vec_len((*graph).nodes) {
+        node: OwnSumNode = vec_get((*graph).nodes, i)
+        if node.body >= 0 && may_hold(blank, node, memo) { map_put(candidates, i, true) }
+    }
+    if map_len(candidates) == 0 { return }
+    for c in 0..vec_len((*graph).components) {
+        component: *Vector<int64> = vec_get((*graph).components, c)
+        if has_candidate(component, candidates) { settle(blank, graph, component, candidates, memo) }
+    }
+}
+
+// Whether any value the body is handed or captures may hold a handle, or has a type
+// the rule cannot read
+func may_hold(ctx: *OwnoCtx, node: OwnSumNode, memo: *Map<int64, string>) -> bool {
+    for i in 0..vec_len(node.types) {
+        ty: int64 = vec_get(node.types, i)
+        if ty < 0 || str_len(ownx_type_handle(ctx, ty, memo)) > 0 { return true }
+    }
+    return false
+}
+
+func has_candidate(component: *Vector<int64>, candidates: *Map<int64, bool>) -> bool {
+    for i in 0..vec_len(component) {
+        if map_has(candidates, vec_get(component, i)) { return true }
+    }
+    return false
+}
+
+// A component that calls none of its own bodies settles in one round
+func settle(blank: *OwnoCtx, graph: *OwnSumGraph, component: *Vector<int64>, candidates: *Map<int64, bool>, memo: *Map<int64, string>) -> void {
+    is_cyclic: bool = vec_len(component) > 1 || calls_itself(graph, vec_get(component, 0))
+    mut rounds: int64 = 0
+    mut is_changed: bool = true
+    while is_changed && rounds < 12 {
+        is_changed = false
+        for i in 0..vec_len(component) {
+            index: int64 = vec_get(component, i)
+            if map_has(candidates, index) && summarize(blank, graph, index, memo) { is_changed = true }
+        }
+        rounds++
+        if !is_cyclic { return }
+    }
+    if !is_changed { return }
+    for j in 0..vec_len(component) {
+        index: int64 = vec_get(component, j)
+        if map_has(candidates, index) { release_all(blank, graph, index, memo) }
+    }
+}
+
+func calls_itself(graph: *OwnSumGraph, index: int64) -> bool {
+    return vec_contains(vec_get((*graph).nodes, index).edges, index)
+}
+
+// A context the hit and type walks read the body through; it reports nothing
+func probe(env: *OwnModeEnv, files: *Vector<FileSrc>, node: OwnSumNode, releases: *Map<string, *Vector<OwnxRelEntry>>) -> *OwnoCtx {
+    return alloc(OwnoCtx { files: files, env: env, node: node, modes: alloc(map_new()), diags: alloc(vec_new()), fns: alloc(vec_new()), seen: alloc(map_new()), returns: alloc(vec_new()), origins: alloc(map_new()), sites: alloc(map_new()), bound: alloc(map_new()), assigns: alloc(map_new()), turns: 0, is_strict: false, valued: alloc(map_new()), sealed: alloc(map_new()), sealed_args: alloc(map_new()), handed: alloc(map_new()), kinds: alloc(map_new()), outer: "", lent_captures: alloc(map_new()), releases: releases, release_body: alloc(vec_new()) })
+}
+
+// The blank context for one body, with its own record of what the rule reads of it
+func probe_for(blank: *OwnoCtx, node: OwnSumNode) -> *OwnoCtx {
+    mut copy: OwnoCtx = *blank
+    copy.node = node
+    copy.release_body = alloc(vec_new())
+    return alloc(copy)
+}
+
+// One round of a body: what its own calls, lambdas, and reads release, outside the
+// lambdas written inside it, which have summaries of their own
+func summarize(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<int64, string>) -> bool {
+    node: OwnSumNode = vec_get((*graph).nodes, index)
+    ctx: *OwnoCtx = probe_for(blank, node)
+    env: *OwnModeEnv = (*ctx).env
+    if is_table_release(ctx, node) {
+        is_entry_changed: bool = table_entry(ctx, node)
+        vec_free((*ctx).release_body)
+        free((*ctx).release_body)
+        free(ctx)
+        return is_entry_changed
+    }
+    is_held: bool = vec_len(node.events) > 0
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, node)
+    entries: *Vector<OwnxRelEntry> = alloc(vec_new())
+    mut lambdas: int64 = 0
+    mut scopes: int64 = 0
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() && lambdas == 0 { made(ctx, event.id, entries) }
+        if event.kind == ev_enter_lambda() { lambdas++ }
+        if event.kind == ev_leave_lambda() { lambdas-- }
+        if lambdas > 0 { continue }
+        if event.kind == ev_enter_scope() { scopes++ }
+        if event.kind == ev_leave_scope() { scopes-- }
+        if event.kind == ev_leave_expr() { expression(ctx, event.id, scopes > 1, entries, memo) }
+    }
+    if !is_held { own_sum_drop_events(node) }
+    vec_free((*ctx).release_body)
+    free((*ctx).release_body)
+    free(ctx)
+    is_changed: bool = replace((*blank).releases, node, entries)
+    if !is_changed {
+        vec_free(entries)
+        free(entries)
+    }
+    return is_changed
+}
+
+// A library release the handle table lists releases the handle it is handed whole,
+// whatever its body does to reach the runtime
+func is_table_release(ctx: *OwnoCtx, node: OwnSumNode) -> bool {
+    if node.lambda_id >= 0 || node.written_count < 1 || !ownx_is_release_name(owno_bare_name(node.name)) { return false }
+    return ownx_std_call(ctx, node.name).releases
+}
+
+func table_entry(ctx: *OwnoCtx, node: OwnSumNode) -> bool {
+    entries: *Vector<OwnxRelEntry> = alloc(vec_new())
+    name: string = owno_bare_name(node.name)
+    vec_push(entries, OwnxRelEntry { slot: 0, key: "", path: "", by: name, kind: ownx_release_kind(name), is_maybe: false, runner: -1, runner_arg: -1 })
+    is_changed: bool = replace((*ctx).releases, node, entries)
+    if !is_changed {
+        vec_free(entries)
+        free(entries)
+    }
+    return is_changed
+}
+
+// A lambda made in the body releases what it captures where it is handed on
+func made(ctx: *OwnoCtx, id: int64, entries: *Vector<OwnxRelEntry>) -> void {
+    captures: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, id), no_names())
+    for i in 0..vec_len(captures) {
+        hits: *Vector<OwnxRelHit> = ownx_rel_value_hits(ctx, id, vec_get(captures, i))
+        add_hits(ctx, hits, false, entries)
+        vec_free(hits)
+        free(hits)
+    }
+}
+
+func no_names() -> *Vector<string> {
+    return alloc(vec_new())
+}
+
+func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, entries: *Vector<OwnxRelEntry>, memo: *Map<int64, string>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, id), "")
+        if str_len(key) == 0 { return }
+        reads: *Vector<OwnxRelHit> = ownx_rel_value_hits(ctx, id, key)
+        add_hits(ctx, reads, is_nested, entries)
+        vec_free(reads)
+        free(reads)
+        return
+    }
+    if s != xs_call() { return }
+    argument: int64 = ownx_released_operand(ctx, id)
+    if argument >= 0 {
+        name: string = owno_bare_name(own_callee_name(env, id))
+        add_place(ctx, entries, owno_root_key(ctx, argument), ownx_place_prefix(ctx, argument), OwnxRelEntry { slot: -1, key: "", path: "", by: name, kind: ownx_release_kind(name), is_maybe: is_nested, runner: -1, runner_arg: -1 }, 0)
+        return
+    }
+    hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
+    add_hits(ctx, hits, is_nested, entries)
+    vec_free(hits)
+    free(hits)
+}
+
+func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries: *Vector<OwnxRelEntry>) -> void {
+    for i in 0..vec_len(hits) {
+        hit: OwnxRelHit = vec_get(hits, i)
+        release: OwnxRelEntry = OwnxRelEntry { slot: -1, key: "", path: "", by: hit.by, kind: hit.kind, is_maybe: hit.is_maybe || is_nested, runner: hit.runner, runner_arg: hit.runner_arg }
+        if hit.arg < 0 { add_place(ctx, entries, hit.key, hit.path, release, 0); continue }
+        prefix: string = ownx_place_prefix(ctx, hit.arg)
+        if !str_eq(prefix, "?") { add_place(ctx, entries, owno_root_key(ctx, hit.arg), prefix + hit.path, release, 0) }
+    }
+}
+
+// A place of the body's own parameter or capture is recorded; a local's is followed
+// back through the whole values it was given to the parameter or capture they copy
+func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, depth: int64) -> void {
+    if str_len(key) == 0 || str_eq(path, "?") || depth > 4 { return }
+    node: OwnSumNode = (*ctx).node
+    capped: string = ownx_path_cap(path)
+    for i in 0..vec_len(node.keys) {
+        if !str_eq(vec_get(node.keys, i), key) { continue }
+        if i < node.written_count { merge(entries, OwnxRelEntry { slot: i, key: "", path: capped, by: release.by, kind: release.kind, is_maybe: release.is_maybe, runner: release.runner, runner_arg: release.runner_arg }); return }
+        // A capture's call through a function value the body is handed is judged where it runs
+        merge(entries, OwnxRelEntry { slot: -1, key: key, path: capped, by: release.by, kind: release.kind, is_maybe: release.is_maybe, runner: -1, runner_arg: -1 })
+        map_put((*ctx).releases, "#captures", alloc(vec_new()))
+        return
+    }
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    values: *Vector<int64> = unwrap_or(map_get(body.values, key), no_values())
+    for j in 0..vec_len(values) {
+        value: int64 = vec_get(values, j)
+        if value < 0 { continue }
+        above: string = ownx_place_path(ctx, value)
+        if !str_eq(above, "?") { add_place(ctx, entries, owno_root_key(ctx, value), above + capped, release, depth + 1) }
+    }
+}
+
+func no_values() -> *Vector<int64> {
+    return alloc(vec_new())
+}
+
+// A place recorded twice stays once, released surely when either says so
+func merge(entries: *Vector<OwnxRelEntry>, entry: OwnxRelEntry) -> void {
+    for i in 0..vec_len(entries) {
+        have: OwnxRelEntry = vec_get(entries, i)
+        if have.slot != entry.slot || !str_eq(have.key, entry.key) || !str_eq(have.path, entry.path) { continue }
+        if have.runner != entry.runner || have.runner_arg != entry.runner_arg { continue }
+        if have.is_maybe && !entry.is_maybe { vec_set(entries, i, entry) }
+        return
+    }
+    vec_push(entries, entry)
+}
+
+// Puts a body's summary when it differs from the last, telling whether it did; one
+// that does not is freed
+func replace(releases: *Map<string, *Vector<OwnxRelEntry>>, node: OwnSumNode, entries: *Vector<OwnxRelEntry>) -> bool {
+    mut is_changed: bool = vec_len(entries) > 0
+    match map_get(releases, node.name) {
+        Some(previous) => { is_changed = !is_same(previous, entries) }
+        None => {}
+    }
+    if is_changed { map_put(releases, node.name, entries) }
+    return is_changed
+}
+
+func is_same(a: *Vector<OwnxRelEntry>, b: *Vector<OwnxRelEntry>) -> bool {
+    if vec_len(a) != vec_len(b) { return false }
+    for i in 0..vec_len(a) {
+        x: OwnxRelEntry = vec_get(a, i)
+        mut is_found: bool = false
+        for j in 0..vec_len(b) {
+            y: OwnxRelEntry = vec_get(b, j)
+            if x.slot == y.slot && str_eq(x.key, y.key) && str_eq(x.path, y.path) && x.is_maybe == y.is_maybe && x.runner == y.runner && x.runner_arg == y.runner_arg { is_found = true }
+        }
+        if !is_found { return false }
+    }
+    return true
+}
+
+// A body whose component did not settle may release every handle it is handed or
+// captures
+func release_all(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<int64, string>) -> void {
+    node: OwnSumNode = vec_get((*graph).nodes, index)
+    ctx: *OwnoCtx = blank
+    releases: *Map<string, *Vector<OwnxRelEntry>> = (*blank).releases
+    entries: *Vector<OwnxRelEntry> = alloc(vec_new())
+    for i in 0..vec_len(node.types) {
+        places: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, vec_get(node.types, i), memo)
+        for j in 0..vec_len(places) {
+            place: OwnxRelPlace = vec_get(places, j)
+            mut slot: int64 = i
+            mut key: string = ""
+            if i >= node.written_count { slot = -1; key = vec_get(node.keys, i) }
+            merge(entries, OwnxRelEntry { slot: slot, key: key, path: place.path, by: "", kind: place.kind, is_maybe: true, runner: -1, runner_arg: -1 })
+        }
+        vec_free(places)
+        free(places)
+    }
+    if node.lambda_id >= 0 && vec_len(entries) > 0 { map_put(releases, "#captures", alloc(vec_new())) }
+    if !replace(releases, node, entries) {
+        vec_free(entries)
+        free(entries)
+    }
+}

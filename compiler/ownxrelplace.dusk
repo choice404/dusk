@@ -1,0 +1,262 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumunknown
+@import ownsumidentity
+@import ownodiag
+@import ownoexit
+@import ownxstd
+@import ownxsend
+@import ownxhandle
+
+/** The places the release rule names and the handles a type may hold. A place is a
+ *  binding and a member path below it: "." and a member's name per field, "*" per
+ *  dereference, so (*b).a is *.a, and "?" through an element, which names no member.
+ *  A path is cut after four steps, the step cut standing for all of what lies below
+ *  it, so a recursive type's walk ends. */
+
+/** One place inside a value that holds a handle, and the handle's kind
+ *  @params path - The member path below the value
+ *  @params kind - channel, mutex, condvar, atomic, or directory stream */
+export struct OwnxRelPlace { path: string, kind: string }
+
+/** The member path of a place below its root binding: "" for the binding itself, and
+ *  "?" through an element or anything that is no place
+ *  @params ctx - The body under judgment
+ *  @params id - The place
+ *  @returns {string} - The path */
+export func ownx_place_path(ctx: *OwnoCtx, id: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return "" }
+    if s == xs_unary() && e.a == uop_deref() {
+        below: string = ownx_place_path(ctx, e.b)
+        if str_eq(below, "?") { return below }
+        return below + "*"
+    }
+    if s != xs_field() { return "?" }
+    inner: string = ownx_place_path(ctx, e.a)
+    if str_eq(inner, "?") { return inner }
+    return inner + "." + ast_name(module, e.b)
+}
+
+/** The longest member path of a place the rule can name: the place's own path, or the
+ *  member an element read lies in, as s.items for s.items[0].m
+ *  @params ctx - The body under judgment
+ *  @params id - The place
+ *  @returns {string} - The path, "?" when no binding roots it */
+export func ownx_place_prefix(ctx: *OwnoCtx, id: int64) -> string {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    exact: string = ownx_place_path(ctx, id)
+    if !str_eq(exact, "?") { return exact }
+    if s == xs_index() { return ownx_place_prefix(ctx, e.a) }
+    if s == xs_field() { return ownx_place_prefix(ctx, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return ownx_place_prefix(ctx, e.b) }
+    return "?"
+}
+
+/** Whether a path lies at or below another
+ *  @params path - The path
+ *  @params prefix - The path above it
+ *  @returns {bool} - true for the same place or one inside it */
+export func ownx_path_under(path: string, prefix: string) -> bool {
+    if str_eq(path, prefix) { return true }
+    return starts_with(path, prefix + ".") || starts_with(path, prefix + "*")
+}
+
+/** A path with at most four steps, the rest cut off
+ *  @params path - The path
+ *  @returns {string} - The path, or its first four steps */
+export func ownx_path_cap(path: string) -> string {
+    mut steps: int64 = 0
+    for i in 0..str_len(path) {
+        c: string = substring(path, i, i + 1)
+        if !str_eq(c, ".") && !str_eq(c, "*") { continue }
+        steps++
+        if steps > 4 { return substring(path, 0, i) }
+    }
+    return path
+}
+
+/** The kind of handle a library release frees, by its name
+ *  @params name - The release's name, mangled or not
+ *  @returns {string} - channel, mutex, condvar, atomic, directory stream, or handle */
+export func ownx_release_kind(name: string) -> string {
+    bare: string = owno_bare_name(name)
+    if str_contains(bare, "chan") { return "channel" }
+    if str_contains(bare, "mutex") { return "mutex" }
+    if str_contains(bare, "cond") { return "condvar" }
+    if str_contains(bare, "atomic") { return "atomic" }
+    if str_contains(bare, "dir") { return "directory stream" }
+    return "handle"
+}
+
+/** The operand a release entry of the table frees: what chan_free and the rest are
+ *  handed, and what free is handed when it is a member of a handle
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @returns {int64} - The operand, -1 for any other call */
+export func ownx_released_operand(ctx: *OwnoCtx, id: int64) -> int64 {
+    name: string = own_callee_name((*ctx).env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    is_free: bool = str_eq(base, "free") || str_eq(base, "debug_free")
+    if !is_free && !ownx_is_release_name(owno_bare_name(name)) { return -1 }
+    argument: int64 = own_arg_for_param((*ctx).env, id, 0)
+    // A free of anything but a member of a handle never searches the table
+    if is_free && !ownx_part_of_handle(ctx, argument) { return -1 }
+    entry: OwnxStdCall = ownx_std_call(ctx, name)
+    if str_len(entry.name) == 0 || !entry.releases { return -1 }
+    return argument
+}
+
+/** A name spelled like a release entry, so only such a call searches the table
+ *  @params name - The bare callee name
+ *  @returns {bool} - true for chan_free and the rest */
+export func ownx_is_release_name(name: string) -> bool {
+    if str_eq(name, "chan_free") || str_eq(name, "mutex_free") || str_eq(name, "cond_free") || str_eq(name, "atomic_free") { return true }
+    return str_eq(name, "cool_chan_free") || str_eq(name, "cool_mutex_free") || str_eq(name, "cool_cond_free") || str_eq(name, "dir_close")
+}
+
+/** The kind of the first handle a value of this type may hold, "" for none
+ *  @params ctx - The body under judgment
+ *  @params ty - The type
+ *  @params memo - Kinds already found, by type
+ *  @returns {string} - The kind, or "" */
+export func ownx_type_handle(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> string {
+    if ty < 0 { return "" }
+    match map_get(memo, ty) {
+        Some(found) => { return found }
+        None => {}
+    }
+    // A type met again on its own walk holds nothing more than the first meeting finds
+    map_put(memo, ty, "")
+    found: string = kind_in(ctx, ty, memo)
+    map_put(memo, ty, found)
+    return found
+}
+
+func kind_in(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    if own_sum_type_unknown(ot, ty) { return "" }
+    n: TyNode = ty_get((*ot).ty, ty)
+    k: int64 = n.kind
+    if k == tyk_ptr() || k == tyk_rawptr() || k == tyk_array() || k == tyk_slice() { return ownx_type_handle(ctx, n.a, memo) }
+    if k == tyk_tuple() {
+        for i in 0..n.len {
+            found: string = ownx_type_handle(ctx, vec_get((*(*ot).ty).kids, n.off + i), memo)
+            if str_len(found) > 0 { return found }
+        }
+        return ""
+    }
+    if k != tyk_named() { return "" }
+    word: string = handle_word(ctx, ty)
+    if str_len(word) > 0 { return word }
+    return named_kind(ctx, ty_name((*ot).ty, ty), memo)
+}
+
+// A std handle names its kind; a struct or an enum holds what its members hold
+func named_kind(ctx: *OwnoCtx, name: string, memo: *Map<int64, string>) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    s: *TypeSigs = (*ot).sigs
+    if map_has((*s).structs, name) {
+        st: StructSig = sig_struct(s, name)
+        for i in 0..st.len {
+            field: FieldSig = vec_get((*s).fields, st.off + i)
+            found: string = ownx_type_handle(ctx, unmangle((*ot).ty, field.raw, (*s).future_elems), memo)
+            if str_len(found) > 0 { return found }
+        }
+        return ""
+    }
+    if !map_has((*s).enums, name) { return "" }
+    es: EnumSig = unwrap_or(map_get((*s).enums, name), EnumSig { off: 0, len: 0 })
+    for i in 0..es.len {
+        vs: VariantSig = sig_variant_at(s, es.off + i)
+        for j in 0..vs.len {
+            raw: int64 = sig_ty_at(s, TyList { off: vs.off, len: vs.len }, j)
+            found: string = ownx_type_handle(ctx, unmangle((*ot).ty, raw, (*s).future_elems), memo)
+            if str_len(found) > 0 { return found }
+        }
+    }
+    return ""
+}
+
+// The kind a std handle type names itself, "" for any other type
+func handle_word(ctx: *OwnoCtx, ty: int64) -> string {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    spelled: string = source_spelling(ty_name((*ot).ty, ty))
+    if ownx_is_shared_handle(ctx, ty) {
+        if str_eq(spelled, "Channel") { return "channel" }
+        if str_eq(spelled, "Mutex") { return "mutex" }
+        if str_eq(spelled, "Condvar") { return "condvar" }
+        return "atomic"
+    }
+    if str_eq(spelled, "Dir") && ownx_is_std_type(ctx, ty_name((*ot).ty, ty)) { return "directory stream" }
+    return ""
+}
+
+/** The places inside a value of this type that may hold a handle, each by the member
+ *  path the rule can name: a handle itself, a struct's members one by one, and what a
+ *  pointer leads to, while an element, a tuple's member, and an enum's payload stand
+ *  for themselves whole
+ *  @params ctx - The body under judgment
+ *  @params ty - The type
+ *  @params memo - Kinds already found, by type
+ *  @returns {*Vector<OwnxRelPlace>} - The places, none for a type that holds no handle */
+export func ownx_handle_places(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> *Vector<OwnxRelPlace> {
+    out: *Vector<OwnxRelPlace> = alloc(vec_new())
+    places_in(ctx, ty, "", 0, memo, out)
+    return out
+}
+
+func places_in(ctx: *OwnoCtx, ty: int64, path: string, depth: int64, memo: *Map<int64, string>, out: *Vector<OwnxRelPlace>) -> void {
+    kind: string = ownx_type_handle(ctx, ty, memo)
+    if str_len(kind) == 0 { return }
+    ot: *OwnTypes = (*(*ctx).env).ot
+    n: TyNode = ty_get((*ot).ty, ty)
+    if n.kind == tyk_ptr() && depth < 4 { places_in(ctx, n.a, path + "*", depth + 1, memo, out); return }
+    if depth >= 4 || n.kind != tyk_named() { vec_push(out, OwnxRelPlace { path: path, kind: kind }); return }
+    name: string = ty_name((*ot).ty, ty)
+    s: *TypeSigs = (*ot).sigs
+    if str_len(handle_word(ctx, ty)) > 0 || !map_has((*s).structs, name) { vec_push(out, OwnxRelPlace { path: path, kind: kind }); return }
+    st: StructSig = sig_struct(s, name)
+    for i in 0..st.len {
+        field: FieldSig = vec_get((*s).fields, st.off + i)
+        places_in(ctx, unmangle((*ot).ty, field.raw, (*s).future_elems), path + "." + field.name, depth + 1, memo, out)
+    }
+}
+
+/** A place as the program writes it: the binding, a member by its name, and a
+ *  dereference as (*b).a, or *b at the end
+ *  @params name - The binding's name
+ *  @params path - The member path
+ *  @returns {string} - The place's text */
+export func ownx_place_shown(name: string, path: string) -> string {
+    mut out: string = name
+    mut at: int64 = 0
+    while at < str_len(path) {
+        c: string = substring(path, at, at + 1)
+        if str_eq(c, "*") {
+            if at + 1 == str_len(path) { return "*" + out }
+            out = "(*" + out + ")"
+            at++
+            continue
+        }
+        mut end: int64 = at + 1
+        while end < str_len(path) && !str_eq(substring(path, end, end + 1), ".") && !str_eq(substring(path, end, end + 1), "*") { end++ }
+        out = out + substring(path, at, end)
+        at = end
+    }
+    return out
+}

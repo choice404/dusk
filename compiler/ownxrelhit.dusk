@@ -1,0 +1,394 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import tysigs
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownosource
+@import ownxstd
+@import ownxrelplace
+
+/** What a call or a value of checked code may release of the handles a body is handed
+ *  or captures, read off the release summaries. A call by name of a function, a method,
+ *  or a lambda a binding holds releases what that body's summary records, through the
+ *  operand handed to each parameter and the caller's own binding for each capture. A
+ *  call of an interface method releases what any impl of the interface records. A call
+ *  through a function value the rule cannot name, a call of an unknown receiver, and a
+ *  foreign function the table does not list may release every handle its operands
+ *  hold. A lambda that releases what it captures, made as a value anything but a
+ *  binding holds whole, or read as a value from such a binding, may release it from
+ *  there on. */
+
+/** The binding sources, bound lambdas, and callees of the body, read once
+ *  @params ctx - The body under judgment
+ *  @returns {OwnxRelBody} - What the release rule reads of it */
+export func ownx_rel_body(ctx: *OwnoCtx) -> OwnxRelBody {
+    if vec_len((*ctx).release_body) > 0 { return vec_get((*ctx).release_body, 0) }
+    module: *Ast = (*(*ctx).env).ast
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, (*ctx).node)
+    src: *OwnoSources = owno_sources(ctx, events)
+    values: *Map<string, *Vector<int64>> = alloc(map_new())
+    bound: *Map<int64, string> = alloc(map_new())
+    for i in 0..map_len((*src).values) {
+        key: string = map_key_at((*src).values, i)
+        parts: *Vector<OwnoPart> = map_val_at((*src).values, i)
+        list: *Vector<int64> = alloc(vec_new())
+        for j in 0..vec_len(parts) {
+            part: OwnoPart = vec_get(parts, j)
+            if vec_len(part.steps) > 0 { vec_push(list, -1); continue }
+            vec_push(list, part.value)
+            if vec_get((*module).exprs, part.value).kind == xk_lambda() { map_put(bound, part.value, key) }
+        }
+        map_put(values, key, list)
+    }
+    callees: *Map<int64, int64> = alloc(map_new())
+    receivers: *Map<int64, int64> = alloc(map_new())
+    awaits: *Map<int64, int64> = alloc(map_new())
+    for k in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind != ev_enter_expr() { continue }
+        e: ExprNode = vec_get((*module).exprs, event.id)
+        // A try neither yields nor calls; the await or the call it wraps is its own event
+        if e.kind == xk_try() { continue }
+        if e.kind == xk_await() && e.a >= 0 { note_await(ctx, e.a, awaits) }
+        if own_expr_shape(e.kind) != xs_call() { continue }
+        map_put(callees, e.a, event.id)
+        if is_receiver(ctx, event.id) { map_put(receivers, vec_get((*module).exprs, e.a).a, event.id) }
+    }
+    body: OwnxRelBody = OwnxRelBody { values: values, bound: bound, callees: callees, receivers: receivers, awaits: awaits }
+    vec_push((*ctx).release_body, body)
+    return body
+}
+
+// An await's operand, and the identifier its place is rooted at
+func note_await(ctx: *OwnoCtx, operand: int64, awaits: *Map<int64, int64>) -> void {
+    map_put(awaits, operand, 1)
+    module: *Ast = (*(*ctx).env).ast
+    mut at: int64 = operand
+    mut steps: int64 = 0
+    while at >= 0 && steps < 8 {
+        e: ExprNode = vec_get((*module).exprs, at)
+        s: int64 = own_expr_shape(e.kind)
+        if s == xs_ident() { map_put(awaits, at, 2); return }
+        if s == xs_field() || s == xs_index() { at = e.a }
+        else if s == xs_unary() && e.a == uop_deref() { at = e.b }
+        else { return }
+        steps++
+    }
+}
+
+/** The bodies a binding's value may run: a lambda literal it was given, a function named
+ *  as its value, followed through the names it was given, and "?" for any value the rule
+ *  cannot name, a parameter's among them
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @returns {*Vector<string>} - Summary names, "?" for one unknown */
+export func ownx_rel_targets(ctx: *OwnoCtx, key: string) -> *Vector<string> {
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    out: *Vector<string> = alloc(vec_new())
+    seen: *Map<string, int64> = alloc(map_new())
+    pending: *Vector<string> = alloc(vec_new())
+    vec_push(pending, key)
+    map_put(seen, key, 1)
+    mut at: int64 = 0
+    while at < vec_len(pending) && at < 16 {
+        current: string = vec_get(pending, at)
+        at++
+        if !map_has(body.values, current) { add_name(out, "?"); continue }
+        list: *Vector<int64> = unwrap_or(map_get(body.values, current), no_ids())
+        for j in 0..vec_len(list) { target_of(ctx, vec_get(list, j), out, seen, pending) }
+    }
+    if at < vec_len(pending) { add_name(out, "?") }
+    map_free(seen)
+    free(seen)
+    vec_free(pending)
+    free(pending)
+    return out
+}
+
+func target_of(ctx: *OwnoCtx, value: int64, out: *Vector<string>, seen: *Map<string, int64>, pending: *Vector<string>) -> void {
+    if value < 0 { add_name(out, "?"); return }
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, value)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_lambda() { add_name(out, own_sum_lambda_key(value)); return }
+    if s != xs_ident() { add_name(out, "?"); return }
+    key: string = unwrap_or(map_get((*env).idents, value), "")
+    // A function named as a value
+    if str_len(key) == 0 { add_name(out, ast_name((*env).ast, e.a)); return }
+    if map_has(seen, key) { return }
+    map_put(seen, key, 1)
+    vec_push(pending, key)
+}
+
+func add_name(out: *Vector<string>, name: string) -> void {
+    if !vec_contains(out, name) { vec_push(out, name) }
+}
+
+func no_ids() -> *Vector<int64> {
+    return alloc(vec_new())
+}
+
+/** What a call may release, the library's own releases left to the table's rule
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @params memo - Handle kinds by type
+ *  @returns {*Vector<OwnxRelHit>} - The places it may release */
+export func ownx_rel_call_hits(ctx: *OwnoCtx, call: int64, memo: *Map<int64, string>) -> *Vector<OwnxRelHit> {
+    out: *Vector<OwnxRelHit> = alloc(vec_new())
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, call)
+    if str_len(name) == 0 || ownx_released_operand(ctx, call) >= 0 { return out }
+    e: ExprNode = vec_get((*(*env).ast).exprs, call)
+    if starts_with(name, "fnvalue#") { value_call(ctx, call, e.a, memo, out); return out }
+    if str_contains(name, "#dispatch") { dispatch_call(ctx, call, name, memo, out); return out }
+    if map_has((*ctx).releases, name) { body_hits(ctx, call, name, false, out); return out }
+    if sig_is_foreign((*(*env).ot).sigs, name) && str_len(ownx_std_call(ctx, name).name) == 0 {
+        unknown_hits(ctx, call, "a call of " + owno_shown_fn((*ctx).files, name), false, memo, out)
+    }
+    return out
+}
+
+// A call through a function value runs the lambda written there, or what the binding
+// it names holds, and any value the rule cannot name may release what it is handed
+func value_call(ctx: *OwnoCtx, call: int64, callee: int64, memo: *Map<int64, string>, out: *Vector<OwnxRelHit>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, callee)
+    s: int64 = own_expr_shape(e.kind)
+    slot: int64 = param_slot(ctx, callee)
+    if slot >= 0 { runner_call(ctx, call, slot, memo, out); return }
+    targets: *Vector<string> = callee_targets(ctx, callee, s)
+    is_some: bool = vec_len(targets) > 1
+    for i in 0..vec_len(targets) {
+        target: string = vec_get(targets, i)
+        if str_eq(target, "?") { unknown_hits(ctx, call, "a call through a function value", false, memo, out); continue }
+        if map_has((*ctx).releases, target) { body_hits(ctx, call, target, is_some, out) }
+    }
+    vec_free(targets)
+    free(targets)
+}
+
+func callee_targets(ctx: *OwnoCtx, callee: int64, shape: int64) -> *Vector<string> {
+    env: *OwnModeEnv = (*ctx).env
+    key: string = unwrap_or(map_get((*env).idents, callee), "")
+    if shape == xs_ident() && str_len(key) > 0 { return ownx_rel_targets(ctx, key) }
+    out: *Vector<string> = alloc(vec_new())
+    if shape == xs_lambda() { vec_push(out, own_sum_lambda_key(callee)); return out }
+    // A function named as the value itself
+    if shape == xs_ident() { vec_push(out, ast_name((*env).ast, vec_get((*(*env).ast).exprs, callee).a)); return out }
+    vec_push(out, "?")
+    return out
+}
+
+// The written parameter of the body a function value names, when the body never gives
+// it another value; -1 otherwise
+func param_slot(ctx: *OwnoCtx, id: int64) -> int64 {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, id).kind) != xs_ident() { return -1 }
+    key: string = unwrap_or(map_get((*env).idents, id), "")
+    node: OwnSumNode = (*ctx).node
+    if str_len(key) == 0 || map_has(ownx_rel_body(ctx).values, key) { return -1 }
+    for i in 0..node.written_count {
+        if str_eq(vec_get(node.keys, i), key) { return i }
+    }
+    return -1
+}
+
+// A call through a parameter of function type may release each handle it is handed;
+// the summary keeps which parameter runs it, so a caller judges the function it hands
+func runner_call(ctx: *OwnoCtx, call: int64, slot: int64, memo: *Map<int64, string>, out: *Vector<OwnxRelHit>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, call)
+    for k in 0..e.c {
+        argument: int64 = vec_get((*module).kids, e.b + k)
+        kind: string = ownx_type_handle(ctx, owno_ty(ctx, argument), memo)
+        if str_len(kind) == 0 { continue }
+        vec_push(out, OwnxRelHit { arg: argument, key: "", path: "", by: "", kind: kind, via: "a call through a function value", how: "runner", is_maybe: true, runner: slot, runner_arg: k })
+    }
+}
+
+// An interface method's call runs one of the impls the module declares for it
+func dispatch_call(ctx: *OwnoCtx, call: int64, name: string, memo: *Map<int64, string>, out: *Vector<OwnxRelHit>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    key: string = substring(name, 0, str_find(name, "#"))
+    cut: int64 = str_find(key, ".")
+    if ends_with(name, "#dispatch") && cut >= 0 {
+        iface: string = substring(key, 0, cut)
+        method: string = substring(key, cut + 1, str_len(key))
+        for i in 0..vec_len((*module).impls) {
+            implementation: ImplNode = vec_get((*module).impls, i)
+            if implementation.iface < 0 || !str_eq(ast_name(module, implementation.iface), iface) { continue }
+            target: string = own_sum_method_key(ast_name(module, implementation.ty), method)
+            if map_has((*ctx).releases, target) { body_hits(ctx, call, target, true, out) }
+        }
+        return
+    }
+    unknown_hits(ctx, call, "a call of the method " + key + " on a receiver the check cannot name", true, memo, out)
+}
+
+// What a body's summary records, through the operand handed to each parameter and the
+// caller's own binding for each capture
+func body_hits(ctx: *OwnoCtx, call: int64, name: string, is_some: bool, out: *Vector<OwnxRelHit>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    entries: *Vector<OwnxRelEntry> = unwrap_or(map_get((*ctx).releases, name), no_entries())
+    via: string = ownx_rel_shown(ctx, call, name)
+    for i in 0..vec_len(entries) {
+        entry: OwnxRelEntry = vec_get(entries, i)
+        is_maybe: bool = entry.is_maybe || is_some
+        if entry.slot < 0 {
+            vec_push(out, OwnxRelHit { arg: -1, key: entry.key, path: entry.path, by: entry.by, kind: entry.kind, via: via, how: "call", is_maybe: is_maybe, runner: -1, runner_arg: -1 })
+            continue
+        }
+        if entry.runner >= 0 { runner_hits(ctx, call, via, entry, is_maybe, out); continue }
+        argument: int64 = own_arg_for_param(env, call, entry.slot)
+        if argument < 0 { continue }
+        mut path: string = entry.path
+        // A method's receiver a pointer reaches is the value it points at
+        if entry.slot == 0 && is_receiver(ctx, call) && is_pointer(ctx, argument) { path = "*" + path }
+        vec_push(out, OwnxRelHit { arg: argument, key: "", path: path, by: entry.by, kind: entry.kind, via: via, how: "call", is_maybe: is_maybe, runner: -1, runner_arg: -1 })
+    }
+}
+
+// A release the callee leaves to a function it is handed is the release of the function
+// this call hands it: what that function's summary records for the argument, nothing
+// for a function that releases nothing, and the whole value for one the rule cannot name
+func runner_hits(ctx: *OwnoCtx, call: int64, via: string, entry: OwnxRelEntry, is_maybe: bool, out: *Vector<OwnxRelHit>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    argument: int64 = own_arg_for_param(env, call, entry.slot)
+    handed: int64 = own_arg_for_param(env, call, entry.runner)
+    if argument < 0 || handed < 0 { return }
+    // The caller's own parameter runs it, which the caller's callers judge
+    slot: int64 = param_slot(ctx, handed)
+    if slot >= 0 {
+        vec_push(out, OwnxRelHit { arg: argument, key: "", path: entry.path, by: "", kind: entry.kind, via: via, how: "runner", is_maybe: true, runner: slot, runner_arg: entry.runner_arg })
+        return
+    }
+    targets: *Vector<string> = callee_targets(ctx, handed, own_expr_shape(vec_get((*(*env).ast).exprs, handed).kind))
+    for i in 0..vec_len(targets) {
+        target: string = vec_get(targets, i)
+        if str_eq(target, "?") {
+            vec_push(out, OwnxRelHit { arg: argument, key: "", path: entry.path, by: "", kind: entry.kind, via: via, how: "call", is_maybe: true, runner: -1, runner_arg: -1 })
+            continue
+        }
+        handed_hits(ctx, argument, target, via, entry, is_maybe || vec_len(targets) > 1, out)
+    }
+    vec_free(targets)
+    free(targets)
+}
+
+func handed_hits(ctx: *OwnoCtx, argument: int64, target: string, via: string, entry: OwnxRelEntry, is_maybe: bool, out: *Vector<OwnxRelHit>) -> void {
+    entries: *Vector<OwnxRelEntry> = unwrap_or(map_get((*ctx).releases, target), no_entries())
+    for i in 0..vec_len(entries) {
+        found: OwnxRelEntry = vec_get(entries, i)
+        if found.slot != entry.runner_arg { continue }
+        mut by: string = found.by
+        // A function that hands it on again is not followed a second time
+        if found.runner >= 0 { by = "" }
+        vec_push(out, OwnxRelHit { arg: argument, key: "", path: entry.path + found.path, by: by, kind: found.kind, via: via, how: "call", is_maybe: is_maybe || found.is_maybe || found.runner >= 0, runner: -1, runner_arg: -1 })
+    }
+}
+
+func no_entries() -> *Vector<OwnxRelEntry> {
+    return alloc(vec_new())
+}
+
+func is_receiver(ctx: *OwnoCtx, call: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, call)
+    return map_has((*env).callees, call) && own_expr_shape(vec_get((*(*env).ast).exprs, e.a).kind) == xs_field()
+}
+
+func is_pointer(ctx: *OwnoCtx, id: int64) -> bool {
+    ty: int64 = owno_ty(ctx, id)
+    return ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_ptr()
+}
+
+// A call the rule cannot follow may release every handle its operands hold, the
+// receiver too when the call hands it on
+func unknown_hits(ctx: *OwnoCtx, call: int64, via: string, is_receiver_handed: bool, memo: *Map<int64, string>, out: *Vector<OwnxRelHit>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, call)
+    if is_receiver_handed && is_receiver(ctx, call) { operand_hits(ctx, vec_get((*module).exprs, e.a).a, via, memo, out) }
+    for k in 0..e.c { operand_hits(ctx, vec_get((*module).kids, e.b + k), via, memo, out) }
+}
+
+func operand_hits(ctx: *OwnoCtx, argument: int64, via: string, memo: *Map<int64, string>, out: *Vector<OwnxRelHit>) -> void {
+    places: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, owno_ty(ctx, argument), memo)
+    for i in 0..vec_len(places) {
+        place: OwnxRelPlace = vec_get(places, i)
+        vec_push(out, OwnxRelHit { arg: argument, key: "", path: place.path, by: "", kind: place.kind, via: via, how: "unknown", is_maybe: true, runner: -1, runner_arg: -1 })
+    }
+    vec_free(places)
+    free(places)
+}
+
+/** What the sentence names a body by: a function as the program spells it, a lambda by
+ *  the line it is written at
+ *  @params ctx - The body under judgment
+ *  @params anchor - The expression the sentence is about
+ *  @params name - The summary name
+ *  @returns {string} - The name */
+export func ownx_rel_shown(ctx: *OwnoCtx, anchor: int64, name: string) -> string {
+    if !starts_with(name, "lambda#") { return owno_shown_fn((*ctx).files, name) }
+    module: *Ast = (*(*ctx).env).ast
+    lambda_id, e := parse_int(substring(name, str_len("lambda#"), str_len(name)))
+    if e.exists() { return "a lambda" }
+    at: int64 = vec_get((*module).exprs, anchor).lo
+    return "the lambda written at " + owno_line((*ctx).files, at, vec_get((*module).exprs, lambda_id).lo)
+}
+
+/** What a value may release from where it is made or read on: a lambda that releases
+ *  what it captures, made as anything but a binding's whole value, and a binding that
+ *  holds such a lambda, read as a value or captured, rather than called
+ *  @params ctx - The body under judgment
+ *  @params id - The lambda made, or the identifier read
+ *  @params key - The binding the lambda captures, or the one the identifier reads
+ *  @returns {*Vector<OwnxRelHit>} - The places it may release */
+export func ownx_rel_value_hits(ctx: *OwnoCtx, id: int64, key: string) -> *Vector<OwnxRelHit> {
+    out: *Vector<OwnxRelHit> = alloc(vec_new())
+    if !map_has((*ctx).releases, "#captures") || str_len(key) == 0 { return out }
+    module: *Ast = (*(*ctx).env).ast
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    if vec_get((*module).exprs, id).kind == xk_lambda() {
+        if !map_has(body.bound, id) { capture_hits(ctx, id, own_sum_lambda_key(id), key, out) }
+        held_hits(ctx, id, key, out)
+        return out
+    }
+    if map_has(body.callees, id) { return out }
+    held_hits(ctx, id, key, out)
+    return out
+}
+
+// The captures a lambda releases, all of them, or the one a binding names
+func capture_hits(ctx: *OwnoCtx, anchor: int64, name: string, key: string, out: *Vector<OwnxRelHit>) -> void {
+    entries: *Vector<OwnxRelEntry> = unwrap_or(map_get((*ctx).releases, name), no_entries())
+    if vec_len(entries) == 0 { return }
+    via: string = ownx_rel_shown(ctx, anchor, name)
+    for i in 0..vec_len(entries) {
+        entry: OwnxRelEntry = vec_get(entries, i)
+        if entry.slot >= 0 || (str_len(key) > 0 && !str_eq(entry.key, key)) { continue }
+        vec_push(out, OwnxRelHit { arg: -1, key: entry.key, path: entry.path, by: entry.by, kind: entry.kind, via: via, how: "value", is_maybe: true, runner: -1, runner_arg: -1 })
+    }
+}
+
+// A binding of the body that holds a lambda which releases what it captures
+func held_hits(ctx: *OwnoCtx, anchor: int64, key: string, out: *Vector<OwnxRelHit>) -> void {
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    if map_len(body.bound) == 0 || !map_has(body.values, key) { return }
+    targets: *Vector<string> = ownx_rel_targets(ctx, key)
+    for i in 0..vec_len(targets) {
+        target: string = vec_get(targets, i)
+        if starts_with(target, "lambda#") { capture_hits(ctx, anchor, target, "", out) }
+    }
+    vec_free(targets)
+    free(targets)
+}
