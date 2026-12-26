@@ -24,8 +24,9 @@
  *  a ternary, or a match points into what each arm's tail points into, a raw binding
  *  into what each value the walk saw bound or assigned to it pointed into, and any
  *  other call that hands back a raw pointer, a generic one passing its argument through
- *  among them, may point into anything it is handed, so each argument counts as read;
- *  any other argument is its own source
+ *  among them, may point into anything it is handed, so each argument counts as read,
+ *  and a call through a function value also reads the value called, a closure's
+ *  captures among what it reads; any other argument is its own source
  *  @params f - The walk
  *  @params argument - The argument
  *  @returns {*Vector<int64>} - The values the pointer may be read from, the argument itself among them for a name or a call */
@@ -45,7 +46,7 @@ func sources_into(f: *OwnoFlow, out: *Vector<int64>, id: int64, is_top: bool) ->
     shape: int64 = own_expr_shape(e.kind)
     // A binding given a raw pointer, a *void one among them, points where that pointer did
     if shape == xs_ident() { add_source(out, id); add_bound(f, out, id); return }
-    if !is_raw_value(ctx, id) { add_source(out, id); return }
+    if !owno_is_raw(ctx, id) { add_source(out, id); return }
     if e.kind == xk_ifexpr() || e.kind == xk_match() {
         for j in 0..branch_count(module, e) { sources_into(f, out, branch_tail_at(module, e, j), false) }
         return
@@ -60,8 +61,7 @@ func sources_into(f: *OwnoFlow, out: *Vector<int64>, id: int64, is_top: bool) ->
         return
     }
     // The pointer a call hands back is named by nothing the check follows, so the call views every value it reads
-    add_source(out, id)
-    for i in 0..e.c + 1 { sources_into(f, out, own_arg_for_param(env, id, i), false) }
+    call_reads(f, out, id)
 }
 
 // What an operand a pointer is unwrapped from reads: each argument of a call, or the operand
@@ -70,7 +70,16 @@ func operand_reads(f: *OwnoFlow, out: *Vector<int64>, id: int64) -> void {
     env: *OwnModeEnv = (*(*f).ctx).env
     e: ExprNode = vec_get((*(*env).ast).exprs, id)
     if own_expr_shape(e.kind) != xs_call() { sources_into(f, out, id, false); return }
+    call_reads(f, out, id)
+}
+
+// A call and each value it reads: its arguments, and for a call through a function
+// value the value called, since a closure may hand back a pointer into what it captured
+func call_reads(f: *OwnoFlow, out: *Vector<int64>, id: int64) -> void {
+    env: *OwnModeEnv = (*(*f).ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
     add_source(out, id)
+    if starts_with(own_callee_name(env, id), "fnvalue#") { sources_into(f, out, e.a, false) }
     for i in 0..e.c + 1 { sources_into(f, out, own_arg_for_param(env, id, i), false) }
 }
 
@@ -98,7 +107,7 @@ func add_source(out: *Vector<int64>, id: int64) -> void {
  *  @params value - The value bound or assigned
  *  @returns {void} - Updates the walk */
 export func owno_raw_note(f: *OwnoFlow, key: string, value: int64) -> void {
-    if str_len(key) == 0 || value < 0 || !is_raw_value((*f).ctx, value) { return }
+    if str_len(key) == 0 || value < 0 || !owno_is_raw((*f).ctx, value) { return }
     sources: *Vector<int64> = owno_raw_sources(f, value)
     if !map_has((*f).raw_sources, key) { map_put((*f).raw_sources, key, alloc(vec_new())) }
     match map_get((*f).raw_sources, key) {
@@ -124,7 +133,7 @@ export func owno_raw_copied_from(f: *OwnoFlow, key: string) -> *Vector<string> {
         Some(sources) => {
             for i in 0..vec_len(sources) {
                 source: int64 = vec_get(sources, i)
-                if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, source).kind) != xs_ident() || !is_raw_value(ctx, source) { continue }
+                if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, source).kind) != xs_ident() || !owno_is_raw(ctx, source) { continue }
                 name: string = unwrap_or(map_get((*(*ctx).env).idents, source), "")
                 if str_len(name) > 0 && !str_eq(name, key) && !has_name(out, name) { vec_push(out, name) }
             }
@@ -153,10 +162,15 @@ export func owno_unmoved(ctx: *OwnoCtx, id: int64) -> int64 {
     return owno_unmoved(ctx, inner)
 }
 
-// Whether a value is a raw pointer, by its type
-func is_raw_value(ctx: *OwnoCtx, id: int64) -> bool {
+/** Whether a value is a raw pointer, by its type, a *void among them, which the class
+ *  table reads as raw
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {bool} - Whether its type is of the raw class */
+export func owno_is_raw(ctx: *OwnoCtx, id: int64) -> bool {
     t: int64 = owno_ty(ctx, id)
-    return t >= 0 && ty_get((*(*(*ctx).env).ot).ty, t).kind == tyk_rawptr()
+    if t < 0 { return false }
+    return own_class((*(*ctx).env).ot, t) == oc_raw()
 }
 
 /** Whether a value reaches a task as a copy made at the call: a number, a bool, a
