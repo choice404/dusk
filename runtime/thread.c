@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #include "cool_fault.h"
+#include "handle_slots.h"
+#include "handle_tag.h"
+#include "sanitized.h"
 #include "thread_mask.h"
 
 extern void *cool_handle_alloc(int64_t size);
@@ -325,7 +328,15 @@ int64_t cool_atomic_cas(int64_t *p, int64_t expect, int64_t desired) {
    its last touch of the channel, is_freed is set once, and the storage is released
    once, by the thread that leaves is_freed set with bridges at zero, the free
    itself or the last helper out. mu is taken under no other runtime lock and no
-   lock is taken under it. */
+   lock is taken under it.
+
+   A channel is a slot of a pool, see handle_slots.h, and the handle dusk holds carries
+   the slot's generation, which moves on under mu at the free. Every operation takes mu
+   and compares before it reads anything else, so a handle to a freed channel faults
+   whatever the slot holds now and however the free raced it. mu and the two condition
+   variables are made with the slot and last as long as it does, so there is always a
+   lock to take; a helper works on the slot itself, which no new channel is given until
+   the last one has left. */
 typedef struct {
     pthread_mutex_t mu;
     pthread_cond_t not_full;
@@ -348,6 +359,40 @@ __attribute__((noreturn)) static void cool_thread_fatal(int cls, const char *tex
     cool_fault(cls, NULL, "%s", text);
 }
 
+static cool_slots cool_chan_slots = COOL_SLOTS_INIT(cool_chan);
+
+/* The channel h names, with its lock held. stale is the sentence for a handle whose
+   channel was freed. */
+static cool_chan *cool_chan_enter(void *h, const char *stale) {
+    if (!h) {
+        cool_thread_fatal(COOL_F_THREAD, "use of a channel that was never made; make one with chan_new");
+    }
+    cool_chan *c = (cool_chan *)cool_tag_ptr(h);
+    pthread_mutex_lock(&c->mu);
+    if (!cool_tag_is_current(h)) {
+        pthread_mutex_unlock(&c->mu);
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    return c;
+}
+
+/* The entry of every operation but the free. */
+static cool_chan *cool_chan_use(void *h) {
+    return cool_chan_enter(h, "use of a freed channel");
+}
+
+/* The lock and the condition variables of a fresh slot, on the monotonic clock. */
+static void cool_chan_init_sync(cool_chan *c) {
+    pthread_condattr_t ca;
+    if (pthread_mutex_init(&c->mu, NULL) != 0 || pthread_condattr_init(&ca) != 0
+        || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
+        || pthread_cond_init(&c->not_full, &ca) != 0
+        || pthread_cond_init(&c->not_empty, &ca) != 0) {
+        cool_thread_fatal(COOL_F_THREAD, "channel init failed");
+    }
+    pthread_condattr_destroy(&ca);
+}
+
 /* Creates a bounded channel. Exhaustion and a bad capacity are fatal, the
    same contract as the allocator, because a channel that cannot exist has no
    error path a fresh program could act on. */
@@ -361,14 +406,20 @@ void *cool_chan_new(int64_t elem_size, int64_t cap) {
     if (cap > INT64_MAX / elem_size) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
-    cool_chan *c = malloc(sizeof(cool_chan));
+    char *buf = malloc((size_t)(cap * elem_size));
+    if (!buf) {
+        cool_thread_fatal(COOL_F_OOM, "out of memory");
+    }
+    int isFresh = 0;
+    cool_chan *c = (cool_chan *)cool_slot_take(&cool_chan_slots, &isFresh);
     if (!c) {
+        free(buf);
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
-    c->buf = malloc((size_t)(cap * elem_size));
-    if (!c->buf) {
-        cool_thread_fatal(COOL_F_OOM, "out of memory");
+    if (isFresh) {
+        cool_chan_init_sync(c);
     }
+    c->buf = buf;
     c->elem_size = elem_size;
     c->cap = cap;
     c->len = 0;
@@ -377,23 +428,14 @@ void *cool_chan_new(int64_t elem_size, int64_t cap) {
     c->bridges = 0;
     c->closed = 0;
     c->is_freed = 0;
-    pthread_condattr_t ca;
-    if (pthread_mutex_init(&c->mu, NULL) != 0 || pthread_condattr_init(&ca) != 0
-        || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
-        || pthread_cond_init(&c->not_full, &ca) != 0
-        || pthread_cond_init(&c->not_empty, &ca) != 0) {
-        cool_thread_fatal(COOL_F_THREAD, "channel init failed");
-    }
-    pthread_condattr_destroy(&ca);
-    return c;
+    return cool_slot_handle(c);
 }
 
 /* Copies elem_size bytes in, blocking while the ring is full. Returns 0 on
    success and 1 when the channel is closed, whether it was closed before the
    call or while this sender slept. */
 int64_t cool_chan_send(void *ch, void *elem) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     while (c->len == c->cap && !c->closed) {
         c->waiters++;
         pthread_cond_wait(&c->not_full, &c->mu);
@@ -415,8 +457,7 @@ int64_t cool_chan_send(void *ch, void *elem) {
    on success and 1 when the channel is closed and drained, in which case the
    out buffer is zeroed so the caller never reads stale bytes. */
 int64_t cool_chan_recv(void *ch, void *out) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     while (c->len == 0 && !c->closed) {
         c->waiters++;
         pthread_cond_wait(&c->not_empty, &c->mu);
@@ -438,8 +479,7 @@ int64_t cool_chan_recv(void *ch, void *out) {
 /* Non blocking send. Returns 0 on success, 1 when the channel is closed, and
    2 when the ring is full, without ever sleeping. */
 int64_t cool_chan_try_send(void *ch, void *elem) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     if (c->closed) {
         pthread_mutex_unlock(&c->mu);
         return 1;
@@ -460,8 +500,7 @@ int64_t cool_chan_try_send(void *ch, void *elem) {
    and drained, and 2 when it is merely empty, zeroing the out buffer on both
    non success paths so the caller never reads stale bytes. */
 int64_t cool_chan_try_recv(void *ch, void *out) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     if (c->len == 0) {
         int64_t rc = c->closed ? 1 : 2;
         memset(out, 0, (size_t)c->elem_size);
@@ -481,7 +520,6 @@ int64_t cool_chan_try_recv(void *ch, void *out) {
    stretch or shrink the wait. Returns 0 on success, 1 when closed and
    drained, 2 on timeout, zeroing the out buffer on both failure paths. */
 int64_t cool_chan_recv_timeout(void *ch, void *out, int64_t ms) {
-    cool_chan *c = (cool_chan *)ch;
     if (ms < 0) {
         ms = 0;
     }
@@ -493,7 +531,7 @@ int64_t cool_chan_recv_timeout(void *ch, void *out, int64_t ms) {
         deadline.tv_sec += 1;
         deadline.tv_nsec -= 1000000000L;
     }
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     while (c->len == 0 && !c->closed) {
         c->waiters++;
         int rc = pthread_cond_timedwait(&c->not_empty, &c->mu, &deadline);
@@ -520,27 +558,25 @@ int64_t cool_chan_recv_timeout(void *ch, void *out, int64_t ms) {
 /* Closes the channel and wakes every blocked sender and receiver. Idempotent,
    so racing closers are harmless. Buffered elements stay receivable. */
 void cool_chan_close(void *ch) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_use(ch);
     c->closed = 1;
     pthread_cond_broadcast(&c->not_full);
     pthread_cond_broadcast(&c->not_empty);
     pthread_mutex_unlock(&c->mu);
 }
 
-/* Gives up mu, which the caller holds, and releases the storage when the channel is
-   freed and no helper is left in it. The caller touches the channel no more. */
+/* Gives up mu, which the caller holds, and when the channel is freed and no helper is
+   left in it, releases the ring and parks the slot for the next channel. The caller
+   touches the channel no more. */
 static void cool_chan_leave(cool_chan *c) {
     int is_last = c->is_freed && c->bridges == 0;
     pthread_mutex_unlock(&c->mu);
     if (!is_last) {
         return;
     }
-    pthread_cond_destroy(&c->not_full);
-    pthread_cond_destroy(&c->not_empty);
-    pthread_mutex_destroy(&c->mu);
     free(c->buf);
-    free(c);
+    c->buf = NULL;
+    cool_slot_give(&cool_chan_slots, c);
 }
 
 /* The awaitable channel receive bridge. A blocking bounded channel receive is
@@ -630,18 +666,17 @@ static void *cool_chan_recv_bridge_main(void *arg) {
    parked yet at that point since the handle has not been returned, so the
    drop-then-complete order cannot false-fire the deadlock gate. */
 void *cool_chan_recv_future(void *ch, int64_t elem_size) {
-    cool_chan *c = (cool_chan *)ch;
     void *fut = cool_future_new(elem_size);
     int64_t gen = cool_future_gen(fut);
     cool_recv_bridge *b = malloc(sizeof *b);
     if (!b) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
+    cool_chan *c = cool_chan_use(ch);
     b->ch = c;
     b->fut = fut;
     b->gen = gen;
     b->elem_size = elem_size;
-    pthread_mutex_lock(&c->mu);
     c->bridges++;
     pthread_mutex_unlock(&c->mu);
     // Raised before the create so the count can never dip below the number of
@@ -755,11 +790,70 @@ void *cool_net_resolve_future(void *host, int64_t port) {
    fault contract the rest of the runtime keeps. The mutex is the error
    checking kind, so relocking by the holder and unlocking by a non holder,
    both undefined in the default pthread flavor, abort with a message instead.
-   Condvars run on CLOCK_MONOTONIC like the channel's, ready for timed waits. */
+   Condvars run on CLOCK_MONOTONIC like the channel's, ready for timed waits.
+
+   Each is a slot of a pool, see handle_slots.h, and the handle dusk holds carries the
+   slot's generation, so an operation through a handle whose mutex or condvar was freed
+   faults by name even when a new one holds the slot. The pthread object is made with
+   the slot and lasts as long as it does, so an operation that races a free always has a
+   live lock to take and a live condvar to signal, and the generation decides.
+
+   A --sanitize=thread build makes the pthread mutex again for each tenant instead.
+   Thread sanitizer keeps the order locks are taken in by address, and would read two
+   mutexes that held one slot in turn as one lock taken in both orders. There a freed
+   slot rests, its lock still live, until COOL_MUTEX_REST more are freed, and only then
+   is the lock destroyed and the slot parked, so an operation that races the free meets
+   a live lock and the runtime's fault there too. */
+static cool_slots cool_mutex_slots = COOL_SLOTS_INIT(pthread_mutex_t);
+
+#ifdef COOL_TSAN
+#define COOL_MUTEX_REST 16384
+#define COOL_MUTEX_PER_TENANT 1
+static pthread_mutex_t cool_mutex_rest_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t *cool_mutex_rest[COOL_MUTEX_REST];
+static int64_t cool_mutex_rest_at = 0;
+
+/* Rests a freed mutex, and parks the slot that has rested longest in its place. */
+static void cool_mutex_park(pthread_mutex_t *mu) {
+    pthread_mutex_lock(&cool_mutex_rest_mu);
+    pthread_mutex_t *rested = cool_mutex_rest[cool_mutex_rest_at];
+    cool_mutex_rest[cool_mutex_rest_at] = mu;
+    cool_mutex_rest_at = (cool_mutex_rest_at + 1) % COOL_MUTEX_REST;
+    pthread_mutex_unlock(&cool_mutex_rest_mu);
+    if (rested) {
+        // Taken once more, so the destroy comes after a stale lock's own unlock
+        if (pthread_mutex_trylock(rested) == 0) {
+            pthread_mutex_unlock(rested);
+        }
+        pthread_mutex_destroy(rested);
+        cool_slot_give(&cool_mutex_slots, rested);
+    }
+}
+#else
+#define COOL_MUTEX_PER_TENANT 0
+
+static void cool_mutex_park(pthread_mutex_t *mu) {
+    cool_slot_give(&cool_mutex_slots, mu);
+}
+#endif
+
+/* The mutex h names, or the fault stale names for a handle that is null or whose
+   mutex was freed. */
+static pthread_mutex_t *cool_mutex_of(void *h, const char *stale) {
+    if (!h || !cool_tag_is_current(h)) {
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    return (pthread_mutex_t *)cool_tag_ptr(h);
+}
+
 void *cool_mutex_new(void) {
-    pthread_mutex_t *m = malloc(sizeof(pthread_mutex_t));
+    int isFresh = 0;
+    pthread_mutex_t *m = (pthread_mutex_t *)cool_slot_take(&cool_mutex_slots, &isFresh);
     if (!m) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
+    }
+    if (!isFresh && !COOL_MUTEX_PER_TENANT) {
+        return cool_slot_handle(m);
     }
     pthread_mutexattr_t ma;
     if (pthread_mutexattr_init(&ma) != 0
@@ -768,25 +862,34 @@ void *cool_mutex_new(void) {
         cool_thread_fatal(COOL_F_THREAD, "mutex init failed");
     }
     pthread_mutexattr_destroy(&ma);
-    return m;
+    return cool_slot_handle(m);
 }
 
 /* Each fault names the actual misuse. The error checking kind reports the
-   canonical codes for a relock and a foreign unlock; anything else, EINVAL
-   from a destroyed mutex above all, means the handle itself is dead, which is
-   the double free and use after free family, named as such. */
-void cool_mutex_lock(void *m) {
-    int rc = pthread_mutex_lock((pthread_mutex_t *)m);
+   canonical codes for a relock and a foreign unlock; a generation that moved on,
+   or any other code, means the handle itself is dead, which is the double free
+   and use after free family, named as such. The generation is
+   compared before the lock, so a stale handle never waits on the slot's next
+   tenant, and again once it is held: a free takes the lock to move the
+   generation on, so the second answer cannot change under the holder. */
+void cool_mutex_lock(void *h) {
+    static const char stale[] = "lock of an invalid or freed mutex";
+    pthread_mutex_t *m = cool_mutex_of(h, stale);
+    int rc = pthread_mutex_lock(m);
     if (rc == EDEADLK) {
         cool_thread_fatal(COOL_F_THREAD, "mutex relocked by the thread that holds it");
     }
     if (rc != 0) {
-        cool_thread_fatal(COOL_F_THREAD, "lock of an invalid or freed mutex");
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    if (!cool_tag_is_current(h)) {
+        pthread_mutex_unlock(m);
+        cool_thread_fatal(COOL_F_THREAD, stale);
     }
 }
 
-void cool_mutex_unlock(void *m) {
-    int rc = pthread_mutex_unlock((pthread_mutex_t *)m);
+void cool_mutex_unlock(void *h) {
+    int rc = pthread_mutex_unlock(cool_mutex_of(h, "unlock of an invalid or freed mutex"));
     if (rc == EPERM) {
         cool_thread_fatal(COOL_F_THREAD, "mutex unlocked by a thread that does not hold it");
     }
@@ -797,36 +900,59 @@ void cool_mutex_unlock(void *m) {
 
 /* Frees the mutex. A trylock probe catches a live holder, including this
    thread, and aborts rather than destroying a lock someone sits inside. A
-   probe code outside busy and deadlock means the handle is already dead,
-   which is the double free, named as such. */
-void cool_mutex_free(void *m) {
-    pthread_mutex_t *mu = (pthread_mutex_t *)m;
+   stale handle, or a probe code outside busy and deadlock, is the double free,
+   named as such. The generation moves on while the probe holds the lock, so of
+   two frees that race one ends the mutex and the other faults. */
+void cool_mutex_free(void *h) {
+    static const char stale[] = "free of an invalid or freed mutex";
+    pthread_mutex_t *mu = cool_mutex_of(h, stale);
     int rc = pthread_mutex_trylock(mu);
     if (rc == EBUSY || rc == EDEADLK) {
         cool_thread_fatal(COOL_F_THREAD, "mutex freed while held");
     }
     if (rc != 0) {
-        cool_thread_fatal(COOL_F_THREAD, "free of an invalid or freed mutex");
+        cool_thread_fatal(COOL_F_THREAD, stale);
     }
+    int isEnded = cool_slot_end(h);
     pthread_mutex_unlock(mu);
-    pthread_mutex_destroy(mu);
-    free(mu);
+    if (!isEnded) {
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    cool_mutex_park(mu);
 }
 
 /* The condvar record carries a waiter count beside the pthread object, so
    freeing a condvar someone waits on faults by name, the channel's contract,
-   instead of hanging inside a destroy that quiesces forever. */
+   instead of leaving that thread asleep for good. */
 typedef struct {
     pthread_cond_t cv;
     int64_t waiters;
 } cool_cond;
 
+static cool_slots cool_cond_slots = COOL_SLOTS_INIT(cool_cond);
+
+/* The condvar h names, or the fault stale names for a handle whose condvar was
+   freed. */
+static cool_cond *cool_cond_of(void *h, const char *stale) {
+    if (!h) {
+        cool_thread_fatal(COOL_F_THREAD, "use of a condvar that was never made; make one with cond_new");
+    }
+    if (!cool_tag_is_current(h)) {
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    return (cool_cond *)cool_tag_ptr(h);
+}
+
 void *cool_cond_new(void) {
-    cool_cond *c = malloc(sizeof(cool_cond));
+    int isFresh = 0;
+    cool_cond *c = (cool_cond *)cool_slot_take(&cool_cond_slots, &isFresh);
     if (!c) {
         cool_thread_fatal(COOL_F_OOM, "out of memory");
     }
-    c->waiters = 0;
+    if (!isFresh) {
+        return cool_slot_handle(c);
+    }
+    __atomic_store_n(&c->waiters, 0, __ATOMIC_SEQ_CST);
     pthread_condattr_t ca;
     if (pthread_condattr_init(&ca) != 0
         || pthread_condattr_setclock(&ca, CLOCK_MONOTONIC) != 0
@@ -834,42 +960,72 @@ void *cool_cond_new(void) {
         cool_thread_fatal(COOL_F_THREAD, "condvar init failed");
     }
     pthread_condattr_destroy(&ca);
-    return c;
+    return cool_slot_handle(c);
 }
 
 /* Waits on the condvar, releasing and reacquiring the mutex around the sleep.
    The caller must hold the mutex; a violation aborts by name. The waiter
    count rises before the mutex is released inside the wait, so a thread that
    acquires the mutex afterward observes the waiter. Wakeups can be spurious,
-   so callers loop on their predicate. */
+   so callers loop on their predicate.
+
+   The condvar's generation is compared again once the waiter is counted. A free
+   moves the generation on and then reads the count, so of a wait and a free that
+   race at least one sees the other and faults. The mutex is given up for the
+   sleep, so its handle is compared again after it: one freed meanwhile is a fault
+   and not a return holding the slot's next tenant. */
 void cool_cond_wait(void *cv, void *m) {
-    cool_cond *c = (cool_cond *)cv;
+    static const char staleCond[] = "use of a freed condvar";
+    static const char staleMutex[] = "condvar wait on an invalid or freed mutex";
+    cool_cond *c = cool_cond_of(cv, staleCond);
+    pthread_mutex_t *mu = cool_mutex_of(m, staleMutex);
     __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
-    int rc = pthread_cond_wait(&c->cv, (pthread_mutex_t *)m);
+    if (!cool_tag_is_current(cv)) {
+        __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
+        cool_thread_fatal(COOL_F_THREAD, staleCond);
+    }
+    int rc = pthread_cond_wait(&c->cv, mu);
     __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
-    if (rc != 0) {
+    if (rc == EPERM) {
         cool_thread_fatal(COOL_F_THREAD, "condvar wait without holding the mutex");
+    }
+    if (rc != 0) {
+        cool_thread_fatal(COOL_F_THREAD, staleMutex);
+    }
+    if (!cool_tag_is_current(m)) {
+        pthread_mutex_unlock(mu);
+        cool_thread_fatal(COOL_F_THREAD, staleMutex);
     }
 }
 
 void cool_cond_signal(void *cv) {
-    pthread_cond_signal(&((cool_cond *)cv)->cv);
+    pthread_cond_signal(&cool_cond_of(cv, "use of a freed condvar")->cv);
 }
 
 void cool_cond_broadcast(void *cv) {
-    pthread_cond_broadcast(&((cool_cond *)cv)->cv);
+    pthread_cond_broadcast(&cool_cond_of(cv, "use of a freed condvar")->cv);
 }
 
 /* Frees the condvar. Freeing while a thread waits on it is fatal, caught
-   best effort through the waiter count, since glibc's destroy would block
-   forever waiting for the waiter to leave and no signal is coming. */
+   through the waiter count, since no signal could reach that thread again.
+   The count is read before the generation moves on, so the fault leaves the
+   condvar whole for the hook, and once more after it, for a wait that raced
+   the first read. A count of 0 says every waiter has left pthread_cond_wait,
+   so the slot's condvar is ready for its next tenant as it stands. */
 void cool_cond_free(void *cv) {
-    cool_cond *c = (cool_cond *)cv;
+    static const char stale[] = "condvar freed twice";
+    static const char waited[] = "condvar freed while threads wait on it";
+    cool_cond *c = cool_cond_of(cv, stale);
     if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) != 0) {
-        cool_thread_fatal(COOL_F_THREAD, "condvar freed while threads wait on it");
+        cool_thread_fatal(COOL_F_THREAD, waited);
     }
-    pthread_cond_destroy(&c->cv);
-    free(c);
+    if (!cool_slot_end(cv)) {
+        cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) != 0) {
+        cool_thread_fatal(COOL_F_THREAD, waited);
+    }
+    cool_slot_give(&cool_cond_slots, c);
 }
 
 /* Frees the channel. Freeing while a thread is blocked inside a send or recv
@@ -877,19 +1033,17 @@ void cool_cond_free(void *cv) {
    is close, then join every thread that touches the channel, then free. An
    awaitable receive still outstanding is no such thread: its helper is woken, its
    future completes with an element still buffered or, when none is left, with an
-   error, and the storage lives until the helper has left.
-   A second free that arrives while a helper still holds the storage is fatal. */
+   error, and the storage lives until the helper has left. The generation moves on
+   here all the same, so from this free on every handle to the channel is stale and a
+   second free is fatal, whether a helper still holds the storage or a new channel
+   does. */
 void cool_chan_free(void *ch) {
-    cool_chan *c = (cool_chan *)ch;
-    pthread_mutex_lock(&c->mu);
+    cool_chan *c = cool_chan_enter(ch, "channel freed twice");
     if (c->waiters > 0) {
         pthread_mutex_unlock(&c->mu);
         cool_thread_fatal(COOL_F_THREAD, "channel freed while threads wait on it");
     }
-    if (c->is_freed) {
-        pthread_mutex_unlock(&c->mu);
-        cool_thread_fatal(COOL_F_THREAD, "channel freed twice");
-    }
+    cool_slot_end(ch);
     c->is_freed = 1;
     c->closed = 1;
     pthread_cond_broadcast(&c->not_empty);

@@ -25,30 +25,10 @@
 
 #include "cool_fault.h"
 #include "ctext.h"
+#include "handle_table.h"
+#include "handle_tag.h"
+#include "sanitized.h"
 #include "stdc.h"
-
-
-/* AddressSanitizer's own sign that it instruments this file, which turns the
-   generational heap's real free on, see heap_asan.h. No -D is needed, so a hand
-   build under the sanitizer gets the same heap the driver's does. */
-#if defined(__SANITIZE_ADDRESS__)
-#define COOL_ASAN 1
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define COOL_ASAN 1
-#endif
-#endif
-
-/* ThreadSanitizer's sign, which keeps the parking heap but turns the release
-   entries' registry test on, as AddressSanitizer and --heap-sites do, see
-   heap_registry.h. */
-#if defined(__SANITIZE_THREAD__)
-#define COOL_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define COOL_TSAN 1
-#endif
-#endif
 
 static pthread_mutex_t cool_heap_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -601,11 +581,13 @@ static void cool_gen_free_locked(void *p, const char *loc) {
    is the same named fault in all three:
 
      1. null frees nothing;
-     2. an address in the program image is a literal or other constant;
-     3. an address off the payload boundary points into the middle of a block;
-     4. a collected address belongs to the collector, and its free is a no op;
-     5. a size word with the static bit is a constant the runtime minted;
-     6. then the free proper, the sanitizer's gate and prefix reads included.
+     2. an address that carries a generation is the handle of a channel, a mutex, or
+        a condvar, see handle_tag.h, and never the heap's to free;
+     3. an address in the program image is a literal or other constant;
+     4. an address off the payload boundary points into the middle of a block;
+     5. a collected address belongs to the collector, and its free is a no op;
+     6. a size word with the static bit is a constant the runtime minted;
+     7. then the free proper, the sanitizer's gate and prefix reads included.
 
    The collected test reads no header, by address range alone, and comes before
    the static test since a collected block's word sixteen bytes ahead is the
@@ -615,6 +597,11 @@ void cool_gen_free_at(void *p, const char *loc) {
     if (!p) {
         return;
     }
+#ifdef COOL_HANDLE_TAGGED
+    if (cool_tag_of(p) != 0) {
+        cool_fault(COOL_F_BAD_FREE, loc, "free of a channel, mutex, or condvar handle; use its own free function");
+    }
+#endif
     // A string literal or other constant has no header in front of it, so the
     // retire below would read a size and bump a generation in read only memory.
     if (cool_in_image(p)) {
@@ -1006,7 +993,7 @@ int64_t cool_is_file(const char *path) {
    sema layer), so a dusk wrapper has no way to test a returned *void or
    *raw T against NULL the way C would. Any shim that can fail hands the
    failure back through a separate int64 status instead of a nullable
-   pointer: cool_dir_open's DIR* rides home as the bit pattern in an int64
+   pointer: cool_dir_open's stream rides home as a handle in an int64
    out-param, and cool_dir_next fills a caller-supplied buffer and returns a
    byte length, rather than returning a possibly-NULL char*. */
 
@@ -1027,21 +1014,70 @@ int64_t cool_stat(const char *path, int64_t *out_size, int64_t *out_mode, int64_
     return 0;
 }
 
-/* Opens a directory stream and hands the DIR* back through out_handle as its
-   raw bit pattern, an opaque int64 token good only for cool_dir_next and
-   cool_dir_close to cast back; see the note above for why a nullable
-   pointer return will not do. Returns 0 on success or -1 on failure with
+/* An open directory stream. The program holds a handle to it, see handle_table.h, and
+   never the DIR* itself, so a copy of a Dir kept past the close, or one rebuilt from
+   its field, names no entry whatever stream the C library puts at that address next.
+   readers counts the reads in progress on it. */
+typedef struct {
+    DIR *d;
+    int64_t readers;
+} cool_dir_entry;
+
+static cool_htab cool_dirs = COOL_HTAB_INIT(cool_dir_entry);
+
+/* The entry handle names, with the table's lock held. A handle that names none, one
+   closed before above all, is a fault: a read would answer the end of the stream, a
+   listing cut short with no word of it, and dir_next has no error to answer. */
+static cool_dir_entry *cool_dir_entry_locked(int64_t handle) {
+    cool_dir_entry *e = (cool_dir_entry *)cool_ht_get_locked(&cool_dirs, handle);
+    if (!e) {
+        cool_ht_unlock(&cool_dirs);
+        cool_fault(COOL_F_STALE, NULL, "use of a closed directory stream");
+    }
+    return e;
+}
+
+/* Opens a directory stream and hands its handle back through out_handle, an opaque
+   int64 good only for cool_dir_next and cool_dir_close; see the note above for why a
+   nullable pointer return will not do. Returns 0 on success or -1 on failure with
    errno set, and out_handle is only meaningful on the success path. */
 int64_t cool_dir_open(const char *path, int64_t *out_handle) {
-    DIR *d = opendir(path);
-    if (!d) {
+    cool_dir_entry e = { opendir(path), 0 };
+    if (!e.d) {
         return -1;
     }
-    *out_handle = (int64_t)(intptr_t)d;
+    cool_ht_lock(&cool_dirs);
+    int64_t handle = cool_ht_add_locked(&cool_dirs, &e);
+    cool_ht_unlock(&cool_dirs);
+    if (handle == 0) {
+        closedir(e.d);
+        errno = ENOMEM;
+        return -1;
+    }
+    *out_handle = handle;
     return 0;
 }
 
-/* Reads the next entry of the stream named by handle_bits into buf, a
+/* One readdir on the stream the handle names. The read is counted and made with the
+   table unlocked, so a slow directory holds up no other stream, and a close that
+   meets the count faults rather than free the stream under it. */
+static struct dirent *cool_dir_read(int64_t handle) {
+    cool_ht_lock(&cool_dirs);
+    cool_dir_entry *e = cool_dir_entry_locked(handle);
+    DIR *d = e->d;
+    e->readers += 1;
+    cool_ht_unlock(&cool_dirs);
+    errno = 0;
+    struct dirent *ent = readdir(d);
+    int code = errno;
+    cool_ht_lock(&cool_dirs);
+    cool_dir_entry_locked(handle)->readers -= 1;
+    cool_ht_unlock(&cool_dirs);
+    errno = code;
+    return ent;
+}
+
+/* Reads the next entry of the stream named by handle into buf, a
    caller supplied buffer of at least cap bytes, and returns the NUL
    excluded byte length written. A name longer than cap - 1 bytes is
    truncated to fit; cap is expected sized well past NAME_MAX so this never
@@ -1051,15 +1087,13 @@ int64_t cool_dir_open(const char *path, int64_t *out_handle) {
    shim clears errno before the call and checks it after, same as
    cool_dir_next's caller would have to if this were left to dusk itself. The zero
    handle an open that failed leaves its caller names no stream, so it answers the
-   read error with errno EINVAL, where readdir would read through a null DIR*. */
-int64_t cool_dir_next(int64_t handle_bits, char *buf, int64_t cap) {
-    DIR *d = (DIR *)(intptr_t)handle_bits;
-    if (!d) {
+   read error with errno EINVAL, and a closed stream's handle is a fault. */
+int64_t cool_dir_next(int64_t handle, char *buf, int64_t cap) {
+    if (handle == 0) {
         errno = EINVAL;
         return -2;
     }
-    errno = 0;
-    struct dirent *ent = readdir(d);
+    struct dirent *ent = cool_dir_read(handle);
     if (!ent) {
         return errno != 0 ? -2 : -1;
     }
@@ -1076,13 +1110,22 @@ int64_t cool_dir_next(int64_t handle_bits, char *buf, int64_t cap) {
 
 /* Closes a directory stream opened by cool_dir_open. 0 on success, -1 on
    failure with errno set, EINVAL for the zero handle, which only some C libraries'
-   closedir refuses on its own. */
-int64_t cool_dir_close(int64_t handle_bits) {
-    DIR *d = (DIR *)(intptr_t)handle_bits;
-    if (!d) {
+   closedir refuses on its own. A second close, through any copy of the handle, is a
+   fault, and so is a close while another thread reads the stream. */
+int64_t cool_dir_close(int64_t handle) {
+    if (handle == 0) {
         errno = EINVAL;
         return -1;
     }
+    cool_ht_lock(&cool_dirs);
+    cool_dir_entry *e = cool_dir_entry_locked(handle);
+    if (e->readers != 0) {
+        cool_ht_unlock(&cool_dirs);
+        cool_fault(COOL_F_STALE, NULL, "directory stream closed while a thread reads it");
+    }
+    DIR *d = e->d;
+    cool_ht_drop_locked(&cool_dirs, handle);
+    cool_ht_unlock(&cool_dirs);
     if (closedir(d) != 0) {
         return -1;
     }
