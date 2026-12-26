@@ -1504,7 +1504,7 @@ Every descriptor `open_file` opens is close on exec, as `read_file` and `write_f
 | `file_stat(path: string) -> (FileStat, error)`              | `size`, `mode`, and `mtime` (seconds since the epoch, UTC).         |
 | `dir_open(path: string) -> (Dir, error)`                    | Opens `path` for directory iteration.                              |
 | `dir_next(d: Dir) -> (string, bool)`                        | The next entry's bare name, skipping `.` and `..`; `false` once the stream is exhausted, and at once for the `Dir` of an open that failed. |
-| `dir_close(d: Dir) -> error`                                | Closes a directory stream.                                         |
+| `dir_close(d: Dir) -> error`                                | Closes a directory stream. A read or a second close after it is fatal by name. |
 | `path_join(dir: string, name: string) -> string`            | Joins with a single `/`, collapsing any trailing separators on `dir`. |
 | `path_dirname(p: string) -> string`                         | Everything up to the last `/`, or `"."` when there is none.        |
 | `path_basename(p: string) -> string`                        | Everything after the last `/`, or the whole string.                |
@@ -1532,7 +1532,7 @@ while going {
 dir_close(d)
 ```
 
-`file_stat` and directory iteration are C runtime shims rather than a direct binding, since `struct stat` and `DIR` are C layouts dusk never reads; `FileStat` carries `size`, `mode`, and `mtime` as plain `int64` fields, never the raw `struct stat` layout. `Dir.h` is an opaque token, the directory stream's own pointer as a bit pattern `int64`, meaningful only to `dir_next` and `dir_close`; it is an `int64` rather than a `*void` because `==` on any pointer type is rejected outright, so a wrapper holding a `*void` would have no way to test a failed open against NULL the way a C caller tests `opendir`'s own return, and every call here that can fail reports it through a separate status value instead. `path_dirname`, `path_basename`, and `file_stat` carry the `path_`/`file_` prefix, unlike the rest of this module's wrappers, because dusk links every exported top level function under its bare, unmangled name, and libc already owns `stat(2)`, `dirname(3)`, and `basename(3)`; a bare `stat` export would resolve a call meant for libc's own `stat` to this module's definition instead.
+`file_stat` and directory iteration are C runtime shims rather than a direct binding, since `struct stat` and `DIR` are C layouts dusk never reads; `FileStat` carries `size`, `mode`, and `mtime` as plain `int64` fields, never the raw `struct stat` layout. `Dir.h` is an opaque token, a handle into the runtime's table of open streams, meaningful only to `dir_next` and `dir_close`; it is an `int64` rather than a `*void` because `==` on any pointer type is rejected outright, so a wrapper holding a `*void` would have no way to test a failed open against NULL the way a C caller tests `opendir`'s own return, and every call here that can fail reports it through a separate status value instead. `path_dirname`, `path_basename`, and `file_stat` carry the `path_`/`file_` prefix, unlike the rest of this module's wrappers, because dusk links every exported top level function under its bare, unmangled name, and libc already owns `stat(2)`, `dirname(3)`, and `basename(3)`; a bare `stat` export would resolve a call meant for libc's own `stat` to this module's definition instead.
 
 ## std.time
 
@@ -2013,7 +2013,7 @@ defer unlock(m)
 balance[0] = balance[0] + 1
 ```
 
-The mutex is the error checking kind, so relocking by the holder, unlocking by a non holder, and freeing a held mutex all fault by name instead of hanging or corrupting. An `unlock` happens before the next `lock` of the same mutex, which is the ordering that makes the guarded memory safe to touch. `cond_wait` requires the caller to hold the mutex and wakeups can be spurious, so always wait inside a loop that rechecks the predicate.
+The mutex is the error checking kind, so relocking by the holder, unlocking by a non holder, and freeing a held mutex all fault by name instead of hanging or corrupting. An `unlock` happens before the next `lock` of the same mutex, which is the ordering that makes the guarded memory safe to touch. `cond_wait` requires the caller to hold the mutex and wakeups can be spurious, so always wait inside a loop that rechecks the predicate. Since 2.0.0 any use of a mutex or a condition variable after its free, through any copy of the handle, is fatal by name even once a new one took the same memory, `lock of an invalid or freed mutex` or `use of a freed condvar`.
 
 ```text
 lock(m)
@@ -2053,7 +2053,7 @@ total := atomic_load(counter)
 atomic_free(counter)
 ```
 
-The atomics order the accesses they mediate, so a counter touched only through this surface is race free. Exhaustion at `atomic_new` is fatal, the allocator's contract, and freeing the word while any thread still touches it is fatal too, so free after the last join.
+The atomics order the accesses they mediate, so a counter touched only through this surface is race free. Exhaustion at `atomic_new` is fatal, the allocator's contract, so free after the last join: since 2.0.0 any use after the free, on any thread and through any copy of the handle, is fatal by name, `use of a freed atomic`, and a second free is `double free`. The word `p` holds is the runtime's, the counter's address with its generation, and not an address to read through.
 
 ## std.concurrent.channel
 
@@ -2091,7 +2091,7 @@ chan_free(jobs)
 
 `chan_new` sizes the element from the binding annotation, the same rule `alloc` uses, so a bare `jobs := chan_new(8)` cannot pin `T` and is a compile error. A capacity below one or exhausted memory is fatal rather than an error. The refusals read differently by wording: `send on a closed channel`, `channel is full`, `receive on a closed, drained channel`, `channel is empty`, and `receive timed out`, and the value beside any receive error is the zero pattern for `T`. A value crosses by copy, so hand a managed pointer over with `chan_send(c, move(p))` and let the receiver own it; a moved value refused by a closed channel never entered the ring and its record leaks, so finish sending before anyone closes. Managed pointers still buffered at `chan_free` are dropped as raw bytes and leak, so drain before freeing when elements own heap records. An element type containing a slice, a closure, or an interface value is rejected at compile time, since each may view the sending frame.
 
-`chan_recv_async` is the bridge to the event loop: a detached helper blocks in the same receive off thread and completes a loop future when a value or the drained close arrives, so `await`ing it yields exactly the pair `chan_recv` would return. Import `std.async.future` for the `Future<T>` it hands back, and pin the element with the binding annotation, `f: Future<int64> = chan_recv_async(c)`. The helper cannot be joined, so since 2.0.0 a `chan_free` while the receive is outstanding completes the future rather than losing it: each value sent before the free goes to one outstanding receive, however the threads interleave, a receive left without one gets the zero pattern beside `receive on a freed channel`, and the ring lives until the last helper has left it. A value no outstanding receive is left to take is dropped.
+`chan_recv_async` is the bridge to the event loop: a detached helper blocks in the same receive off thread and completes a loop future when a value or the drained close arrives, so `await`ing it yields exactly the pair `chan_recv` would return. Import `std.async.future` for the `Future<T>` it hands back, and pin the element with the binding annotation, `f: Future<int64> = chan_recv_async(c)`. The helper cannot be joined, so since 2.0.0 a `chan_free` while the receive is outstanding completes the future rather than losing it: each value sent before the free goes to one outstanding receive, however the threads interleave, a receive left without one gets the zero pattern beside `receive on a freed channel`, and the ring lives until the last helper has left it. A value no outstanding receive is left to take is dropped. Any other operation on a channel after its free, through any copy of the handle, is fatal by name, `use of a freed channel`, and a second free is `channel freed twice`.
 
 ## std.concurrent.pool
 

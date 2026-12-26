@@ -54,6 +54,8 @@ Generations still move. Every block takes its first generation from one process 
 
 The runtime's own records stay on the parking path in this build too: the record behind a future and the join record of a spawned thread. A completion that arrives after the awaiter consumed the future, and a second `join`, are defined behavior that reads the retired record's generation, so a record must stay mapped. `examples/asan_late_complete_ok.dusk` runs clean and prints `future already completed`, and `examples/doublejoin.dusk` still faults by name.
 
+An atomic, a mutex, a condvar, and a channel are kept as well, since their handles carry a generation that is compared on every operation, and a handle outlives its object. So an operation on one after its free is the fault a plain build raises, `fatal: use of a freed atomic`, and no `heap-use-after-free`, `examples/handle_atomic_freed.dusk`. A channel's ring is a plain `malloc` and `free`, which the sanitizer watches.
+
 The collector scans the heap's blocks as roots with no lock held. Under `address` a real free waits for a scan in progress, and the scan itself is left uninstrumented, since it reads stack redzones and the bytes of blocks other threads write by design. The runtime takes its locks in one order, the collector's, then the one a free waits on, then the heap's, so a free and a scan never wait on each other in a cycle.
 
 `std.memory.heap` reads the same counters in every build. Under `address` the held bytes drop with every free, since a freed block leaves the heap.
@@ -91,6 +93,8 @@ done
 A clean pass prints the program's output twenty times with no `WARNING: ThreadSanitizer` and exit code 0 every time.
 
 Before 2.0.0 this page was a hand recipe that compiled a program's emitted IR beside the runtime's C files under `clang -fsanitize=thread`. The IR carried no `sanitize_thread` attribute, so clang instrumented only function entry and exit in it, and every ThreadSanitizer run on record before 2.0.0, the reactor, the pool, the stress programs, and the collector among them, checked the C runtime's accesses and never one a dusk function made.
+
+The runtime keeps the memory of a freed mutex for the next one, and ThreadSanitizer keeps the order locks are taken in by address, so this build destroys the lock of a freed mutex and makes it again before a new mutex takes the memory. Two mutexes that held one place in turn are then two locks to the sanitizer, and taking them in both orders is no `lock-order-inversion`, `examples/handle_lock_order_ok.dusk`. An operation on a mutex, a condvar, a channel, or an atomic that races its free on another thread is the runtime's named fault here as in a plain build, `examples/handle_free_race.dusk`.
 
 ## The address space
 
