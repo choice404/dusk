@@ -41,7 +41,7 @@
  *  @returns {void} - Reports the first such place as a boundary refusal */
 export func owno_shared_returns(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>) -> void {
     if (*ctx).node.lambda_id >= 0 || !owno_body_is_manual(ctx) { return }
-    s: *OwnoShare = alloc(OwnoShare { places: alloc(map_new()), src: owno_sources(ctx, events), paths: alloc(map_new()), lambda_params: owno_lambda_params((*(*ctx).env).ast, events), varies: alloc(map_new()), active: alloc(map_new()), walked: 0, cut_at: -1 })
+    s: *OwnoShare = alloc(OwnoShare { places: alloc(map_new()), src: owno_sources(ctx, events), paths: alloc(map_new()), lambda_params: owno_lambda_params((*(*ctx).env).ast, events), lambdas: owno_body_lambdas(events), opaque: owno_body_lambda_marks(ctx, events), varies: alloc(map_new()), active: alloc(map_new()), walked: 0, cut_at: -1 })
     note_places(ctx, events, s)
     note_returns(ctx, s)
     if report_places(ctx, s, true) || report_places(ctx, s, false) { return }
@@ -62,8 +62,9 @@ func report_places(ctx: *OwnoCtx, s: *OwnoShare, is_whole: bool) -> bool {
 }
 
 // The places each local owner reaches, in the order the body reaches them, what each
-// binding holds, the part of an owner each counted key names, and the parameters of the
-// body's lambdas. A walk that counts what a value holds marks each binding it is inside,
+// binding holds, the part of an owner each counted key names, and the parameters and
+// expressions of the body's lambdas, each marked when its result may hold what no
+// record follows. A walk that counts what a value holds marks each binding it is inside,
 // so a binding met again inside its own walk adds nothing, and counts its steps: one
 // too long to finish stops at walk_limit, and cut_at names the first value it stopped on
 struct OwnoShare {
@@ -71,6 +72,8 @@ struct OwnoShare {
     src: *OwnoSources,
     paths: *Map<string, OwnPlace>,
     lambda_params: *Map<string, string>,
+    lambdas: *Vector<int64>,
+    opaque: *Map<int64, bool>,
     varies: *Map<string, bool>,
     active: *Map<string, bool>,
     walked: int64,
@@ -338,9 +341,10 @@ func owners_in(ctx: *OwnoCtx, s: *OwnoShare, value: int64, steps: *Vector<OwnSte
     return literal_owners(ctx, s, e, k, steps)
 }
 
-// A call's result holds every argument the callee may hand back. Which member of the
-// result holds which argument is the callee's to know, so a part of the result read
-// holds each argument whole, behind a step that names the call and the member: two
+// A call's result holds every argument the callee may hand back, and a call through a
+// function value what the lambdas it may run hand back of their captures. Which member
+// of the result holds which argument is the callee's to know, so a part of the result
+// read holds each argument whole, behind a step that names the call and the member: two
 // reads of one member share it, two reads of different members do not, and the
 // argument itself overlaps both
 func result_owners(ctx: *OwnoCtx, s: *OwnoShare, call: int64, steps: *Vector<OwnStep>) -> *Map<string, int64> {
@@ -348,14 +352,59 @@ func result_owners(ctx: *OwnoCtx, s: *OwnoShare, call: int64, steps: *Vector<Own
     handed: *Vector<int64> = owno_result_arguments(ctx, call)
     mut via: string = ""
     if vec_len(steps) > 0 { via = owno_via_mark() + int_to_string(call) + own_place_text(OwnPlace { root: "", steps: steps_to(steps, 1) }) }
-    for i in 0..vec_len(handed) {
-        counts: *Map<string, int64> = owners_in(ctx, s, vec_get(handed, i), owno_no_steps())
-        for j in 0..map_len(counts) {
-            key: string = map_key_at(counts, j)
-            n: int64 = unwrap_or(map_get(counts, key), 0)
-            if str_len(via) == 0 { add_count(out, key, n) }
-            else { add_count(out, via_key(s, key, via), n) }
-        }
+    for i in 0..vec_len(handed) { add_via(s, out, owners_in(ctx, s, vec_get(handed, i), owno_no_steps()), via) }
+    if !starts_with(own_callee_name((*ctx).env, call), "fnvalue#") { return out }
+    if !own_has_mode((*(*ctx).env).ot, owno_ty(ctx, call)) { return out }
+    add_via(s, out, capture_owners(ctx, s, vec_get((*(*(*ctx).env).ast).exprs, call).a), via)
+    return out
+}
+
+func add_via(s: *OwnoShare, out: *Map<string, int64>, counts: *Map<string, int64>, via: string) -> void {
+    for j in 0..map_len(counts) {
+        key: string = map_key_at(counts, j)
+        n: int64 = unwrap_or(map_get(counts, key), 0)
+        if str_len(via) == 0 { add_count(out, key, n) }
+        else { add_count(out, via_key(s, key, via), n) }
+    }
+}
+
+// The owners a call through a function value may hand back: the captures each lambda
+// the callee may be returns, and what a call that made the value hands back of its own
+// arguments. A callee the walk cannot follow to the lambdas it holds may run any lambda
+// the body writes
+func capture_owners(ctx: *OwnoCtx, s: *OwnoShare, callee: int64) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    module: *Ast = (*(*ctx).env).ast
+    held: *Vector<int64> = callee_values(ctx, s, callee)
+    for i in 0..vec_len(held) {
+        value: int64 = vec_get(held, i)
+        k: int64 = vec_get((*module).exprs, value).kind
+        if k == xk_lambda() { add_counts(out, lambda_owners(ctx, s, value)) }
+        else if own_expr_shape(k) == xs_call() { add_counts(out, owners_in(ctx, s, value, owno_no_steps())) }
+    }
+    return out
+}
+
+// What a callee may hold: the lambda written there, what the binding it names was bound
+// and assigned with, or every lambda the body writes for any other callee
+func callee_values(ctx: *OwnoCtx, s: *OwnoShare, callee: int64) -> *Vector<int64> {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, callee)
+    if own_expr_shape(e.kind) == xs_ident() { return owno_reached_values(ctx, (*s).src, unwrap_or(map_get((*env).idents, callee), "")) }
+    if e.kind != xk_lambda() { return (*s).lambdas }
+    out: *Vector<int64> = alloc(vec_new())
+    vec_push(out, callee)
+    return out
+}
+
+func lambda_owners(ctx: *OwnoCtx, s: *OwnoShare, lambda_id: int64) -> *Map<string, int64> {
+    out: *Map<string, int64> = alloc(map_new())
+    keys: *Vector<string> = owno_lambda_result_captures(ctx, lambda_id, unwrap_or(map_get((*s).opaque, lambda_id), true))
+    for i in 0..vec_len(keys) {
+        key: string = vec_get(keys, i)
+        owners: *Vector<string> = owners_of(ctx, s, key)
+        for j in 0..vec_len(owners) { add_count(out, part_key(s, vec_get(owners, j), owno_no_steps()), 1) }
+        add_counts(out, held_by(ctx, s, key, owno_no_steps()))
     }
     return out
 }
