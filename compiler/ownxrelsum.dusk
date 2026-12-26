@@ -17,6 +17,8 @@
 @import ownxrelhit
 @import ownxrelsrc
 @import ownxstd
+@import ownxelem
+@import ownxelemtab
 
 /** The release summaries: for each body that is handed or captures a value that may
  *  hold a handle, which of those values, and which member path inside each, the body
@@ -137,6 +139,7 @@ func summarize(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<in
         if is_loop(ctx, event) { loops = loops + loop_step(event) }
         if event.kind == ev_leave_expr() { expression(ctx, event.id, scopes > 1, loops > 0, entries, memo) }
     }
+    note_only(ctx, node, events)
     if !is_held { own_sum_drop_events(node) }
     vec_free((*ctx).release_body)
     free((*ctx).release_body)
@@ -147,6 +150,35 @@ func summarize(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<in
         free(entries)
     }
     return is_changed
+}
+
+// The parameters of handles the body only hands to a library release, which a caller may
+// hand an element of a container whose other elements were freed
+func note_only(ctx: *OwnoCtx, node: OwnSumNode, events: *Vector<OwnSumEvent>) -> void {
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    memo: *Map<int64, string> = alloc(map_new())
+    only: *Vector<OwnxRelEntry> = alloc(vec_new())
+    for slot in 0..node.written_count {
+        if slot >= vec_len(node.keys) || slot >= vec_len(node.types) { break }
+        if str_len(ownx_type_handle(ctx, vec_get(node.types, slot), memo)) == 0 { continue }
+        key: string = vec_get(node.keys, slot)
+        mut reads: int64 = 0
+        mut frees: int64 = 0
+        for k in 0..vec_len(events) {
+            event: OwnSumEvent = vec_get(events, k)
+            if event.kind != ev_enter_expr() { continue }
+            s: int64 = own_expr_shape(vec_get((*module).exprs, event.id).kind)
+            if s == xs_ident() && str_eq(unwrap_or(map_get((*env).idents, event.id), ""), key) { reads++ }
+            if s != xs_call() { continue }
+            argument: int64 = ownx_released_operand(ctx, event.id)
+            if argument >= 0 && str_eq(unwrap_or(map_get((*env).idents, argument), ""), key) { frees++ }
+        }
+        if reads > 0 && reads == frees { vec_push(only, OwnxRelEntry { slot: slot, key: "", path: "", by: "", kind: "", is_maybe: false, runner: -1, runner_arg: -1 }) }
+    }
+    map_put((*ctx).releases, ownx_elem_only_key(node.name), only)
+    map_free(memo)
+    free(memo)
 }
 
 // A library release the handle table lists releases the handle it is handed whole,
@@ -220,6 +252,7 @@ func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, is_looped: bool, entr
             source: OwnxRelSource = vec_get(sources, i)
             place(ctx, entries, source.key, source.path, maybe_if(release, source.is_maybe), released_at(ctx, id, is_looped))
         }
+        elements(ctx, entries, argument, release, released_at(ctx, id, is_looped))
         return
     }
     hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
@@ -233,6 +266,8 @@ func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries
         hit: OwnxRelHit = vec_get(hits, i)
         release: OwnxRelEntry = OwnxRelEntry { slot: -1, key: "", path: "", by: hit.by, kind: hit.kind, is_maybe: hit.is_maybe || is_nested, runner: hit.runner, runner_arg: hit.runner_arg }
         if hit.arg < 0 { place(ctx, entries, hit.key, hit.path, release, at); continue }
+        // An element a body frees releases an element of the container it is read out of
+        if !str_contains(hit.path, "[]") && !str_eq(hit.how, "runner") { elements(ctx, entries, hit.arg, release, at) }
         sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, hit.arg)
         for j in 0..vec_len(sources) {
             source: OwnxRelSource = vec_get(sources, j)
@@ -240,6 +275,41 @@ func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries
             else { place(ctx, entries, source.key, source.path + hit.path, release, at) }
         }
     }
+}
+
+// A release of an element frees an element of each container it may be read out of, the
+// container's own path ending in [], and may free each handle the body stored into one
+func elements(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, value: int64, release: OwnxRelEntry, at: int64) -> void {
+    held: *Vector<string> = ownx_elem_of(ctx, value)
+    for i in 0..vec_len(held) {
+        name: string = vec_get(held, i)
+        if str_eq(name, "*") { every_buffer(ctx, entries, release); continue }
+        place(ctx, entries, ownx_elem_root(name), ownx_elem_path(name) + "[]", release, at)
+        stored: *Vector<string> = ownx_elem_held(ctx, name, true)
+        for j in 0..vec_len(stored) { place(ctx, entries, ownx_elem_root(vec_get(stored, j)), ownx_elem_path(vec_get(stored, j)), maybe_if(release, true), at) }
+        vec_free(stored)
+        free(stored)
+    }
+    vec_free(held)
+    free(held)
+}
+
+// Past the steps the rule follows, an element may be read out of any container the body
+// is handed or captures
+func every_buffer(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, release: OwnxRelEntry) -> void {
+    node: OwnSumNode = (*ctx).node
+    memo: *Map<int64, string> = alloc(map_new())
+    for i in 0..vec_len(node.types) {
+        if i >= vec_len(node.keys) { break }
+        held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, vec_get(node.types, i), memo)
+        for j in 0..vec_len(held) {
+            if vec_get(held, j).is_element { place(ctx, entries, vec_get(node.keys, i), vec_get(held, j).path + "[]", maybe_if(release, true), -1) }
+        }
+        vec_free(held)
+        free(held)
+    }
+    map_free(memo)
+    free(memo)
 }
 
 // A release that a value only may hand the place is only possible

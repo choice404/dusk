@@ -1,0 +1,272 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoexit
+@import ownomember
+@import ownxstd
+@import ownxrelplace
+@import ownxrelhit
+@import ownxrelsrc
+
+/** The element rule's reading of a body. A container is a buffer of handles a binding,
+ *  or a member path out of one, leads to: a vector's data, a map's values, an array,
+ *  each named by the binding and the buffer's path, as vs#*.data. A value is an element
+ *  of a container when it is read out of the buffer, by an index or by a call handed
+ *  the container, or is a binding given such a value. The body's table records, for
+ *  each container, the handles stored into it, by a call handed both, a store into an
+ *  element, or the container's own value; the containers that share elements with it;
+ *  and whether it may hold handles the body cannot name, as a parameter's, a capture's,
+ *  or one handed to or made by a call outside the library may. Such a container may
+ *  hold any handle the body was handed or handed on. */
+
+/** A container's name: the binding and the member path of its buffer
+ *  @params key - The binding
+ *  @params path - The buffer's path below it
+ *  @returns {string} - The name */
+export func ownx_elem_name(key: string, path: string) -> string { return key + "#" + path }
+
+/** The binding a container's name, or a place's, is rooted at
+ *  @params name - The name
+ *  @returns {string} - The binding */
+export func ownx_elem_root(name: string) -> string {
+    cut: int64 = str_find(name, "#")
+    if cut < 0 { return name }
+    return substring(name, 0, cut)
+}
+
+/** The member path of a container's name, or a place's, below its binding
+ *  @params name - The name
+ *  @returns {string} - The path */
+export func ownx_elem_path(name: string) -> string {
+    cut: int64 = str_find(name, "#")
+    if cut < 0 { return "" }
+    return substring(name, cut + 1, str_len(name))
+}
+
+/** The containers a value holds: the buffers of handles a place leads to, or those of
+ *  each place read inside a value that is no place
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {*Vector<string>} - Container names, for the caller to free */
+export func ownx_elem_containers_in(ctx: *OwnoCtx, id: int64) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    if id < 0 { return out }
+    memo: *Map<int64, string> = alloc(map_new())
+    path: string = ownx_place_path(ctx, id)
+    if !str_eq(path, "?") { buffers(ctx, owno_root_key(ctx, id), path, owno_ty(ctx, id), memo, out) }
+    else {
+        places: *Vector<int64> = place_ids(ctx, id)
+        for i in 0..vec_len(places) {
+            place: int64 = vec_get(places, i)
+            buffers(ctx, owno_root_key(ctx, place), ownx_place_prefix(ctx, place), owno_ty(ctx, place), memo, out)
+        }
+        vec_free(places)
+        free(places)
+    }
+    map_free(memo)
+    free(memo)
+    return out
+}
+
+// An element read is its own place, by the member it lies in; any other value reads
+// the outermost places written inside it
+func place_ids(ctx: *OwnoCtx, id: int64) -> *Vector<int64> {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_index() || s == xs_field() || (s == xs_unary() && e.a == uop_deref()) {
+        out: *Vector<int64> = alloc(vec_new())
+        vec_push(out, id)
+        return out
+    }
+    return ownx_rel_outer_places(ctx, id)
+}
+
+func buffers(ctx: *OwnoCtx, key: string, path: string, ty: int64, memo: *Map<int64, string>, out: *Vector<string>) -> void {
+    if str_len(key) == 0 || str_eq(path, "?") { return }
+    held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, ty, memo)
+    for i in 0..vec_len(held) {
+        if vec_get(held, i).is_element { add_name(out, ownx_elem_name(key, path + vec_get(held, i).path)) }
+    }
+    vec_free(held)
+    free(held)
+}
+
+/** Whether a value holds a buffer of handles
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {bool} - true for a container or a value with one inside */
+export func ownx_elem_is_container(ctx: *OwnoCtx, id: int64) -> bool {
+    if id < 0 { return false }
+    memo: *Map<int64, string> = alloc(map_new())
+    held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, owno_ty(ctx, id), memo)
+    mut is_found: bool = false
+    for i in 0..vec_len(held) {
+        if vec_get(held, i).is_element { is_found = true }
+    }
+    vec_free(held)
+    free(held)
+    map_free(memo)
+    free(memo)
+    return is_found
+}
+
+/** The containers a value may be an element of: one read out of a container's buffer,
+ *  by an index or by a call handed the container, a binding given such a value, or a
+ *  member stored with one. "*" stands for any container, past the steps the rule follows
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {*Vector<string>} - Container names, for the caller to free */
+export func ownx_elem_of(ctx: *OwnoCtx, id: int64) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    seen: *Map<string, int64> = alloc(map_new())
+    memo: *Map<int64, string> = alloc(map_new())
+    value_of(ctx, id, 0, seen, memo, out)
+    map_free(seen)
+    free(seen)
+    map_free(memo)
+    free(memo)
+    return out
+}
+
+/** The containers a binding, or a member of it, may hold an element of
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @params path - The member path
+ *  @returns {*Vector<string>} - Container names, for the caller to free */
+export func ownx_elem_of_place(ctx: *OwnoCtx, key: string, path: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    seen: *Map<string, int64> = alloc(map_new())
+    memo: *Map<int64, string> = alloc(map_new())
+    binding_of(ctx, key, path, 1, seen, memo, out)
+    map_free(seen)
+    free(seen)
+    map_free(memo)
+    free(memo)
+    return out
+}
+
+func value_of(ctx: *OwnoCtx, id: int64, depth: int64, seen: *Map<string, int64>, memo: *Map<int64, string>, out: *Vector<string>) -> void {
+    if id < 0 { return }
+    if depth > 8 { add_name(out, "*"); return }
+    if str_len(ownx_type_handle(ctx, owno_ty(ctx, id), memo)) == 0 { return }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_index() { add_containers(ctx, out, e.a); return }
+    path: string = ownx_place_path(ctx, id)
+    if !str_eq(path, "?") { binding_of(ctx, owno_root_key(ctx, id), path, depth + 1, seen, memo, out); return }
+    if s == xs_field() { value_of(ctx, e.a, depth + 1, seen, memo, out); return }
+    if s == xs_unary() && e.a == uop_deref() { value_of(ctx, e.b, depth + 1, seen, memo, out); return }
+    places: *Vector<int64> = ownx_rel_outer_places(ctx, id)
+    for i in 0..vec_len(places) {
+        place: int64 = vec_get(places, i)
+        if ownx_elem_is_container(ctx, place) { add_containers(ctx, out, place) }
+        else { value_of(ctx, place, depth + 1, seen, memo, out) }
+    }
+    vec_free(places)
+    free(places)
+}
+
+// A binding holds what its values, the wholes it was cut from, and the stores into its
+// members hold
+func binding_of(ctx: *OwnoCtx, key: string, path: string, depth: int64, seen: *Map<string, int64>, memo: *Map<int64, string>, out: *Vector<string>) -> void {
+    if str_len(key) == 0 { return }
+    visit: string = key + "#" + path
+    if map_has(seen, visit) { return }
+    map_put(seen, visit, 1)
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    values: *Vector<int64> = unwrap_or(map_get(body.values, key), no_ids())
+    for i in 0..vec_len(values) { value_of(ctx, vec_get(values, i), depth, seen, memo, out) }
+    wholes: *Vector<int64> = unwrap_or(map_get(body.wholes, key), no_ids())
+    for j in 0..vec_len(wholes) {
+        whole: int64 = vec_get(wholes, j)
+        if ownx_elem_is_container(ctx, whole) { add_containers(ctx, out, whole) }
+        else { value_of(ctx, whole, depth, seen, memo, out) }
+    }
+    stores: *Vector<int64> = unwrap_or(map_get(body.stores, key), no_ids())
+    paths: *Vector<string> = unwrap_or(map_get(body.store_paths, key), no_strings())
+    for k in 0..vec_len(stores) {
+        if k >= vec_len(paths) { break }
+        at: string = vec_get(paths, k)
+        if ownx_path_under(path, at) || ownx_path_under(at, path) { value_of(ctx, vec_get(stores, k), depth, seen, memo, out) }
+    }
+}
+
+/** Whether a call runs only library code that touches no handle a container holds: a
+ *  library function handed no function, a builtin, or a variant's constructor
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @returns {bool} - true for such a call */
+export func ownx_elem_is_library(ctx: *OwnoCtx, call: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    if owno_is_constructor(ctx, call) { return true }
+    name: string = own_callee_name(env, call)
+    if str_len(name) == 0 || str_contains(name, "#") { return false }
+    module: string = ownx_declared_module((*env).ast, (*ctx).files, name)
+    if str_eq(module, "-") { return false }
+    if str_len(module) == 0 { return str_len(own_sum_builtin_name((*ctx).node.builtin_names, name)) > 0 }
+    e: ExprNode = vec_get((*(*env).ast).exprs, call)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, call, i)
+        if argument >= 0 && is_function(ctx, argument) { return false }
+    }
+    return true
+}
+
+func is_function(ctx: *OwnoCtx, id: int64) -> bool {
+    ty: int64 = owno_ty(ctx, id)
+    return ty >= 0 && ty_get((*(*(*ctx).env).ot).ty, ty).kind == tyk_func()
+}
+
+/** Whether a call's parameter is only handed to a release in the body it runs, so the
+ *  call frees what it is handed and uses none of it
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @params slot - The parameter
+ *  @returns {bool} - true for a parameter the body only frees */
+export func ownx_elem_frees_only(ctx: *OwnoCtx, call: int64, slot: int64) -> bool {
+    name: string = own_callee_name((*ctx).env, call)
+    entries: *Vector<OwnxRelEntry> = unwrap_or(map_get((*ctx).releases, ownx_elem_only_key(name)), no_entries())
+    for i in 0..vec_len(entries) {
+        if vec_get(entries, i).slot == slot { return true }
+    }
+    return false
+}
+
+/** The key the summaries keep a body's parameters under that it only hands to a release
+ *  @params name - The body's summary name
+ *  @returns {string} - The key */
+export func ownx_elem_only_key(name: string) -> string { return "#only@" + name }
+
+func add_containers(ctx: *OwnoCtx, out: *Vector<string>, id: int64) -> void {
+    names: *Vector<string> = ownx_elem_containers_in(ctx, id)
+    for i in 0..vec_len(names) { add_name(out, vec_get(names, i)) }
+    vec_free(names)
+    free(names)
+}
+
+func add_name(out: *Vector<string>, name: string) -> void {
+    if !vec_contains(out, name) { vec_push(out, name) }
+}
+
+func no_ids() -> *Vector<int64> {
+    return alloc(vec_new())
+}
+
+func no_strings() -> *Vector<string> {
+    return alloc(vec_new())
+}
+
+func no_entries() -> *Vector<OwnxRelEntry> {
+    return alloc(vec_new())
+}
