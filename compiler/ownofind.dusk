@@ -219,13 +219,16 @@ func dispatch_key(module: *Ast, node: OwnSumNode) -> string {
     return ""
 }
 
-/** Records a function named as a value, rather than called, where it is named, so a
- *  conformance refusal of a manual body reaches the checked code that made the value
+/** Records a function named as a value, rather than called, where it is named and in
+ *  which body, so a conformance refusal of a manual body reaches the checked code that
+ *  made the value, and through a manual body that made it, the checked calls of that body
  *  @params sink - The module's sink
  *  @params id - The identifier
+ *  @params owner - The body that names it
  *  @params name - The function it names
  *  @returns {void} - Adds the use under value#name */
-export func owno_note_value(sink: *OwnoSink, id: int64, name: string) -> void {
+export func owno_note_value(sink: *OwnoSink, id: int64, owner: string, name: string) -> void {
+    map_put((*sink).owners, id, owner)
     key: string = "value#" + name
     if !map_has((*sink).callers, key) { map_put((*sink).callers, key, alloc(vec_new())) }
     match map_get((*sink).callers, key) {
@@ -380,21 +383,57 @@ export func owno_finish(sink: *OwnoSink) -> *Vector<SpanDiagnostic> {
 // whose method it is, runs where no call of it by name is judged, so each refusal its
 // calls by name meet moves to each such use in checked code too: the identifier that
 // names it as a value, a struct member it fills included, and the checked call through
-// the interface. A lambda written in manual code is a value manual code made, which it
-// vouches for
+// the interface. A use in a manual body moves on to the checked calls of that body, and
+// that body's own uses as a value are judged the same way, each body once. A lambda
+// written in manual code is a value manual code made, which it vouches for
 func value_uses(sink: *OwnoSink, out: *Vector<SpanDiagnostic>, seen: *Map<string, int64>, d: SpanDiagnostic, fn: string, moved: string, is_cause_on: bool) -> void {
-    if starts_with(fn, "lambda#") { return }
-    shown: string = owno_shown_fn((*sink).files, fn)
-    keys: *Vector<string> = value_keys((*sink).module, fn)
-    for i in 0..vec_len(keys) {
-        key: string = vec_get(keys, i)
-        sites: *Vector<int64> = outer_calls(sink, key)
-        for j in 0..vec_len(sites) {
-            site: ExprNode = vec_get((*(*sink).module).exprs, vec_get(sites, j))
-            judged: string = replace_all(judgment(moved), owno_where_mark(), owno_line((*sink).files, site.lo, d.lo))
-            keep(out, seen, span_diag(site.lo, site.hi, value_use_text(key, shown, judged)), is_cause_on)
+    done: *Map<string, int64> = alloc(map_new())
+    pending: *Vector<string> = alloc(vec_new())
+    vec_push(pending, fn)
+    map_put(done, fn, 1)
+    mut at: int64 = 0
+    while at < vec_len(pending) {
+        body: string = vec_get(pending, at)
+        at++
+        if starts_with(body, "lambda#") { continue }
+        keys: *Vector<string> = value_keys((*sink).module, body)
+        for i in 0..vec_len(keys) {
+            up: *OwnoUp = walk_up(sink, vec_get(keys, i))
+            report_uses(sink, out, seen, d, vec_get(keys, i), owno_shown_fn((*sink).files, body), moved, (*up).calls, is_cause_on)
+            for j in 1..vec_len((*up).bodies) {
+                next: string = vec_get((*up).bodies, j)
+                if !map_has(done, next) {
+                    map_put(done, next, 1)
+                    vec_push(pending, next)
+                }
+            }
         }
     }
+}
+
+// Each checked use a key's walk met: one the key names directly, or a checked call of the
+// manual body that made the value or called through the interface
+func report_uses(sink: *OwnoSink, out: *Vector<SpanDiagnostic>, seen: *Map<string, int64>, d: SpanDiagnostic, key: string, shown: string, moved: string, sites: *Vector<int64>, is_cause_on: bool) -> void {
+    direct: *Vector<int64> = unwrap_or(map_get((*sink).callers, key), alloc(vec_new()))
+    for j in 0..vec_len(sites) {
+        site: ExprNode = vec_get((*(*sink).module).exprs, vec_get(sites, j))
+        judged: string = replace_all(judgment(moved), owno_where_mark(), owno_line((*sink).files, site.lo, d.lo))
+        if vec_contains(direct, vec_get(sites, j)) {
+            keep(out, seen, span_diag(site.lo, site.hi, value_use_text(key, shown, judged)), is_cause_on)
+            continue
+        }
+        maker: string = owno_shown_fn((*sink).files, unwrap_or(map_get((*sink).spans, span_key(site.lo, site.hi)), ""))
+        keep(out, seen, span_diag(site.lo, site.hi, relayed_use_text(key, shown, maker, judged)), is_cause_on)
+    }
+}
+
+// A use in manual code that a checked call of the body around it pays for
+func relayed_use_text(key: string, fn: string, maker: string, judged: string) -> string {
+    if ends_with(key, "#dispatch") {
+        method: string = substring(key, 0, str_len(key) - str_len("#dispatch"))
+        return f"{maker} reaches a call through the interface method {method} in manual code, which may run {fn}, a manual method whose calls by name are refused: {judged}; a call through the interface runs it the same way with no call left to refuse, so call {fn} on its own type, where the check judges each call and names its fix, or write the method in checked code"
+    }
+    return f"{maker} reaches a function value of {fn} made in manual code, and {fn} is a manual func whose calls by name are refused: {judged}; a call through the value runs it the same way with no call left to refuse, so call {fn} by name, where the check judges each call and names its fix, or make the value of a checked func instead"
 }
 
 // The keys a manual func's uses other than a call by name are noted by: value#name for a
