@@ -101,7 +101,9 @@ static void cool_err_store(void *slot, struct cool_err e, int64_t width) {
 }
 
 /* A future's record, the payload of a generational block. state moves 0 to 1
-   exactly once, err is the error the completer supplied, no error a null
+   exactly once, or 0 to 2 when a release that takes the value closes a pending
+   future so no completion lands before it retires the record, err is the error
+   the completer supplied, no error a null
    message, waiter is the task parked on this future (NULL when none or when a
    pumped await holds it), task is the owning task backref a task future uses to
    reach its frame, and the element bytes follow the header fields. */
@@ -419,7 +421,7 @@ static int64_t cool_future_complete_from(void *f, int64_t gen, void *elem, const
         return 1;
     }
     cool_future *fut = (cool_future *)f;
-    if (fut->state == 1) {
+    if (fut->state != 0) {
         pthread_mutex_unlock(&l->mu);
         return 1;
     }
@@ -610,8 +612,10 @@ void cool_future_release(void *f, int64_t gen) {
    zero and no error behind in the record. Returns 0 with both written when the
    future is complete and its element is width bytes, 2 with nothing written
    otherwise. The error goes out in the width of the reader's slot, 8 or 16. The
-   check runs under the loop lock, as the release's does; a completion that lands
-   after the check and before the release is dropped with the record. */
+   check runs under the loop lock, as the release's does. A pending future is
+   closed under the same lock, state 2, so a completer that comes after the check
+   loses as it would against a completed one and keeps what it was handed, and no
+   value lands in the record between the check and the release that retires it. */
 int64_t cool_future_take_ready(void *f, int64_t gen, void *out, int64_t width, void *err_out, int64_t err_width) {
     cool_err_width_check(err_width);
     cool_loop_assert_owner();
@@ -619,7 +623,12 @@ int64_t cool_future_take_ready(void *f, int64_t gen, void *out, int64_t width, v
     pthread_mutex_lock(&l->mu);
     cool_future_check(l, f, gen);
     cool_future *fut = (cool_future *)f;
-    if (fut->state == 0 || fut->elem_size != width) {
+    if (fut->state == 0) {
+        fut->state = 2;
+        pthread_mutex_unlock(&l->mu);
+        return 2;
+    }
+    if (fut->state != 1 || fut->elem_size != width) {
         pthread_mutex_unlock(&l->mu);
         return 2;
     }
