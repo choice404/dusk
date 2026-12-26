@@ -104,7 +104,10 @@ func mark_as(f: *OwnoFlow, key: string, path: string, origin: int64, word: int64
     ctx: *OwnoCtx = (*f).ctx
     found: OwnxRelCopies = OwnxRelCopies { keys: alloc(vec_new()), paths: alloc(vec_new()), maybes: alloc(vec_new()) }
     add(found, key, path, false)
-    if !copies(ctx, found) { owno_at(ctx, origin, too_many_text(ctx, key, path, why)) }
+    // In a loop any write may come before the release, in an earlier turn
+    mut released: int64 = at_of(ctx, origin)
+    if vec_len((*f).loops) > 0 { released = -1 }
+    if !copies(ctx, found, released) { owno_at(ctx, origin, too_many_text(ctx, key, path, why)) }
     copy_why: string = copy_reason(ctx, origin, key, path, why)
     may_why: string = may_copy_reason(copy_why, key, path)
     maybe_word: int64 = owno_word(owno_word_at(word), ow_free(), os_maybe())
@@ -257,7 +260,7 @@ func mark_runner(f: *OwnoFlow, origin: int64, hit: OwnxRelHit) -> void {
 
 // Adds the copies of each place found, a bounded number of them, telling whether every
 // one was followed
-func copies(ctx: *OwnoCtx, found: OwnxRelCopies) -> bool {
+func copies(ctx: *OwnoCtx, found: OwnxRelCopies, to: int64) -> bool {
     body: OwnxRelBody = ownx_rel_body(ctx)
     memo: *Map<int64, string> = alloc(map_new())
     mut at: int64 = 0
@@ -266,8 +269,10 @@ func copies(ctx: *OwnoCtx, found: OwnxRelCopies) -> bool {
         path: string = vec_get(found.paths, at)
         is_maybe: bool = vec_get(found.maybes, at) == 1
         at++
-        copied_from(ctx, body, key, path, is_maybe, memo, found)
-        copied_into(ctx, body, key, path, is_maybe, memo, found)
+        copied_from(ctx, body, key, path, is_maybe, memo, found, to)
+        copied_into(ctx, body, key, path, is_maybe, memo, found, to)
+        stored_from(ctx, body, key, path, is_maybe, found, to)
+        stored_into(ctx, body, key, path, found, to)
     }
     map_free(memo)
     free(memo)
@@ -276,24 +281,40 @@ func copies(ctx: *OwnoCtx, found: OwnxRelCopies) -> bool {
 
 // The places a binding's value was copied from hold what it holds; one it only may
 // have come from, through a call, an operator, or a part, only may
-func copied_from(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is_maybe: bool, memo: *Map<int64, string>, found: OwnxRelCopies) -> void {
+func copied_from(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is_maybe: bool, memo: *Map<int64, string>, found: OwnxRelCopies, to: int64) -> void {
     values: *Vector<int64> = unwrap_or(map_get(body.values, key), no_values())
     for i in 0..vec_len(values) {
         value: int64 = vec_get(values, i)
-        if value >= 0 && str_len(ownx_type_handle(ctx, owno_ty(ctx, value), memo)) > 0 { from_sources(ctx, value, path, is_maybe, ownx_rel_is_part(ctx, key, value), memo, found) }
+        if value < 0 || str_len(ownx_type_handle(ctx, owno_ty(ctx, value), memo)) == 0 { continue }
+        // A value the binding is given after the release, or again before it, is not
+        // what was released
+        if ownx_rel_is_after(at_of(ctx, value), to) || ownx_rel_is_rewritten(ctx, key, path, at_of(ctx, value), to) { continue }
+        from_sources(ctx, value, path, is_maybe, ownx_rel_is_part(ctx, key, value), memo, found, to)
     }
     wholes: *Vector<int64> = unwrap_or(map_get(body.wholes, key), no_values())
-    for j in 0..vec_len(wholes) { from_sources(ctx, vec_get(wholes, j), path, is_maybe, true, memo, found) }
+    for j in 0..vec_len(wholes) {
+        whole: int64 = vec_get(wholes, j)
+        if ownx_rel_is_after(at_of(ctx, whole), to) || ownx_rel_is_rewritten(ctx, key, path, at_of(ctx, whole), to) { continue }
+        from_sources(ctx, whole, path, is_maybe, true, memo, found, to)
+    }
+}
+
+// Where an expression is written, for the order of writes and releases
+func at_of(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return 0 }
+    return vec_get((*(*(*ctx).env).ast).exprs, id).lo
 }
 
 // An element read's member is left to the element rule, which does not judge it yet;
 // a part cut from a place may be any handle the place holds. A binding that only may
 // hold the handle is followed back through the place it copies, never through the other
 // values a call or an operator was handed beside it, which hold handles of their own
-func from_sources(ctx: *OwnoCtx, value: int64, path: string, is_maybe: bool, is_part: bool, memo: *Map<int64, string>, found: OwnxRelCopies) -> void {
+func from_sources(ctx: *OwnoCtx, value: int64, path: string, is_maybe: bool, is_part: bool, memo: *Map<int64, string>, found: OwnxRelCopies, to: int64) -> void {
     sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, value)
     for k in 0..vec_len(sources) {
         source: OwnxRelSource = vec_get(sources, k)
+        // A place written again after the copy no longer holds what the copy took
+        if ownx_rel_is_rewritten(ctx, source.key, source.path + path, at_of(ctx, value), to) { continue }
         if source.is_exact && !is_part { add(found, source.key, source.path + path, is_maybe) }
         else if source.is_exact { add_under(ctx, found, source.key, source.path, owno_ty(ctx, value), memo) }
         else if source.is_maybe && !is_maybe { add(found, source.key, source.path, true) }
@@ -310,7 +331,7 @@ func add_under(ctx: *OwnoCtx, found: OwnxRelCopies, key: string, path: string, t
 // A binding given the released place, or the value it lies in, holds it, and one given
 // a part of the released place holds that part whole; one given a value made from the
 // place only may hold it
-func copied_into(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is_maybe: bool, memo: *Map<int64, string>, found: OwnxRelCopies) -> void {
+func copied_into(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is_maybe: bool, memo: *Map<int64, string>, found: OwnxRelCopies, to: int64) -> void {
     for i in 0..map_len(body.values) {
         binding: string = map_key_at(body.values, i)
         values: *Vector<int64> = map_val_at(body.values, i)
@@ -319,7 +340,7 @@ func copied_into(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is
         if ty < 0 || str_len(ownx_type_handle(ctx, ty, memo)) == 0 { continue }
         for j in 0..vec_len(values) {
             value: int64 = vec_get(values, j)
-            if value < 0 { continue }
+            if value < 0 || is_stale(ctx, binding, key, path, value, to) { continue }
             into_sources(ctx, binding, ty, value, key, path, is_maybe, ownx_rel_is_part(ctx, binding, value), memo, found)
         }
     }
@@ -328,8 +349,17 @@ func copied_into(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is
         cut: *Vector<int64> = map_val_at(body.wholes, k)
         ty: int64 = unwrap_or(map_get(body.types, binding), -1)
         if ty < 0 || str_len(ownx_type_handle(ctx, ty, memo)) == 0 { continue }
-        for m in 0..vec_len(cut) { into_sources(ctx, binding, ty, vec_get(cut, m), key, path, is_maybe, true, memo, found) }
+        for m in 0..vec_len(cut) {
+            if !is_stale(ctx, binding, key, path, vec_get(cut, m), to) { into_sources(ctx, binding, ty, vec_get(cut, m), key, path, is_maybe, true, memo, found) }
+        }
     }
+}
+
+// A copy whose binding, or whose place, was written again before the release names
+// another handle by then
+func is_stale(ctx: *OwnoCtx, binding: string, key: string, path: string, value: int64, to: int64) -> bool {
+    from: int64 = at_of(ctx, value)
+    return ownx_rel_is_rewritten(ctx, binding, "", from, to) || ownx_rel_is_rewritten(ctx, key, path, from, to)
 }
 
 func into_sources(ctx: *OwnoCtx, binding: string, ty: int64, value: int64, key: string, path: string, is_maybe: bool, is_part: bool, memo: *Map<int64, string>, found: OwnxRelCopies) -> void {
@@ -348,6 +378,54 @@ func into_sources(ctx: *OwnoCtx, binding: string, ty: int64, value: int64, key: 
 // A binding that only may hold the released handle may hold it in any handle it holds
 func add_held(ctx: *OwnoCtx, found: OwnxRelCopies, binding: string, ty: int64, memo: *Map<int64, string>) -> void {
     add_under(ctx, found, binding, "", ty, memo)
+}
+
+// A value stored into the released member, or into one inside it, may be what is
+// released, on whichever path the store ran
+func stored_from(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, is_maybe: bool, found: OwnxRelCopies, to: int64) -> void {
+    values: *Vector<int64> = unwrap_or(map_get(body.stores, key), no_values())
+    paths: *Vector<string> = unwrap_or(map_get(body.store_paths, key), no_strings())
+    for i in 0..vec_len(values) {
+        if i >= vec_len(paths) { break }
+        at: string = vec_get(paths, i)
+        if !ownx_path_under(path, at) && !ownx_path_under(at, path) { continue }
+        mut rest: string = ""
+        if ownx_path_under(path, at) { rest = substring(path, str_len(at), str_len(path)) }
+        from: int64 = at_of(ctx, vec_get(values, i))
+        if ownx_rel_is_after(from, to) || ownx_rel_is_rewritten(ctx, key, at, from, to) { continue }
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, vec_get(values, i))
+        for k in 0..vec_len(sources) {
+            source: OwnxRelSource = vec_get(sources, k)
+            if ownx_rel_is_rewritten(ctx, source.key, source.path, from, to) { continue }
+            if source.is_exact { add(found, source.key, source.path + rest, true) }
+            else if source.is_maybe && !is_maybe { add(found, source.key, source.path, true) }
+        }
+    }
+}
+
+// A member a value made from the released place was stored into may hold it
+func stored_into(ctx: *OwnoCtx, body: OwnxRelBody, key: string, path: string, found: OwnxRelCopies, to: int64) -> void {
+    for i in 0..map_len(body.stores) {
+        holder: string = map_key_at(body.stores, i)
+        values: *Vector<int64> = map_val_at(body.stores, i)
+        paths: *Vector<string> = unwrap_or(map_get(body.store_paths, holder), no_strings())
+        for j in 0..vec_len(values) {
+            if j >= vec_len(paths) { break }
+            from: int64 = at_of(ctx, vec_get(values, j))
+            if ownx_rel_is_rewritten(ctx, holder, vec_get(paths, j), from, to) || ownx_rel_is_rewritten(ctx, key, path, from, to) { continue }
+            sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, vec_get(values, j))
+            for k in 0..vec_len(sources) {
+                source: OwnxRelSource = vec_get(sources, k)
+                if !str_eq(source.key, key) { continue }
+                if ownx_path_under(path, source.path) && source.is_exact { add(found, holder, vec_get(paths, j) + substring(path, str_len(source.path), str_len(path)), true) }
+                else if ownx_path_under(path, source.path) || ownx_path_under(source.path, path) { add(found, holder, vec_get(paths, j), true) }
+            }
+        }
+    }
+}
+
+func no_strings() -> *Vector<string> {
+    return alloc(vec_new())
 }
 
 // A place found twice stays once, surely named when either finding says so

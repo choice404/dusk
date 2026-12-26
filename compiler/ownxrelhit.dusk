@@ -14,6 +14,7 @@
 @import ownsumwalk
 @import ownodiag
 @import ownosource
+@import ownoexit
 @import ownxstd
 @import ownxrelplace
 
@@ -61,8 +62,10 @@ export func ownx_rel_body(ctx: *OwnoCtx) -> OwnxRelBody {
     receivers: *Map<int64, int64> = alloc(map_new())
     awaits: *Map<int64, int64> = alloc(map_new())
     types: *Map<string, int64> = alloc(map_new())
+    stores: OwnxRelStores = OwnxRelStores { values: alloc(map_new()), paths: alloc(map_new()) }
     for k in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_leave_stmt() { note_stores(ctx, event.id, stores) }
         if event.kind != ev_enter_expr() { continue }
         e: ExprNode = vec_get((*module).exprs, event.id)
         if own_expr_shape(e.kind) == xs_ident() { note_type(ctx, event.id, types) }
@@ -73,9 +76,65 @@ export func ownx_rel_body(ctx: *OwnoCtx) -> OwnxRelBody {
         map_put(callees, e.a, event.id)
         if is_receiver(ctx, event.id) { map_put(receivers, vec_get((*module).exprs, e.a).a, event.id) }
     }
-    body: OwnxRelBody = OwnxRelBody { values: values, bound: bound, callees: callees, receivers: receivers, awaits: awaits, wholes: wholes, enters: alloc(map_new()), sources: alloc(map_new()), types: types }
+    body: OwnxRelBody = OwnxRelBody { values: values, bound: bound, callees: callees, receivers: receivers, awaits: awaits, wholes: wholes, enters: alloc(map_new()), sources: alloc(map_new()), types: types, stores: stores.values, store_paths: stores.paths }
     vec_push((*ctx).release_body, body)
     return body
+}
+
+// The stores a body makes into members, by the binding they are rooted at
+struct OwnxRelStores { values: *Map<string, *Vector<int64>>, paths: *Map<string, *Vector<string>> }
+
+// An assignment into a member, through a local or a pointer, stores the value there; a
+// destructuring one stores each target the member of the tuple literal beside it, or the
+// whole value when no literal spells it
+func note_stores(ctx: *OwnoCtx, id: int64, stores: OwnxRelStores) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    if statement.kind == sk_assign() {
+        note_store(ctx, statement.a, statement.b, stores)
+        return
+    }
+    if statement.kind != sk_dassign() { return }
+    value: ExprNode = vec_get((*module).exprs, statement.a)
+    is_literal: bool = own_expr_shape(value.kind) == xs_tuple()
+    for j in 0..statement.c {
+        mut source: int64 = statement.a
+        if is_literal && j >= value.b { continue }
+        if is_literal { source = vec_get((*module).kids, value.a + j) }
+        note_store(ctx, vec_get((*module).kids, statement.b + j), source, stores)
+    }
+}
+
+// A store into a binding whole is one of its values, which the sources already hold,
+// and a value that holds no handle names none
+func note_store(ctx: *OwnoCtx, target: int64, value: int64, stores: OwnxRelStores) -> void {
+    if target < 0 || value < 0 { return }
+    memo: *Map<int64, string> = alloc(map_new())
+    kind: string = ownx_type_handle(ctx, owno_ty(ctx, value), memo)
+    map_free(memo)
+    free(memo)
+    if str_len(kind) == 0 { return }
+    key: string = owno_root_key(ctx, target)
+    path: string = ownx_place_prefix(ctx, target)
+    if str_len(key) == 0 || str_eq(path, "?") || str_len(path) == 0 { return }
+    match map_get(stores.values, key) {
+        Some(list) => {
+            vec_push(list, value)
+            vec_push(unwrap_or(map_get(stores.paths, key), no_paths()), path)
+        }
+        None => {
+            list: *Vector<int64> = alloc(vec_new())
+            paths: *Vector<string> = alloc(vec_new())
+            vec_push(list, value)
+            vec_push(paths, path)
+            map_put(stores.values, key, list)
+            map_put(stores.paths, key, paths)
+        }
+    }
+}
+
+func no_paths() -> *Vector<string> {
+    return alloc(vec_new())
 }
 
 // The type a binding is read with

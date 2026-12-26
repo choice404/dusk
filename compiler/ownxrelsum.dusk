@@ -125,6 +125,7 @@ func summarize(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<in
     entries: *Vector<OwnxRelEntry> = alloc(vec_new())
     mut lambdas: int64 = 0
     mut scopes: int64 = 0
+    mut loops: int64 = 0
     for i in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, i)
         if event.kind == ev_enter_lambda() && lambdas == 0 { made(ctx, event.id, entries) }
@@ -133,7 +134,8 @@ func summarize(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<in
         if lambdas > 0 { continue }
         if event.kind == ev_enter_scope() { scopes++ }
         if event.kind == ev_leave_scope() { scopes-- }
-        if event.kind == ev_leave_expr() { expression(ctx, event.id, scopes > 1, entries, memo) }
+        if is_loop(ctx, event) { loops = loops + loop_step(event) }
+        if event.kind == ev_leave_expr() { expression(ctx, event.id, scopes > 1, loops > 0, entries, memo) }
     }
     if !is_held { own_sum_drop_events(node) }
     vec_free((*ctx).release_body)
@@ -171,7 +173,8 @@ func made(ctx: *OwnoCtx, id: int64, entries: *Vector<OwnxRelEntry>) -> void {
     captures: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, id), no_names())
     for i in 0..vec_len(captures) {
         hits: *Vector<OwnxRelHit> = ownx_rel_value_hits(ctx, id, vec_get(captures, i))
-        add_hits(ctx, hits, false, entries)
+        // The lambda runs wherever it is handed, so any write may come before its release
+        add_hits(ctx, hits, false, entries, -1)
         vec_free(hits)
         free(hits)
     }
@@ -181,7 +184,20 @@ func no_names() -> *Vector<string> {
     return alloc(vec_new())
 }
 
-func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, entries: *Vector<OwnxRelEntry>, memo: *Map<int64, string>) -> void {
+// A loop's statement opens and closes a stretch where any write may come before a
+// release, in an earlier turn
+func is_loop(ctx: *OwnoCtx, event: OwnSumEvent) -> bool {
+    if event.kind != ev_enter_stmt() && event.kind != ev_leave_stmt() { return false }
+    kind: int64 = vec_get((*(*(*ctx).env).ast).stmts, event.id).kind
+    return kind == sk_while() || kind == sk_for()
+}
+
+func loop_step(event: OwnSumEvent) -> int64 {
+    if event.kind == ev_enter_stmt() { return 1 }
+    return -1
+}
+
+func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, is_looped: bool, entries: *Vector<OwnxRelEntry>, memo: *Map<int64, string>) -> void {
     env: *OwnModeEnv = (*ctx).env
     e: ExprNode = vec_get((*(*env).ast).exprs, id)
     s: int64 = own_expr_shape(e.kind)
@@ -189,7 +205,7 @@ func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, entries: *Vector<Ownx
         key: string = unwrap_or(map_get((*env).idents, id), "")
         if str_len(key) == 0 { return }
         reads: *Vector<OwnxRelHit> = ownx_rel_value_hits(ctx, id, key)
-        add_hits(ctx, reads, is_nested, entries)
+        add_hits(ctx, reads, is_nested, entries, released_at(ctx, id, is_looped))
         vec_free(reads)
         free(reads)
         return
@@ -202,26 +218,26 @@ func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, entries: *Vector<Ownx
         sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, argument)
         for i in 0..vec_len(sources) {
             source: OwnxRelSource = vec_get(sources, i)
-            place(ctx, entries, source.key, source.path, maybe_if(release, source.is_maybe))
+            place(ctx, entries, source.key, source.path, maybe_if(release, source.is_maybe), released_at(ctx, id, is_looped))
         }
         return
     }
     hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
-    add_hits(ctx, hits, is_nested, entries)
+    add_hits(ctx, hits, is_nested, entries, released_at(ctx, id, is_looped))
     vec_free(hits)
     free(hits)
 }
 
-func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries: *Vector<OwnxRelEntry>) -> void {
+func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries: *Vector<OwnxRelEntry>, at: int64) -> void {
     for i in 0..vec_len(hits) {
         hit: OwnxRelHit = vec_get(hits, i)
         release: OwnxRelEntry = OwnxRelEntry { slot: -1, key: "", path: "", by: hit.by, kind: hit.kind, is_maybe: hit.is_maybe || is_nested, runner: hit.runner, runner_arg: hit.runner_arg }
-        if hit.arg < 0 { place(ctx, entries, hit.key, hit.path, release); continue }
+        if hit.arg < 0 { place(ctx, entries, hit.key, hit.path, release, at); continue }
         sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, hit.arg)
         for j in 0..vec_len(sources) {
             source: OwnxRelSource = vec_get(sources, j)
-            if source.is_maybe { place(ctx, entries, source.key, source.path, maybe_if(release, true)) }
-            else { place(ctx, entries, source.key, source.path + hit.path, release) }
+            if source.is_maybe { place(ctx, entries, source.key, source.path, maybe_if(release, true), at) }
+            else { place(ctx, entries, source.key, source.path + hit.path, release, at) }
         }
     }
 }
@@ -233,9 +249,9 @@ func maybe_if(release: OwnxRelEntry, is_maybe: bool) -> OwnxRelEntry {
 }
 
 // Records a release of a place, following a local back to what it copies
-func place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry) -> void {
+func place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, at: int64) -> void {
     seen: *Map<string, int64> = alloc(map_new())
-    add_place(ctx, entries, key, path, release, 0, seen)
+    add_place(ctx, entries, key, path, release, 0, seen, at)
     map_free(seen)
     free(seen)
 }
@@ -243,7 +259,7 @@ func place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: str
 // A place of the body's own parameter or capture is recorded; a local's is followed
 // back through the values it was given to the parameter or capture they may hold. A
 // chain of copies longer than the rule follows may reach any of them
-func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>) -> void {
+func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>, at: int64) -> void {
     if str_len(key) == 0 || str_eq(path, "?") { return }
     if depth > 8 {
         memo: *Map<int64, string> = alloc(map_new())
@@ -256,6 +272,8 @@ func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path:
     visit: string = key + "#" + capped
     if map_has(seen, visit) { return }
     map_put(seen, visit, 1)
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    stored(ctx, entries, body, key, capped, release, depth, seen, at)
     node: OwnSumNode = (*ctx).node
     for i in 0..vec_len(node.keys) {
         if !str_eq(vec_get(node.keys, i), key) { continue }
@@ -265,34 +283,79 @@ func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path:
         map_put((*ctx).releases, "#captures", alloc(vec_new()))
         return
     }
-    body: OwnxRelBody = ownx_rel_body(ctx)
-    follow(ctx, entries, key, unwrap_or(map_get(body.values, key), no_values()), capped, release, false, depth, seen)
-    follow(ctx, entries, key, unwrap_or(map_get(body.wholes, key), no_values()), capped, release, true, depth, seen)
+    follow(ctx, entries, key, unwrap_or(map_get(body.values, key), no_values()), capped, release, false, depth, seen, at)
+    follow(ctx, entries, key, unwrap_or(map_get(body.wholes, key), no_values()), capped, release, true, depth, seen, at)
 }
 
-// A local given a value holds what its sources hold; a part cut from a value may hold
-// any of what the whole holds
-func follow(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, values: *Vector<int64>, capped: string, release: OwnxRelEntry, is_cut: bool, depth: int64, seen: *Map<string, int64>) -> void {
-    for j in 0..vec_len(values) {
-        value: int64 = vec_get(values, j)
-        if value < 0 { continue }
-        is_part: bool = is_cut || ownx_rel_is_part(ctx, key, value)
-        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, value)
+// A value stored into the member released, or into one inside it, may be what is
+// released, on whichever path the store ran
+func stored(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, body: OwnxRelBody, key: string, path: string, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>, released: int64) -> void {
+    values: *Vector<int64> = unwrap_or(map_get(body.stores, key), no_values())
+    paths: *Vector<string> = unwrap_or(map_get(body.store_paths, key), no_strings())
+    for i in 0..vec_len(values) {
+        if i >= vec_len(paths) { break }
+        at: string = vec_get(paths, i)
+        if !ownx_path_under(path, at) && !ownx_path_under(at, path) { continue }
+        mut rest: string = ""
+        if ownx_path_under(path, at) { rest = substring(path, str_len(at), str_len(path)) }
+        // A store written over again before the release no longer holds what it stored
+        from: int64 = position(ctx, vec_get(values, i))
+        if ownx_rel_is_after(from, released) || ownx_rel_is_rewritten(ctx, key, at, from, released) { continue }
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, vec_get(values, i))
         for k in 0..vec_len(sources) {
             source: OwnxRelSource = vec_get(sources, k)
-            mut path: string = source.path
-            if source.is_exact && !is_part { path = source.path + capped }
-            // A part cut from the place may be any handle it holds
-            if source.is_exact && is_part { under(ctx, entries, source.key, source.path, owno_ty(ctx, value), maybe_if(release, true), depth, seen) }
-            else { add_place(ctx, entries, source.key, path, maybe_if(release, source.is_maybe || is_part), depth + 1, seen) }
+            if ownx_rel_is_rewritten(ctx, source.key, source.path, from, released) { continue }
+            mut target: string = source.path
+            if source.is_exact { target = source.path + rest }
+            add_place(ctx, entries, source.key, target, maybe_if(release, true), depth + 1, seen, released)
         }
     }
 }
 
-func under(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, ty: int64, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>) -> void {
+// Where a release is written, -1 in a loop
+func released_at(ctx: *OwnoCtx, id: int64, is_looped: bool) -> int64 {
+    if is_looped { return -1 }
+    return position(ctx, id)
+}
+
+// Where an expression is written, for the order of writes and releases
+func position(ctx: *OwnoCtx, id: int64) -> int64 {
+    if id < 0 { return 0 }
+    return vec_get((*(*(*ctx).env).ast).exprs, id).lo
+}
+
+func no_strings() -> *Vector<string> {
+    return alloc(vec_new())
+}
+
+// A local given a value holds what its sources hold; a part cut from a value may hold
+// any of what the whole holds
+func follow(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, values: *Vector<int64>, capped: string, release: OwnxRelEntry, is_cut: bool, depth: int64, seen: *Map<string, int64>, at: int64) -> void {
+    for j in 0..vec_len(values) {
+        value: int64 = vec_get(values, j)
+        if value < 0 { continue }
+        // A value the local is given after the release, or again before it, is not what
+        // was released
+        from: int64 = position(ctx, value)
+        if ownx_rel_is_after(from, at) || ownx_rel_is_rewritten(ctx, key, capped, from, at) { continue }
+        is_part: bool = is_cut || ownx_rel_is_part(ctx, key, value)
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, value)
+        for k in 0..vec_len(sources) {
+            source: OwnxRelSource = vec_get(sources, k)
+            if ownx_rel_is_rewritten(ctx, source.key, source.path, from, at) { continue }
+            mut path: string = source.path
+            if source.is_exact && !is_part { path = source.path + capped }
+            // A part cut from the place may be any handle it holds
+            if source.is_exact && is_part { under(ctx, entries, source.key, source.path, owno_ty(ctx, value), maybe_if(release, true), depth, seen, at) }
+            else { add_place(ctx, entries, source.key, path, maybe_if(release, source.is_maybe || is_part), depth + 1, seen, at) }
+        }
+    }
+}
+
+func under(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, ty: int64, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>, at: int64) -> void {
     memo: *Map<int64, string> = alloc(map_new())
     held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, ty, memo)
-    for i in 0..vec_len(held) { add_place(ctx, entries, key, path + vec_get(held, i).path, release, depth + 1, seen) }
+    for i in 0..vec_len(held) { add_place(ctx, entries, key, path + vec_get(held, i).path, release, depth + 1, seen, at) }
     vec_free(held)
     free(held)
     map_free(memo)
