@@ -15,6 +15,7 @@
 @import ownoexit
 @import ownxrelplace
 @import ownxrelhit
+@import ownxrelsrc
 @import ownxstd
 
 /** The release summaries: for each body that is handed or captures a value that may
@@ -197,7 +198,12 @@ func expression(ctx: *OwnoCtx, id: int64, is_nested: bool, entries: *Vector<Ownx
     argument: int64 = ownx_released_operand(ctx, id)
     if argument >= 0 {
         name: string = owno_bare_name(own_callee_name(env, id))
-        add_place(ctx, entries, owno_root_key(ctx, argument), ownx_place_prefix(ctx, argument), OwnxRelEntry { slot: -1, key: "", path: "", by: name, kind: ownx_release_kind(name), is_maybe: is_nested, runner: -1, runner_arg: -1 }, 0)
+        release: OwnxRelEntry = OwnxRelEntry { slot: -1, key: "", path: "", by: name, kind: ownx_release_kind(name), is_maybe: is_nested, runner: -1, runner_arg: -1 }
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, argument)
+        for i in 0..vec_len(sources) {
+            source: OwnxRelSource = vec_get(sources, i)
+            place(ctx, entries, source.key, source.path, maybe_if(release, source.is_maybe))
+        }
         return
     }
     hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
@@ -210,18 +216,47 @@ func add_hits(ctx: *OwnoCtx, hits: *Vector<OwnxRelHit>, is_nested: bool, entries
     for i in 0..vec_len(hits) {
         hit: OwnxRelHit = vec_get(hits, i)
         release: OwnxRelEntry = OwnxRelEntry { slot: -1, key: "", path: "", by: hit.by, kind: hit.kind, is_maybe: hit.is_maybe || is_nested, runner: hit.runner, runner_arg: hit.runner_arg }
-        if hit.arg < 0 { add_place(ctx, entries, hit.key, hit.path, release, 0); continue }
-        prefix: string = ownx_place_prefix(ctx, hit.arg)
-        if !str_eq(prefix, "?") { add_place(ctx, entries, owno_root_key(ctx, hit.arg), prefix + hit.path, release, 0) }
+        if hit.arg < 0 { place(ctx, entries, hit.key, hit.path, release); continue }
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, hit.arg)
+        for j in 0..vec_len(sources) {
+            source: OwnxRelSource = vec_get(sources, j)
+            if source.is_maybe { place(ctx, entries, source.key, source.path, maybe_if(release, true)) }
+            else { place(ctx, entries, source.key, source.path + hit.path, release) }
+        }
     }
 }
 
+// A release that a value only may hand the place is only possible
+func maybe_if(release: OwnxRelEntry, is_maybe: bool) -> OwnxRelEntry {
+    if !is_maybe || release.is_maybe { return release }
+    return OwnxRelEntry { slot: release.slot, key: release.key, path: release.path, by: release.by, kind: release.kind, is_maybe: true, runner: release.runner, runner_arg: release.runner_arg }
+}
+
+// Records a release of a place, following a local back to what it copies
+func place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry) -> void {
+    seen: *Map<string, int64> = alloc(map_new())
+    add_place(ctx, entries, key, path, release, 0, seen)
+    map_free(seen)
+    free(seen)
+}
+
 // A place of the body's own parameter or capture is recorded; a local's is followed
-// back through the whole values it was given to the parameter or capture they copy
-func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, depth: int64) -> void {
-    if str_len(key) == 0 || str_eq(path, "?") || depth > 4 { return }
-    node: OwnSumNode = (*ctx).node
+// back through the values it was given to the parameter or capture they may hold. A
+// chain of copies longer than the rule follows may reach any of them
+func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>) -> void {
+    if str_len(key) == 0 || str_eq(path, "?") { return }
+    if depth > 8 {
+        memo: *Map<int64, string> = alloc(map_new())
+        every_place(ctx, (*ctx).node, entries, release.by, memo)
+        map_free(memo)
+        free(memo)
+        return
+    }
     capped: string = ownx_path_cap(path)
+    visit: string = key + "#" + capped
+    if map_has(seen, visit) { return }
+    map_put(seen, visit, 1)
+    node: OwnSumNode = (*ctx).node
     for i in 0..vec_len(node.keys) {
         if !str_eq(vec_get(node.keys, i), key) { continue }
         if i < node.written_count { merge(entries, OwnxRelEntry { slot: i, key: "", path: capped, by: release.by, kind: release.kind, is_maybe: release.is_maybe, runner: release.runner, runner_arg: release.runner_arg }); return }
@@ -231,13 +266,37 @@ func add_place(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path:
         return
     }
     body: OwnxRelBody = ownx_rel_body(ctx)
-    values: *Vector<int64> = unwrap_or(map_get(body.values, key), no_values())
+    follow(ctx, entries, key, unwrap_or(map_get(body.values, key), no_values()), capped, release, false, depth, seen)
+    follow(ctx, entries, key, unwrap_or(map_get(body.wholes, key), no_values()), capped, release, true, depth, seen)
+}
+
+// A local given a value holds what its sources hold; a part cut from a value may hold
+// any of what the whole holds
+func follow(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, values: *Vector<int64>, capped: string, release: OwnxRelEntry, is_cut: bool, depth: int64, seen: *Map<string, int64>) -> void {
     for j in 0..vec_len(values) {
         value: int64 = vec_get(values, j)
         if value < 0 { continue }
-        above: string = ownx_place_path(ctx, value)
-        if !str_eq(above, "?") { add_place(ctx, entries, owno_root_key(ctx, value), above + capped, release, depth + 1) }
+        is_part: bool = is_cut || ownx_rel_is_part(ctx, key, value)
+        sources: *Vector<OwnxRelSource> = ownx_rel_sources(ctx, value)
+        for k in 0..vec_len(sources) {
+            source: OwnxRelSource = vec_get(sources, k)
+            mut path: string = source.path
+            if source.is_exact && !is_part { path = source.path + capped }
+            // A part cut from the place may be any handle it holds
+            if source.is_exact && is_part { under(ctx, entries, source.key, source.path, owno_ty(ctx, value), maybe_if(release, true), depth, seen) }
+            else { add_place(ctx, entries, source.key, path, maybe_if(release, source.is_maybe || is_part), depth + 1, seen) }
+        }
     }
+}
+
+func under(ctx: *OwnoCtx, entries: *Vector<OwnxRelEntry>, key: string, path: string, ty: int64, release: OwnxRelEntry, depth: int64, seen: *Map<string, int64>) -> void {
+    memo: *Map<int64, string> = alloc(map_new())
+    held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, ty, memo)
+    for i in 0..vec_len(held) { add_place(ctx, entries, key, path + vec_get(held, i).path, release, depth + 1, seen) }
+    vec_free(held)
+    free(held)
+    map_free(memo)
+    free(memo)
 }
 
 func no_values() -> *Vector<int64> {
@@ -289,21 +348,30 @@ func release_all(blank: *OwnoCtx, graph: *OwnSumGraph, index: int64, memo: *Map<
     ctx: *OwnoCtx = blank
     releases: *Map<string, *Vector<OwnxRelEntry>> = (*blank).releases
     entries: *Vector<OwnxRelEntry> = alloc(vec_new())
-    for i in 0..vec_len(node.types) {
-        places: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, vec_get(node.types, i), memo)
-        for j in 0..vec_len(places) {
-            place: OwnxRelPlace = vec_get(places, j)
-            mut slot: int64 = i
-            mut key: string = ""
-            if i >= node.written_count { slot = -1; key = vec_get(node.keys, i) }
-            merge(entries, OwnxRelEntry { slot: slot, key: key, path: place.path, by: "", kind: place.kind, is_maybe: true, runner: -1, runner_arg: -1 })
-        }
-        vec_free(places)
-        free(places)
-    }
-    if node.lambda_id >= 0 && vec_len(entries) > 0 { map_put(releases, "#captures", alloc(vec_new())) }
+    every_place(ctx, node, entries, "", memo)
     if !replace(releases, node, entries) {
         vec_free(entries)
         free(entries)
+    }
+}
+
+// Every handle place of every parameter and capture may be released
+func every_place(ctx: *OwnoCtx, node: OwnSumNode, entries: *Vector<OwnxRelEntry>, by: string, memo: *Map<int64, string>) -> void {
+    for i in 0..vec_len(node.types) {
+        if i >= vec_len(node.keys) { break }
+        held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, vec_get(node.types, i), memo)
+        for j in 0..vec_len(held) {
+            at: OwnxRelPlace = vec_get(held, j)
+            mut slot: int64 = i
+            mut key: string = ""
+            if i >= node.written_count {
+                slot = -1
+                key = vec_get(node.keys, i)
+                map_put((*ctx).releases, "#captures", alloc(vec_new()))
+            }
+            merge(entries, OwnxRelEntry { slot: slot, key: key, path: at.path, by: by, kind: at.kind, is_maybe: true, runner: -1, runner_arg: -1 })
+        }
+        vec_free(held)
+        free(held)
     }
 }

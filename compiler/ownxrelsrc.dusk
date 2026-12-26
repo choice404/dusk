@@ -1,0 +1,151 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoexit
+@import ownxrelplace
+@import ownxrelhit
+
+/** The places whose handles a value may hold, so a release of the value is judged as a
+ *  release of them. A place is its own source. An element read holds what the member it
+ *  lies in holds, by the member's path. A call's result, an operator's, a literal's, a
+ *  branch's, or a lambda's may hold the handle of any place written inside it, and is
+ *  judged as one that may: each handle a place written there holds is a source that
+ *  only may be the value's, a method call's receiver among them. */
+
+/** The places whose handles a value may hold, worked out once per value
+ *  @params ctx - The body under judgment
+ *  @params id - The value
+ *  @returns {*Vector<OwnxRelSource>} - The places, kept by the body; not freed by callers */
+export func ownx_rel_sources(ctx: *OwnoCtx, id: int64) -> *Vector<OwnxRelSource> {
+    body: OwnxRelBody = ownx_rel_body(ctx)
+    match map_get(body.sources, id) {
+        Some(known) => { return known }
+        None => {}
+    }
+    out: *Vector<OwnxRelSource> = alloc(vec_new())
+    map_put(body.sources, id, out)
+    if id < 0 { return out }
+    key: string = owno_root_key(ctx, id)
+    exact: string = ownx_place_path(ctx, id)
+    if !str_eq(exact, "?") {
+        if str_len(key) > 0 { vec_push(out, OwnxRelSource { key: key, path: exact, is_exact: true, is_maybe: false }) }
+        return out
+    }
+    prefix: string = ownx_place_prefix(ctx, id)
+    if !str_eq(prefix, "?") {
+        if str_len(key) > 0 { vec_push(out, OwnxRelSource { key: key, path: prefix, is_exact: false, is_maybe: false }) }
+        return out
+    }
+    written(ctx, body, id, out)
+    return out
+}
+
+// Every outermost place of a handle written inside the value
+func written(ctx: *OwnoCtx, body: OwnxRelBody, id: int64, out: *Vector<OwnxRelSource>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, (*ctx).node)
+    if map_len(body.enters) == 0 { note_enters(events, body.enters) }
+    if !map_has(body.enters, id) { return }
+    stack: *Vector<int64> = alloc(vec_new())
+    memo: *Map<int64, string> = alloc(map_new())
+    mut depth: int64 = 0
+    mut k: int64 = unwrap_or(map_get(body.enters, id), 0)
+    while k < vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        k++
+        if event.kind == ev_leave_expr() {
+            depth--
+            if event.id == id || depth <= 0 { break }
+            continue
+        }
+        if event.kind != ev_enter_expr() { continue }
+        mut parent: int64 = -1
+        if depth > 0 { parent = vec_get(stack, depth - 1) }
+        note(ctx, event.id, parent, memo, out)
+        if depth < vec_len(stack) { vec_set(stack, depth, event.id) } else { vec_push(stack, event.id) }
+        depth++
+    }
+    vec_free(stack)
+    free(stack)
+    map_free(memo)
+    free(memo)
+}
+
+func note_enters(events: *Vector<OwnSumEvent>, enters: *Map<int64, int64>) -> void {
+    map_put(enters, -1, -1)
+    for k in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_enter_expr() && !map_has(enters, event.id) { map_put(enters, event.id, k) }
+    }
+}
+
+// A place of a handle not inside a larger place is a source; so is a method call's
+// receiver, whose member the call may hand back
+func note(ctx: *OwnoCtx, id: int64, parent: int64, memo: *Map<int64, string>, out: *Vector<OwnxRelSource>) -> void {
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if !is_place_shape(s, e) || (parent >= 0 && is_base(ctx, parent, id)) { return }
+    if s == xs_field() && parent >= 0 && is_callee(ctx, parent, id) { add(ctx, e.a, memo, out); return }
+    add(ctx, id, memo, out)
+}
+
+// Each handle the place holds is a source, so its other members stay usable
+func add(ctx: *OwnoCtx, id: int64, memo: *Map<int64, string>, out: *Vector<OwnxRelSource>) -> void {
+    key: string = owno_root_key(ctx, id)
+    prefix: string = ownx_place_prefix(ctx, id)
+    if str_len(key) == 0 || str_eq(prefix, "?") { return }
+    held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, owno_ty(ctx, id), memo)
+    for i in 0..vec_len(held) { add_one(out, key, prefix + vec_get(held, i).path) }
+    vec_free(held)
+    free(held)
+}
+
+func add_one(out: *Vector<OwnxRelSource>, key: string, path: string) -> void {
+    for i in 0..vec_len(out) {
+        have: OwnxRelSource = vec_get(out, i)
+        if str_eq(have.key, key) && str_eq(have.path, path) { return }
+    }
+    vec_push(out, OwnxRelSource { key: key, path: path, is_exact: false, is_maybe: true })
+}
+
+func is_place_shape(s: int64, e: ExprNode) -> bool {
+    if s == xs_ident() || s == xs_field() || s == xs_index() { return true }
+    return s == xs_unary() && e.a == uop_deref()
+}
+
+// Whether the expression is the base the larger place reads through
+func is_base(ctx: *OwnoCtx, parent: int64, id: int64) -> bool {
+    p: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, parent)
+    s: int64 = own_expr_shape(p.kind)
+    if s == xs_field() || s == xs_index() { return p.a == id }
+    return s == xs_unary() && p.a == uop_deref() && p.b == id
+}
+
+func is_callee(ctx: *OwnoCtx, parent: int64, id: int64) -> bool {
+    p: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, parent)
+    return own_expr_shape(p.kind) == xs_call() && p.a == id
+}
+
+/** Whether a binding holds a part of a value it was bound to rather than the whole: a
+ *  name a destructuring or a pattern binds counts as bound to the whole, which has
+ *  another type
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @params value - A value it was bound or assigned with
+ *  @returns {bool} - true for a part */
+export func ownx_rel_is_part(ctx: *OwnoCtx, key: string, value: int64) -> bool {
+    match map_get(ownx_rel_body(ctx).types, key) {
+        Some(ty) => { return ty != owno_ty(ctx, value) }
+        None => { return false }
+    }
+}
