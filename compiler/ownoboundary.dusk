@@ -15,6 +15,7 @@
 @import ty
 @import diag
 @import ownleaf
+@import ownclass
 @import ownroot
 @import ownrec
 @import ownmode
@@ -24,6 +25,7 @@
 @import ownoread
 @import ownoview
 @import ownosource
+@import ownoreach
 
 /** The way out an undecided result of a manual func adds to its sentence: owning
  *  vouches for the result, unless it is a tuple, which owning cannot mark
@@ -77,12 +79,15 @@ export func owno_keep_boundary(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> bo
 }
 
 // Whether a kept value is a part of what a parameter lends rather than the parameter
-// itself: a member or an element read off it, or a local that views it. A literal or a
-// call that holds the parameter is named by the parameter, which a move hands over
+// itself: a member or an element read off it, a local that views it, or a branch that
+// joins a view of it with an owned value. A literal or a call that holds the parameter
+// is named by the parameter, which a move hands over
 func is_part(ctx: *OwnoCtx, value: int64) -> bool {
     if owno_is_param(ctx, value) || owno_is_capture(ctx, value) { return false }
     is_place, place := own_env_place((*ctx).env, value)
-    return is_place && str_len(place.root) > 0
+    if is_place && str_len(place.root) > 0 { return true }
+    k: int64 = own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, value).kind)
+    return (k == xs_ifexpr() || k == xs_match()) && owno_is_rootless(ctx, value)
 }
 
 // A kept part of a lent parameter, a member read through it or a value that views it,
@@ -187,7 +192,7 @@ func lent_param(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> string {
         root: OwnRoot = vec_get(leaf.roots, i)
         if root.kind == rk_param() { return param_name(ctx, root.idx, root.name, true) }
     }
-    return ""
+    return reached_lent_name(ctx, value, true)
 }
 
 // The written name of the parameter at index, or the fallback past the names; "" for one
@@ -236,7 +241,117 @@ func kept_param(ctx: *OwnoCtx, value: int64, leaf: OwnMode) -> (string, int64) {
         if root.idx >= 0 && root.idx < vec_len((*ctx).node.types) { ty = vec_get((*ctx).node.types, root.idx) }
         return (param_name(ctx, root.idx, root.name, false), ty)
     }
+    name, position := reached_lent(ctx, value, false)
+    if position < 0 || position >= vec_len((*ctx).node.types) { return (name, -1) }
+    return (name, vec_get((*ctx).node.types, position))
+}
+
+// The first lent parameter a value reads by what built it, as a view's root would name
+// it, and its position among the body's keys; "" and -1 for none. A view of a member of
+// a local literal, an element of a local array, or a branch that joins a view with an
+// owned value keeps no root in its mode, so the walk follows it back. A parameter whose
+// type has no release lends nothing the check judges
+func reached_lent(ctx: *OwnoCtx, value: int64, is_take_checked: bool) -> (string, int64) {
+    node: OwnSumNode = (*ctx).node
+    ot: *OwnTypes = (*(*ctx).env).ot
+    positions: *Vector<int64> = owno_reach_params(ctx, value)
+    for i in 0..vec_len(positions) {
+        position: int64 = vec_get(positions, i)
+        if position < vec_len(node.types) {
+            declared: int64 = vec_get(node.types, position)
+            if declared >= 0 && !own_has_mode(ot, declared) { continue }
+        }
+        mut fallback: string = ""
+        if position < vec_len(node.names) { fallback = vec_get(node.names, position) }
+        name: string = param_name(ctx, position, fallback, is_take_checked)
+        if str_len(name) > 0 { return (name, position) }
+    }
     return ("", -1)
+}
+
+func reached_lent_name(ctx: *OwnoCtx, value: int64, is_take_checked: bool) -> string {
+    name, position := reached_lent(ctx, value, is_take_checked)
+    if position < 0 { return "" }
+    return name
+}
+
+/** Whether a value's mode names no parameter though it holds a view or joins one with
+ *  an owned value: a member read of a local literal, an element of a local array, a
+ *  branch over a view and an owned value
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @returns {bool} - true when no leaf is rooted at a parameter and one is not owned */
+export func owno_is_rootless(ctx: *OwnoCtx, value: int64) -> bool {
+    // Reads the declared mode: a leaf rooted at a parameter is judged by its root, so only a value whose leaves name none is followed back
+    tree: OwnModeTree = owno_mode(ctx, value)
+    mut is_open: bool = false
+    for i in 0..vec_len(tree.leaves) {
+        leaf: OwnMode = vec_get(tree.leaves, i)
+        if leaf.kind == om_borrowed() || leaf.kind == om_refused() { is_open = true }
+        for j in 0..vec_len(leaf.roots) {
+            if vec_get(leaf.roots, j).kind == rk_param() { return false }
+        }
+    }
+    return is_open
+}
+
+/** Whether a value of a manual body whose mode names no parameter reads a lent one by
+ *  what built it, or in a lambda the lambda's own parameter, so the guard that judges a
+ *  view judges it too
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @returns {bool} - true when the walk back reaches one */
+export func owno_reads_lent(ctx: *OwnoCtx, value: int64) -> bool {
+    if !owno_body_is_manual(ctx) || !is_released_kind(ctx, value) || !owno_is_rootless(ctx, value) { return false }
+    node: OwnSumNode = (*ctx).node
+    if node.lambda_id >= 0 && str_len((*ctx).outer) > 0 {
+        positions: *Vector<int64> = owno_reach_params(ctx, value)
+        for i in 0..vec_len(positions) {
+            if vec_get(positions, i) < node.written_count { return true }
+        }
+    }
+    return str_len(reached_lent_name(ctx, value, false)) > 0
+}
+
+// Whether a value's type has a release the check judges, no raw pointer
+func is_released_kind(ctx: *OwnoCtx, value: int64) -> bool {
+    ot: *OwnTypes = (*(*ctx).env).ot
+    t: int64 = owno_ty(ctx, value)
+    return t >= 0 && own_has_mode(ot, t) && own_class(ot, t) != oc_raw()
+}
+
+/** Reports a free or a move written in a manual func of a local value whose mode names
+ *  no parameter but which reads a lent one by what built it, a member of a local literal
+ *  or an element of a local array that holds a lent member, or a branch over one: the
+ *  release zeroes only the local, and the caller releases the member again. A place
+ *  reached through a pointer, or the parameter's own place, is released where it lies
+ *  @params ctx - The body under judgment
+ *  @params argument - The operand
+ *  @params verb - free or move
+ *  @returns {bool} - true when it was reported */
+export func owno_manual_release(ctx: *OwnoCtx, argument: int64, verb: string) -> bool {
+    node: OwnSumNode = (*ctx).node
+    if node.lambda_id >= 0 || !owno_body_is_manual(ctx) || !is_released_kind(ctx, argument) { return false }
+    is_place, place := own_env_place((*ctx).env, argument)
+    if is_place && (own_place_hops(place) > 0 || key_index_of(ctx, place.root) >= 0) { return false }
+    if !owno_is_rootless(ctx, argument) { return false }
+    name: string = reached_lent_name(ctx, argument, true)
+    if str_len(name) == 0 { return false }
+    fn: string = owno_boundary_fn(ctx)
+    text: string = owno_src(ctx, argument)
+    head: string = f"which views what '{name}' holds, but the caller of {fn} still owns '{name}' and releases that again"
+    where: string = owno_where_mark()
+    if str_eq(verb, "move") { return owno_boundary_report(ctx, argument, f"{fn} moves out {text} ({where}), {head}; move it where '{name}' holds it, which zeroes it there or takes '{name}' from the caller, or move a copy of your own") }
+    return owno_boundary_report(ctx, argument, f"{fn} frees {text} ({where}), {head}; free it where '{name}' holds it, or take it from there with move(...) first, which zeroes it there or takes '{name}' from the caller, or free a copy of your own")
+}
+
+// The position of a written parameter's key, -1 for any other binding
+func key_index_of(ctx: *OwnoCtx, key: string) -> int64 {
+    node: OwnSumNode = (*ctx).node
+    for i in 0..node.written_count {
+        if str_eq(vec_get(node.keys, i), key) { return i }
+    }
+    return -1
 }
 
 /** Records, for each lambda a manual func holds, the function around it and the lent
@@ -295,6 +410,13 @@ func captured_param(ctx: *OwnoCtx, src: *OwnoSources, key: string) -> string {
             viewed: string = lent_root(ctx, leaf)
             if str_len(viewed) > 0 { return viewed }
         }
+    }
+    // A binding built from parts, a local literal with a lent member, keeps no root in
+    // the mode of any value it was bound with, so the walk follows each part back
+    positions: *Vector<int64> = owno_reach_key_params(ctx, key)
+    for i in 0..vec_len(positions) {
+        named: string = key_param(ctx, vec_get((*ctx).node.keys, vec_get(positions, i)))
+        if str_len(named) > 0 { return named }
     }
     return ""
 }

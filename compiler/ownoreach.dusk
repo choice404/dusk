@@ -1,0 +1,249 @@
+// ownoreach: what a value of a manual body reads back to the parameters. The summary
+// roots a view at what it reads, but a value built from parts loses the root: a member
+// read of a local literal that holds a lent member, an element of a local array, or a
+// branch that joins a view with an owned value, which names no parameter. The walk here
+// follows such a value back through what built it, fail closed: a walk too long to
+// finish reads every parameter
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import tysigs
+@import ownclass
+@import ownroot
+@import ownrec
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoview
+@import ownosource
+
+// One walk back through a body's sources: the positions it reached among the body's
+// keys, the bindings it has walked with each path, and its steps
+struct OwnoReach {
+    src: *OwnoSources,
+    out: *Vector<int64>,
+    seen: *Map<string, bool>,
+    walked: *Map<string, int64>,
+}
+
+// The steps one walk may take
+func reach_limit() -> int64 { return 50000 }
+
+/** The positions among the body's keys, its parameters and for a lambda its captures,
+ *  that a value may read: a place rooted at one, a local bound, assigned, or stored with
+ *  a value that reads one, the member of a literal a path names, or every member when
+ *  the path names none the check can tell, the arms of a branch, what a call may hand
+ *  back, what a function value called holds, and what a lambda captures. A move out
+ *  through a pointer zeroes what it moves and reads nothing further back
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @returns {*Vector<int64>} - The positions, every one when the walk could not finish */
+export func owno_reach_params(ctx: *OwnoCtx, value: int64) -> *Vector<int64> {
+    w: *OwnoReach = new_reach(ctx)
+    reach(ctx, w, value, owno_no_steps())
+    return finish(ctx, w)
+}
+
+/** The positions among the body's keys a binding may read, through what it was bound,
+ *  assigned, and stored with
+ *  @params ctx - The body under judgment
+ *  @params key - The binding
+ *  @returns {*Vector<int64>} - The positions, every one when the walk could not finish */
+export func owno_reach_key_params(ctx: *OwnoCtx, key: string) -> *Vector<int64> {
+    w: *OwnoReach = new_reach(ctx)
+    position: int64 = key_position(ctx, key)
+    if position >= 0 { vec_push((*w).out, position) }
+    else { reach_key(ctx, w, key, owno_no_steps()) }
+    return finish(ctx, w)
+}
+
+func new_reach(ctx: *OwnoCtx) -> *OwnoReach {
+    src: *OwnoSources = owno_sources(ctx, own_sum_node_events((*(*ctx).env).ast, (*ctx).node))
+    walked: *Map<string, int64> = alloc(map_new())
+    map_put(walked, "", 0)
+    return alloc(OwnoReach { src: src, out: alloc(vec_new()), seen: alloc(map_new()), walked: walked })
+}
+
+// The positions reached, or every position when the walk stopped short
+func finish(ctx: *OwnoCtx, w: *OwnoReach) -> *Vector<int64> {
+    if unwrap_or(map_get((*w).walked, ""), 0) < reach_limit() { return (*w).out }
+    out: *Vector<int64> = alloc(vec_new())
+    for i in 0..vec_len((*ctx).node.keys) { vec_push(out, i) }
+    return out
+}
+
+func spend(w: *OwnoReach) -> bool {
+    n: int64 = unwrap_or(map_get((*w).walked, ""), 0)
+    if n >= reach_limit() { return false }
+    map_put((*w).walked, "", n + 1)
+    return true
+}
+
+func reach(ctx: *OwnoCtx, w: *OwnoReach, value: int64, steps: *Vector<OwnStep>) -> void {
+    if value < 0 || !spend(w) { return }
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    k: int64 = own_expr_shape(e.kind)
+    is_place, place := own_env_place(env, value)
+    if is_place && str_len(place.root) > 0 {
+        position: int64 = key_position(ctx, place.root)
+        if position >= 0 { add(w, position); return }
+        reach_key(ctx, w, place.root, join(place.steps, steps))
+        return
+    }
+    if k == xs_call() && owno_is_move(ctx, value) {
+        operand: int64 = own_arg_for_param(env, value, 0)
+        if !is_moved_through(env, operand) { reach(ctx, w, operand, steps) }
+        return
+    }
+    if k == xs_call() { reach_call(ctx, w, value, e); return }
+    if k == xs_ifexpr() { reach_each(ctx, w, owno_block_tails(module, e), steps); return }
+    if k == xs_match() { reach_each(ctx, w, owno_arm_tails(module, e), steps); return }
+    if e.kind == xk_lambda() { reach_captures(ctx, w, value); return }
+    members: *Vector<int64> = owno_literal_members(module, e, k)
+    if vec_len(members) == 0 { reach_leaves(ctx, w, value); return }
+    if vec_len(steps) == 0 { reach_each(ctx, w, members, steps); return }
+    member: int64 = owno_literal_member(module, e, k, vec_get(steps, 0))
+    if member >= 0 { reach(ctx, w, member, tail(steps, 1)); return }
+    reach_each(ctx, w, members, tail(steps, 1))
+}
+
+// A call's result holds what the callee may hand back of its arguments, what a function
+// value called holds, and whatever its own mode names
+func reach_call(ctx: *OwnoCtx, w: *OwnoReach, call: int64, e: ExprNode) -> void {
+    handed: *Vector<int64> = owno_result_arguments(ctx, call)
+    for i in 0..vec_len(handed) { reach(ctx, w, vec_get(handed, i), owno_no_steps()) }
+    if starts_with(own_callee_name((*ctx).env, call), "fnvalue#") { reach(ctx, w, e.a, owno_no_steps()) }
+    reach_leaves(ctx, w, call)
+}
+
+func reach_captures(ctx: *OwnoCtx, w: *OwnoReach, written: int64) -> void {
+    keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, written), own_dset_empty())
+    for i in 0..vec_len(keys) {
+        position: int64 = key_position(ctx, vec_get(keys, i))
+        if position >= 0 { add(w, position) }
+        else { reach_key(ctx, w, vec_get(keys, i), owno_no_steps()) }
+    }
+}
+
+func reach_each(ctx: *OwnoCtx, w: *OwnoReach, ids: *Vector<int64>, steps: *Vector<OwnStep>) -> void {
+    for i in 0..vec_len(ids) { reach(ctx, w, vec_get(ids, i), steps) }
+}
+
+// What a binding was bound, assigned, and stored with, each with the path read into it.
+// A binding walked once with a path adds nothing the second time
+func reach_key(ctx: *OwnoCtx, w: *OwnoReach, key: string, steps: *Vector<OwnStep>) -> void {
+    mark: string = own_place_text(OwnPlace { root: key, steps: steps })
+    if str_len(key) == 0 || map_has((*w).seen, mark) { return }
+    map_put((*w).seen, mark, true)
+    values: *Vector<OwnoPart> = owno_values_of((*w).src, key)
+    for i in 0..vec_len(values) {
+        part: OwnoPart = vec_get(values, i)
+        reach(ctx, w, part.value, join(part.steps, steps))
+    }
+    parts: *Vector<OwnoPart> = owno_parts_of((*w).src, key)
+    for i in 0..vec_len(parts) {
+        part: OwnoPart = vec_get(parts, i)
+        if !own_places_overlap(OwnPlace { root: "", steps: part.steps }, OwnPlace { root: "", steps: steps }) { continue }
+        if vec_len(part.steps) <= vec_len(steps) { reach(ctx, w, part.value, tail(steps, vec_len(part.steps))) }
+        else { reach(ctx, w, part.value, owno_no_steps()) }
+    }
+}
+
+// The parameters the leaves of a value's mode are rooted at
+func reach_leaves(ctx: *OwnoCtx, w: *OwnoReach, value: int64) -> void {
+    // Reads the declared mode: a value the walk cannot follow further names what it reads by the roots of its leaves
+    tree: OwnModeTree = owno_mode(ctx, value)
+    for i in 0..vec_len(tree.leaves) {
+        leaf: OwnMode = vec_get(tree.leaves, i)
+        for j in 0..vec_len(leaf.roots) {
+            root: OwnRoot = vec_get(leaf.roots, j)
+            if root.kind == rk_param() && root.idx >= 0 && root.idx < vec_len((*ctx).node.keys) { add(w, root.idx) }
+        }
+    }
+}
+
+func add(w: *OwnoReach, position: int64) -> void {
+    if !vec_contains((*w).out, position) { vec_push((*w).out, position) }
+}
+
+// A move of a place reached through a pointer zeroes it where it lies
+func is_moved_through(env: *OwnModeEnv, operand: int64) -> bool {
+    is_place, place := own_env_place(env, operand)
+    return is_place && own_place_hops(place) > 0
+}
+
+func key_position(ctx: *OwnoCtx, key: string) -> int64 {
+    if str_len(key) == 0 { return -1 }
+    keys: *Vector<string> = (*ctx).node.keys
+    for i in 0..vec_len(keys) {
+        if str_eq(vec_get(keys, i), key) { return i }
+    }
+    return -1
+}
+
+func join(a: *Vector<OwnStep>, b: *Vector<OwnStep>) -> *Vector<OwnStep> {
+    out: *Vector<OwnStep> = alloc(vec_new())
+    for i in 0..vec_len(a) { vec_push(out, vec_get(a, i)) }
+    for i in 0..vec_len(b) { vec_push(out, vec_get(b, i)) }
+    return out
+}
+
+func tail(steps: *Vector<OwnStep>, index: int64) -> *Vector<OwnStep> {
+    out: *Vector<OwnStep> = alloc(vec_new())
+    for i in index..vec_len(steps) { vec_push(out, vec_get(steps, i)) }
+    return out
+}
+
+/** The arguments of a call its result may hold: each payload of a variant, and an
+ *  argument the callee hands back, taken into the result or viewed by it
+ *  @params ctx - The body under judgment
+ *  @params call - The call
+ *  @returns {*Vector<int64>} - The argument expressions */
+export func owno_result_arguments(ctx: *OwnoCtx, call: int64) -> *Vector<int64> {
+    env: *OwnModeEnv = (*ctx).env
+    out: *Vector<int64> = alloc(vec_new())
+    callee: string = own_callee_name(env, call)
+    if str_len(callee) == 0 { return out }
+    e: ExprNode = vec_get((*(*env).ast).exprs, call)
+    if str_len(variant_owner((*(*env).ot).sigs, last_part(callee))) > 0 {
+        for i in 0..e.c {
+            argument: int64 = own_arg_for_param(env, call, i)
+            if argument >= 0 { vec_push(out, argument) }
+        }
+        return out
+    }
+    match map_get((*env).recs, callee) {
+        Some(record) => {
+            for i in 0..own_rec_param_count(record) {
+                argument: int64 = own_arg_for_param(env, call, i)
+                if argument >= 0 && is_handed_back(record, i) { vec_push(out, argument) }
+            }
+        }
+        None => {}
+    }
+    return out
+}
+
+func is_handed_back(record: *OwnRec, i: int64) -> bool {
+    parameter: OwnParamRec = own_rec_param(record, i)
+    if parameter.take && parameter.dest_result { return true }
+    for j in 0..vec_len((*record).results) {
+        if vec_contains(vec_get((*record).results, j).views, i) { return true }
+    }
+    return false
+}
+
+// The name after the last dot of a qualified name, as Full in Opt.Full
+func last_part(name: string) -> string {
+    cut: int64 = str_rfind(name, ".")
+    return substring(name, cut + 1, str_len(name))
+}
