@@ -801,6 +801,30 @@ void cool_task_return(void *frame, void *result, int64_t n) {
     free(t);
 }
 
+/* Whether the running task's own future still waits for the value its return
+   hands over: 1 when the record is generation live and pending, 0 when a release
+   retired or closed it or a completer already won it. A record never goes back to
+   pending, so a task told 0 releases its value itself under automatic release, and
+   the return that follows writes nothing. Loop thread only, under the loop lock. */
+int64_t cool_task_result_wanted(void *frame) {
+    cool_loop *l = &cool_the_loop;
+    cool_task *t = (cool_task *)((char *)frame - sizeof(cool_task));
+    pthread_mutex_lock(&l->mu);
+    cool_future *fut = (cool_future *)t->fut;
+    int64_t wanted = fut != NULL;
+    if (wanted && t->fut_gen != 0) {
+        int64_t *g = (int64_t *)((char *)fut - 8);
+        if (__atomic_load_n(g, __ATOMIC_SEQ_CST) != t->fut_gen) {
+            wanted = 0;
+        }
+    }
+    if (wanted && fut->state != 0) {
+        wanted = 0;
+    }
+    pthread_mutex_unlock(&l->mu);
+    return wanted;
+}
+
 /* Allocates one closure environment block from the running task's arena and
    links it in. Loop thread only by construction, so no lock. */
 void *cool_task_env_alloc(void *frame, int64_t n) {

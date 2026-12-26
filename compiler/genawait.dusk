@@ -17,6 +17,12 @@
 @import genexpr
 @import frame
 @import monoemit
+@import std.map
+@import std.functional.maybe
+@import genglue
+@import genrel
+@import ownplan
+@import ownrelfn
 
 export struct AwaitTake { elem_ty: int64, elem_slot: string, err_slot: string }
 func aw_copy(s: string) -> string { return substring(s, 0, str_len(s)) }
@@ -29,6 +35,7 @@ export func gen_async_return_val(s: *GenFuncState, v: Val, kind: int64) -> void 
     if (*s).ret != cty_void(genctx_ctys((*s).ctx)) {
         gen_store_slot(s, (*s).ret, out.op, (*(*s).frame).res)
         size = (*(*s).frame).ret_size
+        aw_release_unwanted(s)
     }
     b: *StringBuilder = alloc(sb_new())
 sb_push(b, "call void @cool_task_return(ptr %frame, ptr ")
@@ -43,6 +50,41 @@ line((*s).fb, t)
 free(t)
     line((*s).fb, "ret void")
     (*s).terminated = true
+}
+
+// Under automatic release, the result a task returns when its future no longer waits
+// for it, freed by future_free while the task ran, is released here, ahead of the
+// return, which then writes nothing; the result slot is left zero
+func aw_release_unwanted(s: *GenFuncState) -> void {
+    if !gr_on(s) { return }
+    ctx: *GenCtx = (*s).ctx
+    t: int64 = unwrap_or(map_get((*(*(*ctx).rel_plan).lowering).results, (*(*s).rel).body), -1)
+    if t < 0 || gg_kind(ctx, t) == rf_none() { return }
+    res: string = (*(*s).frame).res
+    if !str_eq(gg_ll(ctx, t), cty_ll(genctx_ctys(ctx), (*s).ret)) {
+        gr_fail(s, "internal: automatic release finds an async result whose layout is not its type's")
+        return
+    }
+    fb: *FuncBuilder = (*s).fb
+    emit_declare((*s).module, "i64 @cool_task_result_wanted(ptr)")
+    wanted: string = next_tmp(fb)
+    fb_call(fb, wanted, "i64", "cool_task_result_wanted", "ptr %frame")
+    unwanted: string = next_tmp(fb)
+    op2(fb, unwanted, "icmp eq", "i64", wanted, "0")
+    drop: int64 = fresh_label(fb)
+    done: int64 = fresh_label(fb)
+    br_cond(fb, unwanted, branch_label(drop), branch_label(done))
+    place_label(fb, drop)
+    loc: string = emit_loc((*s).module, genctx_loc_text(ctx, (*s).cur_lo) + " (the result no future takes)")
+    kind: int64 = gg_kind(ctx, t)
+    is_tested: bool = kind == rf_text() || kind == rf_pointee()
+    mut tested: int64 = -1
+    if is_tested { tested = gr_null_open(s, res) }
+    line(fb, gg_call_text((*s).module, ctx, t, res, loc))
+    if is_tested { gr_null_close(s, tested) }
+    store(fb, gg_ll(ctx, t), gen_zero_text(gg_ll(ctx, t)), res)
+    br(fb, branch_label(done))
+    place_label(fb, done)
 }
 
 export func gen_async_return(s: *GenFuncState, expr_id: int64, kind: int64) -> void {
