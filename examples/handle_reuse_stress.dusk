@@ -1,0 +1,125 @@
+@paradigm procedural
+
+@import std.concurrent.atomic
+@import std.concurrent.channel
+@import std.concurrent.sync
+@import std.concurrent.thread
+@import std.fs
+@import std.memory.heap
+@import std.string
+
+// Atomics, mutexes, condvars, and channels made, used, and freed in turn, three times
+// past the 65535 generations one word of a handle carries, on one thread and then on
+// four at once, with one of each kind that lives through all of it. Every handle is
+// used only while its object lives, so none of it may fault, every answer is the one
+// the object was given, and the memory kept does not follow the count.
+
+// The number of wrong answers in this many turns
+func churn(turns: int64) -> int64 {
+    mut wrong: int64 = 0
+    for i in 0..turns {
+        a := atomic_new(i)
+        if atomic_add(a, 1) != i + 1 || !atomic_cas(a, i + 1, i) || atomic_load(a) != i { wrong++ }
+        atomic_store(a, -1)
+        atomic_free(a)
+        m := mutex_new()
+        lock(m)
+        unlock(m)
+        mutex_free(m)
+        cv := cond_new()
+        cond_signal(cv)
+        cond_broadcast(cv)
+        cond_free(cv)
+        c: Channel<int64> = chan_new(2)
+        se := chan_send(c, i)
+        v, re := chan_recv(c)
+        if se.exists() || re.exists() || v != i { wrong++ }
+        chan_close(c)
+        chan_free(c)
+    }
+    return wrong
+}
+
+// Directory streams opened and closed in turn, two at a time
+func walk(turns: int64) -> int64 {
+    mut wrong: int64 = 0
+    for i in 0..turns {
+        d, de := dir_open("/")
+        e, ee := dir_open("/")
+        if de.exists() || ee.exists() { return i + 1 }
+        name, found := dir_next(d)
+        other, both := dir_next(e)
+        if !found || !both || !str_eq(name, other) { wrong++ }
+        if found { free(name) }
+        if both { free(other) }
+        ce := dir_close(d)
+        le := dir_close(e)
+        if ce.exists() || le.exists() { wrong++ }
+    }
+    return wrong
+}
+
+func main(argc: int32, argv: string[]) -> int32 {
+    mut turns: int64 = 200000
+    if argc > 1 {
+        asked, e := parse_int(argv[1])
+        if e.exists() { return 1 }
+        turns = asked
+    }
+    total := atomic_new(0)
+    m := mutex_new()
+    done: Channel<int64> = chan_new(4)
+    blocks := heap_live_blocks()
+    held := heap_held_bytes()
+    println(churn(turns))
+    println(walk(1000))
+    println(heap_live_blocks() - blocks)
+    println(heap_held_bytes() - held < 4096)
+
+    t1, e1 := spawn(lambda () -> void {
+        wrong := churn(turns)
+        lock(m)
+        atomic_add(total, turns)
+        unlock(m)
+        chan_send(done, wrong).ignore()
+    })
+    t2, e2 := spawn(lambda () -> void {
+        wrong := churn(turns)
+        lock(m)
+        atomic_add(total, turns)
+        unlock(m)
+        chan_send(done, wrong).ignore()
+    })
+    t3, e3 := spawn(lambda () -> void {
+        wrong := churn(turns)
+        lock(m)
+        atomic_add(total, turns)
+        unlock(m)
+        chan_send(done, wrong).ignore()
+    })
+    t4, e4 := spawn(lambda () -> void {
+        wrong := churn(turns)
+        lock(m)
+        atomic_add(total, turns)
+        unlock(m)
+        chan_send(done, wrong).ignore()
+    })
+    println(e1.exists() || e2.exists() || e3.exists() || e4.exists())
+    j1 := join(t1)
+    j2 := join(t2)
+    j3 := join(t3)
+    j4 := join(t4)
+    println(j1.exists() || j2.exists() || j3.exists() || j4.exists())
+    mut wrong: int64 = 0
+    for i in 0..4 {
+        n, re := chan_try_recv(done)
+        if re.exists() { wrong++ }
+        wrong += n
+    }
+    println(wrong)
+    println(atomic_load(total) == 4 * turns)
+    atomic_free(total)
+    mutex_free(m)
+    chan_free(done)
+    return 0
+}

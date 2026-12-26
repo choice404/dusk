@@ -463,16 +463,11 @@ void cool_free(void *p) {
 #include "heap_registry.h"
 #include "heap_asan.h"
 
-/* The parking allocation path: a block of the request's class, reused from its
-   class list or minted. Every generational block takes it in a plain build, and
-   only the runtime's own records under AddressSanitizer. */
-static void *cool_gen_alloc_parked(int64_t size) {
-    /* A size the header cannot carry beside its reserved bit is answered the way
-       a failed malloc is, since no such allocation could succeed anyway. */
-    if (size < 0 || size >= COOL_GEN_SIZE_MAX) {
-        return NULL;
-    }
-    int64_t cls = cool_gen_class(size);
+/* A block of size bytes from the list of class cls, reused or minted. isAtomic is
+   for heap_atomic.h, whose blocks hold one word, whatever cool_gen_cap makes of their
+   class, and start at generation 1 in every build. Inlined into its two callers, so
+   neither pays for the other. */
+__attribute__((always_inline)) static inline void *cool_gen_alloc_in(int64_t size, int64_t cls, int isAtomic) {
     pthread_mutex_lock(&cool_heap_lock);
     // The site is interned before a parked block changes, so its out of memory
     // fault, which gives the heap lock up, finds every block and counter as it was
@@ -492,7 +487,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
         return p;
     }
     pthread_mutex_unlock(&cool_heap_lock);
-    int64_t room = cool_gen_cap(cls);
+    int64_t room = isAtomic ? size : cool_gen_cap(cls);
     char *base = malloc(COOL_GEN_PRE + COOL_GEN_HDR + (size_t)room);
     if (!base) {
         return NULL;
@@ -500,7 +495,7 @@ static void *cool_gen_alloc_parked(int64_t size) {
     void *q = base + COOL_GEN_PRE + COOL_GEN_HDR;
     int64_t *hdr = COOL_GEN_SIZE_WORD(q);
     hdr[0] = size;
-    __atomic_store_n(&hdr[1], cool_gen_first(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hdr[1], isAtomic ? 1 : cool_gen_first(), __ATOMIC_SEQ_CST);
     cool_gen_mark_record(q);
     pthread_mutex_lock(&cool_heap_lock);
     cool_site_put(q, site, chain);
@@ -511,6 +506,18 @@ static void *cool_gen_alloc_parked(int64_t size) {
     pthread_mutex_unlock(&cool_heap_lock);
     cool_poison_fill(q, size, COOL_POISON_FRESH);
     return q;
+}
+
+/* The parking allocation path: a block of the request's class, reused from its
+   class list or minted. Every generational block takes it in a plain build, and
+   only the runtime's own records under AddressSanitizer. */
+static void *cool_gen_alloc_parked(int64_t size) {
+    /* A size the header cannot carry beside its reserved bit is answered the way
+       a failed malloc is, since no such allocation could succeed anyway. */
+    if (size < 0 || size >= COOL_GEN_SIZE_MAX) {
+        return NULL;
+    }
+    return cool_gen_alloc_in(size, cool_gen_class(size), 0);
 }
 
 void *cool_gen_alloc(int64_t size) {
@@ -573,6 +580,9 @@ static void cool_gen_free_locked(void *p, const char *loc) {
     cool_gen_free_locked_ex(p, loc, 0);
 }
 
+/* The atomic counter's block and the free of its handle. */
+#include "heap_atomic.h"
+
 /* Frees a generational block, naming the free's source line in every fault it
    can raise. Codegen passes the "path:line" of the statement; null keeps the
    sentences without a place. The tests run in this order in every build, and
@@ -581,8 +591,8 @@ static void cool_gen_free_locked(void *p, const char *loc) {
    is the same named fault in all three:
 
      1. null frees nothing;
-     2. an address that carries a generation is the handle of a channel, a mutex, or
-        a condvar, see handle_tag.h, and never the heap's to free;
+     2. an address that carries a generation is an atomic's handle, see
+        heap_atomic.h, whose free tests that generation;
      3. an address in the program image is a literal or other constant;
      4. an address off the payload boundary points into the middle of a block;
      5. a collected address belongs to the collector, and its free is a no op;
@@ -599,7 +609,8 @@ void cool_gen_free_at(void *p, const char *loc) {
     }
 #ifdef COOL_HANDLE_TAGGED
     if (cool_tag_of(p) != 0) {
-        cool_fault(COOL_F_BAD_FREE, loc, "free of a channel, mutex, or condvar handle; use its own free function");
+        cool_atomic_free_at(p, loc);
+        return;
     }
 #endif
     // A string literal or other constant has no header in front of it, so the

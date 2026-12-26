@@ -296,23 +296,74 @@ void cool_sleep_ms(int64_t ms) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
-/* Sequentially consistent int64 atomics, the only ordering 0.3.x offers. */
-int64_t cool_atomic_load(int64_t *p) {
-    return __atomic_load_n(p, __ATOMIC_SEQ_CST);
+/* Sequentially consistent int64 atomics, the only ordering 0.3.x offers. h is the
+   handle cool_atomic_new answered, the word's address with the generation it was made
+   at, see handle_tag.h and heap_atomic.h.
+
+   The word outlives its atomic, parked or handed to the next one, so the generation in
+   front of it is always there to compare, and a handle whose atomic was freed faults
+   whatever holds the word now. An operation that changes nothing, a load or a swap
+   that failed, compares after it has read the value, so a match says the value was
+   this atomic's when it was read, however a free on another thread raced it.
+
+   A write compares before it writes and never after. Another thread may see the write
+   and free the atomic for it at once, the last drop of a shared count or a flag raised
+   for a waiter, while the writer is still on its way out of the call, and a compare
+   made there would fault a correct program. What that leaves is a write that races both
+   a free and a new atomic in the same word, the program's own data race, which may land
+   in the new one. */
+__attribute__((noreturn, noinline, cold)) static void cool_atomic_refuse(const int64_t *h) {
+    cool_fault(COOL_F_THREAD, NULL, "%s", h ? "use of a freed atomic" : "use of an atomic that was never made; make one with atomic_new");
 }
 
-void cool_atomic_store(int64_t *p, int64_t v) {
-    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+/* Whether h names an atomic that is live now, one load and one compare. A handle that
+   carries no generation is null, which names none, or a word the program put there
+   itself, which is used as it stands. */
+__attribute__((always_inline)) static inline int cool_atomic_is_live(const int64_t *h) {
+    if (__builtin_expect(cool_tag_of(h) != 0, 1)) {
+        return __builtin_expect(cool_tag_is_current(h), 1);
+    }
+    return h != NULL;
+}
+
+int64_t cool_atomic_load(int64_t *h) {
+    if (__builtin_expect(cool_tag_of(h) != 0, 1) || h) {
+        int64_t v = __atomic_load_n((int64_t *)cool_tag_ptr(h), __ATOMIC_SEQ_CST);
+        if (cool_atomic_is_live(h)) {
+            return v;
+        }
+    }
+    cool_atomic_refuse(h);
+}
+
+void cool_atomic_store(int64_t *h, int64_t v) {
+    if (!cool_atomic_is_live(h)) {
+        cool_atomic_refuse(h);
+    }
+    __atomic_store_n((int64_t *)cool_tag_ptr(h), v, __ATOMIC_SEQ_CST);
 }
 
 /* Adds d and returns the new value. */
-int64_t cool_atomic_add(int64_t *p, int64_t d) {
-    return __atomic_add_fetch(p, d, __ATOMIC_SEQ_CST);
+int64_t cool_atomic_add(int64_t *h, int64_t d) {
+    if (!cool_atomic_is_live(h)) {
+        cool_atomic_refuse(h);
+    }
+    return __atomic_add_fetch((int64_t *)cool_tag_ptr(h), d, __ATOMIC_SEQ_CST);
 }
 
-/* Compare and swap. Returns 1 when the swap happened. */
-int64_t cool_atomic_cas(int64_t *p, int64_t expect, int64_t desired) {
-    return __atomic_compare_exchange_n(p, &expect, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0;
+/* Compare and swap. Returns 1 when the swap happened. One that failed is compared
+   again, since it may have met the next atomic's value, and it wrote nothing another
+   thread could have freed the atomic for. */
+int64_t cool_atomic_cas(int64_t *h, int64_t expect, int64_t desired) {
+    if (cool_atomic_is_live(h)) {
+        if (__atomic_compare_exchange_n((int64_t *)cool_tag_ptr(h), &expect, desired, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            return 1;
+        }
+        if (cool_atomic_is_live(h)) {
+            return 0;
+        }
+    }
+    cool_atomic_refuse(h);
 }
 
 /* Bounded channels as the textbook monitor: one mutex, two condition

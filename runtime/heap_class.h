@@ -13,7 +13,8 @@
    most an eighth of a request. Class 439 reaches the largest size the header
    carries below its tag bits, COOL_GEN_SIZE_MAX less one. The table keeps the 488
    list heads that reach class 487, every size below the parked bit, so a size word
-   that is not a request's size still classes inside it.
+   that is not a request's size still classes inside it, and one more no size maps
+   to, COOL_ATOMIC_CLASS, the list of the blocks behind atomics, see heap_atomic.h.
 
    The list nodes live in their own arrays, never in the parked payload. A use
    after free that writes through a stale pointer therefore cannot corrupt the
@@ -21,7 +22,8 @@
    next managed dereference. Node index zero is the empty list, so the zeroed bin
    table starts out empty with no initialization pass. */
 #define COOL_GEN_SMALL_MAX 1016
-#define COOL_GEN_CLASSES 488
+#define COOL_ATOMIC_CLASS 488
+#define COOL_GEN_CLASSES 489
 static int64_t cool_gen_bin[COOL_GEN_CLASSES];
 
 /* The class of a payload size in [0, COOL_GEN_SIZE_MAX). Small sizes step by
