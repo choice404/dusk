@@ -100,22 +100,38 @@ func note_cut(s: *OwnoShare, at: int64) -> void {
 // owner, and each collected cell, in walk order, the body's lambdas included. What a
 // loop or a lambda runs may run again, so a call or a mint there counts twice, and so
 // does a store through an element or through a pointer no parameter of the body names,
-// which may write another place each time
+// which may write another place each time. The lambdas open at a store, outside any
+// loop of the body, are kept with it: a capture is a copy taken when the lambda is made
 func note_places(ctx: *OwnoCtx, events: *Vector<OwnSumEvent>, s: *OwnoShare) -> void {
     module: *Ast = (*(*ctx).env).ast
     mut again: int64 = 0
+    mut outer_loops: int64 = 0
+    open: *Vector<int64> = alloc(vec_new())
     for i in 0..vec_len(events) {
         event: OwnSumEvent = vec_get(events, i)
-        if event.kind == ev_enter_lambda() || (event.kind == ev_enter_stmt() && is_loop(module, event.id)) { again++ }
-        if event.kind == ev_leave_lambda() || (event.kind == ev_leave_stmt() && is_loop(module, event.id)) { again-- }
+        is_loop_event: bool = (event.kind == ev_enter_stmt() || event.kind == ev_leave_stmt()) && is_loop(module, event.id)
+        if event.kind == ev_enter_lambda() || (event.kind == ev_enter_stmt() && is_loop_event) { again++ }
+        if event.kind == ev_leave_lambda() || (event.kind == ev_leave_stmt() && is_loop_event) { again-- }
+        if is_loop_event && vec_len(open) == 0 && event.kind == ev_enter_stmt() { outer_loops++ }
+        if is_loop_event && vec_len(open) == 0 && event.kind == ev_leave_stmt() { outer_loops-- }
+        if event.kind == ev_enter_lambda() { vec_push(open, event.id) }
+        if event.kind == ev_leave_lambda() && vec_len(open) > 0 { vec_pop(open) }
         mut times: int64 = 1
         if again > 0 { times = 2 }
         if event.kind == ev_leave_expr() { note_expression(ctx, event.id, s, times) }
         if event.kind != ev_leave_stmt() { continue }
         statement: StmtNode = vec_get((*module).stmts, event.id)
-        if statement.kind == sk_assign() { note_store(ctx, statement.a, statement.b, s, times) }
-        if statement.kind == sk_dassign() { note_destructure(ctx, statement, s, times) }
+        fixed: *Vector<int64> = fixed_lambdas(open, outer_loops)
+        if statement.kind == sk_assign() { note_store(ctx, statement.a, statement.b, s, times, fixed) }
+        if statement.kind == sk_dassign() { note_destructure(ctx, statement, s, times, fixed) }
     }
+}
+
+// The lambdas whose captures a store reads as fixed: those open at it, or none inside a
+// loop of the body, which may make each lambda again over other values
+func fixed_lambdas(open: *Vector<int64>, outer_loops: int64) -> *Vector<int64> {
+    if outer_loops > 0 { return alloc(vec_new()) }
+    return open
 }
 
 func note_expression(ctx: *OwnoCtx, id: int64, s: *OwnoShare, times: int64) -> void {
@@ -131,7 +147,7 @@ func is_loop(module: *Ast, id: int64) -> bool {
 
 // A destructuring assignment writes each target with the member of the tuple written
 // beside it, or with the whole tuple when no literal spells it
-func note_destructure(ctx: *OwnoCtx, statement: StmtNode, s: *OwnoShare, times: int64) -> void {
+func note_destructure(ctx: *OwnoCtx, statement: StmtNode, s: *OwnoShare, times: int64, fixed: *Vector<int64>) -> void {
     module: *Ast = (*(*ctx).env).ast
     value: ExprNode = vec_get((*module).exprs, statement.a)
     is_literal: bool = own_expr_shape(value.kind) == xs_tuple()
@@ -139,7 +155,7 @@ func note_destructure(ctx: *OwnoCtx, statement: StmtNode, s: *OwnoShare, times: 
         if is_literal && i >= value.b { return }
         mut source: int64 = statement.a
         if is_literal { source = vec_get((*module).kids, value.a + i) }
-        note_store(ctx, vec_get((*module).kids, statement.b + i), source, s, times)
+        note_store(ctx, vec_get((*module).kids, statement.b + i), source, s, times, fixed)
     }
 }
 
@@ -149,8 +165,10 @@ func note_destructure(ctx: *OwnoCtx, statement: StmtNode, s: *OwnoShare, times: 
 // heap cell, a pointer the body was handed back, may reach the caller. A store in a loop
 // writes the one place each turn only through the parameter itself; through a local
 // pointer, which a turn may point at another parameter, or an element, it may write
-// another place each time it runs
-func note_store(ctx: *OwnoCtx, target: int64, value: int64, s: *OwnoShare, times: int64) -> void {
+// another place each time it runs. A lambda's store through a pointer every open lambda
+// captured, at one hop and no element, writes the one place each time it runs, since a
+// capture is a copy taken when the lambda is made and no loop of the body makes another
+func note_store(ctx: *OwnoCtx, target: int64, value: int64, s: *OwnoShare, times: int64, fixed: *Vector<int64>) -> void {
     env: *OwnModeEnv = (*ctx).env
     if own_expr_shape(vec_get((*(*env).ast).exprs, target).kind) == xs_ident() { return }
     param: string = reached_param(ctx, target)
@@ -161,9 +179,20 @@ func note_store(ctx: *OwnoCtx, target: int64, value: int64, s: *OwnoShare, times
     if is_place && is_written_param(ctx, place.root) && !has_element_step(ctx, target) { n = 1 }
     mut name: string = param
     if map_has((*s).lambda_params, place.root) { n = times }
+    if is_place && own_place_hops(place) == 1 && !has_element_step(ctx, target) && is_captured_by_all(ctx, fixed, place.root) { n = 1 }
     if str_len(param) == 0 && is_place { name = owno_name(place.root) }
     if map_has((*s).lambda_params, place.root) { name = unwrap_or(map_get((*s).lambda_params, place.root), name) }
     add_places(ctx, s, value, OwnoPlace { at: value, kind: pk_store(), param: name, callee: "", path: own_place_root(""), target: target, is_again: false }, n)
+}
+
+// Whether every lambda open at a store captured the binding, none when no lambda is open
+func is_captured_by_all(ctx: *OwnoCtx, open: *Vector<int64>, key: string) -> bool {
+    if vec_len(open) == 0 { return false }
+    for i in 0..vec_len(open) {
+        keys: *Vector<string> = unwrap_or(map_get((*(*ctx).env).captures, vec_get(open, i)), own_dset_empty())
+        if !vec_contains(keys, key) { return false }
+    }
+    return true
 }
 
 // Whether a binding is one of the parameters the body's head writes
