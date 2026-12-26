@@ -1,0 +1,198 @@
+/** genrelslot: the element a call of std's vec_pop or vec_set drops in place, and the
+ *  value a completed future holds when future_free drops it, under automatic release. vec_pop shrinks the length past its last element and vec_set
+ *  writes over the element at its index, and neither frees what it drops, so codegen
+ *  copies that element out of the vector ahead of the call, while the vector still
+ *  holds it, and releases the copy once the call returns. The copy is read only when
+ *  the vector is a live block the generation check finds, the vector's element type
+ *  has a release, and the element is there, a vector that is not empty for vec_pop
+ *  and an index inside the length for vec_set, so an index out of bounds reads nothing
+ *  and the call faults as it always has. A future's value is copied out by the runtime
+ *  under the loop lock when the future is complete, and left zero in the record. The
+ *  plan names each such call by its first argument, from the callee's declaration,
+ *  never from its spelling. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ty
+@import cty
+@import emit
+@import emitfb
+@import genctx
+@import genstate
+@import genglue
+@import genwalk
+@import genrel
+@import genstmt
+@import genplace
+@import genptr
+@import gentemp
+@import ownplan
+@import ownrelfn
+
+/** The element a call drops, read out ahead of it: the slot holding the copy, zero when
+ *  nothing was read, its cty, and its type in the owner's arena, and for a future the
+ *  slot of the error it held, with the error's type; an empty slot when the call drops
+ *  nothing that releases */
+export struct SlotDrop { slot: string, cty: int64, ty: int64, err_slot: string, err_ty: int64 }
+
+/** Copies out the element a call of vec_pop or vec_set is about to drop, or the value
+ *  a completed future holds ahead of future_free, ahead of the call, every argument
+ *  already lowered
+ *  @params s - The function state
+ *  @params name - The callee, as codegen names it
+ *  @params arg - The call's first argument
+ *  @params vals - Every argument's value, in order
+ *  @returns {SlotDrop} - The copy's slot, empty for a call that drops nothing */
+export func gr_slot_drop(s: *GenFuncState, name: string, arg: int64, vals: *Vector<Val>) -> SlotDrop {
+    none: SlotDrop = SlotDrop { slot: "", cty: -1, ty: -1, err_slot: "", err_ty: -1 }
+    if !gr_on(s) || arg < 0 || vec_len(vals) == 0 { return none }
+    ctx: *GenCtx = (*s).ctx
+    t: int64 = unwrap_or(map_get((*(*(*ctx).rel_plan).lowering).slot_drops, arg), -1)
+    if t < 0 { return none }
+    if ty_get((*gg_ot(ctx)).ty, t).kind == tyk_future() { return future_drop(s, t, vec_get(vals, 0)) }
+    if gg_kind(ctx, t) != rf_pointee() { return none }
+    inner: int64 = ty_get((*gg_ot(ctx)).ty, t).a
+    if gg_kind(ctx, inner) != rf_table() { return none }
+    elem: int64 = gw_vector_elem(ctx, inner)
+    if elem < 0 { return none }
+    is_set: bool = str_eq(slot_base(name), "vec_set")
+    if is_set && vec_len(vals) < 2 { return none }
+    slot: string = zeroed_slot(s, elem)
+    vector_copy(s, elem, slot, is_set, vals)
+    return SlotDrop { slot: slot, cty: gg_cty(ctx, elem), ty: elem, err_slot: "", err_ty: -1 }
+}
+
+// The element of a live vector a vec_pop or a vec_set drops, copied into slot when it is
+// there, the slot left zero otherwise
+func vector_copy(s: *GenFuncState, elem: int64, slot: string, is_set: bool, vals: *Vector<Val>) -> void {
+    ctx: *GenCtx = (*s).ctx
+    ell: string = gg_ll(ctx, elem)
+    fb: *FuncBuilder = (*s).fb
+    target: Val = vec_get(vals, 0)
+    done: int64 = fresh_label(fb)
+    data: string = slot_live(s, target.op, done)
+    sc: int64 = vec_get(cty_nodes(genctx_ctys(ctx)), target.ty).a
+    len: string = slot_field(s, sc, data, "len")
+    buffer: string = slot_field(s, sc, data, "data")
+    mut index: string = ""
+    mut there: string = ""
+    if is_set {
+        index = vec_get(vals, 1).op
+        there = slot_inside(fb, index, len)
+    } else {
+        index = next_tmp(fb)
+        op2(fb, index, "sub", "i64", len, "1")
+        there = next_tmp(fb)
+        op2(fb, there, "icmp sgt", "i64", len, "0")
+    }
+    copy: int64 = fresh_label(fb)
+    br_cond(fb, there, branch_label(copy), branch_label(done))
+    place_label(fb, copy)
+    ep: string = next_tmp(fb)
+    line(fb, f"{ep} = getelementptr {ell}, ptr {buffer}, i64 {index}")
+    v: string = next_tmp(fb)
+    fb_load(fb, v, ell, ep)
+    store(fb, ell, v, slot)
+    br(fb, branch_label(done))
+    place_label(fb, done)
+}
+
+// The value and the error a future holds when it is complete, copied into slots by the
+// runtime, which leaves zero and no error in the record, so the free that follows drops
+// nothing; a pending future leaves both slots zero. Both are released once the call
+// returns, the value when its type has a release
+func future_drop(s: *GenFuncState, t: int64, fut: Val) -> SlotDrop {
+    ctx: *GenCtx = (*s).ctx
+    elem: int64 = ty_get((*gg_ot(ctx)).ty, t).a
+    if elem < 0 || str_eq(gg_ll(ctx, elem), "void") { return SlotDrop { slot: "", cty: -1, ty: -1, err_slot: "", err_ty: -1 } }
+    ecty: int64 = gg_cty(ctx, elem)
+    slot: string = zeroed_slot(s, elem)
+    et: int64 = ty_error((*gg_ot(ctx)).ty)
+    eslot: string = zeroed_slot(s, et)
+    fll: string = cty_ll(genctx_ctys(ctx), fut.ty)
+    fb: *FuncBuilder = (*s).fb
+    h: string = next_tmp(fb)
+    fb_extractvalue(fb, h, fll, fut.op, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, fll, fut.op, 1)
+    size: string = gen_sizeof_ty(s, ecty).op
+    esize: string = gen_sizeof_ty(s, gg_cty(ctx, et)).op
+    emit_declare((*s).module, "i64 @cool_future_take_ready(ptr, i64, ptr, i64, ptr, i64)")
+    rc: string = next_tmp(fb)
+    fb_call(fb, rc, "i64", "cool_future_take_ready", f"ptr {h}, i64 {gen}, ptr {slot}, i64 {size}, ptr {eslot}, i64 {esize}")
+    return SlotDrop { slot: slot, cty: ecty, ty: elem, err_slot: eslot, err_ty: et }
+}
+
+// A slot for a value of type t, zero at the site, so a path that copies nothing into it
+// releases nothing
+func zeroed_slot(s: *GenFuncState, t: int64) -> string {
+    ell: string = gg_ll((*s).ctx, t)
+    slot: string = gen_alloca(s, gg_cty((*s).ctx, t))
+    store((*s).fb, ell, gen_zero_text(ell), slot)
+    return slot
+}
+
+/** Releases what gr_slot_drop copied out, once the call has returned
+ *  @params s - The function state
+ *  @params arg - The call's first argument
+ *  @params d - What gr_slot_drop answered
+ *  @returns {void} - Emits the release, or nothing */
+export func gr_slot_dropped(s: *GenFuncState, arg: int64, d: SlotDrop) -> void {
+    if str_len(d.slot) == 0 { return }
+    if gg_kind((*s).ctx, d.ty) != rf_none() {
+        v: string = gen_load_slot(s, d.cty, d.slot)
+        gt_release_value(s, arg, d.ty, Val { ty: d.cty, op: v }, "what a call drops in place")
+    }
+    if str_len(d.err_slot) == 0 { return }
+    ecty: int64 = gg_cty((*s).ctx, d.err_ty)
+    e: string = gen_load_slot(s, ecty, d.err_slot)
+    gt_release_value(s, arg, d.err_ty, Val { ty: ecty, op: e }, "the error a freed future held")
+}
+
+// The vector's block when the generation check finds it live, branching to done for
+// null, a generation of 0, a constant, a collected block, or a static block, the
+// pointers whose release does nothing; a stale pointer faults by name
+func slot_live(s: *GenFuncState, fat: string, done: int64) -> string {
+    emit_declare((*s).module, "zeroext i1 @cool_release_begin(ptr, i64, ptr)")
+    fb: *FuncBuilder = (*s).fb
+    data: string = next_tmp(fb)
+    fb_extractvalue(fb, data, "{ ptr, i64 }", fat, 0)
+    gen: string = next_tmp(fb)
+    fb_extractvalue(fb, gen, "{ ptr, i64 }", fat, 1)
+    loc: string = emit_loc((*s).module, genctx_loc_text((*s).ctx, (*s).cur_lo) + " (the element a vector call drops)")
+    ok: string = next_tmp(fb)
+    fb_call(fb, ok, "zeroext i1", "cool_release_begin", f"ptr {data}, i64 {gen}, ptr {loc}")
+    go: int64 = fresh_label(fb)
+    br_cond(fb, ok, branch_label(go), branch_label(done))
+    place_label(fb, go)
+    return data
+}
+
+// One field of the vector's struct at its block
+func slot_field(s: *GenFuncState, sc: int64, data: string, field: string) -> string {
+    c: *CTyArena = genctx_ctys((*s).ctx)
+    index: int64 = cty_struct_field(c, sc, field)
+    return gen_load_slot(s, cty_struct_field_ty(c, sc, index), field_ptr(s, sc, data, index))
+}
+
+// Whether an index is inside a length: not negative, and below it
+func slot_inside(fb: *FuncBuilder, index: string, len: string) -> string {
+    low: string = next_tmp(fb)
+    op2(fb, low, "icmp sge", "i64", index, "0")
+    high: string = next_tmp(fb)
+    op2(fb, high, "icmp slt", "i64", index, len)
+    both: string = next_tmp(fb)
+    op2(fb, both, "and", "i1", low, high)
+    return both
+}
+
+// A callee's name without the type arguments mono gave it
+func slot_base(name: string) -> string {
+    at: int64 = str_find(name, "$")
+    if at < 0 { return name }
+    return substring(name, 0, at)
+}

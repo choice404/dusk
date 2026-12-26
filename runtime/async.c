@@ -605,6 +605,32 @@ void cool_future_release(void *f, int64_t gen) {
     }
 }
 
+/* Copies the element and the error out of a completed future a release is about
+   to free unconsumed, so automatic release can release what they hold, and leaves
+   zero and no error behind in the record. Returns 0 with both written when the
+   future is complete and its element is width bytes, 2 with nothing written
+   otherwise. The error goes out in the width of the reader's slot, 8 or 16. The
+   check runs under the loop lock, as the release's does; a completion that lands
+   after the check and before the release is dropped with the record. */
+int64_t cool_future_take_ready(void *f, int64_t gen, void *out, int64_t width, void *err_out, int64_t err_width) {
+    cool_err_width_check(err_width);
+    cool_loop_assert_owner();
+    cool_loop *l = &cool_the_loop;
+    pthread_mutex_lock(&l->mu);
+    cool_future_check(l, f, gen);
+    cool_future *fut = (cool_future *)f;
+    if (fut->state == 0 || fut->elem_size != width) {
+        pthread_mutex_unlock(&l->mu);
+        return 2;
+    }
+    memcpy(out, fut->elem, (size_t)width);
+    memset(fut->elem, 0, (size_t)width);
+    cool_err_store(err_out, fut->err, err_width);
+    fut->err = cool_no_err;
+    pthread_mutex_unlock(&l->mu);
+    return 0;
+}
+
 /* Mints a future the timer heap completes with a zero element at the
    deadline. A non positive wait fires on the next await or poll, the only
    places timers fire. */
