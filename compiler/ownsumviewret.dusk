@@ -4,11 +4,13 @@
 @import std.vector
 @import std.map
 @import std.functional.maybe
+@import ast
 @import ty
 @import ownclass
 @import ownrec
 @import ownmode
 @import ownsumdata
+@import ownhit
 
 // A function value or an interface method may return a view of what it was handed. A
 // call through one cannot name its body, so where any body that may answer it returns a
@@ -129,7 +131,7 @@ func answers_view(env: *OwnModeEnv, key: string, record: *OwnRec, keys: OwnSumVi
     if is_field_function(key) { return map_has(keys.results, result_signature(env, record)) }
     if !starts_with(key, "fnvalue#") { return false }
     count: int64 = own_rec_param_count(record)
-    if has_unknown(env, record, count) { return map_has(keys.results, result_signature(env, record)) }
+    if has_unknown(env, record, count) || converts_argument(env, key, record, count) { return map_has(keys.results, result_signature(env, record)) }
     // A call of a function a struct field holds hands it the holder first
     return map_has(keys.signatures, signature_from(env, record, 0, count)) || map_has(keys.signatures, signature_from(env, record, 1, count))
 }
@@ -202,6 +204,53 @@ func result_signature(env: *OwnModeEnv, record: *OwnRec) -> string {
         out = out + leaf.path + ":" + ty_src((*(*env).ot).ty, leaf.ty) + ";"
     }
     return out
+}
+
+// Whether a call through a function value hands an argument over converted, a struct
+// boxed into an interface or an array taken as a slice, so the argument's type is not
+// the one a view returning body declares; a callee whose declared parameters the walk
+// cannot read counts as converting, so the result is keyed by its type alone, and a
+// parameter of a type with no mode, a number among them, converts nothing a view reads
+func converts_argument(env: *OwnModeEnv, key: string, record: *OwnRec, count: int64) -> bool {
+    id, e := parse_int(substring(key, 8, str_len(key)))
+    module: *Ast = (*env).ast
+    if e.exists() || id < 0 || id >= vec_len((*module).exprs) { return true }
+    callee_ty: int64 = declared_callee_type(env, vec_get((*module).exprs, id).a)
+    if callee_ty < 0 { return true }
+    t: *TyArena = (*(*env).ot).ty
+    n: TyNode = ty_get(t, callee_ty)
+    // A call of a function a struct field holds hands it the holder first
+    offset: int64 = count - n.len
+    if n.kind != tyk_func() || offset < 0 || offset > 1 { return true }
+    for i in 0..n.len {
+        declared: int64 = vec_get((*t).kids, n.off + i)
+        // A number or another value with no mode hands the callee nothing a view reads
+        if declared != own_rec_param(record, i + offset).ty && own_has_mode((*env).ot, declared) { return true }
+    }
+    return false
+}
+
+// The type a called function value has: as the walk typed the callee, else the type a
+// parameter or a binding of that name declares, else the field's declared type, read off
+// the struct its base is or points to; -1 when none answers
+func declared_callee_type(env: *OwnModeEnv, callee: int64) -> int64 {
+    ty: int64 = unwrap_or(map_get((*env).expr_ty, callee), -1)
+    if ty >= 0 { return ty }
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, callee)
+    ot: *OwnTypes = (*env).ot
+    if own_expr_shape(e.kind) == xs_ident() {
+        match map_get((*env).binds, unwrap_or(map_get((*env).idents, callee), "")) {
+            Some(b) => { return b.ty }
+            None => { return -1 }
+        }
+    }
+    if own_expr_shape(e.kind) != xs_field() { return -1 }
+    mut base: int64 = unwrap_or(map_get((*env).expr_ty, e.a), -1)
+    if base < 0 { return -1 }
+    if ty_get((*ot).ty, base).kind == tyk_ptr() { base = ty_get((*ot).ty, base).a }
+    if ty_get((*ot).ty, base).kind != tyk_named() { return -1 }
+    return own_field_type(ot, ty_name((*ot).ty, base), ast_name(module, e.b))
 }
 
 func has_unknown(env: *OwnModeEnv, record: *OwnRec, count: int64) -> bool {
