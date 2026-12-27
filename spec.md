@@ -1620,7 +1620,7 @@ The runtime's own faults by class:
 | ------------- | -------------------- |
 | `Bounds`      | an array, slice, or string index out of bounds |
 | `Null`        | a null pointer dereference, and a null pointer beside a positive string length |
-| `Stale`       | a freed or stale managed pointer, the release of one, and a directory stream read or closed after its close, or closed while a thread reads it |
+| `Stale`       | a freed or stale managed pointer, the release of one, and a directory stream read or closed after its close |
 | `DoubleFree`  | a second free of one block, an atomic's among them |
 | `BadFree`     | a free of a constant, `argv`'s strings among them, a free or a release of a pointer into the middle of a block, a release of an address the heap never made, and a `free` of a channel's, a mutex's, or a condvar's own word, or of any handle's word moved by `ptr_add` |
 | `Shift`       | a dynamic shift amount out of range |
@@ -2378,9 +2378,11 @@ A `free` of a moved word, `free(ptr_add(a.p, 8))`, is `fatal: free of a pointer 
 
 The generation of a `Channel`, a `Mutex`, a `Condvar`, and an `AtomicInt` sits in the sixteen bits of the word above the 48 an address uses, so the handle is still one word. The field that holds it, `h` or `p`, is the runtime's to read: `p` is no longer an address a program can read the counter through, while `free(a.p)` is still the free `atomic_free(a)` makes, and a `free` of another handle's `h` faults `fatal: free of a channel, mutex, or condvar handle; use its own free function at path:line`, status 105. An `AtomicInt` a program builds around an address of its own carries no generation and is used as it stands. The memory of a freed object is kept for the next object of its kind and never goes back to the C allocator, and a place that has held 65535 objects is retired, so no generation is ever used twice; a program that makes and frees one object over and over keeps one more object's memory for each 65535 turns, while a channel's ring is released at each free. A `--sanitize=address` build keeps that memory as well, so a use after the free is the named fault there and no `heap-use-after-free` report. A `Dir` is an index and a generation in the runtime's table of open streams.
 
+Threads that walk one `Dir` take turns, so each entry goes to one of them. A `dir_close` that meets a `dir_next` in progress on another thread does not wait for it: the handle is stale from the close on, the read that began before it answers the entry it read, and the stream goes back to the system when that read is done.
+
 A free on one thread that races a use on another is the program's own error, and it ends by name all the same: a load, a swap that failed, a lock, a wait, and every channel operation compare the generation where the free can no longer change the answer. A store, an add, or a swap that took effect compares it just before the write and not after. Another thread may see the write and free the atomic for it, the last drop of a shared count among them, before the writer has come back from its call, and that free is no error, so a compare after the write would fault a correct program. A write that races both a free and a new atomic in the same memory may therefore still land in the new one, the data race [The memory model](#the-memory-model) leaves undefined, and a signal or a broadcast that races the same way may wake a waiter of the new condvar, a wakeup its loop over the predicate already allows for.
 
-On a target with 32 bit pointers the word has no room for the generation. The one such target, wasm32, links none of `std.concurrent`, and a `Dir`, 64 bits on every target, faults there as it does elsewhere.
+On a target with 32 bit pointers the word has no room for the generation. There a compare tells a freed object from a live one and one kind from another, but not an object from the next one in the same memory, so a stale handle would pass once the memory was reused. The one such target, wasm32, links none of `std.concurrent`, so no program meets that, and a `Dir`, 64 bits on every target, faults there as it does elsewhere.
 
 ### The Thread Pool
 

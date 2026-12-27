@@ -1041,24 +1041,45 @@ int64_t cool_stat(const char *path, int64_t *out_size, int64_t *out_mode, int64_
 /* An open directory stream. The program holds a handle to it, see handle_table.h, and
    never the DIR* itself, so a copy of a Dir kept past the close, or one rebuilt from
    its field, names no entry whatever stream the C library puts at that address next.
-   readers counts the reads in progress on it. */
+
+   The stream lives beside the table, which holds a pointer to it, since a later add may
+   move the entries while a read is in one. mu is held from a readdir until its name is
+   copied out: the C library answers a pointer into the stream's own buffer, which the
+   next readdir on it overwrites. readers counts the reads from the lookup to the end of
+   that copy, and the close takes the handle out of the table at once and leaves the
+   stream to the last read in progress, so the C library frees the buffer under none.
+   readers and isClosed are guarded by the table's lock, which is never held together
+   with mu. */
 typedef struct {
     DIR *d;
+    pthread_mutex_t mu;
     int64_t readers;
-} cool_dir_entry;
+    int isClosed;
+} cool_dir_stream;
 
-static cool_htab cool_dirs = COOL_HTAB_INIT(cool_dir_entry);
+static cool_htab cool_dirs = COOL_HTAB_INIT(cool_dir_stream *);
 
-/* The entry handle names, with the table's lock held. A handle that names none, one
+/* The stream handle names, with the table's lock held. A handle that names none, one
    closed before above all, is a fault: a read would answer the end of the stream, a
    listing cut short with no word of it, and dir_next has no error to answer. */
-static cool_dir_entry *cool_dir_entry_locked(int64_t handle) {
-    cool_dir_entry *e = (cool_dir_entry *)cool_ht_get_locked(&cool_dirs, handle);
+static cool_dir_stream *cool_dir_stream_locked(int64_t handle) {
+    cool_dir_stream **e = (cool_dir_stream **)cool_ht_get_locked(&cool_dirs, handle);
     if (!e) {
         cool_ht_unlock(&cool_dirs);
         cool_fault(COOL_F_STALE, NULL, "use of a closed directory stream");
     }
-    return e;
+    return *e;
+}
+
+/* Hands a stream nothing names or reads any more back to the C library. closedir's
+   answer, with errno its own. */
+static int cool_dir_release(cool_dir_stream *s) {
+    int rc = closedir(s->d);
+    int code = errno;
+    pthread_mutex_destroy(&s->mu);
+    free(s);
+    errno = code;
+    return rc;
 }
 
 /* Opens a directory stream and hands its handle back through out_handle, an opaque
@@ -1066,15 +1087,25 @@ static cool_dir_entry *cool_dir_entry_locked(int64_t handle) {
    nullable pointer return will not do. Returns 0 on success or -1 on failure with
    errno set, and out_handle is only meaningful on the success path. */
 int64_t cool_dir_open(const char *path, int64_t *out_handle) {
-    cool_dir_entry e = { opendir(path), 0 };
-    if (!e.d) {
+    DIR *d = opendir(path);
+    if (!d) {
         return -1;
     }
+    cool_dir_stream *s = malloc(sizeof *s);
+    if (!s || pthread_mutex_init(&s->mu, NULL) != 0) {
+        free(s);
+        closedir(d);
+        errno = ENOMEM;
+        return -1;
+    }
+    s->d = d;
+    s->readers = 0;
+    s->isClosed = 0;
     cool_ht_lock(&cool_dirs);
-    int64_t handle = cool_ht_add_locked(&cool_dirs, &e);
+    int64_t handle = cool_ht_add_locked(&cool_dirs, &s);
     cool_ht_unlock(&cool_dirs);
     if (handle == 0) {
-        closedir(e.d);
+        cool_dir_release(s);
         errno = ENOMEM;
         return -1;
     }
@@ -1082,42 +1113,35 @@ int64_t cool_dir_open(const char *path, int64_t *out_handle) {
     return 0;
 }
 
-/* One readdir on the stream the handle names. The read is counted and made with the
-   table unlocked, so a slow directory holds up no other stream, and a close that
-   meets the count faults rather than free the stream under it. */
-static struct dirent *cool_dir_read(int64_t handle) {
+/* Counts a read into the stream handle names and takes its turn. The table is unlocked
+   for the read itself, so a slow directory holds up no other stream. */
+static cool_dir_stream *cool_dir_read_begin(int64_t handle) {
     cool_ht_lock(&cool_dirs);
-    cool_dir_entry *e = cool_dir_entry_locked(handle);
-    DIR *d = e->d;
-    e->readers += 1;
+    cool_dir_stream *s = cool_dir_stream_locked(handle);
+    s->readers += 1;
     cool_ht_unlock(&cool_dirs);
-    errno = 0;
-    struct dirent *ent = readdir(d);
-    int code = errno;
-    cool_ht_lock(&cool_dirs);
-    cool_dir_entry_locked(handle)->readers -= 1;
-    cool_ht_unlock(&cool_dirs);
-    errno = code;
-    return ent;
+    pthread_mutex_lock(&s->mu);
+    return s;
 }
 
-/* Reads the next entry of the stream named by handle into buf, a
-   caller supplied buffer of at least cap bytes, and returns the NUL
-   excluded byte length written. A name longer than cap - 1 bytes is
-   truncated to fit; cap is expected sized well past NAME_MAX so this never
-   fires in practice. Returns -1 at a clean end of stream and -2 on a hard
-   read error (errno set): POSIX folds both cases into one NULL return from
-   readdir and tells them apart only through whether errno moved, so this
-   shim clears errno before the call and checks it after, same as
-   cool_dir_next's caller would have to if this were left to dusk itself. The zero
-   handle an open that failed leaves its caller names no stream, so it answers the
-   read error with errno EINVAL, and a closed stream's handle is a fault. */
-int64_t cool_dir_next(int64_t handle, char *buf, int64_t cap) {
-    if (handle == 0) {
-        errno = EINVAL;
-        return -2;
+/* Ends a read, which touches the stream no more. The last one out of a stream closed
+   meanwhile closes it, and nobody is left to hear what closedir answers. */
+static void cool_dir_read_end(cool_dir_stream *s) {
+    pthread_mutex_unlock(&s->mu);
+    cool_ht_lock(&cool_dirs);
+    s->readers -= 1;
+    int isLast = s->isClosed && s->readers == 0;
+    cool_ht_unlock(&cool_dirs);
+    if (isLast) {
+        cool_dir_release(s);
     }
-    struct dirent *ent = cool_dir_read(handle);
+}
+
+/* The next entry's name into buf, cut to cap - 1 bytes, with the stream's lock held.
+   Its length, -1 at the end of the stream, or -2 with errno set. */
+static int64_t cool_dir_read_locked(cool_dir_stream *s, char *buf, int64_t cap) {
+    errno = 0;
+    struct dirent *ent = readdir(s->d);
     if (!ent) {
         return errno != 0 ? -2 : -1;
     }
@@ -1132,28 +1156,52 @@ int64_t cool_dir_next(int64_t handle, char *buf, int64_t cap) {
     return (int64_t)n;
 }
 
+/* Reads the next entry of the stream named by handle into buf, a
+   caller supplied buffer of at least cap bytes, and returns the NUL
+   excluded byte length written. A name longer than cap - 1 bytes is
+   truncated to fit; cap is expected sized well past NAME_MAX so this never
+   fires in practice. Returns -1 at a clean end of stream and -2 on a hard
+   read error (errno set): POSIX folds both cases into one NULL return from
+   readdir and tells them apart only through whether errno moved, so this
+   shim clears errno before the call and checks it after, same as
+   cool_dir_next's caller would have to if this were left to dusk itself. The zero
+   handle an open that failed leaves its caller names no stream, so it answers the
+   read error with errno EINVAL, and a closed stream's handle is a fault. Threads that
+   walk one stream take turns, and each entry goes to one of them. */
+int64_t cool_dir_next(int64_t handle, char *buf, int64_t cap) {
+    if (handle == 0) {
+        errno = EINVAL;
+        return -2;
+    }
+    cool_dir_stream *s = cool_dir_read_begin(handle);
+    int64_t n = cool_dir_read_locked(s, buf, cap);
+    int code = errno;
+    cool_dir_read_end(s);
+    errno = code;
+    return n;
+}
+
 /* Closes a directory stream opened by cool_dir_open. 0 on success, -1 on
    failure with errno set, EINVAL for the zero handle, which only some C libraries'
-   closedir refuses on its own. A second close, through any copy of the handle, is a
-   fault, and so is a close while another thread reads the stream. */
+   closedir refuses on its own. From here on every handle to it is stale, so a second
+   close or a read, through any copy, is a fault. A read another thread began before
+   keeps its answer: the stream goes back to the C library when that read has copied
+   its name, and this close answers 0 for it without waiting. */
 int64_t cool_dir_close(int64_t handle) {
     if (handle == 0) {
         errno = EINVAL;
         return -1;
     }
     cool_ht_lock(&cool_dirs);
-    cool_dir_entry *e = cool_dir_entry_locked(handle);
-    if (e->readers != 0) {
-        cool_ht_unlock(&cool_dirs);
-        cool_fault(COOL_F_STALE, NULL, "directory stream closed while a thread reads it");
-    }
-    DIR *d = e->d;
+    cool_dir_stream *s = cool_dir_stream_locked(handle);
     cool_ht_drop_locked(&cool_dirs, handle);
+    s->isClosed = 1;
+    int isIdle = s->readers == 0;
     cool_ht_unlock(&cool_dirs);
-    if (closedir(d) != 0) {
-        return -1;
+    if (!isIdle) {
+        return 0;
     }
-    return 0;
+    return cool_dir_release(s) != 0 ? -1 : 0;
 }
 
 /* std.os's errstr: the C library's text for the errno value code, copied into buf,

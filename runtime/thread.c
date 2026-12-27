@@ -954,7 +954,11 @@ void *cool_mutex_new(void) {
    and use after free family, named as such. The generation is
    compared before the lock, so a stale handle never waits on the slot's next
    tenant, and again once it is held: a free takes the lock to move the
-   generation on, so the second answer cannot change under the holder. */
+   generation on, so the second answer cannot change under the holder. A free that
+   comes between the first compare and the lock leaves the pthread mutex live, as said
+   above, so there is a lock to take and the second compare faults. An unlock needs no
+   second compare, since a mutex its caller holds is not freed, and one its caller does
+   not hold is not unlocked. */
 void cool_mutex_lock(void *h) {
     static const char stale[] = "lock of an invalid or freed mutex";
     pthread_mutex_t *m = cool_mutex_of(h, stale);
@@ -1081,6 +1085,14 @@ void cool_cond_wait(void *cv, void *m) {
     }
 }
 
+/* Wakes one waiter, or all of them. The generation is compared once, before the pthread
+   call, and a free on another thread may come between the two. Nothing is pinned for
+   that, since the pthread condvar is made with the slot and never destroyed: the call
+   always meets a live condvar, and the free, which moves the generation on and leaves
+   the condvar as it is, never waits on it. A wake that lands after the free finds no
+   waiter, for a condvar with one is not freed, or, once the slot has a new tenant, wakes
+   a waiter of that one early, which the loop every wait sits in already allows for, and
+   takes no other wake away. So it is as if the wake had come just before the free. */
 void cool_cond_signal(void *cv) {
     pthread_cond_signal(&cool_cond_of(cv, "use of a freed condvar")->cv);
 }

@@ -21,7 +21,14 @@
    cool_atomic_free_at.
 
    Lock order: a pool's lock is a leaf, taken for a push or a pop only, under no lock
-   but the caller's own object's. */
+   but the caller's own object's.
+
+   A fork may copy a pool's lock while another thread holds it, and the copy is then held
+   for good. Nothing here resets it, since no child the runtime makes reaches a pool: its
+   one fork is the spawn core's, whose child makes raw system calls alone until its
+   execve, see process_child.h. A program that forks through a binding of its own has the
+   rule every threaded C program has, only async signal safe calls until the exec, and an
+   operation on a handle is none. */
 
 #ifndef COOL_HANDLE_SLOTS_H
 #define COOL_HANDLE_SLOTS_H
