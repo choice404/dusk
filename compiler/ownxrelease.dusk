@@ -5,6 +5,8 @@
 @import std.map
 @import std.functional.maybe
 @import ast
+@import diag
+@import tysigs
 @import ownclass
 @import ownmode
 @import owncall
@@ -20,13 +22,18 @@
 @import ownxheld
 @import ownxpump
 @import ownxdisplay
+@import ownxrelplace
+@import ownxrelhit
+@import ownxrelsum
 
 /** Who may release a handle a thread shares. While a thread that captured a
  *  shared handle may run, the frame that started it keeps every such handle alive: a
  *  call that reaches a value that may hold one is refused unless the table of library
- *  calls says the callee neither releases nor stores a handle. Inside a thread, at any
- *  depth of lambdas, the same call is refused unless what it reaches is a handle the
- *  thread made itself, since anything else may be a copy the starting frame still uses. */
+ *  calls says the callee neither releases nor stores a handle, or the callee is a body
+ *  of the program whose release summary records no release of what it is handed.
+ *  Inside a thread, at any depth of lambdas, the same call is refused unless what it
+ *  reaches is a handle the thread made itself, since anything else may be a copy the
+ *  starting frame still uses. */
 
 /** Judges a call in a frame while a thread that holds a shared handle may run
  *  @params f - The walk
@@ -43,7 +50,7 @@ export func ownx_hold_call(f: *OwnoFlow, id: int64) -> void {
     if using_call(f, id, name) || ownx_print_hold(f, id, name) { return }
     r: OwnxReach = ownx_call_reach(f, id, false)
     // A call that may release a handle is named by what it reaches, whatever else it runs
-    if r.how == rx_none() || ownx_std_keeps(ownx_std_call(ctx, name)) {
+    if r.how == rx_none() || ownx_std_keeps(ownx_std_call(ctx, name)) || is_quiet(f, id) {
         ownx_hold_pumps(f, id, name)
         return
     }
@@ -88,8 +95,71 @@ export func ownx_thread_body_release(f: *OwnoFlow, id: int64) -> void {
     r: OwnxReach = ownx_call_reach(f, id, true)
     if r.how == rx_none() { return }
     name: string = own_callee_name((*ctx).env, id)
-    if ownx_std_keeps(ownx_std_call(ctx, name)) { return }
+    if ownx_std_keeps(ownx_std_call(ctx, name)) || is_quiet(f, id) { return }
     ownx_thread_refuse(f, r, ownx_reach_text(ctx, id, r))
+}
+
+// A call of a body of the program the release summaries walk releases what its summary
+// records and no more, so one whose summary records no release, handed each value that
+// may hold a shared handle as a parameter whose type the summary reads, releases none; a
+// function value, an interface method, and a foreign function stay calls the rule cannot
+// follow, and the table alone answers for a std function
+func is_quiet(f: *OwnoFlow, id: int64) -> bool {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, id)
+    if str_len(name) == 0 || starts_with(name, "fnvalue#") || str_contains(name, "#dispatch") { return false }
+    if ownx_released_operand(ctx, id) >= 0 || sig_is_foreign((*(*env).ot).sigs, name) { return false }
+    if !is_program_body(ctx, name) { return false }
+    match map_get((*ctx).releases, ownx_rel_slots_key(name)) {
+        Some(slots) => {
+            if !is_handed_followed(f, id, slots) { return false }
+        }
+        None => { return false }
+    }
+    memo: *Map<int64, string> = alloc(map_new())
+    hits: *Vector<OwnxRelHit> = ownx_rel_call_hits(ctx, id, memo)
+    is_none: bool = vec_len(hits) == 0
+    vec_free(hits)
+    free(hits)
+    map_free(memo)
+    free(memo)
+    return is_none
+}
+
+// Whether a file of the program, not the std library, declares the body a call names,
+// a method by the impl that holds it
+func is_program_body(ctx: *OwnoCtx, name: string) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    declared: string = ownx_declared_module(module, (*ctx).files, name)
+    if str_len(declared) > 0 { return str_eq(declared, "-") }
+    cut: int64 = str_find(name, ".")
+    if cut < 0 { return false }
+    receiver: string = substring(name, 0, cut)
+    for i in 0..vec_len((*module).impls) {
+        implementation: ImplNode = vec_get((*module).impls, i)
+        if !str_eq(ast_name(module, implementation.ty), receiver) { continue }
+        at: int64 = file_for_span((*ctx).files, implementation.lo)
+        return at >= 0 && !vec_get((*ctx).files, at).is_std
+    }
+    return false
+}
+
+// Whether each operand of the call that may reach a shared handle is handed to a
+// parameter the summary follows
+func is_handed_followed(f: *OwnoFlow, id: int64, slots: *Vector<OwnxRelEntry>) -> bool {
+    env: *OwnModeEnv = (*(*f).ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument < 0 || ownx_operand_reach(f, argument).how == rx_none() { continue }
+        mut is_listed: bool = false
+        for j in 0..vec_len(slots) {
+            if vec_get(slots, j).slot == i { is_listed = true }
+        }
+        if !is_listed { return false }
+    }
+    return true
 }
 
 /** Refuses in a lambda a thread runs what may release a handle the thread did not make
