@@ -1,0 +1,205 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import diag
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownxstd
+@import ownxhandle
+@import ownxrelplace
+@import ownxrelhit
+@import ownxrelsum
+
+/** Which release summaries record every release a body makes. The summary follows a
+ *  parameter through the copies a body binds once, the library calls the handle table
+ *  lists, and the calls of other bodies by name, so it may miss a release through a
+ *  handle written into a binding again, a defer, a call through a function value that
+ *  is not a parameter, an interface method, a library call that runs a function or keeps
+ *  what it is handed, a call outside the program and the table handed a value that may
+ *  hold a handle, and a read of a handle's own word. A body with any of these, or one
+ *  that calls a body of the program whose summary may miss one, is loose, and a caller
+ *  takes it as one that may release whatever it is handed. A body that calls itself
+ *  through other bodies is loose when any of them is. */
+
+/** The hidden key a loose body is listed under in the release summaries
+ *  @params name - The body's summary name
+ *  @returns {string} - The key */
+export func ownx_rel_loose_key(name: string) -> string { return "#loose@" + name }
+
+/** Whether a body's summary may miss a release it makes
+ *  @params name - The body's summary name
+ *  @params releases - The release summaries
+ *  @returns {bool} - true for a loose body */
+export func ownx_rel_is_loose(releases: *Map<string, *Vector<OwnxRelEntry>>, name: string) -> bool {
+    return map_has(releases, ownx_rel_loose_key(name))
+}
+
+/** Lists a body as loose
+ *  @params releases - The release summaries
+ *  @params name - The body's summary name
+ *  @returns {void} - Updates the summaries */
+export func ownx_rel_mark_loose(releases: *Map<string, *Vector<OwnxRelEntry>>, name: string) -> void {
+    if !map_has(releases, ownx_rel_loose_key(name)) { map_put(releases, ownx_rel_loose_key(name), alloc(vec_new())) }
+}
+
+/** Whether a file of the program, not the std library, declares the body a name calls,
+ *  a method by the impl that holds it
+ *  @params ctx - The body under judgment
+ *  @params name - The callee's record name
+ *  @returns {bool} - true for a body of the program */
+export func ownx_rel_is_program_body(ctx: *OwnoCtx, name: string) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    declared: string = ownx_declared_module(module, (*ctx).files, name)
+    if str_len(declared) > 0 { return str_eq(declared, "-") }
+    cut: int64 = str_find(name, ".")
+    if cut < 0 { return false }
+    receiver: string = substring(name, 0, cut)
+    for i in 0..vec_len((*module).impls) {
+        implementation: ImplNode = vec_get((*module).impls, i)
+        if !str_eq(ast_name(module, implementation.ty), receiver) { continue }
+        at: int64 = file_for_span((*ctx).files, implementation.lo)
+        return at >= 0 && !vec_get((*ctx).files, at).is_std
+    }
+    return false
+}
+
+/** Whether the body under judgment has a form its release summary may miss a release
+ *  through, outside the lambdas written in it, which have summaries of their own
+ *  @params ctx - The body, with a fresh record of what the rule reads of it
+ *  @returns {bool} - true for a loose body */
+export func ownx_rel_body_is_loose(ctx: *OwnoCtx) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    node: OwnSumNode = (*ctx).node
+    is_held: bool = vec_len(node.events) > 0
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, node)
+    mut lambdas: int64 = 0
+    mut is_loose: bool = false
+    for i in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, i)
+        if event.kind == ev_enter_lambda() { lambdas++ }
+        if event.kind == ev_leave_lambda() { lambdas-- }
+        if lambdas > 0 || is_loose { continue }
+        if event.kind == ev_enter_stmt() { is_loose = is_loose_statement(ctx, event.id) }
+        if event.kind == ev_leave_expr() { is_loose = is_loose_expression(ctx, event.id) }
+    }
+    if !is_held { own_sum_drop_events(node) }
+    return is_loose
+}
+
+// A defer runs its release at an exit the summary does not place, and a write of a value
+// that may hold a handle into a binding or a place may cut the summary's tie to it
+func is_loose_statement(ctx: *OwnoCtx, id: int64) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    statement: StmtNode = vec_get((*module).stmts, id)
+    if statement.kind == sk_defer() { return true }
+    if statement.kind == sk_assign() || statement.kind == sk_assign_op() { return may_hold(ctx, statement.a) || may_hold(ctx, statement.b) }
+    if statement.kind != sk_dassign() { return false }
+    for j in 0..statement.c {
+        if may_hold(ctx, vec_get((*module).kids, statement.b + j)) { return true }
+    }
+    return may_hold(ctx, statement.a)
+}
+
+// Whether a value's type may hold a handle, or is one the check cannot read
+func may_hold(ctx: *OwnoCtx, id: int64) -> bool {
+    if id < 0 { return false }
+    return str_len(ownx_handle_in(ctx, owno_ty(ctx, id))) > 0
+}
+
+func is_loose_expression(ctx: *OwnoCtx, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    // A read of a handle's own word names its runtime object past the summary
+    if s == xs_field() || s == xs_index() { return ownx_part_of_handle(ctx, id) }
+    if s != xs_call() { return false }
+    return is_loose_call(ctx, id)
+}
+
+func is_loose_call(ctx: *OwnoCtx, id: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    name: string = own_callee_name(env, id)
+    if starts_with(name, "fnvalue#") { return ownx_rel_param_slot(ctx, vec_get((*(*env).ast).exprs, id).a) < 0 }
+    if str_contains(name, "#dispatch") { return true }
+    if ownx_released_operand(ctx, id) >= 0 { return false }
+    if str_len(name) > 0 && ownx_rel_is_program_body(ctx, name) {
+        if ownx_rel_is_loose((*ctx).releases, name) || hands_function(ctx, id) { return true }
+        return !is_followed(ctx, id, name)
+    }
+    entry: OwnxStdCall = ownx_std_call(ctx, name)
+    if str_len(entry.name) > 0 {
+        if entry.runs_argument || hands_function(ctx, id) { return true }
+        // A print of a struct runs the toString its Display impl declares
+        if is_print(entry.name) { return hands_handle(ctx, id) }
+        return entry.stores && hands_handle(ctx, id)
+    }
+    return hands_handle(ctx, id) || hands_function(ctx, id)
+}
+
+func is_print(name: string) -> bool {
+    return str_eq(name, "println") || str_eq(name, "print") || str_eq(name, "printerr")
+}
+
+/** Whether a call of a body of the program hands each value that may hold a handle to a
+ *  parameter its summary follows: the body was summarized, and the parameter's type holds
+ *  a handle the summary reads
+ *  @params ctx - The body under judgment
+ *  @params id - The call
+ *  @params name - The callee's summary name
+ *  @returns {bool} - true when the summary answers for every such value */
+export func ownx_rel_is_followed_call(ctx: *OwnoCtx, id: int64, name: string) -> bool {
+    return is_followed(ctx, id, name)
+}
+
+func is_followed(ctx: *OwnoCtx, id: int64, name: string) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    match map_get((*ctx).releases, ownx_rel_slots_key(name)) {
+        Some(slots) => {
+            for i in 0..e.c + 1 {
+                argument: int64 = own_arg_for_param(env, id, i)
+                if argument < 0 || !(may_hold(ctx, argument) || ownx_part_of_handle(ctx, argument)) { continue }
+                if !has_slot(slots, i) { return false }
+            }
+            return true
+        }
+        None => {}
+    }
+    return !hands_handle(ctx, id)
+}
+
+func has_slot(slots: *Vector<OwnxRelEntry>, slot: int64) -> bool {
+    for i in 0..vec_len(slots) {
+        if vec_get(slots, i).slot == slot { return true }
+    }
+    return false
+}
+
+// Whether any operand of the call may hold a function value the callee may run
+func hands_function(ctx: *OwnoCtx, id: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument >= 0 && ownx_function_in(ctx, owno_ty(ctx, argument)) { return true }
+    }
+    return false
+}
+
+// Whether any operand of the call may hold a handle, or is a part of one
+func hands_handle(ctx: *OwnoCtx, id: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument >= 0 && (may_hold(ctx, argument) || ownx_part_of_handle(ctx, argument)) { return true }
+    }
+    return false
+}
