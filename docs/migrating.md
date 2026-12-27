@@ -2,14 +2,19 @@
 
 ## About
 
-dusk 2.0 checks ownership by default and releases what each binding owns when its scope ends, so most of the `free` calls a 1.x program writes are no longer needed, and a few of them, along with some copies 1.x let through, are refused at check. This page gets a 1.x program building on 2.0 with one line, then walks you through taking that line back out file by file, with the five fixes that cover most of what the check asks for.
+dusk 2.0 checks ownership by default and releases what each binding owns when its scope ends, so most of the `free` calls a 1.x program writes are no longer needed, and a few of them, along with some copies 1.x let through, are refused at check. This page gets a 1.x program building on 2.0 with one line, then walks you through taking that line back out file by file, with the three refusals a program meets first and the five fixes that cover most of what the check asks for.
 
-On a `2.0.0-dev` build the default has not moved yet. `DUSK_OWN_DEFAULT=on` in the environment runs the 2.0 default today, so every command below works now with that set.
+A 1.x program with no owner word is judged as 2.0 judges it, so one that writes a `free` the check refuses stops at `dusk check` or `dusk build` with the place and the fix. There are two ways in. Put `@memory manual` at the head of each file, which keeps the file on 1.x memory, and take it out one file at a time, or build the whole program under `--own=off`, which turns the check and its releases off for the run:
+
+```sh
+dusk run --own=off app.dusk
+```
 
 ## Contents
 
 - [One line](#one-line)
 - [File by file](#file-by-file)
+- [The three refusals you meet first](#the-three-refusals-you-meet-first)
 - [The five common fixes](#the-five-common-fixes)
 - [Strings std.flags hands back](#strings-stdflags-hands-back)
 - [What still needs the line](#what-still-needs-the-line)
@@ -50,6 +55,8 @@ For a package, write the line once in `package.dawn` instead and every file of t
 package.dawn:4: warning: @memory manual keeps every file of this package on hand written frees, so the owner check judges none of them and releases nothing in them automatically
 ```
 
+`--own=off` does the same for one command with no edit to a file, `dusk build --own=off app.dusk`, and it is the way to build code the check was never meant to judge yet, as the compiler's own source is. `dawn` takes no such word, so a package goes through the `package.dawn` line above.
+
 A dependency that is still 1.x is kept the same way by its alias, `@memory manual <alias>` naming the alias its `@require` line declares, so your own files move to 2.0 without waiting for it. A `package.dawn` line that names an alias no `@require` declares is refused.
 
 ## File by file
@@ -74,6 +81,78 @@ Fix what it names, check again, and move to the next file. A function you cannot
 ```dusk
 manual func legacy_parse(line: string) -> Rec {
     // hand written frees, as in 1.x
+}
+```
+
+## The three refusals you meet first
+
+Three refusals cover most of what a 1.x program hits on its first check, and each has a one line fix. The five fixes below say more about each and add two.
+
+### A copy of an owner, then a hand free
+
+A 1.x program could put a string into a struct and then free the original by hand. Under 2.0 the struct literal and the name would be two owners of one block, so the literal is refused.
+
+```dusk
+name := "a" + "b"
+r := Rec { name: name, id: 1 }
+free(name)
+```
+
+```text
+error: cannot copy the owning string 'name' into this Rec literal; store move(name) there to hand it over, or str_dup(name) to keep 'name'
+```
+
+Hand the string over with `move`, and delete the `free`, since `r` releases it when its block ends:
+
+```dusk
+name := "a" + "b"
+r := Rec { name: move(name), id: 1 }
+```
+
+### A value handed to a keeper with no move
+
+A function that stores what it is handed, `vec_push` among them, takes its argument. A parameter is only borrowed from the caller, so storing it would leave two owners.
+
+```dusk
+func add(v: *Vector<string>, s: string) -> void {
+    vec_push(v, s)
+}
+```
+
+```text
+error: vec_push takes argument 2, and 's' is borrowed from the caller, which still owns it and releases it; write move(s) there, so this function takes 's' and each of its callers hands it over with move(...), or pass str_dup(s)
+```
+
+When the caller should keep its string, store a copy of your own, with `str_dup` from `std.string`:
+
+```dusk
+func add(v: *Vector<string>, s: string) -> void {
+    vec_push(v, str_dup(s))
+}
+```
+
+### A free of a view
+
+A binding that reads a member of something a parameter points at is a view of it, and the caller still owns the member, so a `free` of the view is refused.
+
+```dusk
+func show(r: *Rec) -> void {
+    n := (*r).name
+    println(n)
+    free(n)
+}
+```
+
+```text
+error: cannot free 'n': it views (*r).name, which 'r' owns; release it with free((*r).name) and store a new value into (*r).name before this call returns, since the caller reads it after
+```
+
+The caller releases the name with the record, so drop the `free`:
+
+```dusk
+func show(r: *Rec) -> void {
+    n := (*r).name
+    println(n)
 }
 ```
 

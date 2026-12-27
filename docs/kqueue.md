@@ -34,8 +34,10 @@ kqueue translation unit for the first time, so a compile error here is the
 first thing to find and fix.
 
 ```sh
-DUSK_HOME=$PWD target/dusk-out/dusk build compiler/dusk.dusk
+DUSK_HOME=$PWD target/dusk-out/dusk build --own=off compiler/dusk.dusk
 ```
+
+The compiler's own source stays on hand written frees until the compiler and the standard library adopt the owner check in the next minor release, and the default is the check, so a build of it takes `--own=off`.
 
 The platform guard in `reactor_kqueue.c` selects the kqueue body on
 `__APPLE__`, `__FreeBSD__`, `__NetBSD__`, and `__OpenBSD__`, and the guard in

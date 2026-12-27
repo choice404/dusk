@@ -20,8 +20,10 @@ Build the runner with the compiler, the same way you build any dusk program. The
 binary takes the stem of its root file, so it lands at `target/dusk-out/testrun`.
 
 ```sh
-./target/dusk-out/dusk build tests/runner/testrun.dusk
+./target/dusk-out/dusk build --own=off tests/runner/testrun.dusk
 ```
+
+The runner takes `--own=off` because the default is the owner check with its releases, and the runner's source stays on hand written frees until the compiler and the standard library adopt the check in the next minor release. The same goes for every build of the compiler, the package tool, and the tools written in dusk below.
 
 Run it against a manifest. The compiler under test comes from `--bin` or the
 `DUSK_BIN` environment variable, and there is no default, so every run names the
@@ -279,9 +281,9 @@ single run line. The special's name selects its handler.
 - `lib_host_out` builds the record's `file` with `build --lib`, compiles the C host
   its `args` names against the archive and the generated header, runs the host with
   no arguments, and passes when it exits 0 and its stdout is the record's `out`, the
-  general form of `embed_c_lib`. Under `DUSK_OWN_DEFAULT=on` the library build takes
-  `--own=off`, since a special takes no `flags` to pin its example's hand written
-  frees, and with the switch unset the build is the one it was.
+  general form of `embed_c_lib`. The library build takes `--own=off`, since a special
+  takes no `flags` to pin its example's hand written frees, and under
+  `DUSK_OWN_DEFAULT=off` the build is the one 1.x ran.
 - `lib_host_out_owned` is `lib_host_out` with the library built by
   `build --lib --own --release-bindings`, so a record holds an archive's exports to
   the releases they make whatever the default is.
@@ -296,8 +298,7 @@ single run line. The special's name selects its handler.
   function but the C entry and an `export "C"` function has internal linkage and
   that suffix.
 - `heap_sites_brackets` prints the record's `file`, and every further file its
-  `args` names, with `dusk ir --heap-sites`, and `--own=off` under
-  `DUSK_OWN_DEFAULT=on`, and reads the IR text. Every push of a
+  `args` names, with `dusk ir --heap-sites --own=off`, and reads the IR text. Every push of a
   call site must be followed by exactly one call and then the pop, and every pop
   must close such a push and call, so a bracket is one call wide. The guard that
   faults on an empty function value or interface value sits before the push, so
@@ -338,8 +339,7 @@ single run line. The special's name selects its handler.
   by single spaces, with the record's `out`. A program whose output holds a NUL is
   checked this way, since a manifest value holds no raw NUL and an exact match of
   a capture holding one never passes.
-- `release_fault` builds the record's `file` with `build --release`, and `--own=off`
-  under `DUSK_OWN_DEFAULT=on`, runs the
+- `release_fault` builds the record's `file` with `build --release --own=off`, runs the
   binary with the record's `args` and no stdin, and requires a non zero exit, the
   record's `out` on stdout, and every `err_has` on stderr, so a fault keeps its name
   and its line at `-O2`, where `run` cannot build.
@@ -399,16 +399,16 @@ single run line. The special's name selects its handler.
   the flags its `args` name, and passes when the two are byte for byte the same. A
   standard library body promises that under the owner check and automatic release,
   and so does a body on manual memory that frees and moves only its own bindings.
-- `ir_default_off_equal` prints the IR of the record's `file` three times: with
-  `DUSK_OWN_DEFAULT` unset, under `DUSK_OWN_DEFAULT=on` with `--own=off`, and under
-  `DUSK_OWN_DEFAULT=on` alone. It passes when the first two are byte for byte the same
-  and the third differs, so the hidden switch reached the compiler and its off
-  spelling is the compiler without it. A file whose IR releases nothing under the
+- `ir_default_off_equal` prints the IR of the record's `file` three times: under
+  `DUSK_OWN_DEFAULT=off`, under the default with `--own=off`, and under the default
+  alone. It passes when the first two are byte for byte the same and the third
+  differs, so the hidden switch reached the compiler and `--own=off` is the 1.x
+  compiler. A file whose IR releases nothing under the
   default fails the record, since the compare would then prove nothing.
 - `tree_ir_off_has_no_release` prints the IR of the record's `file`, a root of the
-  tree's own code, with `DUSK_OWN_DEFAULT` unset and again under
-  `DUSK_OWN_DEFAULT=on` with `--own=off`, the word the scripts build such a root
-  with under the switch, and passes when the two are byte for byte the same and
+  tree's own code, under `DUSK_OWN_DEFAULT=off` and again under
+  the default with `--own=off`, the word the scripts build such a root
+  with, and passes when the two are byte for byte the same and
   neither declares nor calls a release entry. It first prints
   `examples/release_scope_exits.dusk` under `--own --release-bindings` and fails
   when that IR calls none, so the test is seen to find a release where one is.
@@ -437,7 +437,7 @@ directory. A tool that is missing or not executable fails every dawn special by 
 so build one before a full run:
 
 ```sh
-DUSK_HOME=$PWD target/dusk-out/dusk build compiler/dawn.dusk
+DUSK_HOME=$PWD target/dusk-out/dusk build --own=off compiler/dawn.dusk
 ```
 
 | special | proves |
@@ -569,7 +569,7 @@ definition the runtime really has. `tools/irlint/irlint.dusk`, built like the
 runner, checks both:
 
 ```sh
-./target/dusk-out/dusk build tools/irlint/irlint.dusk
+./target/dusk-out/dusk build --own=off tools/irlint/irlint.dusk
 target/dusk-out/irlint callsig target/dusk-out/dusk.ll
 target/dusk-out/irlint declsig runtime compiler/rtdecl.dusk target/dusk-out/dusk.ll
 ```

@@ -47,7 +47,7 @@ previously allocated by thread T0 here:
 Each case reads the same way:
 
 - A read or write past the end of an `alloc_bytes` block is a `heap-buffer-overflow` in the dusk function that makes it, `examples/asan_raw_overflow.dusk`.
-- A second `free` is a `heap-use-after-free` raised in `cool_gen_free_at` on its first read of the block, with the stacks of both frees, `examples/asan_double_free.dusk`. A plain build names it `fatal: double free at path:line`.
+- A second `free` is a `heap-use-after-free` raised in `cool_gen_free_at` on its first read of the block, with the stacks of both frees, `examples/asan_double_free.dusk` under `--own=off`, and a plain build under that word names it `fatal: double free at path:line`. Under the default the first `free` of a binding zeroes it, so a second `free` of the same binding frees null and nothing is reported; a second free through another name is still the report, `examples/release_raw_free_alias_fault.dusk`.
 - A managed pointer used after its block is freed is reported at the generation load in the dusk function, before the generation compare runs, `examples/asan_managed_uaf.dusk`.
 
 Generations still move. Every block takes its first generation from one process wide counter that never repeats, so a block minted at an address a freed block held starts above every generation that address carried, and a stale reference still mismatches. What is weaker than a plain build: once the C allocator hands a freed address to something that is not a generational block, a stale dereference reads whatever word sits in front of it. In a sanitized build the quarantine and the report on that load are the guard, not the generation, and a quarantine can be outrun by a program that frees enough in between.
