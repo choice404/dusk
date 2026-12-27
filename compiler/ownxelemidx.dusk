@@ -1,0 +1,394 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import owncall
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownoexit
+@import ownxrelplace
+@import ownxrelmark
+@import ownxelem
+@import ownxelemtab
+
+/** Which element of a container a value names, and the marks a release of one element
+ *  leaves. A key names an index: an integer literal's text; "=" and the binding an index
+ *  is read from; "?" and the text of an index computed from literals, bindings, and the
+ *  container's own length, then each binding it reads on a line of its own; or "@" and
+ *  a binding given an element the check cannot number. An index mark says the element
+ *  under one key, and a member path below it, was freed. When a binding its key reads is
+ *  given a new value, the mark becomes a past mark: an element was freed under that key
+ *  before, so a later read of the container through any other key may reach it. */
+
+/** Where a value lies in a container: the value whose containers it is read out of, the
+ *  index's key, and the member path below the element; base -1 and key "" when the
+ *  check cannot tell */
+export struct OwnxElemAt { base: int64, key: string, path: string }
+
+/** Where a value lies in a container, by the index it is read with, or for a binding by
+ *  the value it was given
+ *  @params f - The walk
+ *  @params id - The value
+ *  @returns {OwnxElemAt} - The element, base -1 for none */
+export func ownx_elem_at(f: *OwnoFlow, id: int64) -> OwnxElemAt { return at_of(f, id, 0) }
+
+func no_element() -> OwnxElemAt { return OwnxElemAt { base: -1, key: "", path: "" } }
+
+func at_of(f: *OwnoFlow, id: int64, depth: int64) -> OwnxElemAt {
+    if id < 0 || depth > 4 { return no_element() }
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    module: *Ast = (*env).ast
+    e: ExprNode = vec_get((*module).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_field() {
+        inner: OwnxElemAt = at_of(f, e.a, depth + 1)
+        if inner.base < 0 { return inner }
+        return OwnxElemAt { base: inner.base, key: inner.key, path: inner.path + "." + ast_name(module, e.b) }
+    }
+    if s == xs_index() {
+        if e.b < 0 || own_expr_shape(vec_get((*module).exprs, e.b).kind) == xs_range() { return no_element() }
+        return OwnxElemAt { base: e.a, key: index_key(f, e.b, e.a), path: "" }
+    }
+    if s == xs_call() {
+        name: string = owno_bare_name(own_callee_name(env, id))
+        if !str_eq(name, "vec_get") && !str_eq(name, "map_val_at") { return no_element() }
+        base: int64 = own_arg_for_param(env, id, 0)
+        index: int64 = own_arg_for_param(env, id, 1)
+        if base < 0 || index < 0 { return no_element() }
+        return OwnxElemAt { base: base, key: index_key(f, index, base), path: "" }
+    }
+    if s != xs_ident() { return no_element() }
+    return binding_at(f, id, depth)
+}
+
+// A binding written once holds the element its value named, under that value's index
+// while the index stays what it was, and otherwise under the binding itself
+func binding_at(f: *OwnoFlow, id: int64, depth: int64) -> OwnxElemAt {
+    ctx: *OwnoCtx = (*f).ctx
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, id), "")
+    if str_len(key) == 0 || map_has((*f).mutables, key) || map_has((*f).reseated, key) { return no_element() }
+    origin: int64 = unwrap_or(map_get((*f).origins, key), -1)
+    if origin < 0 || origin == id { return no_element() }
+    // A loop's binder over an array or a slice is one of its elements
+    if ownx_elem_is_container(ctx, origin) && !ownx_elem_is_container(ctx, id) { return OwnxElemAt { base: origin, key: "@" + key, path: "" } }
+    from: OwnxElemAt = at_of(f, origin, depth + 1)
+    if from.base < 0 { return from }
+    if ownx_elem_is_steady_key(f, from.key) || starts_with(from.key, "@") { return from }
+    return OwnxElemAt { base: from.base, key: "@" + key, path: from.path }
+}
+
+/** The key an index names an element of a container by
+ *  @params f - The walk
+ *  @params index - The index
+ *  @params base - The container it reads
+ *  @returns {string} - The key, "" when the check cannot number it */
+export func ownx_elem_index_key(f: *OwnoFlow, index: int64, base: int64) -> string {
+    if index < 0 { return "" }
+    return index_key(f, index, base)
+}
+
+func index_key(f: *OwnoFlow, index: int64, base: int64) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, index)
+    if e.kind == xk_int() { return owno_src(ctx, index) }
+    if own_expr_shape(e.kind) == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, index), "")
+        if str_len(key) == 0 { return "" }
+        return "=" + key
+    }
+    reads: *Vector<string> = alloc(vec_new())
+    mut out: string = ""
+    if is_computed(ctx, index, owno_root_key(ctx, base), reads, 0) {
+        out = "?" + without_space(owno_src(ctx, index))
+        for i in 0..vec_len(reads) { out = out + "\n" + vec_get(reads, i) }
+    }
+    vec_free(reads)
+    free(reads)
+    return out
+}
+
+// An index made of literals, bindings, arithmetic, and the length of the container it
+// reads, so the same text over the same bindings names the same element
+func is_computed(ctx: *OwnoCtx, id: int64, root: string, reads: *Vector<string>, depth: int64) -> bool {
+    if id < 0 || depth > 8 { return false }
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if e.kind == xk_int() { return true }
+    if s == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, id), "")
+        if str_len(key) == 0 { return false }
+        if !vec_contains(reads, key) { vec_push(reads, key) }
+        return true
+    }
+    if s == xs_binary() { return is_computed(ctx, e.b, root, reads, depth + 1) && is_computed(ctx, e.c, root, reads, depth + 1) }
+    if s == xs_unary() { return e.a == uop_neg() && is_computed(ctx, e.b, root, reads, depth + 1) }
+    if s != xs_call() { return false }
+    name: string = owno_bare_name(own_callee_name(env, id))
+    if !str_eq(name, "vec_len") && !str_eq(name, "map_len") { return false }
+    argument: int64 = own_arg_for_param(env, id, 0)
+    return argument >= 0 && str_len(root) > 0 && str_eq(owno_root_key(ctx, argument), root)
+}
+
+func without_space(text: string) -> string {
+    mut out: string = ""
+    for i in 0..str_len(text) {
+        c: string = substring(text, i, i + 1)
+        if !str_eq(c, " ") && !str_eq(c, "\t") && !str_eq(c, "\n") && !str_eq(c, "\r") { out = out + c }
+    }
+    return out
+}
+
+/** Whether a key names the same element for as long as the container is not changed: a
+ *  literal, or a binding that is never written again
+ *  @params f - The walk
+ *  @params key - The key
+ *  @returns {bool} - true for such a key */
+export func ownx_elem_is_steady_key(f: *OwnoFlow, key: string) -> bool {
+    if str_len(key) == 0 || starts_with(key, "?") || starts_with(key, "@") { return false }
+    if !starts_with(key, "=") { return true }
+    binding: string = substring(key, 1, str_len(key))
+    return !map_has((*f).mutables, binding) && !map_has((*f).reseated, binding)
+}
+
+/** The bindings a key reads, so a new value in any of them changes what it names
+ *  @params key - The key
+ *  @returns {*Vector<string>} - Binding keys, for the caller to free */
+export func ownx_elem_key_reads(key: string) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    if starts_with(key, "=") || starts_with(key, "@") {
+        vec_push(out, substring(key, 1, str_len(key)))
+        return out
+    }
+    if !starts_with(key, "?") { return out }
+    lines: *Vector<string> = str_split(key, "\n")
+    for i in 1..vec_len(lines) { vec_push(out, vec_get(lines, i)) }
+    vec_free(lines)
+    free(lines)
+    return out
+}
+
+/** A key as a sentence names the index
+ *  @params key - The key
+ *  @returns {string} - The literal, the binding's name, or the index's text */
+export func ownx_elem_key_text(key: string) -> string {
+    if starts_with(key, "=") { return owno_name(substring(key, 1, str_len(key))) }
+    if starts_with(key, "@") { return "'" + owno_name(substring(key, 1, str_len(key))) + "'" }
+    if !starts_with(key, "?") { return key }
+    cut: int64 = str_find(key, "\n")
+    if cut < 0 { return substring(key, 1, str_len(key)) }
+    return substring(key, 1, cut)
+}
+
+/** The containers an element named by where it lies is read out of, with each container
+ *  that is the same buffer under another name
+ *  @params ctx - The body under judgment
+ *  @params at - Where the element lies
+ *  @returns {*Vector<string>} - Container names, empty when the key is unknown, for the
+ *    caller to free */
+export func ownx_elem_indexed(ctx: *OwnoCtx, at: OwnxElemAt) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    if at.base < 0 || str_len(at.key) == 0 { return out }
+    held: *Vector<string> = ownx_elem_containers_in(ctx, at.base)
+    for i in 0..vec_len(held) {
+        same: *Vector<string> = ownx_elem_aliases(ctx, vec_get(held, i))
+        for j in 0..vec_len(same) {
+            if !vec_contains(out, vec_get(same, j)) { vec_push(out, vec_get(same, j)) }
+        }
+        vec_free(same)
+        free(same)
+    }
+    vec_free(held)
+    free(held)
+    return out
+}
+
+/** The state key of an index mark
+ *  @params name - The container
+ *  @params key - The index's key
+ *  @params path - The member path below the element
+ *  @returns {string} - The key */
+export func ownx_elem_ix_key(name: string, key: string, path: string) -> string { return "__elemix$@" + name + "\t" + key + "\t" + path }
+
+/** The state key of a past mark
+ *  @params name - The container
+ *  @params key - The index's key the element was freed under
+ *  @returns {string} - The key */
+export func ownx_elem_past_key(name: string, key: string) -> string { return "__elempast$@" + name + "\t" + key }
+
+/** Marks one element of a container as freed
+ *  @params f - The walk
+ *  @params origin - The release
+ *  @params name - The container
+ *  @params key - The index's key
+ *  @params path - The member path below the element
+ *  @params word - The state word
+ *  @params why - The reason the sentences read
+ *  @returns {void} - Updates the walk's state */
+export func ownx_elem_ix_set(f: *OwnoFlow, origin: int64, name: string, key: string, path: string, word: int64, why: string) -> void {
+    mark: string = ownx_elem_ix_key(name, key, path)
+    map_put((*f).state.moved, mark, word)
+    map_put((*f).origins, mark, origin)
+    map_put((*f).origins, "__elem$@any", origin)
+    map_put((*f).origins, ownx_rel_marker(), origin)
+    map_put((*f).causes, "__elemwhy$@" + substring(mark, str_len("__elem"), str_len(mark)), why)
+}
+
+/** The reason kept for a mark, by its state key
+ *  @params f - The walk
+ *  @params mark - The state key
+ *  @returns {string} - The reason, "" when none */
+export func ownx_elem_mark_why(f: *OwnoFlow, mark: string) -> string {
+    return unwrap_or(map_get((*f).causes, "__elemwhy$@" + substring(mark, str_len("__elem"), str_len(mark))), "")
+}
+
+/** The index mark of a container under the same key as an element, on a member path
+ *  that meets the element's; one under a binder's key names the element it was given
+ *  in this turn
+ *  @params f - The walk
+ *  @params name - The container
+ *  @params key - The index's key
+ *  @params path - The member path below the element
+ *  @returns {string} - The mark's state key, "" for none */
+export func ownx_elem_ix_match(f: *OwnoFlow, name: string, key: string, path: string) -> string {
+    if str_len(key) == 0 { return "" }
+    moved: *Map<string, int64> = (*f).state.moved
+    prefix: string = "__elemix$@" + name + "\t" + key + "\t"
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, prefix) { continue }
+        at: string = substring(entry, str_len(prefix), str_len(entry))
+        if ownx_path_under(at, path) || ownx_path_under(path, at) { return entry }
+    }
+    return ""
+}
+
+/** A past mark of a container that a read under a key may reach: one left under any
+ *  other key
+ *  @params f - The walk
+ *  @params name - The container
+ *  @params key - The read's key, "" when unknown
+ *  @returns {string} - The mark's state key, "" for none */
+export func ownx_elem_past_block(f: *OwnoFlow, name: string, key: string) -> string {
+    moved: *Map<string, int64> = (*f).state.moved
+    prefix: string = "__elempast$@" + name + "\t"
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, prefix) { continue }
+        if str_len(key) == 0 || !str_eq(substring(entry, str_len(prefix), str_len(entry)), key) { return entry }
+    }
+    return ""
+}
+
+/** Any index or past mark of a container, or of any container for "*"
+ *  @params f - The walk
+ *  @params name - The container
+ *  @returns {string} - The mark's state key, "" for none */
+export func ownx_elem_any_mark(f: *OwnoFlow, name: string) -> string {
+    moved: *Map<string, int64> = (*f).state.moved
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if str_eq(name, "*") && (starts_with(entry, "__elemix$@") || starts_with(entry, "__elempast$@")) { return entry }
+        if starts_with(entry, "__elemix$@" + name + "\t") || starts_with(entry, "__elempast$@" + name + "\t") { return entry }
+    }
+    return ""
+}
+
+/** The container a mark's state key names
+ *  @params mark - The state key
+ *  @returns {string} - The container */
+export func ownx_elem_mark_name(mark: string) -> string {
+    mut rest: string = mark
+    if starts_with(mark, "__elemix$@") { rest = substring(mark, str_len("__elemix$@"), str_len(mark)) }
+    else if starts_with(mark, "__elempast$@") { rest = substring(mark, str_len("__elempast$@"), str_len(mark)) }
+    else if starts_with(mark, "__elem$@") { return substring(mark, str_len("__elem$@"), str_len(mark)) }
+    cut: int64 = str_find(rest, "\t")
+    if cut < 0 { return rest }
+    return substring(rest, 0, cut)
+}
+
+/** The key a mark's state key names, "" for a mark of the whole container
+ *  @params mark - The state key
+ *  @returns {string} - The key */
+export func ownx_elem_mark_index(mark: string) -> string {
+    if !starts_with(mark, "__elemix$@") && !starts_with(mark, "__elempast$@") { return "" }
+    rest: string = substring(mark, str_find(mark, "\t") + 1, str_len(mark))
+    cut: int64 = str_find(rest, "\t")
+    if cut < 0 { return rest }
+    return substring(rest, 0, cut)
+}
+
+/** Turns the index marks whose key reads a binding given a new value into past marks,
+ *  and forgets the marks of the containers rooted at it under the member path written
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @params path - The member path written
+ *  @returns {void} - Updates the state */
+export func ownx_elem_ix_forget(f: *OwnoFlow, key: string, path: string) -> void {
+    moved: *Map<string, int64> = (*f).state.moved
+    stale: *Vector<string> = alloc(vec_new())
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if !starts_with(entry, "__elemix$@") && !starts_with(entry, "__elempast$@") { continue }
+        name: string = ownx_elem_mark_name(entry)
+        if str_eq(ownx_elem_root(name), key) && ownx_path_under(ownx_elem_path(name), path) { vec_push(stale, entry); continue }
+        if str_len(path) > 0 || !starts_with(entry, "__elemix$@") { continue }
+        reads: *Vector<string> = ownx_elem_key_reads(ownx_elem_mark_index(entry))
+        if vec_contains(reads, key) { vec_push(stale, entry) }
+        vec_free(reads)
+        free(reads)
+    }
+    for j in 0..vec_len(stale) { to_past(f, vec_get(stale, j), key, path) }
+    vec_free(stale)
+    free(stale)
+}
+
+func to_past(f: *OwnoFlow, entry: string, key: string, path: string) -> void {
+    name: string = ownx_elem_mark_name(entry)
+    if str_eq(ownx_elem_root(name), key) && ownx_path_under(ownx_elem_path(name), path) {
+        map_remove((*f).state.moved, entry)
+        return
+    }
+    if starts_with(entry, "__elemix$@") { ownx_elem_ix_past(f, entry) }
+    else { map_remove((*f).state.moved, entry) }
+}
+
+/** Turns an index mark into a past mark: its key no longer names the element freed
+ *  @params f - The walk
+ *  @params entry - The index mark's state key
+ *  @returns {void} - Updates the state */
+export func ownx_elem_ix_past(f: *OwnoFlow, entry: string) -> void {
+    moved: *Map<string, int64> = (*f).state.moved
+    word: int64 = unwrap_or(map_get(moved, entry), 0)
+    name: string = ownx_elem_mark_name(entry)
+    map_remove(moved, entry)
+    past: string = ownx_elem_past_key(name, ownx_elem_mark_index(entry))
+    if !map_has(moved, past) { map_put(moved, past, word) }
+    map_put((*f).origins, past, unwrap_or(map_get((*f).origins, entry), -1))
+    map_put((*f).causes, "__elemwhy$@" + substring(past, str_len("__elem"), str_len(past)), ownx_elem_mark_why(f, entry))
+}
+
+/** Sets a mark of one container on another, under the same key and member path
+ *  @params f - The walk
+ *  @params entry - The mark's state key
+ *  @params name - The container to mark
+ *  @returns {void} - Updates the state */
+export func ownx_elem_copy_mark(f: *OwnoFlow, entry: string, name: string) -> void {
+    moved: *Map<string, int64> = (*f).state.moved
+    from: string = ownx_elem_mark_name(entry)
+    mut kind: string = "__elemix$@"
+    if starts_with(entry, "__elempast$@") { kind = "__elempast$@" }
+    copy: string = kind + name + substring(entry, str_len(kind) + str_len(from), str_len(entry))
+    if map_has(moved, copy) { return }
+    map_put(moved, copy, unwrap_or(map_get(moved, entry), 0))
+    map_put((*f).origins, copy, unwrap_or(map_get((*f).origins, entry), -1))
+    map_put((*f).causes, "__elemwhy$@" + substring(copy, str_len("__elem"), str_len(copy)), ownx_elem_mark_why(f, entry))
+}

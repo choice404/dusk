@@ -1,0 +1,197 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ownclass
+@import ownmode
+@import owncall
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownxrelplace
+@import ownxelem
+@import ownxelemtab
+@import ownxelemidx
+
+/** The element rule's sentences: what a use of an element, or of its container, after a
+ *  release is refused with, and what freed it and where */
+
+/** Refuses a lambda called, or handed to a call, that captures a container whose
+ *  elements may be freed
+ *  @params f - The walk
+ *  @params value - The lambda
+ *  @params call - The call that runs it
+ *  @params mark - The mark's state key
+ *  @returns {void} - Reports the refusal */
+export func ownx_elem_refuse_capture(f: *OwnoFlow, value: int64, call: int64, mark: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = ownx_elem_mark_name(mark)
+    module: *Ast = (*(*ctx).env).ast
+    e: ExprNode = vec_get((*module).exprs, value)
+    seen: string = "elem@" + int_to_string(e.lo) + ":" + int_to_string(e.hi) + ":" + name
+    if map_has((*ctx).seen, seen) { return }
+    map_put((*ctx).seen, seen, 1)
+    shown: string = ownx_elem_display(ctx, name)
+    mut runs: string = "this call runs it"
+    if vec_get((*module).exprs, call).a != value { runs = callee_text(ctx, call) + " may run it" }
+    kind: string = ownx_elem_kind(ctx, name)
+    owno_at(ctx, value, f"{owno_subject(ctx, value)} captures '{shown}', and {freed_clause(f, value, mark)}; {runs}, which may use the {kind}s it holds, so make the call before freeing any element of '{shown}'")
+}
+
+/** A container as the program writes it: the value that holds the buffer, so vs for
+ *  vs#*.data and s.items for an array member s#.items
+ *  @params name - The container
+ *  @returns {string} - The text */
+export func ownx_elem_shown(name: string) -> string {
+    path: string = ownx_elem_path(name)
+    cut: int64 = str_rfind(path, "*")
+    mut owner: string = path
+    if cut >= 0 && str_find(substring(path, cut + 1, str_len(path)), "*") < 0 && starts_with(substring(path, cut + 1, str_len(path)), ".") { owner = substring(path, 0, cut) }
+    return ownx_place_shown(owno_name(ownx_elem_root(name)), owner)
+}
+
+/** A container as the sentence names it: a loop's own binding for the collection it
+ *  reads is named by a container it shares elements with that the program wrote
+ *  @params ctx - The body under judgment
+ *  @params name - The container
+ *  @returns {string} - The text */
+export func ownx_elem_display(ctx: *OwnoCtx, name: string) -> string {
+    if str_eq(name, "*") { return "a container" }
+    if !owno_is_compiler_name(ownx_elem_root(name)) { return ownx_elem_shown(name) }
+    shared: *Vector<string> = ownx_elem_shared(ctx, name)
+    mut out: string = "the collection a loop reads"
+    for i in 0..vec_len(shared) {
+        if !owno_is_compiler_name(ownx_elem_root(vec_get(shared, i))) { out = ownx_elem_shown(vec_get(shared, i)); break }
+    }
+    vec_free(shared)
+    free(shared)
+    return out
+}
+
+/** Refuses a use of a container's element, or of the container, after a release, one
+ *  sentence per use and container
+ *  @params f - The walk
+ *  @params use - The use
+ *  @params call - The call the container is handed to, -1 when it is handed on, -2 for
+ *    an element read
+ *  @params mark - The mark's state key
+ *  @returns {void} - Reports the refusal */
+export func ownx_elem_refuse(f: *OwnoFlow, use: int64, call: int64, mark: string) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = ownx_elem_mark_name(mark)
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, use)
+    seen: string = "elem@" + int_to_string(e.lo) + ":" + int_to_string(e.hi) + ":" + name
+    if map_has((*ctx).seen, seen) { return }
+    map_put((*ctx).seen, seen, 1)
+    owno_at(ctx, use, refusal_text(f, use, call, mark))
+}
+
+func refusal_text(f: *OwnoFlow, use: int64, call: int64, mark: string) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    name: string = ownx_elem_mark_name(mark)
+    kind: string = ownx_elem_mark_part(f, mark, 0)
+    shown: string = ownx_elem_display(ctx, name)
+    subject: string = owno_subject(ctx, use)
+    is_stored: bool = str_eq(ownx_elem_mark_part(f, mark, 3), "stored")
+    mut fix: string = f"use the elements of '{shown}' before freeing any of them"
+    if is_stored { fix = f"read the elements of '{shown}' before freeing what was stored into it" }
+    if call == -2 && starts_with(mark, "__elemix$@") { return same_text(f, use, mark, subject, shown, is_stored) }
+    if call == -2 {
+        mut same: string = f", which may be the same {kind}"
+        if is_stored { same = "" }
+        return f"{subject} may be used after its free: it is read from '{shown}', and {freed_clause(f, use, mark)}{same}; {fix}"
+    }
+    freed: string = freed_clause(f, use, mark)
+    if call < 0 { return f"{subject} is handed on after {freed}, so what reads it may use a released {kind}; {fix}" }
+    callee: string = callee_text(ctx, call)
+    return f"this call is handed {subject} after {freed}, and {callee} may use the {kind}s it holds; make the call before freeing any element of '{shown}'"
+}
+
+// A value read out of the very element a release freed
+func same_text(f: *OwnoFlow, use: int64, mark: string, subject: string, shown: string, is_stored: bool) -> string {
+    key: string = ownx_elem_mark_index(mark)
+    mut element: string = f"the element at index {ownx_elem_key_text(key)} of '{shown}'"
+    if starts_with(key, "@") { element = f"the element of '{shown}' that {ownx_elem_key_text(key)} was given" }
+    via: string = ownx_elem_mark_part(f, mark, 2)
+    line: string = mark_line(f, use, mark)
+    if is_stored {
+        held: string = ownx_elem_mark_part(f, mark, 4)
+        return f"{subject} may be used after its free: it is {element}, where '{held}' was stored, and {via} freed '{held}' at {line}; read the elements of '{shown}' before freeing what was stored into it"
+    }
+    mut used: string = "is used"
+    if owno_word_sure(unwrap_or(map_get((*f).state.moved, mark), 0)) == os_maybe() { used = "may be used" }
+    return f"{subject} {used} after its free: it is {element}, and {via} freed it at {line}; use the element before freeing it"
+}
+
+// Where a mark's release ran, and whether it ran in an earlier turn of the loop
+func mark_line(f: *OwnoFlow, use: int64, mark: string) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, use)
+    word: int64 = unwrap_or(map_get((*f).state.moved, mark), 0)
+    line: string = owno_line((*ctx).files, e.lo, owno_word_at(word))
+    if owno_word_at(word) > e.lo && vec_len((*f).loops) > 0 { return line + " in the previous turn of this loop" }
+    return line
+}
+
+// What freed the container's element, or the handle stored into it, and where
+func freed_clause(f: *OwnoFlow, use: int64, mark: string) -> string {
+    ctx: *OwnoCtx = (*f).ctx
+    line: string = mark_line(f, use, mark)
+    via: string = ownx_elem_mark_part(f, mark, 2)
+    held: string = ownx_elem_mark_part(f, mark, 4)
+    if str_eq(ownx_elem_mark_part(f, mark, 3), "stored") { return f"{via} freed '{held}' at {line}, which was stored into '{ownx_elem_display(ctx, ownx_elem_mark_name(mark))}'" }
+    return f"{via} freed an element of '{held}' at {line}"
+}
+
+/** One part of why a container is marked: kind, release, what freed it, how, and the
+ *  container or the handle the sentence names
+ *  @params f - The walk
+ *  @params mark - The mark's state key
+ *  @params at - Which part
+ *  @returns {string} - The part, "" past the last */
+export func ownx_elem_mark_part(f: *OwnoFlow, mark: string, at: int64) -> string {
+    mut why: string = ownx_elem_mark_why(f, mark)
+    if starts_with(mark, "__elem$@") { why = unwrap_or(map_get((*f).causes, "__elemwhy$@" + ownx_elem_mark_name(mark)), "") }
+    if str_len(why) == 0 { why = "handle\t\t\telement\t" }
+    parts: *Vector<string> = str_split(why, "\t")
+    out: string = part(parts, at)
+    vec_free(parts)
+    free(parts)
+    return out
+}
+
+func callee_text(ctx: *OwnoCtx, call: int64) -> string {
+    name: string = own_callee_name((*ctx).env, call)
+    if starts_with(name, "fnvalue#") || str_len(name) == 0 { return "a call through a function value" }
+    if str_contains(name, "#") { return "the method it calls" }
+    return owno_shown_fn((*ctx).files, name)
+}
+
+/** Refuses a release of an element freed before under the same key
+ *  @params f - The walk
+ *  @params call - The release
+ *  @params operand - The element it is handed
+ *  @params name - The container
+ *  @params index - The index as the sentence names it
+ *  @params before - The state word of the release before
+ *  @returns {void} - Reports the refusal */
+export func ownx_elem_twice_text(f: *OwnoFlow, call: int64, operand: int64, name: string, index: string, before: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, operand)
+    line: string = owno_line((*ctx).files, e.lo, owno_word_at(before))
+    shown: string = ownx_elem_shown(name)
+    seen: string = "elemat@" + int_to_string(e.lo) + ":" + name
+    if map_has((*ctx).seen, seen) { return }
+    map_put((*ctx).seen, seen, 1)
+    mut turn: string = ""
+    if owno_word_at(before) >= vec_get((*(*(*ctx).env).ast).exprs, call).lo && vec_len((*f).loops) > 0 { turn = " in the previous turn of this loop" }
+    owno_at(ctx, operand, f"{owno_subject(ctx, operand)} is freed again: the element at index {index} of '{shown}' was freed at {line}{turn}; free each element once")
+}
+
+func part(parts: *Vector<string>, at: int64) -> string {
+    if at >= vec_len(parts) { return "" }
+    return vec_get(parts, at)
+}
