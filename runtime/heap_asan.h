@@ -82,12 +82,18 @@ static void cool_gen_record_check_locked(void *p) {
 
 /* Allocates a block of the program's heap: exactly the bytes asked for behind the
    prefix and the header, so AddressSanitizer's redzone starts at the first byte
-   past the request, never parked and never taken from a class list. */
+   past the request, never parked and never taken from a class list. A request of
+   zero bytes is backed by one, the buffer of a vector or a map whose element has
+   no width. Every element of such a buffer sits at its first byte, and the check
+   AddressSanitizer puts on an access of no width reads the byte at the address,
+   so with no byte behind it each one would land in the redzone. The size word
+   still says zero, and the class allocator's smallest class has room there too. */
 static void *cool_asan_alloc(int64_t size) {
     if (size < 0 || size >= COOL_GEN_SIZE_MAX) {
         return NULL;
     }
-    char *base = malloc(COOL_GEN_PRE + COOL_GEN_HDR + (size_t)size);
+    size_t room = size > 0 ? (size_t)size : 1;
+    char *base = malloc(COOL_GEN_PRE + COOL_GEN_HDR + room);
     if (!base) {
         return NULL;
     }

@@ -481,7 +481,11 @@ void *cool_collect_alloc(int64_t size) {
         }
     }
     if (!base) {
-        base = (char *)malloc(COOL_GC_HDR + (size_t)size);
+        // A value of no width is backed by one byte, so an access of no width at
+        // the payload, whose check reads the byte there under AddressSanitizer,
+        // finds a byte of the block and not the redzone past it
+        size_t room = size > 0 ? (size_t)size : 1;
+        base = (char *)malloc(COOL_GC_HDR + room);
         if (!base) {
             gc_oom();
         }

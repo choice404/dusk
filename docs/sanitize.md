@@ -28,7 +28,7 @@ With `address` or `thread` every function also carries a frame pointer and an un
 
 A plain build never hands a freed block back to the C allocator. It bumps the block's generation and parks it for reuse at any size its class holds, which is what makes a stale managed pointer fault by name, `fatal: use of a freed or stale pointer at path:line`. A parked block is still mapped, so AddressSanitizer would see nothing wrong with a read of it, and a block rounded up to its class hides a write a few bytes past the request.
 
-Under `address` the program's blocks take a different path. An allocation is one `malloc` of exactly the bytes asked for behind the header, so the sanitizer's redzone starts at the first byte past the request, and a free is a real `free`, so the sanitizer quarantines the block and reports the next touch of it. A string read after its free:
+Under `address` the program's blocks take a different path. An allocation is one `malloc` of exactly the bytes asked for behind the header, so the sanitizer's redzone starts at the first byte past the request (a request of zero bytes is backed by one, so an element with no width at a buffer's first address stays out of the redzone), and a free is a real `free`, so the sanitizer quarantines the block and reports the next touch of it. A string read after its free:
 
 ```text
 ==2258302==ERROR: AddressSanitizer: heap-use-after-free on address 0x7b667d9e0071
