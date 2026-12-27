@@ -24,7 +24,7 @@
  *  and "p:", the container, a tab, and a place the indexes an array literal stored it
  *  at, "?" for any other store; "w:" marks one stored into, or handed to a call that may
  *  change it, beside an array literal's members; "l:" the containers it shares elements
- *  with, both ways,
+ *  with, both ways; "d:" marks one a value read out of it was stored back into,
  *  and "a:" those that are the same buffer under another name, a copy of the binding or
  *  of the member that holds it; "e:" and a kind the places of the handles of that kind
  *  the body was handed or hands on; and "b:" and an expression's id marks a value a
@@ -91,7 +91,7 @@ func note_values(ctx: *OwnoCtx, body: OwnxRelBody, elems: *Map<string, *Vector<s
         for k in 0..vec_len(wholes) {
             whole: int64 = vec_get(wholes, k)
             note_alias(ctx, elems, name, whole, "")
-            if ownx_elem_is_container(ctx, whole) { link_containers(ctx, elems, name, whole) } else { open(elems, name) }
+            if ownx_elem_is_container(ctx, whole) { link_containers(ctx, elems, name, whole, false) } else { open(elems, name) }
         }
         stores: *Vector<int64> = unwrap_or(map_get(body.stores, root), no_ids())
         paths: *Vector<string> = unwrap_or(map_get(body.store_paths, root), no_strings())
@@ -139,22 +139,31 @@ func note_literal(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: str
 // handles it holds, at the index an array literal put it at or "?" for any other store,
 // and anything a call outside the library made
 func note_value(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64, memo: *Map<int64, string>, position: string) -> void {
+    note_stored(ctx, elems, name, value, memo, position, true)
+}
+
+// A value stored into a container: can_double is false for a call's operand that holds
+// a container only by reading one, an index computed from its length, which stores
+// nothing into it
+func note_stored(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64, memo: *Map<int64, string>, position: string, can_double: bool) -> void {
     if str_eq(position, "?") { push(elems, "w:" + name, "") }
     if value < 0 { return }
     e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, value)
     s: int64 = own_expr_shape(e.kind)
     is_place: bool = !str_eq(ownx_place_path(ctx, value), "?")
+    // A handle read out of the container stored back into it is a second index of it
+    is_element: bool = can_double && str_len(ownx_type_handle(ctx, owno_ty(ctx, value), memo)) > 0 && !is_fresh(ctx, value, memo)
     if s == xs_index() || (is_place && ownx_elem_is_container(ctx, value)) {
-        link_containers(ctx, elems, name, value)
-        link_elements(ctx, elems, name, value)
+        link_containers(ctx, elems, name, value, is_element)
+        link_elements(ctx, elems, name, value, is_element)
         return
     }
-    if is_place { note_held(ctx, elems, name, value, memo, position); return }
+    if is_place { note_held(ctx, elems, name, value, memo, position, is_element); return }
     places: *Vector<int64> = ownx_rel_outer_places(ctx, value)
     for i in 0..vec_len(places) {
         place: int64 = vec_get(places, i)
-        if ownx_elem_is_container(ctx, place) { link_containers(ctx, elems, name, place) }
-        else { note_held(ctx, elems, name, place, memo, "?") }
+        if ownx_elem_is_container(ctx, place) { link_containers(ctx, elems, name, place, is_element) }
+        else { note_held(ctx, elems, name, place, memo, "?", is_element) }
     }
     vec_free(places)
     free(places)
@@ -163,7 +172,7 @@ func note_value(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: strin
 
 // A handle stored into the container, the index it was stored at, and the container it
 // was read from
-func note_held(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, place: int64, memo: *Map<int64, string>, position: string) -> void {
+func note_held(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, place: int64, memo: *Map<int64, string>, position: string, is_element: bool) -> void {
     held: *Vector<OwnxElemPlace> = places_of(ctx, place, memo)
     for i in 0..vec_len(held) {
         push(elems, "m:" + name, vec_get(held, i).name)
@@ -171,7 +180,20 @@ func note_held(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string
     }
     vec_free(held)
     free(held)
-    link_elements(ctx, elems, name, place)
+    link_elements(ctx, elems, name, place, is_element)
+}
+
+// A library call handed no value that may hold a handle makes a new one, so it is no
+// element of a container it reads, as atomic_new(vec_len(vs)) is not
+func is_fresh(ctx: *OwnoCtx, value: int64, memo: *Map<int64, string>) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, value)
+    if own_expr_shape(e.kind) != xs_call() || !ownx_elem_is_library(ctx, value) { return false }
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, value, i)
+        if argument >= 0 && str_len(ownx_type_handle(ctx, owno_ty(ctx, argument), memo)) > 0 { return false }
+    }
+    return true
 }
 
 // The handle places a value holds outside any buffer: a place's own, or those of each
@@ -245,13 +267,14 @@ func note_call(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, call: int64,
     is_reader: bool = ownx_elem_is_reader(ctx, call)
     for j in 0..vec_len(arguments) {
         held: *Vector<string> = ownx_elem_containers_in(ctx, vec_get(arguments, j))
+        is_target: bool = ownx_elem_is_container(ctx, vec_get(arguments, j))
         for k in 0..vec_len(held) {
             name: string = vec_get(held, k)
             if !is_library { open(elems, name) }
             // A call that may change the container moves what lies at its indexes
             if !is_reader { push(elems, "w:" + name, "") }
             for m in 0..vec_len(arguments) {
-                if m != j { note_value(ctx, elems, name, vec_get(arguments, m), memo, "?") }
+                if m != j { note_stored(ctx, elems, name, vec_get(arguments, m), memo, "?", is_target) }
             }
         }
         vec_free(held)
@@ -418,6 +441,23 @@ export func ownx_elem_aliases(ctx: *OwnoCtx, name: string) -> *Vector<string> {
         }
     }
     return out
+}
+
+/** Whether a container may hold one handle at two of its indexes: a value read out of
+ *  it, or out of a name for the same buffer, was stored back into it
+ *  @params ctx - The body under judgment
+ *  @params name - The container
+ *  @returns {bool} - true for a container a release by one index cannot number */
+export func ownx_elem_is_doubled(ctx: *OwnoCtx, name: string) -> bool {
+    elems: *Map<string, *Vector<string>> = table(ctx)
+    same: *Vector<string> = ownx_elem_aliases(ctx, name)
+    mut is_doubled: bool = false
+    for i in 0..vec_len(same) {
+        if map_has(elems, "d:" + vec_get(same, i)) { is_doubled = true }
+    }
+    vec_free(same)
+    free(same)
+    return is_doubled
 }
 
 /** The index a handle place was stored at in a container, when an array literal put it
@@ -622,25 +662,31 @@ func open(elems: *Map<string, *Vector<string>>, name: string) -> void {
 }
 
 // Two containers that share an element each hold what the other does: one a value is,
-// and one it is read out of
-func link_containers(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64) -> void {
+// and one it is read out of. A handle read out of the container and stored back into
+// it marks the container as one that may hold it at two indexes
+func link_containers(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64, is_element: bool) -> void {
     others: *Vector<string> = ownx_elem_containers_in(ctx, value)
-    link_all(elems, name, others)
+    link_all(elems, name, others, is_element)
     vec_free(others)
     free(others)
 }
 
-func link_elements(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64) -> void {
+func link_elements(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string, value: int64, is_element: bool) -> void {
     others: *Vector<string> = ownx_elem_of(ctx, value)
-    link_all(elems, name, others)
+    link_all(elems, name, others, is_element)
     vec_free(others)
     free(others)
 }
 
-func link_all(elems: *Map<string, *Vector<string>>, name: string, others: *Vector<string>) -> void {
+func link_all(elems: *Map<string, *Vector<string>>, name: string, others: *Vector<string>, is_element: bool) -> void {
     for i in 0..vec_len(others) {
         other: string = vec_get(others, i)
-        if str_eq(other, name) { continue }
+        // A handle read out of the container stored back into it may put one handle at
+        // two of its indexes
+        if str_eq(other, name) {
+            if is_element { push(elems, "d:" + name, "") }
+            continue
+        }
         if str_eq(other, "*") { open(elems, name); continue }
         push(elems, "l:" + name, other)
         push(elems, "l:" + other, name)
