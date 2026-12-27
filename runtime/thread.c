@@ -296,13 +296,28 @@ void cool_sleep_ms(int64_t ms) {
     while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
 }
 
+/* Refuses a handle that does not name a live object of the kind the operation wants.
+   stale is the operation's sentence for one whose object was freed. A word that names
+   no object of the kind, another kind's handle or one moved off its object, never was
+   such a handle, and says so. h is not null. */
+__attribute__((noreturn, noinline, cold)) static void cool_handle_refuse(const void *h, int64_t kind, const char *stale) {
+    static const char *const never[] = {
+        [COOL_KIND_ATOMIC] = "use of an atomic handle that is not an atomic",
+        [COOL_KIND_MUTEX] = "use of a mutex handle that is not a mutex",
+        [COOL_KIND_CONDVAR] = "use of a condvar handle that is not a condvar",
+        [COOL_KIND_CHANNEL] = "use of a channel handle that is not a channel",
+    };
+    cool_fault(COOL_F_THREAD, NULL, "%s", cool_tag_kind(h) == kind ? stale : never[kind]);
+}
+
 /* Sequentially consistent int64 atomics, the only ordering 0.3.x offers. h is the
    handle cool_atomic_new answered, the word's address with the generation it was made
    at, see handle_tag.h and heap_atomic.h.
 
-   The word outlives its atomic, parked or handed to the next one, so the generation in
-   front of it is always there to compare, and a handle whose atomic was freed faults
-   whatever holds the word now. An operation that changes nothing, a load or a swap
+   The word outlives its atomic, parked or handed to the next one, so the name in front
+   of it is always there to compare, and a handle whose atomic was freed faults whatever
+   holds the word now, as does one that never was an atomic's: another kind's handle, or
+   an atomic's moved off its word. An operation that changes nothing, a load or a swap
    that failed, compares after it has read the value, so a match says the value was
    this atomic's when it was read, however a free on another thread raced it.
 
@@ -313,7 +328,10 @@ void cool_sleep_ms(int64_t ms) {
    a free and a new atomic in the same word, the program's own data race, which may land
    in the new one. */
 __attribute__((noreturn, noinline, cold)) static void cool_atomic_refuse(const int64_t *h) {
-    cool_fault(COOL_F_THREAD, NULL, "%s", h ? "use of a freed atomic" : "use of an atomic that was never made; make one with atomic_new");
+    if (!h) {
+        cool_fault(COOL_F_THREAD, NULL, "use of an atomic that was never made; make one with atomic_new");
+    }
+    cool_handle_refuse(h, COOL_KIND_ATOMIC, "use of a freed atomic");
 }
 
 /* Whether h names an atomic that is live now, one load and one compare. A handle that
@@ -321,12 +339,19 @@ __attribute__((noreturn, noinline, cold)) static void cool_atomic_refuse(const i
    itself, which is used as it stands. */
 __attribute__((always_inline)) static inline int cool_atomic_is_live(const int64_t *h) {
     if (__builtin_expect(cool_tag_of(h) != 0, 1)) {
-        return __builtin_expect(cool_tag_is_current(h), 1);
+        return __builtin_expect(cool_tag_is_current(h, COOL_KIND_ATOMIC), 1);
     }
     return h != NULL;
 }
 
 int64_t cool_atomic_load(int64_t *h) {
+#ifdef COOL_TAG_ASKS_FIRST
+    // The word a moved handle names may be no memory to read, and a sanitizer would
+    // report it in place of the fault, so its builds compare before the read too
+    if (!cool_atomic_is_live(h)) {
+        cool_atomic_refuse(h);
+    }
+#endif
     if (__builtin_expect(cool_tag_of(h) != 0, 1) || h) {
         int64_t v = __atomic_load_n((int64_t *)cool_tag_ptr(h), __ATOMIC_SEQ_CST);
         if (cool_atomic_is_live(h)) {
@@ -382,9 +407,10 @@ int64_t cool_atomic_cas(int64_t *h, int64_t expect, int64_t desired) {
    lock is taken under it.
 
    A channel is a slot of a pool, see handle_slots.h, and the handle dusk holds carries
-   the slot's generation, which moves on under mu at the free. Every operation takes mu
-   and compares before it reads anything else, so a handle to a freed channel faults
-   whatever the slot holds now and however the free raced it. mu and the two condition
+   the slot's generation, which moves on under mu at the free. Every operation compares
+   before it takes mu, since only a channel has one, and again once it holds it and
+   before it reads anything else, so a handle to a freed channel faults whatever the
+   slot holds now and however the free raced it. mu and the two condition
    variables are made with the slot and last as long as it does, so there is always a
    lock to take; a helper works on the slot itself, which no new channel is given until
    the last one has left. */
@@ -410,7 +436,7 @@ __attribute__((noreturn)) static void cool_thread_fatal(int cls, const char *tex
     cool_fault(cls, NULL, "%s", text);
 }
 
-static cool_slots cool_chan_slots = COOL_SLOTS_INIT(cool_chan);
+static cool_slots cool_chan_slots = COOL_SLOTS_INIT(cool_chan, COOL_KIND_CHANNEL);
 
 /* The channel h names, with its lock held. stale is the sentence for a handle whose
    channel was freed. */
@@ -418,9 +444,12 @@ static cool_chan *cool_chan_enter(void *h, const char *stale) {
     if (!h) {
         cool_thread_fatal(COOL_F_THREAD, "use of a channel that was never made; make one with chan_new");
     }
+    if (!cool_tag_is_current(h, COOL_KIND_CHANNEL)) {
+        cool_handle_refuse(h, COOL_KIND_CHANNEL, stale);
+    }
     cool_chan *c = (cool_chan *)cool_tag_ptr(h);
     pthread_mutex_lock(&c->mu);
-    if (!cool_tag_is_current(h)) {
+    if (!cool_tag_is_current(h, COOL_KIND_CHANNEL)) {
         pthread_mutex_unlock(&c->mu);
         cool_thread_fatal(COOL_F_THREAD, stale);
     }
@@ -855,7 +884,7 @@ void *cool_net_resolve_future(void *host, int64_t port) {
    slot rests, its lock still live, until COOL_MUTEX_REST more are freed, and only then
    is the lock destroyed and the slot parked, so an operation that races the free meets
    a live lock and the runtime's fault there too. */
-static cool_slots cool_mutex_slots = COOL_SLOTS_INIT(pthread_mutex_t);
+static cool_slots cool_mutex_slots = COOL_SLOTS_INIT(pthread_mutex_t, COOL_KIND_MUTEX);
 
 #ifdef COOL_TSAN
 #define COOL_MUTEX_REST 16384
@@ -891,8 +920,11 @@ static void cool_mutex_park(pthread_mutex_t *mu) {
 /* The mutex h names, or the fault stale names for a handle that is null or whose
    mutex was freed. */
 static pthread_mutex_t *cool_mutex_of(void *h, const char *stale) {
-    if (!h || !cool_tag_is_current(h)) {
+    if (!h) {
         cool_thread_fatal(COOL_F_THREAD, stale);
+    }
+    if (!cool_tag_is_current(h, COOL_KIND_MUTEX)) {
+        cool_handle_refuse(h, COOL_KIND_MUTEX, stale);
     }
     return (pthread_mutex_t *)cool_tag_ptr(h);
 }
@@ -933,7 +965,7 @@ void cool_mutex_lock(void *h) {
     if (rc != 0) {
         cool_thread_fatal(COOL_F_THREAD, stale);
     }
-    if (!cool_tag_is_current(h)) {
+    if (!cool_tag_is_current(h, COOL_KIND_MUTEX)) {
         pthread_mutex_unlock(m);
         cool_thread_fatal(COOL_F_THREAD, stale);
     }
@@ -964,7 +996,7 @@ void cool_mutex_free(void *h) {
     if (rc != 0) {
         cool_thread_fatal(COOL_F_THREAD, stale);
     }
-    int isEnded = cool_slot_end(h);
+    int isEnded = cool_slot_end(&cool_mutex_slots, h);
     pthread_mutex_unlock(mu);
     if (!isEnded) {
         cool_thread_fatal(COOL_F_THREAD, stale);
@@ -980,7 +1012,7 @@ typedef struct {
     int64_t waiters;
 } cool_cond;
 
-static cool_slots cool_cond_slots = COOL_SLOTS_INIT(cool_cond);
+static cool_slots cool_cond_slots = COOL_SLOTS_INIT(cool_cond, COOL_KIND_CONDVAR);
 
 /* The condvar h names, or the fault stale names for a handle whose condvar was
    freed. */
@@ -988,8 +1020,8 @@ static cool_cond *cool_cond_of(void *h, const char *stale) {
     if (!h) {
         cool_thread_fatal(COOL_F_THREAD, "use of a condvar that was never made; make one with cond_new");
     }
-    if (!cool_tag_is_current(h)) {
-        cool_thread_fatal(COOL_F_THREAD, stale);
+    if (!cool_tag_is_current(h, COOL_KIND_CONDVAR)) {
+        cool_handle_refuse(h, COOL_KIND_CONDVAR, stale);
     }
     return (cool_cond *)cool_tag_ptr(h);
 }
@@ -1031,7 +1063,7 @@ void cool_cond_wait(void *cv, void *m) {
     cool_cond *c = cool_cond_of(cv, staleCond);
     pthread_mutex_t *mu = cool_mutex_of(m, staleMutex);
     __atomic_fetch_add(&c->waiters, 1, __ATOMIC_SEQ_CST);
-    if (!cool_tag_is_current(cv)) {
+    if (!cool_tag_is_current(cv, COOL_KIND_CONDVAR)) {
         __atomic_fetch_sub(&c->waiters, 1, __ATOMIC_SEQ_CST);
         cool_thread_fatal(COOL_F_THREAD, staleCond);
     }
@@ -1043,7 +1075,7 @@ void cool_cond_wait(void *cv, void *m) {
     if (rc != 0) {
         cool_thread_fatal(COOL_F_THREAD, staleMutex);
     }
-    if (!cool_tag_is_current(m)) {
+    if (!cool_tag_is_current(m, COOL_KIND_MUTEX)) {
         pthread_mutex_unlock(mu);
         cool_thread_fatal(COOL_F_THREAD, staleMutex);
     }
@@ -1070,7 +1102,7 @@ void cool_cond_free(void *cv) {
     if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) != 0) {
         cool_thread_fatal(COOL_F_THREAD, waited);
     }
-    if (!cool_slot_end(cv)) {
+    if (!cool_slot_end(&cool_cond_slots, cv)) {
         cool_thread_fatal(COOL_F_THREAD, stale);
     }
     if (__atomic_load_n(&c->waiters, __ATOMIC_SEQ_CST) != 0) {
@@ -1094,7 +1126,7 @@ void cool_chan_free(void *ch) {
         pthread_mutex_unlock(&c->mu);
         cool_thread_fatal(COOL_F_THREAD, "channel freed while threads wait on it");
     }
-    cool_slot_end(ch);
+    cool_slot_end(&cool_chan_slots, ch);
     c->is_freed = 1;
     c->closed = 1;
     pthread_cond_broadcast(&c->not_empty);

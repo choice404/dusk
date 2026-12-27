@@ -4,8 +4,9 @@
 
    An atomic is a block of the generational heap, eight bytes behind the ordinary
    header, so the gauge counts it and a --heap-sites build names where a leaked one
-   was made. It differs from other blocks in two ways, both so that the handle's own
-   generation, see handle_tag.h, can be tested for the life of the process. It parks
+   was made. The header's generation word holds the atomic's name, its address, its
+   generation, and its kind, see handle_tag.h. It differs from other blocks in two ways
+   more, both so that the name can be tested for the life of the process. It parks
    on a class list of its own, COOL_ATOMIC_CLASS, so only an atomic ever reuses it
    and no other allocation moves its generation, and under AddressSanitizer it stays
    on the parking path, as a future's record does, rather than going back to libc.
@@ -25,44 +26,62 @@ void *cool_atomic_new(int64_t v) {
     if (!p) {
         cool_fault(COOL_F_OOM, NULL, "out of memory");
     }
+#ifdef COOL_HANDLE_TAGGED
+    // Relaxed, since the store of the value orders it and no handle of this
+    // generation is out yet; an older one mismatches before it and after it
+    int64_t name = cool_name_taken(__atomic_load_n(COOL_TAG_NAME(p), __ATOMIC_RELAXED));
+    __atomic_store_n(COOL_TAG_NAME(p), name, __ATOMIC_RELAXED);
     __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
-    return cool_tag_make(p, __atomic_load_n(COOL_GEN_GEN_WORD(p), __ATOMIC_SEQ_CST));
+    return cool_name_handle(name);
+#else
+    __atomic_store_n(p, v, __ATOMIC_SEQ_CST);
+    return p;
+#endif
 }
 
 #ifdef COOL_HANDLE_TAGGED
 
-/* The free of a handle that carries a generation, which is how std's atomic_free, a
-   free of the handle's own word, reaches the heap. A generation other than the
-   block's is a second free, through this handle or a copy of it, whatever the block
-   holds now. The other tagged handles are not the heap's to free. Every fault here
+/* Refuses a free of a word that carries a generation and is no live atomic's handle,
+   by what sits at its address: an atomic released before, whatever the block holds now,
+   is a second free; the other kinds have a free of their own; and an address no object
+   starts at is the middle of a block. */
+__attribute__((noreturn, noinline, cold)) static void cool_atomic_free_refuse(const void *h, const char *loc) {
+    int64_t kind = cool_tag_kind(h);
+    if (kind == 0) {
+        cool_interior_free_fault(loc);
+    }
+    if (kind == COOL_KIND_ATOMIC) {
+        cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
+    }
+    cool_fault(COOL_F_BAD_FREE, loc, "free of a channel, mutex, or condvar handle; use its own free function");
+}
+
+/* The free of a word that carries a generation, which is how std's atomic_free, a free
+   of the handle's own word, reaches the heap. The payload boundary comes before the
+   name, since off it the word in front is the program's own data, and the name comes
+   before the size word, which only an atomic's name says is there. Every fault here
    comes before any write to the block. */
 static void cool_atomic_free_at(void *h, const char *loc) {
     void *p = cool_tag_ptr(h);
-    // A handle's word moved off the boundary has the atomic's own value, or part of
-    // it, where the header would be, so no header word is read there
     if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0) {
         cool_interior_free_fault(loc);
     }
-    int64_t *hdr = COOL_GEN_SIZE_WORD(p);
     pthread_mutex_lock(&cool_heap_lock);
+    if (!cool_tag_is_current(h, COOL_KIND_ATOMIC)) {
+        pthread_mutex_unlock(&cool_heap_lock);
+        cool_atomic_free_refuse(h, loc);
+    }
+    int64_t *hdr = COOL_GEN_SIZE_WORD(p);
     int64_t size = *hdr;
-    if (size < 0) {
-        pthread_mutex_unlock(&cool_heap_lock);
-        cool_fault(COOL_F_BAD_FREE, loc, "free of a channel, mutex, or condvar handle; use its own free function");
-    }
-    int64_t gen = cool_tag_of(h);
-    if (__atomic_load_n(COOL_GEN_GEN_WORD(p), __ATOMIC_SEQ_CST) != gen) {
-        pthread_mutex_unlock(&cool_heap_lock);
-        cool_fault(COOL_F_DOUBLE_FREE, loc, "double free");
-    }
     cool_heap_blocks -= 1;
     cool_heap_bytes -= size;
-    __atomic_store_n(COOL_GEN_GEN_WORD(p), gen + 1, __ATOMIC_SEQ_CST);
+    int64_t name = cool_name_released(__atomic_load_n(COOL_TAG_NAME(p), __ATOMIC_RELAXED));
+    __atomic_store_n(COOL_TAG_NAME(p), name, __ATOMIC_SEQ_CST);
     *hdr = size | COOL_GEN_FREED_TAG;
     cool_poison_fill(p, size, COOL_POISON_PARKED);
     // A block whose next generation no handle can carry is retired: still mapped, so
-    // a stale handle still reads its generation, and on no list
-    if (gen < COOL_TAG_MAX) {
+    // a stale handle still reads its name, and on no list
+    if (!cool_name_is_retired(name)) {
         cool_gen_park_locked(p, COOL_ATOMIC_CLASS);
     }
     pthread_mutex_unlock(&cool_heap_lock);

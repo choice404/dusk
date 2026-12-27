@@ -1622,14 +1622,14 @@ The runtime's own faults by class:
 | `Null`        | a null pointer dereference, and a null pointer beside a positive string length |
 | `Stale`       | a freed or stale managed pointer, the release of one, and a directory stream read or closed after its close, or closed while a thread reads it |
 | `DoubleFree`  | a second free of one block, an atomic's among them |
-| `BadFree`     | a free of a constant, `argv`'s strings among them, a free or a release of a pointer into the middle of a block, a release of an address the heap never made, and a `free` of a channel's, a mutex's, or a condvar's own word |
+| `BadFree`     | a free of a constant, `argv`'s strings among them, a free or a release of a pointer into the middle of a block, a release of an address the heap never made, and a `free` of a channel's, a mutex's, or a condvar's own word, or of any handle's word moved by `ptr_add` |
 | `Shift`       | a dynamic shift amount out of range |
 | `EmptyCall`   | a call through an empty function value, a method call on an empty interface value, and a thread body, pool task, or event loop task with no function |
 | `Arithmetic`  | a division or remainder by zero, a signed division of the lowest value by -1, and a negative exponent in an integer `**` |
 | `OutOfMemory` | `out of memory` from a runtime allocation with no error to answer: a string, an f-string, a copy for C, a channel, a future, a task, a timer, a closure environment, and the collector's, the reactor's, and the heap's own tables |
 | `CBoundary`   | a NUL inside a string crossing to C, a negative string length, a length past the target's memory, and `str_adopt` of a buffer with no NUL after it |
 | `Async`       | the event loop not running or touched off its thread, a dead future, the idle loop with work pending, two tasks on one future, a task resumed early or in an invalid state, `async_run` re-entered, a bad error slot width, and the reactor's faults |
-| `Thread`      | a channel, mutex, or condvar misused or freed while in use, one of them or an atomic used after its free, the pool shut down from its own task, and the collector run off the main thread |
+| `Thread`      | a channel, mutex, or condvar misused or freed while in use, one of them or an atomic used after its free, a handle built around a word that names no object of its kind, the pool shut down from its own task, and the collector run off the main thread |
 | `Internal`    | the heap's own bookkeeping found broken, which only a `--sanitize=address` build checks, and a release in a link whose program image bounds are unknown |
 
 The standard library's own faults by class, each a program bug rather than input, raised through the runtime's `cool_std_fault` with no location of its own:
@@ -2364,6 +2364,17 @@ println(atomic_load(b))
 The last line faults `fatal: use of a freed atomic`, where through 1.17.3 it printed `77777`, the value of `c`. The owner check refuses this program before it runs; the fault is what a use the check does not follow meets, and what every use meets in a `manual func` and under `--own=off`.
 
 The faults name no location of their own but the atomic's second free, which names the `free` in the library, and a `--heap-sites` build names the innermost call site in the program's own files. A handle that was never made, the zero pattern of an `AtomicInt`, a `Channel`, or a `Condvar`, faults `fatal: use of an atomic that was never made; make one with atomic_new` and its channel and condvar twins, 112, and a zero `Mutex` is an invalid one. An `atomic_free` of a zero handle frees nothing, as a `free` of null does.
+
+A handle a program builds itself, from the field of another handle, is held to the same compare. The object's own address and its kind are in the word an operation compares with, so a handle built around another kind's word, `Mutex { h: c.h }`, and one built around a word moved by `ptr_add` name no object of the kind and end the program before anything there is read or written:
+
+| Handle      | An operation through a word that names no object of the kind | Status |
+| ----------- | ------------------------------------------------------------- | ------ |
+| `AtomicInt` | `fatal: use of an atomic handle that is not an atomic`        | 112    |
+| `Mutex`     | `fatal: use of a mutex handle that is not a mutex`            | 112    |
+| `Condvar`   | `fatal: use of a condvar handle that is not a condvar`        | 112    |
+| `Channel`   | `fatal: use of a channel handle that is not a channel`        | 112    |
+
+A `free` of a moved word, `free(ptr_add(a.p, 8))`, is `fatal: free of a pointer into the middle of a block at path:line`, 105, as it is for an ordinary block. A word moved by exactly the distance to another object of its kind reads as a stale handle to that object, unless the two are at one generation, where the moved word is the other object's handle bit for bit and is used as that. Objects of one kind made in a row start at different generations, 256 of them before one repeats, so neighbors differ until they have been freed and made again different numbers of times. A word moved off the heap's own memory altogether may end in a signal rather than a name, as a `free` of any address the heap never made may.
 
 The generation of a `Channel`, a `Mutex`, a `Condvar`, and an `AtomicInt` sits in the sixteen bits of the word above the 48 an address uses, so the handle is still one word. The field that holds it, `h` or `p`, is the runtime's to read: `p` is no longer an address a program can read the counter through, while `free(a.p)` is still the free `atomic_free(a)` makes, and a `free` of another handle's `h` faults `fatal: free of a channel, mutex, or condvar handle; use its own free function at path:line`, status 105. An `AtomicInt` a program builds around an address of its own carries no generation and is used as it stands. The memory of a freed object is kept for the next object of its kind and never goes back to the C allocator, and a place that has held 65535 objects is retired, so no generation is ever used twice; a program that makes and frees one object over and over keeps one more object's memory for each 65535 turns, while a channel's ring is released at each free. A `--sanitize=address` build keeps that memory as well, so a use after the free is the named fault there and no `heap-use-after-free` report. A `Dir` is an index and a generation in the runtime's table of open streams.
 

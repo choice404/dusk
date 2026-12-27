@@ -463,10 +463,22 @@ void cool_free(void *p) {
 #include "heap_registry.h"
 #include "heap_asan.h"
 
+/* How many atomics the heap has minted, which picks the generation the next starts at. */
+static int64_t cool_atomic_made = 0;
+
+/* The generation word of a freshly minted block. An atomic's holds its name, the same
+   in every build, see heap_atomic.h. */
+__attribute__((always_inline)) static inline int64_t cool_gen_word_first(void *q, int isAtomic) {
+    if (!isAtomic) {
+        return cool_gen_first();
+    }
+    int64_t nth = __atomic_fetch_add(&cool_atomic_made, 1, __ATOMIC_RELAXED);
+    return cool_tag_name(q, cool_tag_first(nth), COOL_KIND_ATOMIC);
+}
+
 /* A block of size bytes from the list of class cls, reused or minted. isAtomic is
    for heap_atomic.h, whose blocks hold one word, whatever cool_gen_cap makes of their
-   class, and start at generation 1 in every build. Inlined into its two callers, so
-   neither pays for the other. */
+   class. Inlined into its two callers, so neither pays for the other. */
 __attribute__((always_inline)) static inline void *cool_gen_alloc_in(int64_t size, int64_t cls, int isAtomic) {
     pthread_mutex_lock(&cool_heap_lock);
     // The site is interned before a parked block changes, so its out of memory
@@ -495,7 +507,7 @@ __attribute__((always_inline)) static inline void *cool_gen_alloc_in(int64_t siz
     void *q = base + COOL_GEN_PRE + COOL_GEN_HDR;
     int64_t *hdr = COOL_GEN_SIZE_WORD(q);
     hdr[0] = size;
-    __atomic_store_n(&hdr[1], isAtomic ? 1 : cool_gen_first(), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&hdr[1], cool_gen_word_first(q, isAtomic), __ATOMIC_SEQ_CST);
     cool_gen_mark_record(q);
     pthread_mutex_lock(&cool_heap_lock);
     cool_site_put(q, site, chain);
@@ -591,9 +603,9 @@ static void cool_gen_free_locked(void *p, const char *loc) {
    is the same named fault in all three:
 
      1. null frees nothing;
-     2. an address that carries a generation is an atomic's handle, see
-        heap_atomic.h, whose free tests the payload boundary, as 4 does, and then
-        that generation;
+     2. an address that carries a generation is a handle's word, see heap_atomic.h,
+        whose free tests the payload boundary, as 4 does, and then that an object
+        starts there, its kind, and its generation;
      3. an address in the program image is a literal or other constant;
      4. an address off the payload boundary points into the middle of a block;
      5. a collected address belongs to the collector, and its free is a no op;
