@@ -592,7 +592,8 @@ static void cool_gen_free_locked(void *p, const char *loc) {
 
      1. null frees nothing;
      2. an address that carries a generation is an atomic's handle, see
-        heap_atomic.h, whose free tests that generation;
+        heap_atomic.h, whose free tests the payload boundary, as 4 does, and then
+        that generation;
      3. an address in the program image is a literal or other constant;
      4. an address off the payload boundary points into the middle of a block;
      5. a collected address belongs to the collector, and its free is a no op;

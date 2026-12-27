@@ -38,6 +38,11 @@ void *cool_atomic_new(int64_t v) {
    comes before any write to the block. */
 static void cool_atomic_free_at(void *h, const char *loc) {
     void *p = cool_tag_ptr(h);
+    // A handle's word moved off the boundary has the atomic's own value, or part of
+    // it, where the header would be, so no header word is read there
+    if ((uintptr_t)p % COOL_PAYLOAD_ALIGN != 0) {
+        cool_interior_free_fault(loc);
+    }
     int64_t *hdr = COOL_GEN_SIZE_WORD(p);
     pthread_mutex_lock(&cool_heap_lock);
     int64_t size = *hdr;
