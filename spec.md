@@ -549,6 +549,8 @@ d := 200u8      // uint8, a value no int8 holds
 e := 5u64       // uint64
 ```
 
+An integer suffix belongs to an integer literal. On a float literal it is refused at the literal, `'i32' is an integer suffix and 1.5 is a float literal; write int32(1.5) to convert it, or drop the suffix`, whatever the digits after the point, so `2.0i32` is refused too. The cast truncates toward zero, as [Numeric Casts](#numeric-casts) describes.
+
 ### Strings
 
 A string is a read only view of bytes that carries its length: a data pointer and a byte count, two machine words, so `sizeof(string)` is `16` and a struct, tuple, enum payload, array element, frame slot, closure environment, channel element, or future value holding a string sets aside sixteen bytes for it. String literals do not heap allocate, since the literal bytes live in static storage, and a literal's length is the byte count it decodes to.
