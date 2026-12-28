@@ -3157,10 +3157,10 @@ letter       = "A" .. "Z" | "a" .. "z" | "_" ;
 digit        = "0" .. "9" ;
 ident        = letter { letter | digit } ;          (* and not a keyword *)
 
-int_lit      = digit { digit } [ suffix ] ;
-float_lit    = digit { digit } "." digit { digit } [ suffix ] ;
-suffix       = "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
-             | "f32" | "f64" ;
+int_lit      = digit { digit } [ int_suffix ] ;
+float_lit    = digit { digit } "." digit { digit } [ float_suffix ] ;
+int_suffix   = "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" ;
+float_suffix = "f32" | "f64" ;
 bool_lit     = "true" | "false" ;
 
 escape       = "\" ( "n" | "t" | "r" | "0" | "\" | '"' | "'"
@@ -3171,7 +3171,7 @@ rune_lit     = "r'" ( SCALAR | escape ) "'" ;       (* one Unicode scalar *)
 fstring_lit  = 'f"' { BYTE | escape | "{{" | "}}" | "{" expr "}" } '"' ;
 ```
 
-The numeric forms are decimal only. There is no hexadecimal, binary, digit separator, or exponent form: `0x10` and `1.5e3` are `unknown literal suffix`, and `1_000` reads as the number `1` followed by the name `_000`. A float needs a digit on both sides of the point, so `1.` and `.5` are not numbers. An unsuffixed integer literal, or a signed suffix, must fit `int64`, and the sign is an operator rather than part of the literal, so the smallest `int64` is written `-9223372036854775807 - 1`. A float literal that carries an integer suffix, `1.5i32`, is accepted and keeps its float value.
+The numeric forms are decimal only. There is no hexadecimal, binary, digit separator, or exponent form: `0x10` and `1.5e3` are `unknown literal suffix`, and `1_000` reads as the number `1` followed by the name `_000`. A float needs a digit on both sides of the point, so `1.` and `.5` are not numbers. An unsuffixed integer literal, or a signed suffix, must fit `int64`, and the sign is an operator rather than part of the literal, so the smallest `int64` is written `-9223372036854775807 - 1`. A float literal takes no integer suffix, so `1.5i32` is `'i32' is an integer suffix and 1.5 is a float literal; write int32(1.5) to convert it, or drop the suffix`.
 
 A string literal may span lines, and the newline is part of its text. A `\u` escape names a Unicode scalar, so a surrogate or a value above `0x10FFFF` is refused. An f-string hole holds any expression, string literals included, but not another f-string, `an interpolated string cannot nest inside another; bind the inner one first`. A hole takes no format specifier, so `f"{a:04}"` does not parse.
 
@@ -3335,7 +3335,7 @@ head          = expr ;                              (* no bare struct literal *)
 
 A `let_stmt` that uses `=` states a type on every name. A leading `mut` covers the first name only, so `mut a, mut b := pair` makes both mutable. There is no declaration without a value. `_` is a name in the grammar and a discard to the checker. A `ref` statement is read as one when a name follows the word, so `ref = 1` assigns to a binding called `ref`. A `defer` takes an expression, not a statement or a block.
 
-A pattern is one variant name with plain names for its payload, or `_`. There are no literal patterns, no qualified variant names, and no nested patterns. A comma separates two arms, and an arm whose text ends in `}` may omit it. An arm body is an expression, a block, or a `return`, so an assignment, a `break`, or a `continue` goes inside a block. A `return` with no value ends at a newline or a `}`, so before a comma it needs a block, `A => { return }, B => 0`.
+A pattern is one variant name with plain names for its payload, or `_`. There are no literal patterns, no qualified variant names, and no nested patterns. A comma separates two arms, and an arm whose text ends in `}` may omit it. An arm body is an expression, a block, or a `return`, so an assignment, a `break`, or a `continue` goes inside a block. A `return` with no value ends at a newline, a `;`, or a `}`, and as the whole body of an arm at the arm's comma, `A => return, B => 0`. Inside a block a comma ends no statement.
 
 A `for` with two names binds a map's key and value. The step after `by` is a literal, nonzero, and belongs to a range head, as [Counted Loop](#counted-loop) describes.
 
@@ -3403,7 +3403,7 @@ Unary binds tighter than `**`, so `-2 ** 2` is `4`, and `**` groups to the right
 
 Type arguments appear in types alone. `f<int64>(x)` and `Box<int64> { v: 1 }` do not parse, since `<` in an expression is a comparison, and inference supplies the arguments from the values and the binding's annotation. The one exception is the mint `collector<T>(value)`. `sizeof_type` is the reading of a `sizeof` argument that only a type can spell, such as `*raw int64`, `int64[]`, `(int64) -> void`, or `Box<int64>`, and any other argument parses as an expression the checker classifies.
 
-A range parses at its level anywhere, and the checker gives it a meaning in two places, a slice index and a `for` head. An index range needs both ends, so `a[..2]` does not parse. A range anywhere else names no value: the owner check refuses it, and under `--own=off` it passes the check and stops the build with `unsupported range expression`.
+A range parses at its level anywhere, and the checker gives it a meaning in two places, a slice index and a `for` head. An index range needs both ends, so `a[..2]` does not parse. A range anywhere else names no value and is refused at check, `a range is not a value; it is legal only in a for head, for i in lo..hi, or a slice index, xs[lo..hi]`.
 
 The parser also bounds how deep and how long a tree it accepts, see [Nesting and Chain Limits](#nesting-and-chain-limits).
 
