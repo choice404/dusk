@@ -1581,18 +1581,51 @@ A freed block is not handed back to the operating system. It is parked on the fr
 
 ### Runtime Faults
 
-Eight runtime checks end the process by name rather than corrupting memory or returning a wrong value: an out of bounds array, slice, or string index; a null pointer dereference; a stale or freed pointer dereference, the generational check; a dynamic shift amount outside its operand's width; an integer division or remainder by zero; a signed integer division or remainder of its width's lowest value by -1; a call through an empty function value; and a method call on an empty interface value. Since 1.2.0 each one names the source location of the statement that raised it. Since 2.0.0 each ends the process through the fault funnel with the status of its fault class, see [Fault statuses and the fault hook](#fault-statuses-and-the-fault-hook); through 1.17.3 each called `abort()`, and the process died by SIGABRT.
+A runtime fault ends the process by name rather than corrupting memory or returning a wrong value. Compiled code checks every array, slice, and string index, every managed dereference, every dynamic shift, every integer division and remainder, every call through a function value, and every dynamic method call, and the runtime checks its own entry points for the rest. A line that ends in `at path:line` names the source location of the statement that raised it, as the checks compiled code makes have since 1.2.0. Since 2.0.0 each fault ends the process through the fault funnel with the status of its class, see [Fault statuses and the fault hook](#fault-statuses-and-the-fault-hook); through 1.17.3 each called `abort()`, and the process died by SIGABRT.
 
-| Check                         | Message                                                       | Status |
-| ------------------------------ | ------------------------------------------------------------- | ------ |
-| Bounds                        | `fatal: index out of bounds at path:line`                     | 101    |
-| Null dereference               | `fatal: dereference of a null pointer at path:line`           | 102    |
-| Generational (use after free)  | `fatal: use of a freed or stale pointer at path:line`         | 103    |
-| Shift                          | `fatal: shift amount out of range at path:line`               | 106    |
-| Division by zero               | `fatal: division by zero at path:line`                        | 108    |
-| Division overflow              | `fatal: integer overflow in division at path:line`            | 108    |
-| Empty function value           | `fatal: call of an empty function value at path:line`         | 107    |
-| Empty interface value          | `fatal: method call on an empty interface value at path:line` | 107    |
+The runtime's own lines fall in thirteen classes, statuses 101 to 112 and 117. The standard library's faults, 113 among them, are listed with the statuses, and the classes neither raises are reserved for `fault_raise`.
+
+| Status | Line, after `fatal: ` | Raised by |
+| ------ | --------------------- | --------- |
+| 101 | `index out of bounds at path:line` | an array, slice, or string index or range |
+| 102 | `dereference of a null pointer at path:line` | a null `*T`, or `str_adopt` of a null pointer beside a positive length |
+| 103 | `use of a freed or stale pointer at path:line` | a dereference, a `free`, or a `leak` of a freed or reused block; a second `join` of one thread handle names no location |
+| 103 | `release of a stale pointer at path:line` | an automatic release of a freed or reused block |
+| 103 | `use of a closed directory stream` | `dir_next` or `dir_close` after the close |
+| 104 | `double free at path:line` | a second free or release of one block, an atomic's among them |
+| 105 | `free of a string literal or other constant at path:line; it was never allocated` | `free` of a constant, a string of `argv` among them |
+| 105 | `free of a pointer into the middle of a block at path:line` | `free` of an interior pointer |
+| 105 | `leak of a pointer into the middle of a block at path:line` | `leak` of an interior pointer |
+| 105 | `release of a pointer into the middle of a block at path:line` | an automatic release of an interior pointer |
+| 105 | `release of an address the heap never made at path:line` | a release, in a `--heap-sites` or `--sanitize` build |
+| 105 | `free of a channel, mutex, or condvar handle; use its own free function at path:line` | `free` of a handle's own word |
+| 106 | `shift amount out of range at path:line` | a dynamic shift amount outside the width |
+| 107 | `call of an empty function value at path:line` | a call through a function value holding nothing; a thread, pool, or loop task with no function names no location |
+| 107 | `method call on an empty interface value at path:line` | a method call on an interface value holding nothing |
+| 108 | `division by zero at path:line` | `/` or `%` with a zero divisor |
+| 108 | `integer overflow in division at path:line` | the lowest value of a signed width divided by `-1` |
+| 108 | `negative exponent in integer '**'` | an integer `**` with a negative exponent |
+| 109 | `out of memory` | a runtime allocation with no error to answer |
+| 110 | `string holds a NUL byte at offset N; a C string cannot carry it at path:line` | `cbuf` or `cptr` of a string holding a NUL |
+| 110 | `a string length cannot be negative, got N`, `a string length cannot exceed N, got M`, `a null pointer holds no bytes, got a length of N` | a string built from a pointer and a bad count; the checks compiled code makes name `path:line` |
+| 110 | `a string length of N bytes does not fit this target's memory`, `a copy of N bytes does not fit this target's memory` | a length past a 32 bit target's memory |
+| 110 | `str_adopt takes a buffer with a NUL after its N bytes at path:line` | `str_adopt` of an unterminated buffer |
+| 111 | `the event loop is not running`, `the event loop was touched off its thread` | a loop operation outside the loop's life or thread |
+| 111 | `use of a dead future`, `two tasks await one future`, `future element size must be at least 1` | a future misused |
+| 111 | `the event loop is idle but work is still pending`, `a task resumed on a pending future`, `a task resumed in an invalid state`, `async_run re-entered the event loop` | a loop or task in a state that cannot go on |
+| 111 | `an error slot is 8 or 16 bytes wide, not N` | a future completed with a bad error width |
+| 111 | `the reactor is not running`, `the reactor could not wait for readiness`, `the reactor could not be signalled to stop`, `the reactor stopped while a watch is still armed` | the reactor's life cycle |
+| 111 | `the file descriptor already has an armed watch`, `a regular file cannot report readiness`, `a readiness watch was armed on an invalid file descriptor` | a watch the reactor cannot arm |
+| 112 | `use of a channel that was never made; make one with chan_new`, `use of a condvar that was never made; make one with cond_new`, `use of an atomic that was never made; make one with atomic_new` | a zero handle |
+| 112 | `use of a freed channel`, `use of a freed condvar`, `use of a freed atomic`, `channel freed twice`, `condvar freed twice` | a handle after its free |
+| 112 | `lock of an invalid or freed mutex`, `unlock of an invalid or freed mutex`, `condvar wait on an invalid or freed mutex`, `free of an invalid or freed mutex` | a zero or freed `Mutex` |
+| 112 | `use of a channel handle that is not a channel`, `use of a mutex handle that is not a mutex`, `use of a condvar handle that is not a condvar`, `use of an atomic handle that is not an atomic` | a word that names no object of the kind |
+| 112 | `mutex relocked by the thread that holds it`, `mutex unlocked by a thread that does not hold it`, `mutex freed while held`, `condvar wait without holding the mutex` | a lock misused |
+| 112 | `channel freed while threads wait on it`, `condvar freed while threads wait on it` | a free under a waiter |
+| 112 | `channel capacity must be at least 1`, `channel element size must be at least 1`, `channel init failed`, `mutex init failed`, `condvar init failed` | an object that cannot be made |
+| 112 | `the thread pool cannot shut down from inside a pool task`, `the collector runs on the main thread only` | a call from the wrong thread |
+| 117 | `automatic release cannot tell constants from heap blocks in this link` | a link whose program image bounds are unknown |
+| 117 | `internal error: an object's address cannot carry a handle's generation and kind`, `internal error: ...` | the runtime's own bookkeeping found broken |
 
 ```text
 fatal: index out of bounds at examples/x.dusk:7
@@ -1600,11 +1633,11 @@ fatal: index out of bounds at examples/x.dusk:7
 
 A method call on a receiver reached through a managed pointer, `r.tag(n)` with `r: *Rec` or `same(r).tag(n)`, runs the generational check on that pointer once every argument has run, just before the call, so an argument that frees the receiver's block, `r.tag(if c { free(r); 1 } else { 2 })`, faults `fatal: use of a freed or stale pointer at path:line` at the statement of the call. The pointer itself is still read where the receiver stands, before the arguments. Before 2.0.0 the check ran before the arguments, and the method read the freed block with no check left to fault.
 
-A string index is a bounds check like an array or slice index since 1.17.3. The bound is the length the string carries, with the index at the length itself reading `0`, and the zero string's bound is `0`. The list above named a string index among the checked forms before then, and nothing checked it. An index through a `*raw char` carries no length and is not checked. [Strings](#strings) gives the rule.
+A string index is a bounds check like an array or slice index since 1.17.3. The bound is the length the string carries, with the index at the length itself reading `0`, and the zero string's bound is `0`. This section named a string index among the checked forms before then, and nothing checked it. An index through a `*raw char` carries no length and is not checked. [Strings](#strings) gives the rule.
 
 A function value or an interface value the language builds always holds something to call: a lambda, a named function, or a struct boxed with its dispatch table. One that holds nothing reaches a program only through the raw layer, a `*raw` view of memory dusk never wrote, zeroed C memory or a block a C function hands back, read as a struct whose field is a function value or an interface. Since 2.0.0 a call through such a function value tests the code pointer first and faults `fatal: call of an empty function value at path:line` instead of jumping to address zero, and a method call on such an interface value tests the dispatch table pointer before reading it and faults `fatal: method call on an empty interface value at path:line`. The check sits on every call through a function value and every dynamic method call, wherever it is written: in an async body, on a spawned thread, inside a `map`, `filter`, `fold`, `reduce`, or `foreach` callback call, and through a `using` allocator of interface type, whose `alloc` is a method call like any other. A call made inside a standard library function, `vec_map` over an empty function value, names that function's line under the library's own path. A direct call of a named function, a method call the checker resolves statically, and a call of a lambda literal carry no check, since each names its target. A thread body, a pool task, or an event loop task handed to the runtime with no function faults `fatal: call of an empty function value` with no location, since the call would happen in C.
 
-Codegen interns one `"path:line"` constant per fault site at compile time, computed from the merged source's own line table, and passes it to the runtime function that raises the fault. The location names the statement that raised it, the same one however deep the expression underneath it that actually triggers the check, and holds the same way inside an async body, a lambda, or a nested loop as it does at a function's top level. The value a `match` arm or an `if` branch ends in counts as a statement of its own, so a fault in it names its own line, and a fault later in a statement that holds an `if` or a `match` used as a value names that statement's line. Through 1.17.3 such a value named the line of the statement before it in its branch, and a fault after an `if` or a `match` used as a value named the last line of the branch lowered last, the branch not taken included. Every other named fault, the async and task family included, still writes a bare message with no location of its own, and a `--heap-sites` build names the innermost call site in the program's own files, see [Fault statuses and the fault hook](#fault-statuses-and-the-fault-hook).
+Codegen interns one `"path:line"` constant per fault site at compile time, computed from the merged source's own line table, and passes it to the runtime function that raises the fault. The location names the statement that raised it, the same one however deep the expression underneath it that actually triggers the check, and holds the same way inside an async body, a lambda, or a nested loop as it does at a function's top level. The value a `match` arm or an `if` branch ends in counts as a statement of its own, so a fault in it names its own line, and a fault later in a statement that holds an `if` or a `match` used as a value names that statement's line. Through 1.17.3 such a value named the line of the statement before it in its branch, and a fault after an `if` or a `match` used as a value named the last line of the branch lowered last, the branch not taken included. A line the table above shows with no `at path:line`, the async and task family among them, is a bare message with no location of its own, and a `--heap-sites` build names the innermost call site in the program's own files, see [Fault statuses and the fault hook](#fault-statuses-and-the-fault-hook).
 
 A `free` of a string literal is refused at check since 2.0.0, `cannot free a string literal; a literal was never allocated`, and so is a `free` of an immutable binding a literal initialized, `cannot free 's', which holds a string literal; a literal was never allocated`. An initializer counts when it is a literal on every path: a literal, or an `if` or `match` expression whose every branch ends in one. The rule follows the binding the name resolves to, so an inner binding of the same name to a heap string is freed as usual, and it holds inside a `using` scope and under `defer`. A `mut` binding, a destructured binder, a field, and a helper that may return a literal are not judged at check, since the value they hold at the free is known only at run time, and freeing a literal through one of them is the run time fault `fatal: free of a string literal or other constant at path:line; it was never allocated`. That holds under `--own=off` and in a `manual` body. Under the owner check with its releases, which is the default, an explicit `free` of a string in a checked body takes the release entry described below, which skips a constant, so a release of a constant is skipped and the program goes on.
 
