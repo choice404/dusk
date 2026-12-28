@@ -3259,6 +3259,8 @@ foreign_params = "(" [ "..." | param { "," param } [ "," "..." ] ] ")" ;
 monad_block   = "monad" ident "{" { [ "export" ] func } "}" ;
 ```
 
+`dusk parse` reads the shape of a directive and `check` and `build` judge its value. `@paradigm` takes one of its three names, `unknown paradigm 'logic'` otherwise, and a repeated one stands. `@memory` takes `manual` on its own line, once, so a mode on the next line is `@memory names how the file manages memory; write @memory manual`, and another word is `unknown memory mode 'auto'; the one mode is manual, as in @memory manual`. `@link` and `@csource` take a quoted value that is not empty, `empty link value`, and does not begin with `-` or `@`, `a link value names a library or a path; it cannot begin with '-'`. An unquoted value does not parse, and any other directive is `unknown directive`.
+
 Directives come first, one to a line, and a directive below the first item does not parse. Every function states its return type, `func f() { }` is a parse error and `func f() -> void { }` is the spelling. Struct fields and enum variants are separated by commas, never by newlines, and take a trailing one. A parameter list does not, and neither do generic parameter lists. `impl` and `foreign` take no `export`, `monad` takes none on the block, and a method is neither `async` nor `owning`. `self` is implicit in a method and never appears in its parameter list. A generic interface parses and the checker refuses it. A monad block defines both `bind` and `unit`.
 
 ```text
