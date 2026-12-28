@@ -56,14 +56,39 @@ export func compat_char_narrow(t: *TyArena, a: int64, b: int64) -> bool {
     return compat_in(t, a, b, true, views_site() + views_char_narrow())
 }
 
-/** Whether two types would agree if a *void stood for a pointer below a pointer, a
- *  slice, or a function type, so a site can say why it does not
+/** Whether two types would agree if a *void and a managed pointer stood for each other
+ *  below a pointer, a slice, or a function type, so a site can say why they do not
  *  @params t - The type arena
  *  @params a - The expected type
  *  @params b - The actual type
  *  @returns {bool} - True when only such a *void keeps them apart */
 export func compat_void_inside(t: *TyArena, a: int64, b: int64) -> bool {
     return compat_in(t, a, b, true, views_site() + views_void_inside())
+}
+
+/** The pointer a *void would have to become for two types to agree, itself or a member
+ *  of a tuple, so a site can name the raw pointer that void_to_raw makes in its place
+ *  @params t - The type arena
+ *  @params a - The expected type
+ *  @params b - The actual type
+ *  @returns {int64} - The pointer type, or -1 when more than such a *void keeps the two
+ *  apart */
+export func void_out_target(t: *TyArena, a: int64, b: int64) -> int64 {
+    if a == b || !compat_in(t, a, b, true, views_site() + views_void_out()) { return -1 }
+    return first_void_out(t, a, b)
+}
+
+// The first pointer a *void meets, through the tuples both sides hold
+func first_void_out(t: *TyArena, a: int64, b: int64) -> int64 {
+    na: TyNode = ty_get(t, a)
+    nb: TyNode = ty_get(t, b)
+    if is_void_out(t, na, nb) { return a }
+    if na.kind != tyk_tuple() || nb.kind != tyk_tuple() || na.len != nb.len { return -1 }
+    for i in 0..na.len {
+        found: int64 = first_void_out(t, vec_get((*t).kids, na.off + i), vec_get((*t).kids, nb.off + i))
+        if found >= 0 { return found }
+    }
+    return -1
 }
 
 /** Whether two types would agree if arrays of different lengths stood for each other,
@@ -174,6 +199,9 @@ func views_box() -> int64 { return 128 }
 // An interface position agrees with anything, for a diagnostic alone
 func views_iface_any() -> int64 { return 256 }
 
+// A *void stands for the pointer a whole value is expected as, for a diagnostic alone
+func views_void_out() -> int64 { return 512 }
+
 // The rule at the top of a site: the whole value is copied, and a struct may be boxed
 func views_site() -> int64 { return views_convert() + views_box() }
 
@@ -231,6 +259,22 @@ func is_seq(n: TyNode) -> bool {
     return n.kind == tyk_slice() || n.kind == tyk_array()
 }
 
+// Whether a *void meets a pointer that names its pointee, managed or raw
+func is_void_out(t: *TyArena, na: TyNode, nb: TyNode) -> bool {
+    if na.kind != tyk_ptr() && na.kind != tyk_rawptr() { return false }
+    if nb.kind != tyk_ptr() || ty_get(t, nb.a).kind != tyk_unit() { return false }
+    return na.kind == tyk_rawptr() || ty_get(t, na.a).kind != tyk_unit()
+}
+
+// A *void never converts to a pointer that names its pointee. It carries no generation,
+// so a managed pointer made of it would hold generation 0, which no read is checked
+// against, and a raw pointer is made of it only by a written void_to_raw. The two bits
+// that let it through widen the rule for a diagnostic alone
+func void_out_compat(na: TyNode, is_value: bool, views: int64) -> bool {
+    if is_value && views_has(views, views_void_out()) { return true }
+    return na.kind == tyk_ptr() && views_has(views, views_void_inside())
+}
+
 func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) -> bool {
     if a == b { return true }
     na: TyNode = ty_get(t, a)
@@ -256,18 +300,13 @@ func compat_in(t: *TyArena, a: int64, b: int64, is_value: bool, views: int64) ->
     if na.kind == tyk_int() && nb.kind == tyk_rune() { return scalar_char_compat(na, nb, is_value) }
     if na.kind == tyk_named() && nb.kind == tyk_named() { return named_compat(t, a, b, views) }
     if is_seq(na) && is_seq(nb) { return seq_compat(t, na, nb, views_member(views)) }
-    // A *void stands for a pointer, and a pointer for a *void, only as a whole value:
-    // the conversion rewrites the one value as it moves. Under a pointer, a slice, a
-    // function type, or anything else read in place, a *void is one word where a
-    // managed pointer is two, so `**void` and `**P` never stand for each other
+    if is_void_out(t, na, nb) { return void_out_compat(na, is_value, views) }
+    // A managed pointer stands for a *void only as a whole value: the conversion keeps
+    // the address and drops the generation of the one value as it moves. Under a pointer,
+    // a slice, a function type, or anything else read in place, a *void is one word where
+    // a managed pointer is two, so `**void` and `**P` never stand for each other
     if na.kind == tyk_ptr() && nb.kind == tyk_ptr() {
-        ia: TyNode = ty_get(t, na.a)
-        ib: TyNode = ty_get(t, nb.a)
-        if ia.kind == tyk_unit() || ib.kind == tyk_unit() {
-            is_ok: bool = is_value || views_has(views, views_void_inside()) || (ia.kind == tyk_unit() && ib.kind == tyk_unit())
-            if is_ok && ib.kind == tyk_unit() && ia.kind != tyk_unit() { note_void(t, a) }
-            return is_ok
-        }
+        if ty_get(t, na.a).kind == tyk_unit() { return is_value || views_has(views, views_void_inside()) }
         return compat_in(t, na.a, nb.a, false, views_inside(views))
     }
     if na.kind == tyk_rawptr() && nb.kind == tyk_rawptr() { return compat_in(t, na.a, nb.a, false, views_inside(views)) }

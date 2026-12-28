@@ -18,6 +18,7 @@
 @import tcown
 @import tctrywide
 @import tcifacepos
+@import tcbinder
 
 /** Whether a literal written for a target converts member by member: an array literal
  *  against an array or slice target, and a tuple literal against a tuple of its arity,
@@ -146,8 +147,11 @@ export func stray_member_msg(tc: *TypeChecker, member_id: int64, held: int64) ->
     sb_push(b, ty_src(t, member))
     sb_push(b, " where the literal holds ")
     sb_push(b, ty_src(t, held))
-    sb_push(b, "; convert it to ")
-    sb_push(b, ty_src(t, held))
+    // Nothing converts a *void to the pointer the literal holds, so its note says what to write
+    if void_out_target(t, held, member) < 0 {
+        sb_push(b, "; convert it to ")
+        sb_push(b, ty_src(t, held))
+    }
     out: string = substring(sb_cstr(b), 0, sb_size(b))
     sb_free(b)
     free(b)
@@ -257,6 +261,8 @@ export func literal_ty_src(t: *TyArena, id: int64) -> string {
  *  @returns {string} - The sentence */
 export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, declared: int64, held: int64, tail_ty: int64) -> string {
     t: *TyArena = (*tc).ty
+    void_out: int64 = void_out_target(t, held, tail_ty)
+    if void_out >= 0 { return base + void_out_note(tc, void_out) }
     is_length: bool = compat_any_length(t, held, tail_ty)
     if !is_length && !compat_views_anywhere(t, held, tail_ty) { return base }
     b: *StringBuilder = alloc(sb_new())
@@ -303,6 +309,9 @@ export func mismatch_or_nested_view(tc: *TypeChecker, expected: int64, actual: i
     if compat_views_anywhere((*tc).ty, expected, actual) { return nested_view_msg() }
     if compat_any_length((*tc).ty, expected, actual) { return length_msg() }
     if compat_char_narrow((*tc).ty, expected, actual) { return char_narrow_msg(otherwise) }
+    mut void_out: int64 = void_out_target((*tc).ty, expected, actual)
+    if void_out < 0 && value_id >= 0 { void_out = written_void_out(tc, expected, value_id) }
+    if void_out >= 0 { return otherwise + void_out_note(tc, void_out) }
     if compat_void_inside((*tc).ty, expected, actual) { return void_inside_msg(otherwise) }
     iface: string = iface_position_msg(tc, expected, actual)
     if str_len(iface) > 0 { return iface }
@@ -355,9 +364,64 @@ func spelled_apart_note(tc: *TypeChecker, expected: int64, actual: int64, part: 
     return "; the lambda's " + part + " is written " + have + " where " + want + " is expected, and a lambda runs at the types it is written with, so declare it " + want
 }
 
+/** The note for a *void met where a pointer that names its pointee is expected, with the
+ *  raw pointer void_to_raw makes there
+ *  @params tc - The checker
+ *  @params want - The pointer type the *void met
+ *  @returns {string} - The clause that ends the site's own sentence */
+export func void_out_note(tc: *TypeChecker, want: int64) -> string {
+    n: TyNode = ty_get((*tc).ty, want)
+    fix: string = "as in p: *raw " + pointee_src(tc, n.a) + " = void_to_raw(v)"
+    if n.kind == tyk_rawptr() { return "; a *void becomes a raw pointer only through void_to_raw, " + fix }
+    return "; a *void never becomes a managed pointer, which carries a generation the bytes behind a *void never had; take it as a raw pointer, " + fix + ", or keep the managed pointer it was made from"
+}
+
+// A pointee as the program would write it, or T where the checker holds less than that:
+// a type still open, or a generic type apart from its arguments
+func pointee_src(tc: *TypeChecker, id: int64) -> string {
+    t: *TyArena = (*tc).ty
+    is_named: bool = ty_get(t, id).kind == tyk_named()
+    spelled: string = is_named ? ty_name(t, id) : ty_src(t, id)
+    if str_contains(spelled, "?") || str_contains(spelled, "$") { return "T" }
+    if !is_named { return spelled }
+    if type_takes_args(tc, spelled) { return "T" }
+    return decl_spelling(tc, spelled)
+}
+
+// Whether a struct or an enum of this name declares type parameters
+func type_takes_args(tc: *TypeChecker, name: string) -> bool {
+    a: *Ast = (*tc).ast
+    for it in (*a).items {
+        if it.kind == ik_struct() {
+            sd: StructNode = vec_get((*a).structs, it.id)
+            if str_eq(ast_name(a, sd.name), name) { return sd.generics_len > 0 }
+        }
+        if it.kind == ik_enum() {
+            en: EnumNode = vec_get((*a).enums, it.id)
+            if str_eq(ast_name(a, en.name), name) { return en.generics_len > 0 }
+        }
+    }
+    return false
+}
+
+// The pointer a *void written inside a value would have to become for the value to
+// stand where it is written: the value itself, what an alloc copies, or a member of a
+// literal, each converted where it stands. -1 when no such *void keeps the two apart
+func written_void_out(tc: *TypeChecker, expected: int64, value_id: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    n: TyNode = ty_get((*tc).ty, expected)
+    if e.kind == xk_call() && e.c == 1 && n.kind == tyk_ptr() && calls_alloc(a, e) {
+        return written_void_out(tc, n.a, vec_get((*a).kids, e.b))
+    }
+    stray, held := stray_member(tc, expected, value_id)
+    if stray >= 0 { return void_out_target((*tc).ty, held, written_member_ty(tc, stray)) }
+    return void_out_target((*tc).ty, expected, written_member_ty(tc, value_id))
+}
+
 // A *void met against a pointer under a pointer, a slice, or a function type
 func void_inside_msg(base: string) -> string {
-    return base + "; a *void stands for a pointer only as a whole value, and here one stands for the other under a pointer, a slice, or a function type, where a *void is one word and a managed pointer two"
+    return base + "; a pointer stands for a *void only as a whole value, and here one stands for the other under a pointer, a slice, or a function type, where a *void is one word and a managed pointer two"
 }
 
 // An integer met where a char or a rune is expected, which narrows only by a cast
