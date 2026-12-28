@@ -3479,7 +3479,7 @@ A string index equal to the length reads `0`, see [Strings](#strings). A `*raw T
 
 The owner check decides at compile time what each binding owns, and the build turns that plan into releases. `move(x)` yields the value and zeroes the place it read when the type holds something to release, and `free(x)` releases the block and zeroes the place, a binding, a member, or an element alike.
 
-A store into an owning place makes the new value first and then releases the old one. A store across a `*raw` pointer releases nothing.
+A store into an owning place, a member or an element included, makes the new value first and then releases the old one. A store across a `*raw` pointer releases nothing. A failing `try` can leak what its own expression had built before it, a struct member made ahead of the `try` among them, as [The Owner Check](#the-owner-check) lists.
 
 Release happens at these points:
 
