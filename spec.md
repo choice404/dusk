@@ -543,6 +543,7 @@ Literal suffixes select a non default type without an annotation. The `i` spelli
 
 ```text
 a := 3.14f32    // float32
+f := 2f64       // float64, the 2.0 the digits name
 b := 5i8        // int8
 c := 200i16     // int16
 d := 200u8      // uint8, a value no int8 holds
@@ -550,6 +551,10 @@ e := 5u64       // uint64
 ```
 
 An integer suffix belongs to an integer literal. On a float literal it is refused at the literal, `'i32' is an integer suffix and 1.5 is a float literal; write int32(1.5) to convert it, or drop the suffix`, whatever the digits after the point, so `2.0i32` is refused too. The cast truncates toward zero, as [Numeric Casts](#numeric-casts) describes.
+
+`f32` or `f64` makes a float literal of the digits before it, with a point or without. `7f64 / 2f64` is `3.5`, `x: float32 = 2f32` binds, and `x: uint8 = 300f32` is refused as any float in a `uint8` is, `'x' has a type annotation that does not match its value`. Such a literal is no array length and no `by` step, both of which are integer literals, and since it is a float, the top of `int64` does not bound its digits.
+
+A literal under `f32` is a `float32` wherever it stands. Its value is the `float32` nearest the digits, so `int64(16777217f32)` is `16777216`, `sizeof(1.5f32)` is `4`, a generic call binds its type parameter to `float32` from it, and `[1.5f32, 2.5]` is a `float32[2]`. An unsuffixed float literal adapts to a `float32` on either side of an operator, so with `w` a `float32` holding `0.1`, `0.1 == w` and `w == 0.1` are both `true`, and `1.0 + w` is a `float32` sum.
 
 ### Strings
 
@@ -3158,7 +3163,8 @@ digit        = "0" .. "9" ;
 ident        = letter { letter | digit } ;          (* and not a keyword *)
 
 int_lit      = digit { digit } [ int_suffix ] ;
-float_lit    = digit { digit } "." digit { digit } [ float_suffix ] ;
+float_lit    = digit { digit } "." digit { digit } [ float_suffix ]
+             | digit { digit } float_suffix ;
 int_suffix   = "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" ;
 float_suffix = "f32" | "f64" ;
 bool_lit     = "true" | "false" ;
@@ -3171,7 +3177,7 @@ rune_lit     = "r'" ( SCALAR | escape ) "'" ;       (* one Unicode scalar *)
 fstring_lit  = 'f"' { BYTE | escape | "{{" | "}}" | "{" expr "}" } '"' ;
 ```
 
-The numeric forms are decimal only. There is no hexadecimal, binary, digit separator, or exponent form: `0x10` and `1.5e3` are `unknown literal suffix`, and `1_000` reads as the number `1` followed by the name `_000`. A float needs a digit on both sides of the point, so `1.` and `.5` are not numbers. An unsuffixed integer literal, or a signed suffix, must fit `int64`, and the sign is an operator rather than part of the literal, so the smallest `int64` is written `-9223372036854775807 - 1`. A float literal takes no integer suffix, so `1.5i32` is `'i32' is an integer suffix and 1.5 is a float literal; write int32(1.5) to convert it, or drop the suffix`.
+The numeric forms are decimal only. There is no hexadecimal, binary, digit separator, or exponent form: `0x10` and `1.5e3` are `unknown literal suffix`, and `1_000` reads as the number `1` followed by the name `_000`. A float needs a digit on both sides of the point, so `1.` and `.5` are not numbers, and digits with no point are a float under `f32` or `f64` alone, so `2f32` is the `float32` 2.0. An unsuffixed integer literal, or a signed suffix, must fit `int64`, and the sign is an operator rather than part of the literal, so the smallest `int64` is written `-9223372036854775807 - 1`. A float literal takes no integer suffix, so `1.5i32` is `'i32' is an integer suffix and 1.5 is a float literal; write int32(1.5) to convert it, or drop the suffix`.
 
 A string literal may span lines, and the newline is part of its text. A `\u` escape names a Unicode scalar, so a surrogate or a value above `0x10FFFF` is refused. An f-string hole holds any expression, string literals included, but not another f-string, `an interpolated string cannot nest inside another; bind the inner one first`. A hole takes no format specifier, so `f"{a:04}"` does not parse.
 

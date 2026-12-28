@@ -48,6 +48,8 @@ they take a canonical form built only from the value itself:
 - A float prints as `Float(0x{16 hex digits})`, the uppercase hex of the value's
   IEEE 754 bits. Equal values print equal text, so no shortest decimal rounding
   has to be matched, and the literal's type suffix is not part of this form.
+  `2f32` is a float token like `2.0f32`, and the bits are those of the digits
+  read as a double, whatever the suffix.
 - A string, char, or rune escapes every scalar that is not printable ASCII, the
   range `0x20` to `0x7e`, as `\u{hex}` with the lowercase, minimal width code
   point, and passes a printable ASCII scalar through unchanged. `Str`, `Char`, and
@@ -93,7 +95,9 @@ byte:
   the value's IEEE 754 bits, the same rule the lex dump uses for the same
   reason: equal values print equal text with no shortest decimal rounding to
   match, and the literal's own type suffix, already a separate field next to
-  it, stays out of this form.
+  it, stays out of this form. A literal under `f32` prints the bits of the
+  float32 nearest its digits, held as a double, so `0.1f32` differs here from
+  its token.
 - A string literal escapes to `"..."` and a char or rune literal escapes to
   `'...'`, through the same escaper the lex dump uses: a scalar in the
   printable ASCII range, `0x20` to `0x7e`, passes through unchanged, and
