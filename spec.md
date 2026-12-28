@@ -1172,6 +1172,8 @@ Through 1.17.3 a division lowered with no test. A zero divisor killed the proces
 
 `a..=b` in a slice index is `a..b+1`: the endpoint moves before the ordinary `lo <= hi <= base.len` bounds check runs, so `xs[2..=1]` is the empty slice rather than a trap, and `xs[0..=n-1]` covers the whole backing. The form belongs to the slice index and nowhere else: a counted `for` head takes the half open range only, described in [The counted loop](#the-counted-loop).
 
+A range is not a value. A slice index reads one and so does a `for` head, in parentheses or not, and nothing else does: a range bound to a name, passed, returned, stored, compared, yielded by a branch, written as a statement, or written as an end of a slice index is refused at check, `a range is not a value; it is legal only in a for head, for i in lo..hi, or a slice index, xs[lo..hi]`. Bind the two ends and write the range where it is read, `xs[from..to]`.
+
 ### The if expression
 
 Added in 1.13.3. `if c { a } else { b }` is an expression as well as a statement, so a selection sits wherever a value goes: `x: int64 = if n > 0 { n } else { 0 - n }`, a call argument, an array element, a struct literal field, a `return`.
