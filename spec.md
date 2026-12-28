@@ -32,6 +32,7 @@ A shape the compiler already accepts can also be written into this spec for the 
 12. [Threads and the Memory Model](#threads-and-the-memory-model)
 13. [Builtins](#builtins)
 14. [Grammar](#grammar)
+15. [Dynamic Semantics](#dynamic-semantics)
 
 ---
 
@@ -613,7 +614,7 @@ m = "xyz"              // reassignment through the same rule
 m[0] = 'q'             // an element write after the copy is an ordinary place store
 ```
 
-No NUL is appended and no padding happens; the array holds exactly the literal's bytes. A byte count that does not match `N` is rejected and names both counts, `the string literal has 6 byte(s); the annotation says char[5]`. Only a literal converts this way; a `string` typed value never does, since the rule reads the literal's own bytes at the site that holds the expression rather than living in the general type compatibility relation, so the conversion cannot be laundered through a binding: `t := "x"; s: char[1] = t` is `'s' has a type annotation that does not match its value`. The conversion applies at a `let` binding and an assignment, a struct field or an index place among them, and nowhere else; a call argument, a return, a struct literal field, and a tuple member all keep the ordinary type mismatch a `string` and a `char[N]` otherwise have. An embedded `\u{0}` inside the literal is an ordinary byte the array keeps; the same escape inside a plain `string` literal is likewise an ordinary byte, counted in the string's length, printed, compared, and indexed like any other, while `std.string`'s helpers, `str_len` among them, still stop at the first zero in this release.
+No NUL is appended and no padding happens; the array holds exactly the literal's bytes. A byte count that does not match `N` is rejected and names both counts, `the string literal has 6 byte(s); the annotation says char[5]`. Only a literal converts this way; a `string` typed value never does, since the rule reads the literal's own bytes at the site that holds the expression rather than living in the general type compatibility relation, so the conversion cannot be laundered through a binding: `t := "x"; s: char[1] = t` is `'s' has a type annotation that does not match its value`. The conversion applies at a `let` binding and an assignment, a struct field or an index place among them, and nowhere else; a call argument, a return, a struct literal field, and a tuple member all keep the ordinary type mismatch a `string` and a `char[N]` otherwise have. An embedded `\u{0}` inside the literal is an ordinary byte the array keeps; the same escape inside a plain `string` literal is likewise an ordinary byte, counted in the string's length, printed, compared, and indexed like any other, and `std.string`'s helpers, `str_len` among them, carry it as well.
 
 A `char`, a `char[N]`, and a `char[]` print as the text they are, not as numbers. `print`, `println`, and `printerr` write a `char`'s single byte, a `char[N]`'s `N` bytes, or a `char[]`'s bytes straight to the stream, exactly as given, so `s := "hi"; println(s[0])` prints `h` and a `char[5]` holding `['H','e','l','l','o']` prints `Hello`. A format hole, `{}`, prints the same way when the value behind it is one of these three types. The bytes are written whole, not scanned for a NUL and not decoded, so an embedded NUL prints through and a multibyte UTF-8 sequence prints its glyph intact rather than one raw byte's worth of garbled text. Reading the numeric value behind a `char` is one annotated binding away, `b: int64 = c`, unchanged from before. `rune` does not follow this rule; see [Runes and Unicode](#runes-and-unicode) for why `println(rune)` still prints a codepoint number. The `{}` format hole and the interpolation hole [Interpolated Strings](#interpolated-strings) describes share one printable set and one rendering, so a value prints the same bytes whichever writes it.
 
@@ -1362,7 +1363,7 @@ The owner check is on by default for user code, so `dusk check file.dusk`, `buil
 - A `*raw T` buffer, which is never followed: `buf: *raw int64 = alloc_bytes(48); free(buf); println(buf[0])` passes, and so does a raw member read across a call that frees and replaces it, and a raw pointer a pending future is handed that was read back out of a place rather than a binding, a struct member, `b := Buf { data: cptr(s), cap: 8 }; f := tcp_write(fd, b.data, b.cap)`, an array element, a container's element, a `match` payload or a `for` binder, or a name a destructure wrote, or by a helper handed the holder, `dataof(b)`, whose future views the holder and not the string the pointer was read from, and a free of a raw pointer read back out of such a place, `free(b.data)` while the future was handed the buffer it holds, which ends no view of that buffer. A read through the word inside a handle, `q: *raw int64 = a.p; println(q[0])`, passes the same way, and since that word is the runtime's and not an address, the read ends in the hardware fault a wild raw pointer meets, a segmentation fault, and not in a named one.
 - A free of a raw member that holds another buffer than the one the check reads there. The check reads `free((*x).a)` as releasing the buffer `x` keeps in `a` unless a value other than a zero reached a raw slot first, by a store in the body or a callee's, so a buffer that reached the member from outside the body passes as `x`'s own: one raw buffer the caller copied into two holders, `(*h1).a = b; (*h2).a = b; drop_both(h1, h2)`, where `drop_both` does `free((*x).a); (*x).a = zero(); free((*y).a); (*y).a = zero()`, frees `b` twice.
 - A `defer` inside a nested block, which the rules above refuse today.
-- A leak. A store into a member does not release what the member held, so a pointer stored into a field, `(*o).inner = h`, leaves the old pointee to be freed by hand, and a body that never frees it leaks it without a report.
+- A leak. A store across a `*raw` pointer releases nothing, so a value a raw buffer holds is released neither by the store that replaces it nor by the `free` of the buffer, and it leaks without a report.
 - Of what crosses a thread, a `spawn` or `submit` lambda's captures, a channel send, a `join`, and an `await` are judged by the rules below, and these are not: plain data two threads share through a borrowed pointer, which is refused until such accesses are atomic, a lock's guard, a raw pointer copied out of a handle or out of an owner a thread took, `b := c.p; free(b)`, and a handle reached through a `*void` conversion. An allocator of the program declared as an exported struct named `Heap`, `FixedBuffer`, `Debug`, or `Arena` is taken for the library's own, whose methods run no task.
 - A use of a channel, a mutex, a condvar, an atomic, or a directory stream after its release, where the check does not tie the name used to the name released. It follows the names of a handle as far as it can at compile time, by the rule below: a copy, `b := a; chan_free(a); chan_send(b, 1)`, a member and a dereference, a release by a helper, `close(a); chan_send(a, 1)`, by a method, or by a function value it can name, and an element of an array or a container, `chan_free(cs[0]); chan_send(cs[0], 1)`, with a handle stored in one and released by its other name. The element rule refuses some correct programs, as the rule below says, among them a handle pushed into a vector and used after another of its elements is freed. These pass: a lambda that captured the handle before the release and runs after it; a copy, or the place it was copied from, written again on a path the run does not take, `mut b := a; if c { b = z }; chan_free(b)`; a handle passed through two values that each may name it, `b := same(a); c := same(b); chan_free(c)`; the handle a lambda or an interface method hands back, `b := g.get(); chan_free(b)`; one result that holds one handle in two places, `x, y := two(); chan_free(x)`; a release by a `defer` of a binding assigned after it, `defer chan_free(l); l = a`; the same element released twice by an index the check cannot follow, `chan_free(cs[i]); chan_free(cs[j])` where `i` and `j` hold the same index when it runs; and an element used after its release through an index written another way, `atomic_free(as[0]); atomic_load(as[1 - 1])`, or through a `mut` index given a new value and then the old one again; and an element a `vec_sort` comparator frees, `vec_sort(vs, release_compare)`, used again by the sort or after it. Those uses are the runtime's to stop: each ends the program by name when it runs, in every build, see [Handles After Their Free](#handles-after-their-free).
 
@@ -3364,3 +3365,191 @@ Type arguments appear in types alone. `f<int64>(x)` and `Box<int64> { v: 1 }` do
 A range parses at its level anywhere, and the checker gives it a meaning in two places, a slice index and a `for` head. An index range needs both ends, so `a[..2]` does not parse. A range anywhere else names no value: the owner check refuses it, and under `--own=off` it passes the check and stops the build with `unsupported range expression`.
 
 The parser also bounds how deep and how long a tree it accepts, see [Nesting and Chain Limits](#nesting-and-chain-limits).
+
+---
+
+## Dynamic Semantics
+
+This chapter is what a program does once it passes the check, on the default build. The rules a program is refused under live in the chapters above, and the differences under `--own=off` and `@memory manual` are gathered in [Manual code and `--own=off`](#manual-code-and---ownoff).
+
+### Start and exit
+
+A program starts at `main`, on the one thread it has until it spawns another. `main(argc: int32, argv: string[])` receives the arguments, and the value `main` returns is the exit status. A thread still running when `main` returns dies with the process.
+
+A fault at one of the runtime checks ends the process where it stands, with a line on standard error and the status of its class. No `defer` runs, nothing is released, and the funnel flushes standard output on its way out under the limits [Fault statuses and the fault hook](#fault-statuses-and-the-fault-hook) states. The relative order of the two streams is not promised.
+
+```text
+func main() -> int32 {
+    d: int64 = 0
+    defer println("deferred")
+    println("before")
+    println(1 / d)               // fatal: division by zero at x.dusk:5
+    return 0
+}
+```
+
+That program writes `before`, writes the fatal line, never writes `deferred`, and exits with status 108.
+
+### Order of evaluation
+
+Evaluation runs left to right in the order the source is written, and no order is unspecified.
+
+| Form                                  | Order                                                               |
+| ------------------------------------- | ------------------------------------------------------------------- |
+| `a + b`, every binary operator        | left operand, right operand, operator                               |
+| `f(a, b)`                             | the callee expression, then the arguments left to right             |
+| `r.m(a, b)`                           | the receiver, then the arguments                                    |
+| `x \|> f(a)`                          | as `f(x, a)`, so `x` first                                          |
+| struct, array, and tuple literals     | members as written, whatever order the struct declares its fields   |
+| `f"..."`                              | holes left to right                                                 |
+| `println("{} {}", a, b)`              | each argument is evaluated as its piece is written                  |
+| `lo..hi`                              | `lo`, then `hi`, then the base a slice index takes them from        |
+| `base[i]`, read or write              | the index, then the base                                            |
+| `base[j][i]`                          | `i`, then `j`, then `base`                                          |
+| `place = value`                       | the place, then the value, then the store                           |
+| `place += value`                      | the place, its old value, then `value`, then the store              |
+
+Two rows are worth reading twice. An index runs before the base it indexes, so `pick(xs)[next()]` calls `next` and then `pick`. A format string is written as it goes, so an argument that prints shows up between the pieces.
+
+```text
+func say(name: string, n: int64) -> int64 {
+    println("  {}", name)
+    return n
+}
+
+println("{} then {}", say("first", 1), say("second", 2))
+```
+
+The output is `  first`, then `1 then ` followed by `  second` on the same line, then `2`.
+
+`&&` and `||` evaluate the right operand only when the left does not decide the result. `? :`, `if`, and `match` evaluate the condition or subject once and then the one branch it selects. A `while` condition runs before every turn and a `do` loop's after every turn. A counted loop reads both bounds once, and a `for` evaluates its iterand once. A `try` whose operand fails returns there, so nothing written after it in the expression runs. `++` and `--` take effect where they stand, so with `i` at `1`, `i++ + i++` is `3`.
+
+### Values and representation
+
+A value is copied when it is bound, assigned, passed, or returned, and what the copy shares depends on the type.
+
+| Type                          | Size in bytes                  | A copy is                                  |
+| ----------------------------- | ------------------------------ | ------------------------------------------ |
+| integers, floats              | the width                      | independent                                |
+| array, struct, tuple, enum    | the members, with padding      | each member, copied by its own row         |
+| `string`                      | 16, a pointer and a byte count | another view of the same bytes             |
+| `T[]`                         | 16, a pointer and a count      | another view of the same elements          |
+| `*T`                          | 16, a pointer and a generation | another handle on the same block           |
+| `*raw T`                      | 8                              | the same address                           |
+| function value                | 16                             | the same function and environment          |
+
+The sizes are those of a 64 bit target, and `sizeof` reports them. A slice views its backing, so a later write to the backing shows through it.
+
+```text
+mut a: int64[3] = [1, 2, 3]
+b := a                           // a second array
+s: int64[] = a[0..3]             // a view of the first
+a[1] = 20
+println("{} {}", b[1], s[1])     // 2 20
+```
+
+### Integers and floating point
+
+Integer arithmetic is two's complement at the width of its type. `+`, `-`, `*`, `**`, `++`, `--`, and negation wrap, so an `int8` holding `127` steps to `-128` and negating `-128` gives `-128`. No overflow faults outside division.
+
+`/` truncates toward zero and `%` takes the sign of the dividend, so `-7 / -2` is `3` and `-7 % -2` is `-1`. A zero divisor faults, and so does the smallest value of a signed width divided by `-1`, status 108 for both.
+
+`<<` drops the bits that leave the width. `>>` copies the sign bit of a signed operand and fills an unsigned one with zeros, so an `int8` holding `-8` shifts right once to `-4` and a `uint8` holding `248` to `124`. A shift amount outside `[0, width)` faults, status 106. An integer `**` with a negative exponent faults, `fatal: negative exponent in integer '**'`, status 108.
+
+Floating point follows IEEE 754, so `1.0 / 0.0` is infinity and nothing faults. A conversion to a narrower integer keeps the low bits, `int8` of `300` is `44`. A conversion from a float truncates toward zero and saturates at the ends of the target, `int8` of `300.5` is `127`, `uint8` of `-4.5` is `0`, and a NaN converts to `0`.
+
+### Checked accesses
+
+Every check below is made at run time, on every build, and ends the process through [the fault funnel](#fault-statuses-and-the-fault-hook). [Runtime Faults](#runtime-faults) gives the messages.
+
+| Access                                                             | Status |
+| ------------------------------------------------------------------ | ------ |
+| an array or slice index outside `0` to `len - 1`                   | 101    |
+| a range with `lo > hi` or an end past the length                   | 101    |
+| a string index below `0` or above `len`                            | 101    |
+| a dereference of a null `*T`                                       | 102    |
+| a dereference of a freed or reused `*T`                            | 103    |
+| a second `free` of one block                                       | 104    |
+| a shift amount outside the width                                   | 106    |
+| a zero divisor, or the smallest value divided by `-1`              | 108    |
+
+A string index equal to the length reads `0`, see [Strings](#strings). A `*raw T` carries no length and no generation, so nothing through it is checked.
+
+### Ownership at run time
+
+The owner check decides at compile time what each binding owns, and the build turns that plan into releases. `move(x)` yields the value and zeroes the place it read when the type holds something to release, and `free(x)` releases the block and zeroes the place, a binding, a member, or an element alike.
+
+A store into an owning place makes the new value first and then releases the old one. A store across a `*raw` pointer releases nothing.
+
+Release happens at these points:
+
+| What                                                   | Released                                                           |
+| ------------------------------------------------------ | ------------------------------------------------------------------ |
+| an owned binding or a taken parameter                  | when its block ends, and on any `break`, `continue`, `return`, or failing `try` that leaves it |
+| the bindings of a loop body                            | at the end of each turn                                            |
+| a temporary                                            | at the end of its statement, the last one made first               |
+| a temporary in an `if` or `while` condition            | after each evaluation of the condition, before the branch or body  |
+| a lent `for` iterand or `match` subject                | at the end of the block holding the loop or `match`                |
+| what a payload binder takes from a temporary `match`   | at the end of the arm                                              |
+
+Within a block, releases run in the reverse of the order the bindings were made, and each `defer` runs at its place in that order. A `return` computes its value first, while everything is still live, then releases and runs the defers, then leaves.
+
+```text
+@import std.memory.heap
+
+func tag(n: int64) -> string { return f"{n}" }
+
+func say(at: string) -> void { println("{}: {} live", at, heap_live_blocks()) }
+
+func work() -> int64 {
+    a: string = tag(1)
+    defer say("first defer")
+    b: string = tag(2)
+    defer say("second defer")
+    c: string = tag(3)
+    say("body")
+    return a.len + b.len + c.len
+}
+```
+
+A call of `work` reports `body: 3 live`, `second defer: 2 live`, and `first defer: 1 live`, and returns `3`.
+
+A `defer` is registered when execution reaches it, so a `return` or a failing `try` above it does not run it. Registered defers run newest first, as the function leaves. A deferred expression reads its names then, not where it was written, and the owner check refuses to return, move, or release a binding a `defer` still has to read.
+
+### Threads, futures, and channels
+
+A `spawn` or `submit` lambda works on copies of what it captured. `chan_send` copies a value into the ring and `chan_recv` copies it out in send order, and a `move` into a send hands the receiver the ownership. An `async` call runs nothing until the loop cranks its task, every task runs on the loop's one thread in FIFO order, and an `await` always yields one turn. [Threads and the Memory Model](#threads-and-the-memory-model) has the ordering guarantees between threads, and what a data race leaves undefined.
+
+```text
+c: Channel<int64> = chan_new(2)
+e := chan_send(c, 1)
+e.ignore()
+chan_close(c)
+v, r := chan_recv(c)
+r.ignore()
+println(v)                       // 1
+w, r2 := chan_recv(c)            // 0, "receive on a closed, drained channel"
+if r2.exists() { println("{} {}", w, r2.message) }
+chan_free(c)
+```
+
+A `Channel`, `Mutex`, `Condvar`, or `AtomicInt` handle carries a generation, so an operation on one after its free faults by name with status 112, see [Handles After Their Free](#handles-after-their-free).
+
+### Manual code and `--own=off`
+
+A `manual func`, and every function of a `@memory manual` file, releases nothing on its own, temporaries included, and the owner check does not judge its body. The rest of the program is checked as usual, and `move` and `free` still zero the place they read.
+
+`--own=off` turns the check and every release off for the whole build, and `move` and `free` leave the old bits in their place. So the same mistake can meet a different check.
+
+```text
+struct Holder { p: *int64 }
+
+manual func main() -> int32 {
+    mut h: Holder = Holder { p: alloc(5) }
+    free(h.p)
+    println(*h.p)
+    return 0
+}
+```
+
+The default build faults `fatal: dereference of a null pointer`, status 102, since `free` zeroed the member. Under `--own=off` the member still holds the freed handle and the generation check faults `fatal: use of a freed or stale pointer`, status 103. Releases and the zeroing aside, the run time rules of this chapter are the same in all three.
