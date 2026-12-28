@@ -339,8 +339,8 @@ method call whose receiver's type names no method the summaries could find, with
 argument that holds a resource, other than the builtin `x.ignore()`, which takes
 nothing, a view of a parameter or capture the body owns that leaves the body as its
 result or through a store or a capture that outlives it, a `move` whose result is no
-moved value on a leaf it takes from an owner, a `*void` standing for a managed
-pointer anywhere the type pass let it, a `return`, `break`, or `continue` the code reaches
+moved value on a leaf it takes from an owner, a `*void` consumed as a managed
+pointer, a `return`, `break`, or `continue` the code reaches
 that has no exit, an exit for one no code reaches, an owned binding or parameter no
 exit lists, and an exit list, at a block end, a terminator, or a `try`, that differs
 from the owned bindings and `defer`s live there. Which code runs is read off the tree
@@ -351,16 +351,10 @@ with no dump:
 error: internal: the release plan meets owner_read `fresh` at a store into an owning place, a pair the owner check should have refused
 ```
 
-The `*void` refusal does not depend on the plan finding the consumer. The type pass
-lets a `*void` stand for a managed pointer as a whole value, as itself, a tuple
-member, an array element, or a struct field, and under the owner check its ground
-pass notes every value it accepts that way, wherever the rule is applied: an
-argument, a binding, a destructured member, an `await`, a store, a result, a branch,
-or the value `alloc` takes into an annotated binding. The plan refuses each note at
-its value. Its own edge table finds the same conversions where it reaches, and the
-two prove each other: a note no edge sits inside gains the clause `the release
-plan's edges do not reach this consumer`, and an edge no note covers is an internal
-error of its own.
+The `*void` line is a guard rather than a rule of the plan. The type pass refuses a
+`*void` wherever a managed pointer is expected, so a program reaches the plan with
+none, and one the plan's edge table still finds stops the build as an internal error
+rather than being released through.
 
 Two cases stand as they are. A store through a pointer member of a struct copied
 out of a raw pointer, `b := *r; (*b.p).name = mk(1)`, releases the old name on the

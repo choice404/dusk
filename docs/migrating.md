@@ -17,6 +17,7 @@ dusk run --own=off app.dusk
 - [The three refusals you meet first](#the-three-refusals-you-meet-first)
 - [The five common fixes](#the-five-common-fixes)
 - [Strings std.flags hands back](#strings-stdflags-hands-back)
+- [A pointer read back out of a *void](#a-pointer-read-back-out-of-a-void)
 - [What still needs the line](#what-still-needs-the-line)
 
 ## One line
@@ -292,6 +293,34 @@ A file under `@memory manual` and a `manual func` are not judged, so there the c
 ```sh
 DUSK_HEAP_POISON=1 dusk run main.dusk
 ```
+
+## A pointer read back out of a *void
+
+Through 1.17.3 you could hand a `*void` straight to a managed pointer, `p: *Rec = v`, and the pointer you got back had no generation, so a read through it after the owner's `free` went unnoticed. In 2.0 that is refused, whatever the file says about ownership, so `--own=off` and `@memory manual` do not bring it back:
+
+```dusk
+struct Rec { count: int64 }
+
+func show(v: *void) -> void {
+    p: *Rec = v
+    println((*p).count)
+}
+```
+
+```text
+error: 'p' has a type annotation that does not match its value; a *void never becomes a managed pointer, which carries a generation the bytes behind a *void never had; take it as a raw pointer, as in p: *raw Rec = void_to_raw(v), or keep the managed pointer it was made from
+```
+
+Take it as a raw pointer with `void_to_raw`, and read it by index:
+
+```dusk
+func show(v: *void) -> void {
+    p: *raw Rec = void_to_raw(v)
+    println(p[0].count)
+}
+```
+
+That covers what `arena_alloc` hands back, `p: *raw int64 = void_to_raw(arena_alloc(a, 8))`, and the user data a C callback carries. Handing a managed pointer to a `*void` parameter still needs nothing written. Where the function on the far side should own or free the record, pass the `*Rec` itself and leave the `*void` out of it.
 
 ## What still needs the line
 
