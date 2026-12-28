@@ -1013,7 +1013,7 @@ Added in 0.4.2. Every operator sits on one precedence ladder, fourteen levels fr
 | Level (loosest to tightest) | Operators                                 | Notes                                     |
 | --------------------------- | ----------------------------------------- | ----------------------------------------- |
 | 1. Conditional              | `? :`                                     | right associative, loosest, see below     |
-| 2. Range                    | `..` `..=`                                | only legal inside a slice index           |
+| 2. Range                    | `..` `..=`                                | `..` in a slice index or a `for` head, `..=` in a slice index only |
 | 3. Pipe                     | `\|>`                                     | a parse time rewrite to a call, see below |
 | 4. Or                       | `\|\|`                                    |                                           |
 | 5. And                      | `&&`                                      |                                           |
