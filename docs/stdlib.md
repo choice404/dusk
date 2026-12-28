@@ -1629,7 +1629,7 @@ A bump allocator over one backing buffer. Each allocation carves forward from th
 | Function                                       | Description                                       |
 | ---------------------------------------------- | ------------------------------------------------- |
 | `arena_new(cap: int64) -> Arena`               | An arena backed by a `cap` byte buffer.           |
-| `arena_alloc(a: *Arena, size: int64) -> *void` | Carve `size` bytes and return the pointer.        |
+| `arena_alloc(a: *Arena, size: int64) -> *void` | Carve `size` bytes and return their address.      |
 | `arena_reset(a: *Arena) -> void`               | Roll the offset back to zero, keeping the buffer. |
 | `arena_destroy(a: *Arena) -> void`             | Free the backing buffer.                          |
 
@@ -1637,11 +1637,13 @@ A bump allocator over one backing buffer. Each allocation carves forward from th
 @import std.memory.arena
 
 a: *Arena = alloc(arena_new(1024))
-p: *int64 = arena_alloc(a, 8)
+p: *raw int64 = void_to_raw(arena_alloc(a, 8))
 *p = 7
 arena_destroy(a)
 free(a)
 ```
+
+`arena_alloc` hands back a `*void`, an address with no type, and `void_to_raw` reads it as the raw pointer the binding declares. A `*void` never becomes a managed `*T`, so what you build in an arena this way you reach through a `*raw T`, and nothing checks a read of it after `arena_reset` or `arena_destroy`. Pass the arena with `using` and the `alloc` builtin hands you a managed pointer into it instead.
 
 A request that would run past the buffer's end is an `OutOfMemory` fault, `fatal: arena exhausted`, status 109, so size an arena for the whole batch up front.
 
