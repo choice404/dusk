@@ -31,6 +31,7 @@ A shape the compiler already accepts can also be written into this spec for the 
 11. [Error Handling](#error-handling)
 12. [Threads and the Memory Model](#threads-and-the-memory-model)
 13. [Builtins](#builtins)
+14. [Grammar](#grammar)
 
 ---
 
@@ -3098,3 +3099,268 @@ interface Display {
 An integer prints in decimal by its own signedness: a signed width prints signed decimal and an unsigned width prints unsigned decimal, so a `uint64` at the top of its range prints `18446744073709551615` rather than `-1`. `print`, `println`, `printerr`, a `{}` format hole, and an interpolation hole all share the one rendering, so `println("{}", v)` and `f"{v}"` write the same bytes for the same unsigned value the way they already do for a signed one. `std.fmt`'s `%v` verb reproduces this same rendering byte for byte, so `format("%v", [arg_float(x)])` and `f"{x}"` never disagree over the same value.
 
 Passing a struct with no `Display` impl to a print builtin is a compile error, as is printing an enum, a tuple, or a pointer. Print never emits silence for a value it cannot render. A slice is not printable, with one exception: a `char[]`, like a `char[N]` and a `char` themselves, prints its bytes as text rather than being rejected; see [Strings](#strings) for the rule and the exact bytes each of the three writes.
+
+---
+
+## Grammar
+
+This chapter is the shape the parser accepts, read from `compiler/lex*.dusk` and `compiler/parse*.dusk`. The grammar is wider than the language: paradigm gating, name resolution, types, and ownership each refuse programs that parse, and the chapters above carry those rules. `dusk parse file.dusk` runs the lexer and the parser alone and prints the tree, so any line here is one command away from a check.
+
+The notation is EBNF. `=` defines a rule, `|` separates alternatives, `[ x ]` is optional, `{ x }` repeats zero or more times, `( x )` groups, quoted text is a terminal, and `(* *)` is a note. A word in capitals, such as `NEWLINE`, names something the prose defines.
+
+### Lexical grammar
+
+A source file is UTF-8 text with no NUL byte. Space, tab, carriage return, line feed, and both comment forms separate tokens. Outside string, rune, f-string, and comment text, a byte beyond ASCII is `unexpected character`, so identifiers are ASCII.
+
+```ebnf
+letter       = "A" .. "Z" | "a" .. "z" | "_" ;
+digit        = "0" .. "9" ;
+ident        = letter { letter | digit } ;          (* and not a keyword *)
+
+int_lit      = digit { digit } [ suffix ] ;
+float_lit    = digit { digit } "." digit { digit } [ suffix ] ;
+suffix       = "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+             | "f32" | "f64" ;
+bool_lit     = "true" | "false" ;
+
+escape       = "\" ( "n" | "t" | "r" | "0" | "\" | '"' | "'"
+                   | "u{" HEX { HEX } "}" ) ;       (* one to six hex digits *)
+string_lit   = '"' { BYTE | escape } '"' ;
+char_lit     = "'" ( BYTE | escape ) "'" ;          (* one byte *)
+rune_lit     = "r'" ( SCALAR | escape ) "'" ;       (* one Unicode scalar *)
+fstring_lit  = 'f"' { BYTE | escape | "{{" | "}}" | "{" expr "}" } '"' ;
+```
+
+The numeric forms are decimal only. There is no hexadecimal, binary, digit separator, or exponent form: `0x10` and `1.5e3` are `unknown literal suffix`, and `1_000` reads as the number `1` followed by the name `_000`. A float needs a digit on both sides of the point, so `1.` and `.5` are not numbers. An unsuffixed integer literal, or a signed suffix, must fit `int64`, and the sign is an operator rather than part of the literal, so the smallest `int64` is written `-9223372036854775807 - 1`. A float literal that carries an integer suffix, `1.5i32`, is accepted and keeps its float value.
+
+A string literal may span lines, and the newline is part of its text. A `\u` escape names a Unicode scalar, so a surrogate or a value above `0x10FFFF` is refused. An f-string hole holds any expression, string literals included, but not another f-string, `an interpolated string cannot nest inside another; bind the inner one first`. A hole takes no format specifier, so `f"{a:04}"` does not parse.
+
+```text
+s := "two
+lines"
+r := r'é'                        // a rune, one scalar
+c := 'e'                         // a char, one byte; 'é' is refused
+m := f"{{n}} is {if n > 0 { "positive" } else { "not" }}"
+```
+
+The keywords are reserved everywhere:
+
+```text
+break     continue  defer     do        else      enum      export    false
+for       foreign   func      if        impl      in        interface lambda
+match     monad     mut       return    struct    true      try       using
+while
+```
+
+The words `manual`, `async`, `await`, `owning`, `ref`, `raw`, `by`, `self`, `void`, `sizeof`, and `collector` are ordinary identifiers that carry a meaning only in the position a rule below gives them, so `by := 5` and `raw := 7` are legal bindings.
+
+The punctuation is matched longest first:
+
+```text
+...  ..=  <<=  >>=
+:=  =>  ==  !=  <=  >=  <-  ->  ..  <<  >>  &&  ||  |>  &=  |=  ^=  ++  +=  --  -=  **  *=  /=  %=
+=  +  -  *  /  %  <  >  !  &  |  ^  ~  :  ;  ?  ,  .  @  (  )  {  }  [  ]
+```
+
+Where a type or a generic list wants a single `>` or `*`, the parser splits `>>`, `>>=`, and `**`, so `A<B<int64>>` and `**int64` need no spaces.
+
+### Lines and semicolons
+
+dusk inserts nothing. A statement ends where the next token cannot extend it, a `;` marks an end explicitly under the rules in [Statements and Semicolons](#statements-and-semicolons), and in these places alone a token must sit on the same line as the one before it:
+
+| Token                                  | Same line as                 | On the next line it                       |
+| -------------------------------------- | ---------------------------- | ----------------------------------------- |
+| a binary operator, `\|>`, `..`, `?`    | the left operand             | starts a new statement, or is refused     |
+| `(`, `[`, `.`, `++`, `--` after a value | the value                   | starts a new statement, or is refused     |
+| the value of `return`                  | `return`                     | is a separate statement                   |
+| the operand of `try`                   | `try`                        | is refused                                |
+| `by`                                   | the iterand                  | is refused                                |
+| the `while` of a `do` loop             | the closing `}`              | leaves a monadic `do` and a `while` loop  |
+| the mode of `@memory`                  | `@memory`                    | is not read as the mode                   |
+| `;`                                    | the statement it ends        | is a stray `;`                            |
+
+So an expression continues by ending a line with the operator, and `.` may end a line but not start one. `=`, a compound assignment operator, `{`, and `else` may each start the next line.
+
+```text
+total := first +
+    second                       // one expression
+x := a
+-b                               // two statements: x := a, then the value -b
+items[0]
+```
+
+### Files, directives, and items
+
+```ebnf
+module        = { directive } { item } ;
+
+directive     = "@paradigm" ( "procedural" | "functional" | "oop" )
+              | "@import" ( string_lit | ident { "." ident } )
+              | "@link" string_lit
+              | "@csource" string_lit
+              | "@memory" "manual" ;
+
+item          = [ "export" ] ( func_item | struct_decl | enum_decl | interface_decl )
+              | "export" '"C"' [ "manual" ] func
+              | impl_block | foreign_block | monad_block ;
+
+func_item     = [ "manual" ] [ "async" | "owning" ] func ;
+func          = "func" ident [ generics ] params "->" type block ;
+generics      = "<" [ ident { "," ident } ] ">" ;
+params        = "(" [ param { "," param } ] ")" ;
+param         = [ "using" ] ident ":" type ;
+
+struct_decl   = "struct" ident [ generics ] "{" [ fields ] "}" ;
+fields        = field { "," field } [ "," ] ;
+field         = ident ":" type ;
+enum_decl     = "enum" ident [ generics ] "{" [ variant { "," variant } [ "," ] ] "}" ;
+variant       = ident [ "(" [ fields ] ")" ] ;
+interface_decl = "interface" ident [ generics ] "{" { signature } "}" ;
+signature     = ident params "->" type [ ";" ] ;
+
+impl_block    = "impl" ident [ "for" ident ] "{" { [ "manual" ] func } "}" ;
+foreign_block = "foreign" string_lit "{" { foreign_func } "}" ;
+foreign_func  = "func" ident foreign_params "->" type [ ";" ] ;
+foreign_params = "(" [ "..." | param { "," param } [ "," "..." ] ] ")" ;
+monad_block   = "monad" ident "{" { [ "export" ] func } "}" ;
+```
+
+Directives come first, one to a line, and a directive below the first item does not parse. Every function states its return type, `func f() { }` is a parse error and `func f() -> void { }` is the spelling. Struct fields and enum variants are separated by commas, never by newlines, and take a trailing one. A parameter list does not, and neither do generic parameter lists. `impl` and `foreign` take no `export`, `monad` takes none on the block, and a method is neither `async` nor `owning`. `self` is implicit in a method and never appears in its parameter list. A generic interface parses and the checker refuses it. A monad block defines both `bind` and `unit`.
+
+```text
+@paradigm oop
+@import std.string
+
+export struct Point { x: int64, y: int64, }
+
+impl Point {
+    func sum() -> int64 { return self.x + self.y }
+}
+```
+
+### Types
+
+```ebnf
+type          = "**" type
+              | "*" "raw" type
+              | "*" type
+              | base_type { "[" [ int_lit ] "]" } ;
+
+base_type     = "void"
+              | "(" [ type { "," type } [ "," ] ] ")" [ "->" type ]
+              | "collector" "<" type ">"
+              | ident [ "<" [ type { "," type } [ "," ] ] ">" ] ;
+```
+
+`T[n]` is an array of a literal length and `T[]` is a slice. A `*` takes the whole type after it, suffixes included, so `*int64[4]` is a pointer to an array. A function type does the same to its return, so `(int64) -> int64[]` returns a slice, and an array of functions is written `((int64) -> int64)[3]`. `()` and `void` are the same type, `(T)` is `T`, and two or more members make a tuple. `raw` is read as the raw pointer marker only when a name or a `*` follows it, so `*raw` alone is a pointer to a type named `raw`.
+
+### Statements
+
+```ebnf
+block         = "{" { stmt [ ";" ] } "}" ;
+
+stmt          = "break" | "continue"
+              | return_stmt
+              | "defer" expr
+              | if_stmt | while_stmt | for_stmt | match_expr
+              | do_loop | do_expr
+              | let_stmt | ref_stmt
+              | destructure | assign
+              | value ;
+
+return_stmt   = "return" [ value ] ;
+value         = [ "await" ] expr ;                  (* await: async funcs only *)
+
+let_stmt      = [ "mut" ] bind { "," [ "mut" ] bind } ( ":=" | "=" ) value ;
+ref_stmt      = "ref" bind { "," [ "mut" ] bind } ( ":=" | "=" ) value ;
+bind          = ident [ ":" type ] ;
+
+destructure   = ident "," ident { "," ident } "=" expr ;
+assign        = expr ( "=" | "+=" | "-=" | "*=" | "/=" | "%="
+                     | "&=" | "|=" | "^=" | "<<=" | ">>=" ) expr ;
+
+if_stmt       = "if" head block [ "else" ( if_stmt | block ) ] ;
+while_stmt    = "while" head block ;
+for_stmt      = "for" ident [ "," ident ] "in" head [ "by" [ "-" ] int_lit ] block ;
+do_loop       = "do" block "while" head ;
+
+match_expr    = "match" head "{" { arm } "}" ;
+arm           = pattern "=>" ( block | return_stmt | expr ) [ "," ] ;
+pattern       = ident [ "(" [ ident { "," ident } [ "," ] ] ")" ] ;
+
+head          = expr ;                              (* no bare struct literal *)
+```
+
+A `let_stmt` that uses `=` states a type on every name. A leading `mut` covers the first name only, so `mut a, mut b := pair` makes both mutable. There is no declaration without a value. `_` is a name in the grammar and a discard to the checker. A `ref` statement is read as one when a name follows the word, so `ref = 1` assigns to a binding called `ref`. A `defer` takes an expression, not a statement or a block.
+
+A pattern is one variant name with plain names for its payload, or `_`. There are no literal patterns, no qualified variant names, and no nested patterns. A comma separates two arms, and an arm whose text ends in `}` may omit it. An arm body is an expression, a block, or a `return`, so an assignment, a `break`, or a `continue` goes inside a block. A `return` with no value ends at a newline or a `}`, so before a comma it needs a block, `A => { return }, B => 0`.
+
+A `for` with two names binds a map's key and value. The step after `by` is a literal, nonzero, and belongs to a range head, as [Counted Loop](#counted-loop) describes.
+
+A `head` is the condition, subject, or iterand before a `{`. A name followed by `{` there opens the block, so a struct literal in a head sits inside parentheses, brackets, or a call's arguments.
+
+```text
+if p == (Point { x: 1, y: 2 }) { println("same") }
+match shape {
+    Circle(r) => println(r),
+    Square(s) => { println(s) }
+    _ => {}
+}
+do { i++ } while i < 3
+```
+
+The parser reads `do` two ways. With a name, `do IO { ... }`, or with no `while` after the closing brace, it is a monadic block:
+
+```ebnf
+do_expr       = "do" [ ident ] "{" { ident "<-" expr | stmt } "}" ;
+```
+
+A monadic block holds binds and expression statements, ends in an expression, and refuses `try`.
+
+### Expressions
+
+The rules run from the loosest level to the tightest, the ladder [Expressions and Operators](#expressions-and-operators) tables.
+
+```ebnf
+expr          = range [ "?" expr ":" expr ] ;
+range         = pipe [ ( ".." | "..=" ) pipe ] ;
+pipe          = or { "|>" or } ;
+or            = and { "||" and } ;
+and           = compare { "&&" compare } ;
+compare       = bit_or [ ( "==" | "!=" | "<" | "<=" | ">" | ">=" ) bit_or ] ;
+bit_or        = bit_xor { "|" bit_xor } ;
+bit_xor       = bit_and { "^" bit_and } ;
+bit_and       = shift { "&" shift } ;
+shift         = sum { ( "<<" | ">>" ) sum } ;
+sum           = product { ( "+" | "-" ) product } ;
+product       = power { ( "*" | "/" | "%" ) power } ;
+power         = unary [ "**" power ] ;
+unary         = ( "try" | "-" | "!" | "~" | "*" | "**" | "++" | "--" ) unary
+              | postfix ;
+postfix       = primary { "(" [ expr { "," expr } ] ")"
+                        | "[" expr "]"
+                        | "." ident
+                        | "++" | "--" } ;
+
+primary       = int_lit | float_lit | bool_lit | char_lit | rune_lit
+              | string_lit | fstring_lit
+              | ident | struct_lit | array_lit | paren
+              | lambda | if_expr | match_expr | do_expr
+              | collector_mint | sizeof_type ;
+
+struct_lit    = ident "{" [ ident ":" expr { "," ident ":" expr } [ "," ] ] "}" ;
+array_lit     = "[" [ expr { "," expr } ] "]" ;
+paren         = "(" [ expr { "," expr } [ "," ] ] ")" ;
+lambda        = "lambda" params "->" type block ;
+if_expr       = "if" head block "else" ( if_expr | block ) ;
+collector_mint = "collector" "<" type ">" "(" expr ")" ;
+sizeof_type   = "sizeof" "(" type ")" ;
+```
+
+Unary binds tighter than `**`, so `-2 ** 2` is `4`, and `**` groups to the right, so `2 ** 3 ** 2` is `512`. A comparison takes one operator, `a < b < c` is `comparison operators cannot be chained`. The right side of `|>` is a name, a field, or a call, and the parser rewrites `x |> f(a)` to `f(x, a)` before any later pass sees it. A call's arguments and an array literal take no trailing comma, while a tuple and a struct literal do. `(x)` is `x`, `(x,)` and `(x, y)` are tuples, and `()` is the unit value.
+
+Type arguments appear in types alone. `f<int64>(x)` and `Box<int64> { v: 1 }` do not parse, since `<` in an expression is a comparison, and inference supplies the arguments from the values and the binding's annotation. The one exception is the mint `collector<T>(value)`. `sizeof_type` is the reading of a `sizeof` argument that only a type can spell, such as `*raw int64`, `int64[]`, `(int64) -> void`, or `Box<int64>`, and any other argument parses as an expression the checker classifies.
+
+A range parses at its level anywhere, and the checker gives it a meaning in two places, a slice index and a `for` head. An index range needs both ends, so `a[..2]` does not parse. A range anywhere else names no value: the owner check refuses it, and under `--own=off` it passes the check and stops the build with `unsupported range expression`.
+
+The parser also bounds how deep and how long a tree it accepts, see [Nesting and Chain Limits](#nesting-and-chain-limits).
