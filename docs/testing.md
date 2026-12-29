@@ -43,7 +43,8 @@ testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n
 
 - `--filter substr` runs only the records whose name contains `substr`.
 - `--timeout secs` caps each command with `timeout`, defaulting to 60 seconds. A
-  command that runs past the cap reports 124 and fails, naming the timeout.
+  command that runs past the cap reports 124 and fails, naming the timeout. A
+  record's own `timeout` field, where it is longer, takes its place.
 - `--bin path` names the compiler under test, taking precedence over `DUSK_BIN`.
 - `--limit-kb n` caps the child's virtual memory with `ulimit -v` in kilobytes, a
   guard against a runaway compile. It is off by default; set it deliberately,
@@ -121,6 +122,7 @@ that does not begin with a `test` field are each named with the line they sit on
 | `special` | the name of a builtin check for `special` mode |
 | `flags` | flags placed between the subcommand and the file, split on spaces; `run`, `run_raw`, `build_fail`, `check_fail`, and `check_ok` only |
 | `env` | one `KEY=VALUE` environment variable set for the command; repeatable; `run`, `run_raw`, `build_fail`, and `tool` only |
+| `timeout` | the seconds the record's command may run, where it needs more than `--timeout` gives; every mode but `special` |
 
 The `test` field is required and must be the first field of a record. Depending on
 the mode, `file`, `argv`, or `special` is also required. A `flags` field on `tool`
@@ -195,15 +197,22 @@ covers every module of the standard library. A `code` field on
 `run_raw` pins the exact status a program that ends on purpose exits with, beside
 the clean bit `ok` already checks.
 
+A `timeout` field raises the cap for one record, a whole number of seconds from 1
+up. The longer of it and `--timeout` applies, so it never lowers a cap raised for the
+whole run. It is there for a record whose own work is long, a check of the whole
+compiler or tens of thousands of forked trials, and whose sixty seconds run out on a
+busy machine with nothing wrong. A `special` runs its own commands under its own
+caps, so the field is a lint error there.
+
 ## Manifests
 
 `tests/goldens.manifest` is the golden suite, and it holds only records the
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release. A
-record holding an `env` field stays in the suite, and the differential leaves it
+record holding an `env` or a `timeout` field stays in the suite, and the differential leaves it
 out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags` and `env` fields, `code` on `run_raw`, `err_has` and `err_absent` on
+the `flags`, `env`, and `timeout` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`, `lib_host_out_owned`, `tree_ir_off_has_no_release`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
@@ -693,6 +702,10 @@ is exactly the deliberate one and that the tally is fourteen passed and fifteen
 failed, so
 a green run means the runner accepts a correct expectation and rejects a wrong one
 across every mode.
+
+It then runs a program that sleeps past a two second cap, once as a plain record,
+which must time out, and once with a `timeout` of its own, which must pass, and holds
+the lint to refusing a `timeout` of 0, a word, and one on a `special`.
 
 ```sh
 tools/testrun-selftest.sh
