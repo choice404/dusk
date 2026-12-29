@@ -1,0 +1,182 @@
+/** monomatch: the arms of a match during the mono rewrite, the names a pattern binds and
+ *  the type a match used as a value has. A generic call types its arguments before the
+ *  checker's ground pass runs, so a match written as one is typed here, by the types its
+ *  arms yield, or the call could not pick its instance. */
+
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import litclass
+@import monoemit
+@import monoopen
+@import monobind
+@import monosolve
+@import monolocal
+
+/** Puts a pattern's binders in scope with the unknown type, before the payload types
+ *  the walk can read are written over them
+ *  @params a - The AST holding the pattern
+ *  @params pattern_id - The match arm's pattern
+ *  @params env - The arm's own copy of the env
+ *  @returns {void} - Each binder the pattern names is in scope */
+export func bind_pattern_names(a: *Ast, pattern_id: int64, env: *Map<string, int64>) -> void {
+    pattern: PatternNode = vec_get((*a).patterns, pattern_id)
+    if pattern.kind == pk_ident() {
+        map_put(env, ast_name(a, pattern.a), untyped_local())
+        return
+    }
+    if pattern.kind != pk_variant() { return }
+    for i in 0..pattern.c {
+        map_put(env, ast_name(a, vec_get((*a).kids, pattern.b + i)), untyped_local())
+    }
+}
+
+/** Types a pattern's binders from the scrutinee's type: a bare name by the scrutinee, a
+ *  variant's payload names by the fields its declaration writes, at the enum's own type
+ *  arguments. A binder the walk cannot type keeps the entry it has
+ *  @params m - The mono state
+ *  @params patid - The match arm's pattern
+ *  @params scrut_ty - The scrutinee's type, or -1
+ *  @params subst - This instance's substitution
+ *  @params env - The arm's own copy of the env
+ *  @returns {void} - Each binder the walk can type is typed */
+export func bind_pattern(m: *Mono, patid: int64, scrut_ty: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> void {
+    a: *Ast = (*m).ast
+    pat: PatternNode = vec_get((*a).patterns, patid)
+    if pat.kind == pk_ident() {
+        if scrut_ty >= 0 {
+            map_put(env, ast_name(a, pat.a), subst_apply(m, scrut_ty, subst))
+        }
+        return
+    }
+    if pat.kind == pk_variant() {
+        if scrut_ty < 0 { return }
+        sn: TypeNode = vec_get((*a).types, scrut_ty)
+        if sn.kind != tk_named() { return }
+        g: string = ast_name(a, sn.a)
+        // A generic enum resolves through genums and substitutes its type args
+        // into the payload; a non-generic enum resolves through nenums with no
+        // args, so its payload field types bind straight through (a *Vector<T>
+        // payload on a non-generic enum, as Json's JArr carries, becomes a
+        // usable typed binder instead of an unknown that stalls inference).
+        mut geid: int64 = -1
+        if map_has(m_genums(m), g) {
+            geid = unwrap_or(map_get(m_genums(m), g), -1)
+        } else if map_has(m_nenums(m), g) {
+            geid = unwrap_or(map_get(m_nenums(m), g), -1)
+        }
+        if geid < 0 { return }
+        ge: EnumNode = vec_get((*a).enums, geid)
+        eargs: *Vector<int64> = named_targs(a, scrut_ty)
+        vsubst: *Map<string, int64> = build_subst(m, ge.generics_off, ge.generics_len, eargs)
+        variant: string = ast_name(a, pat.a)
+        mut vi: int64 = 0
+        while vi < ge.variants_len {
+            va: VariantNode = vec_get((*a).variants, vec_get((*a).kids, ge.variants_off + vi))
+            if str_eq(ast_name(a, va.name), variant) {
+                mut fi: int64 = 0
+                while fi < pat.c && fi < va.fields_len {
+                    fld: FieldNode = vec_get((*a).fields, vec_get((*a).kids, va.fields_off + fi))
+                    bname: string = ast_name(a, vec_get((*a).kids, pat.b + fi))
+                    ft: int64 = subst_apply(m, subst_apply(m, fld.ty, vsubst), subst)
+                    map_put(env, bname, ft)
+                    fi++
+                }
+                vi = ge.variants_len
+            } else {
+                vi++
+            }
+        }
+    }
+}
+
+/** The type of a match used as a value, the one its arms agree on as the checker joins
+ *  them: a number of no width takes the type of a typed arm beside it. An arm that
+ *  leaves yields nothing. An arm the walk cannot type, or two that disagree, leave the
+ *  match to what the rest of the call says
+ *  @params m - The mono state
+ *  @params id - The match
+ *  @params subst - This instance's substitution
+ *  @params env - The enclosing locals' types
+ *  @returns {int64} - The type, or -1 when the walk cannot say */
+export func match_value_ty(m: *Mono, id: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> int64 {
+    a: *Ast = (*m).ast
+    if literal_class(a, id) { return mt_named0(a, "int64") }
+    if float_class(a, id) { return mt_named0(a, "float64") }
+    e: ExprNode = vec_get((*a).exprs, id)
+    scrut_ty: int64 = static_ty(m, e.a, subst, env)
+    mut held: int64 = -1
+    mut held_tail: int64 = -1
+    for i in 0..e.c {
+        arm: ArmNode = vec_get((*a).arms, vec_get((*a).kids, e.b + i))
+        if leaves(a, arm.body) { continue }
+        tail: int64 = single_tail(a, arm.body)
+        ty: int64 = arm_ty(m, arm, tail, scrut_ty, subst, env)
+        if ty < 0 { return -1 }
+        joined: int64 = held < 0 ? ty : join_arm(a, held_tail, held, tail, ty)
+        if joined < 0 { return -1 }
+        // The tail that says whether the type still yields, which a number of no width
+        // does until a typed number stands beside it
+        if held < 0 || !is_open_number(a, tail) && !is_scalar_type(a, ty) { held_tail = tail }
+        held = joined
+    }
+    return held
+}
+
+// The type one arm yields, read with its pattern's binders in scope, or -1 for a body the
+// walk cannot type, one that holds statements or a value with an argument still open
+func arm_ty(m: *Mono, arm: ArmNode, tail: int64, scrut_ty: int64, subst: *Map<string, int64>, env: *Map<string, int64>) -> int64 {
+    if tail < 0 { return -1 }
+    scope: *Map<string, int64> = map_clone_i64(env)
+    bind_pattern_names((*m).ast, arm.pat, scope)
+    bind_pattern(m, arm.pat, scrut_ty, subst, scope)
+    ty: int64 = static_ty(m, tail, subst, scope)
+    if ty < 0 || holds_open_type((*m).ast, ty) { return -1 }
+    return ty
+}
+
+// The type the arms before one hold once it is read, or -1 where the two disagree and the
+// rest of the call may still say. An integer takes a char or a rune beside it whichever is
+// written first, as both convert to it. Two numbers of types of their own never agree at
+// any type, so the first stands and the checker refuses the arm rather than the call
+func join_arm(a: *Ast, held_tail: int64, held: int64, tail: int64, ty: int64) -> int64 {
+    joined: int64 = join_open_number(a, held_tail, held, ty)
+    if same_ty(a, join_open_number(a, tail, ty, joined), joined) { return joined }
+    if is_scalar_type(a, held) && is_number_type(a, ty) { return is_open_number(a, tail) ? held : ty }
+    if is_number_type(a, joined) && (is_scalar_type(a, ty) || is_number_type(a, ty)) { return joined }
+    return -1
+}
+
+func is_scalar_type(a: *Ast, ty: int64) -> bool {
+    return type_is(a, ty, "char") || type_is(a, ty, "rune")
+}
+
+// Whether a body ends by leaving the match, a return, a break, or a continue
+func leaves(a: *Ast, body: int64) -> bool {
+    b: BlockNode = vec_get((*a).blocks, body)
+    if b.len == 0 { return false }
+    kind: int64 = vec_get((*a).stmts, vec_get((*a).kids, b.off + b.len - 1)).kind
+    return kind == sk_return() || kind == sk_break() || kind == sk_continue()
+}
+
+// Whether a type holds an argument a constructor's payload left open, `Maybe.None`
+func holds_open_type(a: *Ast, ty: int64) -> bool {
+    n: TypeNode = vec_get((*a).types, ty)
+    if n.kind == tk_infer() { return true }
+    if n.kind == tk_named() { return any_open_type(a, n.b, n.c) }
+    if n.kind == tk_tuple() { return any_open_type(a, n.a, n.b) }
+    if n.kind == tk_func() { return any_open_type(a, n.a, n.b) || holds_open_type(a, n.c) }
+    is_over_one: bool = n.kind == tk_ptr() || n.kind == tk_rawptr() || n.kind == tk_slice() || n.kind == tk_array() || n.kind == tk_collector()
+    return is_over_one && holds_open_type(a, n.a)
+}
+
+func any_open_type(a: *Ast, off: int64, len: int64) -> bool {
+    for i in 0..len {
+        if holds_open_type(a, vec_get((*a).kids, off + i)) { return true }
+    }
+    return false
+}
