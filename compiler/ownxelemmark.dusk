@@ -57,6 +57,8 @@ export func ownx_elem_release(f: *OwnoFlow, origin: int64, held: *Vector<string>
     ctx: *OwnoCtx = (*f).ctx
     maybe_word: int64 = owno_word(owno_word_at(word), ow_free(), os_maybe())
     indexed: *Vector<string> = ownx_elem_indexed(ctx, at)
+    // The names the element is read by, of all those its buffer or a copy of it goes by
+    own: *Vector<string> = ownx_elem_containers_in(ctx, at.base)
     for i in 0..vec_len(held) {
         name: string = vec_get(held, i)
         shown: string = ownx_elem_display(ctx, name)
@@ -64,7 +66,10 @@ export func ownx_elem_release(f: *OwnoFlow, origin: int64, held: *Vector<string>
         shared: *Vector<string> = ownx_elem_shared(ctx, name)
         for j in 0..vec_len(shared) {
             other: string = vec_get(shared, j)
-            if vec_contains(indexed, other) { index_release(f, origin, operand, other, at, word, element) }
+            if vec_contains(indexed, other) {
+                if vec_contains(own, other) { index_twice(f, origin, operand, other, at) }
+                ownx_elem_ix_set(f, origin, other, at.key, at.path, at.outer, word, element)
+            }
             else {
                 doubled_release(f, origin, operand, other)
                 mark(f, origin, other, word, element)
@@ -87,6 +92,8 @@ export func ownx_elem_release(f: *OwnoFlow, origin: int64, held: *Vector<string>
     }
     vec_free(indexed)
     free(indexed)
+    vec_free(own)
+    free(own)
 }
 
 func is_literal_key(key: string) -> bool {
@@ -94,13 +101,13 @@ func is_literal_key(key: string) -> bool {
 }
 
 // One element of a container freed: the same element read out of the container and freed
-// before under the same key is freed again
-func index_release(f: *OwnoFlow, origin: int64, operand: int64, name: string, at: OwnxElemAt, word: int64, why: string) -> void {
+// before under the same key is freed again. A copy given a new handle there since keeps
+// no mark, whatever the buffer it was copied from holds
+func index_twice(f: *OwnoFlow, origin: int64, operand: int64, name: string, at: OwnxElemAt) -> void {
     before: string = ownx_elem_ix_match(f, name, at.key, at.path)
     // A binding freed twice is the freed rule's to judge
     is_read: bool = operand >= 0 && str_eq(ownx_place_path((*f).ctx, operand), "?")
     if str_len(before) > 0 && is_read { ownx_elem_twice_text(f, origin, operand, name, ownx_elem_key_text(at.key), before) }
-    ownx_elem_ix_set(f, origin, name, at.key, at.path, word, why)
 }
 
 // A container that may hold one handle at two indexes, an element of which was freed
@@ -134,10 +141,15 @@ func drop_marks(f: *OwnoFlow, name: string, call: int64, argument: int64) -> voi
         if starts_with(map_key_at(moved, i), prefix) { vec_push(marks, map_key_at(moved, i)) }
     }
     mut written: string = ""
-    if str_eq(callee, "vec_set") { written = ownx_elem_index_key(f, own_arg_for_param(env, call, 1), argument) }
+    mut outer: string = ""
+    if str_eq(callee, "vec_set") {
+        written = ownx_elem_index_key(f, own_arg_for_param(env, call, 1), argument)
+        outer = ownx_elem_outer(f, argument)
+    }
     for j in 0..vec_len(marks) {
         entry: string = vec_get(marks, j)
-        if str_eq(callee, "vec_set") && !str_eq(ownx_elem_mark_index(entry), written) { continue }
+        // One vector of several inside the container is the one written
+        if str_eq(callee, "vec_set") && (!str_eq(ownx_elem_mark_index(entry), written) || !str_eq(ownx_elem_mark_step(entry, 3), outer)) { continue }
         if str_eq(callee, "vec_set") { copies(f, entry) }
         else if !map_has(moved, mark_key(name)) { mark(f, unwrap_or(map_get((*f).origins, entry), -1), name, unwrap_or(map_get(moved, entry), 0), ownx_elem_mark_why(f, entry)) }
         map_remove(moved, entry)
@@ -147,8 +159,10 @@ func drop_marks(f: *OwnoFlow, name: string, call: int64, argument: int64) -> voi
 }
 
 /** An element assignment gives the element at its index a new value, as a vec_set at
- *  that index does: the marks under its key end, after each binding given the element
- *  freed there is marked as holding a handle the release freed
+ *  that index does: the marks of that element end, after each binding given the element
+ *  freed there is marked as holding a handle the release freed. A mark is of that
+ *  element when it names the same index of the same buffer, read down the same steps; a
+ *  copy of the buffer, another row, and another struct's member keep theirs
  *  @params f - The walk
  *  @params target - The element written
  *  @returns {void} - Updates the state */
@@ -156,25 +170,43 @@ export func ownx_elem_assign(f: *OwnoFlow, target: int64) -> void {
     ctx: *OwnoCtx = (*f).ctx
     if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, target).kind) != xs_index() { return }
     at: OwnxElemAt = ownx_elem_at(f, target)
-    if at.base < 0 || str_len(at.key) == 0 { return }
+    // A step through a pointer or a slice may lead to another buffer than it did
+    if at.base < 0 || str_len(at.key) == 0 || str_eq(at.outer, "?") || str_contains(at.outer, "^") { return }
+    buffer: string = only_buffer(f, at.base)
+    if str_len(buffer) == 0 { return }
     indexed: *Vector<string> = ownx_elem_indexed(ctx, at)
-    moved: *Map<string, int64> = (*f).state.moved
     marks: *Vector<string> = alloc(vec_new())
     for i in 0..vec_len(indexed) {
-        prefix: string = "__elemix$@" + vec_get(indexed, i) + "\t"
-        for j in 0..map_len(moved) {
-            entry: string = map_key_at(moved, j)
-            if starts_with(entry, prefix) && str_eq(ownx_elem_mark_index(entry), at.key) { vec_push(marks, entry) }
-        }
+        if str_eq(ownx_elem_buffer(f, vec_get(indexed, i)), buffer) { marks_at(f, vec_get(indexed, i), at, marks) }
     }
     for k in 0..vec_len(marks) {
         copies(f, vec_get(marks, k))
-        map_remove(moved, vec_get(marks, k))
+        map_remove((*f).state.moved, vec_get(marks, k))
     }
     vec_free(marks)
     free(marks)
     vec_free(indexed)
     free(indexed)
+}
+
+// The one buffer a value names, "" when it may be more than one
+func only_buffer(f: *OwnoFlow, base: int64) -> string {
+    held: *Vector<string> = ownx_elem_containers_in((*f).ctx, base)
+    mut out: string = ""
+    if vec_len(held) == 1 { out = ownx_elem_buffer(f, vec_get(held, 0)) }
+    vec_free(held)
+    free(held)
+    return out
+}
+
+// The marks of a container under an element's index, read down the same steps
+func marks_at(f: *OwnoFlow, name: string, at: OwnxElemAt, out: *Vector<string>) -> void {
+    moved: *Map<string, int64> = (*f).state.moved
+    prefix: string = "__elemix$@" + name + "\t"
+    for i in 0..map_len(moved) {
+        entry: string = map_key_at(moved, i)
+        if starts_with(entry, prefix) && str_eq(ownx_elem_mark_index(entry), at.key) && str_eq(ownx_elem_mark_step(entry, 3), at.outer) { vec_push(out, entry) }
+    }
 }
 
 // An index counted from the container's length names another element once the length
@@ -197,7 +229,7 @@ func copies(f: *OwnoFlow, mark: string) -> void {
     if !ownx_elem_is_steady_key(f, key) { return }
     ctx: *OwnoCtx = (*f).ctx
     name: string = ownx_elem_mark_name(mark)
-    path: string = mark_path(mark)
+    path: string = ownx_elem_mark_step(mark, 2)
     word: int64 = unwrap_or(map_get((*f).state.moved, mark), 0)
     origin: int64 = unwrap_or(map_get((*f).origins, mark), -1)
     why: string = ownx_elem_mark_part(f, mark, 0) + "\t\t" + ownx_elem_mark_part(f, mark, 2) + "\tread\t" + ownx_elem_display(ctx, name)
@@ -231,16 +263,6 @@ func meets(ctx: *OwnoCtx, from: OwnxElemAt, name: string) -> bool {
     vec_free(others)
     free(others)
     return is_met
-}
-
-// The member path below the element an index mark names
-func mark_path(mark: string) -> string {
-    parts: *Vector<string> = str_split(mark, "\t")
-    mut out: string = ""
-    if vec_len(parts) > 2 { out = vec_get(parts, 2) }
-    vec_free(parts)
-    free(parts)
-    return out
 }
 
 func mark(f: *OwnoFlow, origin: int64, name: string, word: int64, why: string) -> void {
@@ -375,7 +397,7 @@ func stored(f: *OwnoFlow, origin: int64, key: string, path: string, word: int64)
         // the release freed that element by its index already
         position: string = ownx_elem_position(ctx, name, ownx_elem_name(key, path))
         if str_len(position) > 0 && is_marked_by(f, name, position, origin) { continue }
-        if str_len(position) > 0 { ownx_elem_ix_set(f, origin, name, position, "", maybe_word, reason); continue }
+        if str_len(position) > 0 { ownx_elem_ix_set(f, origin, name, position, "", "", maybe_word, reason); continue }
         if !map_has((*f).state.moved, mark_key(name)) { mark(f, origin, name, maybe_word, reason) }
     }
     vec_free(holders)
