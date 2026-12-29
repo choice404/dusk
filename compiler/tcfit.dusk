@@ -142,7 +142,8 @@ func check_int_value_fits(tc: *TypeChecker, val: int64, w: int64, unsigned: bool
 // `9223372036854775807 + 1` is 9223372036854775808 there and nothing is refused. A
 // narrower target keeps ranging the wrapped value, which is what codegen computes, and
 // refuses a result outside the width without naming a value it does not have.
-func check_const_fits(tc: *TypeChecker, target: int64, nt: TyNode, val: int64, over: bool, lo: int64, hi: int64) -> void {
+func check_const_fits(tc: *TypeChecker, target: int64, val: int64, over: bool, lo: int64, hi: int64) -> void {
+    nt: TyNode = ty_get((*tc).ty, target)
     unsigned: bool = nt.a == 1
     if !over {
         check_value_fits_named(tc, "constant", val, nt.w, unsigned, lo, hi)
@@ -212,8 +213,45 @@ func check_int_lit_fits(tc: *TypeChecker, expr: int64, target: int64) -> void {
     // stores 256 into eight bits exactly as `x: uint8 = 256` would, so it earns the
     // same refusal instead of wrapping quietly in codegen. The caret covers the whole
     // expression, since no single literal in it is the one that did not fit.
-    ok, v, over := bare_const_int(tc, expr)
-    if ok { check_const_fits(tc, target, nt, v, over, e.lo, e.hi) }
+    check_folded_fits(tc, expr, target)
+}
+
+// Ranges each value an expression of literals may hold where it lands, one for each way
+// the branches in it fall, and stops at the first the target cannot hold. An integer
+// with no width that is no such expression, a value read back through `*alloc(300)`,
+// has none this pass can read, and codegen would narrow it unseen, so it is refused
+func check_folded_fits(tc: *TypeChecker, expr: int64, target: int64) -> void {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, expr)
+    if !literal_class((*tc).ast, expr) {
+        if is_widthless_int(tc, expr) { tc_emit(tc, unread_width_msg(ty_render((*tc).ty, target)), e.lo, e.hi) }
+        return
+    }
+    choices: int64 = fold_choices(tc, expr)
+    if choices > fold_choice_cap() {
+        tc_emit(tc, "the branches in this expression give it more than " + int_to_string(fold_choice_cap()) + " values, too many to range against " + ty_render((*tc).ty, target) + "; bind part of it to a name with a written type", e.lo, e.hi)
+        return
+    }
+    kind: int64 = ty_get((*tc).ty, target).kind
+    errors_before: int64 = vec_len((*tc).errors)
+    for choice in 0..choices {
+        ok, v, over := bare_const_int(tc, expr, choice)
+        if ok && kind == tyk_int() { check_const_fits(tc, target, v, over, e.lo, e.hi) }
+        if ok && kind != tyk_int() { check_scalar_value_fits(tc, v, over, kind == tyk_rune(), e.lo, e.hi) }
+        if vec_len((*tc).errors) > errors_before { return }
+    }
+}
+
+// Whether the ground pass typed an expression an integer of no width
+func is_widthless_int(tc: *TypeChecker, expr: int64) -> bool {
+    if !(*tc).types_only { return false }
+    held: int64 = unwrap_or(map_get((*tc).ground_tys, expr), -1)
+    if held < 0 { return false }
+    n: TyNode = ty_get((*tc).ty, held)
+    return n.kind == tyk_int() && n.w == 0
+}
+
+func unread_width_msg(spelled: string) -> string {
+    return "this integer is computed at int64 and may not fit in " + spelled + "; bind it to a name annotated int64, and cast the name"
 }
 
 // The scalar leaf of the fit walk for a char or a rune target. An unsuffixed integer
@@ -221,21 +259,17 @@ func check_int_lit_fits(tc: *TypeChecker, expr: int64, target: int64) -> void {
 // value there, so its value must lie in the range the target holds, 0 to 255 for a
 // char and 0 to 1114111 (0x10FFFF) less the surrogates for a rune. A cast, `char(300)`, is a value
 // conversion and is not a site, so it wraps as before
-func check_scalar_lit_fits(tc: *TypeChecker, expr: int64, is_rune: bool) -> void {
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, expr)
-    ok, v, over := bare_const_int(tc, expr)
-    if !ok { return }
+func check_scalar_value_fits(tc: *TypeChecker, v: int64, over: bool, is_rune: bool, lo: int64, hi: int64) -> void {
     mut high: int64 = 255
     if is_rune { high = 1114111 }
     // A rune holds a Unicode scalar value, and the surrogates are none
     isSurrogate: bool = is_rune && !over && v >= 55296 && v <= 57343
     if isSurrogate {
-        tc_emit(tc, "literal " + int_to_string(v) + " is a surrogate code point, 0xD800 to 0xDFFF, which no rune holds; cast with rune(..) if the bits are meant", e.lo, e.hi)
+        tc_emit(tc, "literal " + int_to_string(v) + " is a surrogate code point, 0xD800 to 0xDFFF, which no rune holds; cast with rune(..) if the bits are meant", lo, hi)
         return
     }
     if !over && v >= 0 && v <= high { return }
-    tc_emit(tc, scalar_fit_msg(v, over, is_rune), e.lo, e.hi)
+    tc_emit(tc, scalar_fit_msg(v, over, is_rune), lo, hi)
 }
 
 // The reject a char or rune literal earns, naming the value, the type, and its range,
@@ -397,7 +431,7 @@ export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) 
         return
     }
     if nt.kind == tyk_char() || nt.kind == tyk_rune() {
-        check_scalar_lit_fits(tc, expr, nt.kind == tyk_rune())
+        check_folded_fits(tc, expr, target)
         return
     }
     // The value alloc copies into the object is written at the pointee's type, so a

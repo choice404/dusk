@@ -9,13 +9,59 @@
 @import ast
 @import litclass
 @import tcstate
+@import tcown
+@import tcfitindex
+
+/** The most values an expression of literals with branches in it is folded for. Each
+ *  branch under an operator multiplies them, and one past this is refused by name
+ *  @returns {int64} - The count */
+export func fold_choice_cap() -> int64 { return 4096 }
+
+/** How many values an expression of the literal class may hold, one for each way the
+ *  branches in it fall
+ *  @params tc - The checker
+ *  @params expr - The expression
+ *  @returns {int64} - The count, or one past fold_choice_cap where it is higher */
+export func fold_choices(tc: *TypeChecker, expr: int64) -> int64 {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, expr)
+    past: int64 = fold_choice_cap() + 1
+    if reads_through_branches(e) {
+        mut sum: int64 = 0
+        for i in 0..branch_count(a, e) {
+            tail: int64 = branch_tail_at(a, e, i)
+            if tail >= 0 && sum < past { sum += fold_choices(tc, tail) }
+        }
+        return sum < past ? sum : past
+    }
+    if e.kind == xk_unary() { return fold_choices(tc, e.b) }
+    if e.kind != xk_binary() { return 1 }
+    left: int64 = fold_choices(tc, e.b)
+    right: int64 = fold_choices(tc, e.c)
+    return left * right < past ? left * right : past
+}
+
+// The tail a branch value yields for one of its choices, and the choice within it
+func choice_tail(tc: *TypeChecker, e: ExprNode, choice: int64) -> (int64, int64) {
+    a: *Ast = (*tc).ast
+    mut left: int64 = choice
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail < 0 { continue }
+        held: int64 = fold_choices(tc, tail)
+        if left < held { return (tail, left) }
+        left -= held
+    }
+    return (-1, 0)
+}
 
 /** The int64 value of an integer expression written entirely in bare literals, and
- *  whether it has one. Codegen computes such an expression at int64 and narrows the
+ *  whether it has one, for one way the branches in it fall. Codegen computes such an expression at int64 and narrows the
  *  result to the width it meets, so the folded value is exactly the value that width
  *  has to hold, and ranging it asks precisely whether the narrowing would truncate. The
  *  shapes folded are the literal class's own (litclass): a literal, a minus or a
- *  bitwise not, and a binary over the arithmetic, bitwise, shift, and power operators.
+ *  bitwise not, a binary over the arithmetic, bitwise, shift, and power operators, and
+ *  a branch of them.
  *
  *  A suffixed operand stops the fold. `0u64 - 1u64` computes in its own width, where
  *  wrapping to the top of the range is the deliberate spelling of that value, so a fold
@@ -34,26 +80,34 @@
  *  sticky: one step past the range taints every step after it.
  *  @params tc - The checker
  *  @params expr - The expression
+ *  @params choice - Which way the branches fall, below fold_choices
  *  @returns {(bool, int64, bool)} - Whether it folds, its value, and whether it wrapped */
-export func bare_const_int(tc: *TypeChecker, expr: int64) -> (bool, int64, bool) {
+export func bare_const_int(tc: *TypeChecker, expr: int64, choice: int64) -> (bool, int64, bool) {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, expr)
     if e.kind == xk_int() {
         if e.b >= 0 { return (false, 0, false) }
         return (true, e.a, false)
     }
+    if reads_through_branches(e) {
+        tail, within := choice_tail(tc, e, choice)
+        if tail < 0 { return (false, 0, false) }
+        return bare_const_int(tc, tail, within)
+    }
     if e.kind == xk_unary() {
         if !literal_class_unop(e.a) { return (false, 0, false) }
-        iok, iv, iover := bare_const_int(tc, e.b)
+        iok, iv, iover := bare_const_int(tc, e.b, choice)
         if !iok { return (false, 0, false) }
         if e.a == uop_bitnot() { return (true, iv ^ -1, iover) }
         return (true, 0 - iv, iover || iv == int64_low())
     }
     if e.kind != xk_binary() { return (false, 0, false) }
     if !literal_class_binop(e.a) { return (false, 0, false) }
-    lok, lv, lover := bare_const_int(tc, e.b)
+    // The left side's choices run fastest, so the first choice needs no count
+    ways: int64 = choice == 0 ? 1 : fold_choices(tc, e.b)
+    lok, lv, lover := bare_const_int(tc, e.b, choice % ways)
     if !lok { return (false, 0, false) }
-    rok, rv, rover := bare_const_int(tc, e.c)
+    rok, rv, rover := bare_const_int(tc, e.c, choice / ways)
     if !rok { return (false, 0, false) }
     over: bool = lover || rover
     if e.a == bop_add() { return (true, lv + rv, over || add_overflows(lv, rv)) }
