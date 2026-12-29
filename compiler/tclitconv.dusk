@@ -1,13 +1,17 @@
 /** tclitconv: the members of an array or tuple literal are values written at their
  *  own site, so each converts to the element or member type the target declares the
- *  way a lone value does: `x: int64[4] = ['a', 'b', 'c', 'd']` widens each char, and
- *  `y: char[1] = [n]` narrows the integer `n`. A slice, an array, or a tuple that
- *  already exists still holds its own element width. */
+ *  way a lone value does: `x: int64[4] = ['a', 'b', 'c', 'd']` widens each char. A
+ *  slice, an array, or a tuple that already exists still holds its own element width.
+ *  A char or a rune literal is a value the checker reads, so it converts to an integer
+ *  of any width and the fit walk ranges it there, where a char or a rune value
+ *  converts only to a width that holds them all. */
 
 @paradigm procedural
 
 @import std.string
 @import std.vector
+@import std.map
+@import std.functional.maybe
 @import ast
 @import ty
 @import tycompat
@@ -44,7 +48,8 @@ export func literal_count_only(tc: *TypeChecker, target: int64, value_id: int64)
 }
 
 /** Whether a site takes a literal written for its target: its members convert, or only
- *  a length differs and the fit walk names it, so the site adds no sentence of its own
+ *  a length differs or a char or a rune literal is out of range and the fit walk names
+ *  it, so the site adds no sentence of its own
  *  @params tc - The checker
  *  @params target - The declared type the literal is written for
  *  @params value_id - The literal
@@ -58,6 +63,8 @@ func literal_converts_counted(tc: *TypeChecker, target: int64, value_id: int64, 
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
     n: TyNode = ty_get((*tc).ty, target)
+    if is_scalar_lit(e) { return n.kind == tyk_int() }
+    if e.kind == xk_ifexpr() || e.kind == xk_match() { return branch_lits_convert(tc, target, value_id, e, is_counted) }
     if e.kind == xk_array() && (n.kind == tyk_array() || n.kind == tyk_slice()) {
         if is_counted && n.kind == tyk_array() && e.b != n.w { return false }
         for i in 0..e.b {
@@ -72,6 +79,87 @@ func literal_converts_counted(tc: *TypeChecker, target: int64, value_id: int64, 
         return true
     }
     return false
+}
+
+func is_scalar_lit(e: ExprNode) -> bool {
+    return e.kind == xk_char() || e.kind == xk_rune()
+}
+
+// Whether the branches of a value reach a target through the char and rune literals they
+// yield, `c ? 'a' : 'b'` at an int8. Only the ground pass types a branch, and only a
+// char or a rune too wide for its place may keep the value's own type from the target
+func branch_lits_convert(tc: *TypeChecker, target: int64, value_id: int64, e: ExprNode, is_counted: bool) -> bool {
+    held: int64 = ground_value_ty(tc, value_id)
+    if held < 0 || !compat_scalar_narrow((*tc).ty, target, held) { return false }
+    for i in 0..branch_count((*tc).ast, e) {
+        tail: int64 = branch_tail_at((*tc).ast, e, i)
+        if tail >= 0 && !tail_converts(tc, target, tail, is_counted) { return false }
+    }
+    return true
+}
+
+func tail_converts(tc: *TypeChecker, target: int64, tail: int64, is_counted: bool) -> bool {
+    if literal_converts_counted(tc, target, tail, is_counted) { return true }
+    held: int64 = ground_value_ty(tc, tail)
+    return held >= 0 && compat((*tc).ty, target, held)
+}
+
+// The type the ground pass gave an expression, or -1 where it gave none
+func ground_value_ty(tc: *TypeChecker, id: int64) -> int64 {
+    if !(*tc).types_only { return -1 }
+    held: int64 = unwrap_or(map_get((*tc).ground_tys, id), -1)
+    if held < 0 || ty_get((*tc).ty, held).kind == tyk_unknown() { return -1 }
+    return held
+}
+
+/** Whether a value stands at a target by its type, or by what the char and rune literals
+ *  in it hold, which the fit walk ranges at the target
+ *  @params tc - The checker
+ *  @params target - The type of the place
+ *  @params actual - The value's type
+ *  @params value_id - The value
+ *  @returns {bool} - True when the value converts there */
+export func value_stands_at(tc: *TypeChecker, target: int64, actual: int64, value_id: int64) -> bool {
+    if compat((*tc).ty, target, actual) { return true }
+    return compat_scalar_narrow((*tc).ty, target, actual) && literal_takes(tc, target, value_id)
+}
+
+/** Whether one member of a value taken apart stands at the slot it lands in: by its type,
+ *  or by the char and rune literals written for it in a tuple literal, or in every
+ *  branch of an if or a match that yields one
+ *  @params tc - The checker
+ *  @params slot - The type of the slot
+ *  @params member_ty - The member's type
+ *  @params value_id - The value taken apart
+ *  @params arity - The number of slots
+ *  @params index - The member
+ *  @returns {bool} - True when the member converts there */
+export func member_stands_at(tc: *TypeChecker, slot: int64, member_ty: int64, value_id: int64, arity: int64, index: int64) -> bool {
+    if compat((*tc).ty, slot, member_ty) { return true }
+    return compat_scalar_narrow((*tc).ty, slot, member_ty) && written_member_converts(tc, slot, value_id, arity, index)
+}
+
+func written_member_converts(tc: *TypeChecker, slot: int64, value_id: int64, arity: int64, index: int64) -> bool {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, value_id)
+    if e.kind == xk_tuple() && e.b == arity { return member_converts(tc, slot, vec_get((*a).kids, e.a + index), false) }
+    if e.kind != xk_ifexpr() && e.kind != xk_match() { return false }
+    for i in 0..branch_count(a, e) {
+        tail: int64 = branch_tail_at(a, e, i)
+        if tail >= 0 && !written_member_converts(tc, slot, tail, arity, index) { return false }
+    }
+    return true
+}
+
+/** Whether a value a place accepted by its type before the place's type was known is a
+ *  char or a rune the place does not hold
+ *  @params tc - The checker
+ *  @params target - The type of the place
+ *  @params actual - The value's type
+ *  @params value_id - The value
+ *  @returns {bool} - True when storing the value there would drop bits of it */
+export func narrows_scalar_at(tc: *TypeChecker, target: int64, actual: int64, value_id: int64) -> bool {
+    return narrows_scalar((*tc).ty, target, actual) && !literal_takes(tc, target, value_id)
 }
 
 /** Whether a value handed to alloc converts into the pointee a binding's annotation
@@ -147,8 +235,9 @@ export func stray_member_msg(tc: *TypeChecker, member_id: int64, held: int64) ->
     sb_push(b, ty_src(t, member))
     sb_push(b, " where the literal holds ")
     sb_push(b, ty_src(t, held))
-    // Nothing converts a *void to the pointer the literal holds, so its note says what to write
-    if void_out_target(t, held, member) < 0 {
+    // Nothing converts a *void to the pointer the literal holds, and a char or a rune
+    // only by a cast, so their notes say what to write
+    if !narrows_scalar(t, held, member) && void_out_target(t, held, member) < 0 {
         sb_push(b, "; convert it to ")
         sb_push(b, ty_src(t, held))
     }
@@ -287,8 +376,8 @@ export func literal_ty_src(t: *TyArena, id: int64) -> string {
  *  @returns {string} - The sentence */
 export func branch_disagree_msg(tc: *TypeChecker, base: string, noun: string, declared: int64, held: int64, tail_ty: int64) -> string {
     t: *TyArena = (*tc).ty
-    void_out: int64 = void_out_target(t, held, tail_ty)
-    if void_out >= 0 { return base + void_out_note(tc, void_out) }
+    note: string = converted_note(tc, held, tail_ty)
+    if str_len(note) > 0 { return base + note }
     is_length: bool = compat_any_length(t, held, tail_ty)
     if !is_length && !compat_views_anywhere(t, held, tail_ty) { return base }
     b: *StringBuilder = alloc(sb_new())
@@ -335,15 +424,32 @@ export func mismatch_or_nested_view(tc: *TypeChecker, expected: int64, actual: i
     if compat_views_anywhere((*tc).ty, expected, actual) { return nested_view_msg() }
     if compat_any_length((*tc).ty, expected, actual) { return length_msg() }
     if compat_char_narrow((*tc).ty, expected, actual) { return char_narrow_msg(otherwise) }
-    mut void_out: int64 = void_out_target((*tc).ty, expected, actual)
-    if void_out < 0 && value_id >= 0 { void_out = written_void_out(tc, expected, value_id) }
-    if void_out >= 0 { return otherwise + void_out_note(tc, void_out) }
+    note: string = converted_note(tc, expected, actual)
+    if str_len(note) > 0 { return otherwise + note }
+    if value_id >= 0 {
+        want, have := written_apart(tc, expected, actual, value_id)
+        inner: string = converted_note(tc, want, have)
+        if str_len(inner) > 0 { return otherwise + inner }
+    }
     if compat_void_inside((*tc).ty, expected, actual) { return void_inside_msg(otherwise) }
     iface: string = iface_position_msg(tc, expected, actual)
     if str_len(iface) > 0 { return iface }
     if value_id >= 0 && lambda_for_func(tc, expected, value_id) { return otherwise + lambda_written_note(tc, expected, actual, value_id) }
     if value_id >= 0 { return otherwise + widened_try_note(tc, value_id) }
     return otherwise
+}
+
+/** The note for a pair of types only a written conversion joins, a *void and the pointer
+ *  it stands for, or a char or a rune and an integer that does not hold it
+ *  @params tc - The checker
+ *  @params want - The type the site expects
+ *  @params have - The value's type
+ *  @returns {string} - The clause that ends the site's own sentence, or "" for any
+ *  other pair */
+export func converted_note(tc: *TypeChecker, want: int64, have: int64) -> string {
+    void_out: int64 = void_out_target((*tc).ty, want, have)
+    if void_out >= 0 { return void_out_note(tc, void_out) }
+    return scalar_narrow_note((*tc).ty, want, have)
 }
 
 // Whether a lambda literal is met where a function type is expected
@@ -430,19 +536,34 @@ func type_takes_args(tc: *TypeChecker, name: string) -> bool {
     return false
 }
 
-// The pointer a *void written inside a value would have to become for the value to
-// stand where it is written: the value itself, what an alloc copies, or a member of a
-// literal, each converted where it stands. -1 when no such *void keeps the two apart
-func written_void_out(tc: *TypeChecker, expected: int64, value_id: int64) -> int64 {
+// The two types that meet where a value written inside another stands: what an alloc
+// copies, the member of a literal that does not convert, or the value itself, each
+// converted where it stands
+func written_apart(tc: *TypeChecker, expected: int64, actual: int64, value_id: int64) -> (int64, int64) {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, value_id)
     n: TyNode = ty_get((*tc).ty, expected)
     if e.kind == xk_call() && e.c == 1 && n.kind == tyk_ptr() && calls_alloc(a, e) {
-        return written_void_out(tc, n.a, vec_get((*a).kids, e.b))
+        operand: int64 = vec_get((*a).kids, e.b)
+        return written_apart(tc, n.a, written_member_ty(tc, operand), operand)
     }
     stray, held := stray_member(tc, expected, value_id)
-    if stray >= 0 { return void_out_target((*tc).ty, held, written_member_ty(tc, stray)) }
-    return void_out_target((*tc).ty, expected, written_member_ty(tc, value_id))
+    if stray >= 0 { return (held, written_member_ty(tc, stray)) }
+    own: int64 = written_member_ty(tc, value_id)
+    if ty_get((*tc).ty, own).kind == tyk_unknown() { return (expected, actual) }
+    return (expected, own)
+}
+
+// The note for a char or a rune met where an integer type does not hold them all, with
+// the cast that keeps the low bits, or "" when no such pair keeps two types apart
+func scalar_narrow_note(t: *TyArena, expected: int64, actual: int64) -> string {
+    want, have := scalar_narrow_pair(t, expected, actual)
+    if want < 0 { return "" }
+    spelled: string = ty_src(t, want)
+    if ty_get(t, have).kind == tyk_char() {
+        return "; a char holds 0 to 255 and " + spelled + " does not hold them all, so cast it, " + spelled + "(c), where the truncation is meant"
+    }
+    return "; a rune holds 0 to 1114111 (0x10FFFF) and " + spelled + " does not hold them all, so cast it, " + spelled + "(r), where the truncation is meant"
 }
 
 // A *void met against a pointer under a pointer, a slice, or a function type
