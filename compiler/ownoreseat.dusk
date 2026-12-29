@@ -15,14 +15,7 @@
 @import ownodiag
 @import ownoread
 @import ownomoved
-
-/** The walk state key of a member place taken out; no binding key starts with the
- *  mark, so a read or a release of a binding never meets one
- *  @params place - The place
- *  @returns {string} - Its key */
-export func owno_member_key(place: OwnPlace) -> string {
-    return "#" + own_place_text(place)
-}
+@import ownoslot
 
 /** Holds a member moved or freed out of storage a view reaches through a pointer,
  *  move((*r).b) or free((*r).b) with r a parameter or a view: the caller, or the owner the
@@ -39,7 +32,7 @@ export func owno_borrowed_move(f: *OwnoFlow, argument: int64) -> void {
     for i in 0..vec_len(place.steps) { if vec_get(place.steps, i).kind == pe_raw() { return } }
     if !owno_typed(ctx, argument) || !own_is_res((*env).ot, owno_ty(ctx, argument)) { return }
     if !is_view_root(ctx, argument) { return }
-    key: string = owno_member_key(place)
+    key: string = owno_slot_mark(f, argument, place)
     at: int64 = vec_get((*(*env).ast).exprs, argument).lo
     if !map_has((*f).state.moved, key) { map_put((*f).state.moved, key, owno_word(at, ow_move(), os_sure())) }
     map_put((*f).origins, key, argument)
@@ -77,15 +70,17 @@ func frame_only(m: OwnMode) -> bool {
 
 /** A store puts a value back into a member taken out, at the member itself or at a
  *  place that holds it, *r = ... for (*r).b, or (*o).inner = ... for (*(*o).inner).name,
- *  whose old storage the place no longer reaches
+ *  whose old storage the place no longer reaches. A store at a computed index puts one
+ *  back into the marks it was tied to where its place was found
  *  @params f - The walk
  *  @params target - The written place
  *  @returns {void} - Clears the moved marks the store covers */
 export func owno_reseat(f: *OwnoFlow, target: int64) -> void {
+    if owno_slot_close(f, target) { return }
     env: *OwnModeEnv = (*(*f).ctx).env
     ok, place := own_env_place(env, target)
     if !ok { return }
-    text: string = owno_member_key(place)
+    text: string = "#" + own_place_text(place)
     keys: *Vector<string> = moved_members(f)
     for i in 0..vec_len(keys) {
         key: string = vec_get(keys, i)
@@ -141,8 +136,8 @@ export func owno_check_reseated(f: *OwnoFlow, at: int64, is_end: bool) -> void {
         key: string = vec_get(keys, i)
         argument: int64 = unwrap_or(map_get((*f).origins, key), -1)
         if argument >= 0 && !is_handle_taken(f, argument) {
-            report_unreseated(f, argument, exit_text(ctx, argument, at, is_end))
-            map_remove((*f).origins, key)
+            report_unreseated(f, key, argument, exit_text(ctx, argument, at, is_end))
+            settle(f, argument)
         }
     }
 }
@@ -164,17 +159,26 @@ func exit_text(ctx: *OwnoCtx, argument: int64, at: int64, is_end: bool) -> strin
     return "it can return at " + owno_line((*ctx).files, lo, at)
 }
 
-func report_unreseated(f: *OwnoFlow, argument: int64, exit: string) -> void {
+// One take may leave a mark for each path its index took, and is reported once
+func settle(f: *OwnoFlow, argument: int64) -> void {
+    keys: *Vector<string> = moved_members(f)
+    for i in 0..vec_len(keys) {
+        if unwrap_or(map_get((*f).origins, vec_get(keys, i)), -1) == argument { map_remove((*f).origins, vec_get(keys, i)) }
+    }
+}
+
+func report_unreseated(f: *OwnoFlow, mark: string, argument: int64, exit: string) -> void {
     ctx: *OwnoCtx = (*f).ctx
     text: string = owno_src(ctx, argument)
     root_id: int64 = owno_root_ident(ctx, argument)
     root: string = owno_src(ctx, root_id)
     mut act: string = f"moving {text} takes a member out of"
-    mut fix: string = f"store a new value into {text} before then, or leave the member in place"
-    if is_freed(f, argument) {
+    mut kept: string = "leave the member in place"
+    if is_freed(f, mark) {
         act = f"freeing {text} releases a member of"
-        fix = f"store a new value into {text} before then, or leave the member for the owner to release"
+        kept = "leave the member for the owner to release"
     }
+    fix: string = f"{put_back_text(mark, text)}, or {kept}"
     // Reads the declared mode: the summary's mode here joins every value assigned to the names it reads before it
     m: OwnMode = own_tree_whole(owno_mode(ctx, root_id))
     if frame_only(m) {
@@ -186,11 +190,16 @@ func report_unreseated(f: *OwnoFlow, argument: int64, exit: string) -> void {
 }
 
 // Whether the member was taken out by a free rather than a move
-func is_freed(f: *OwnoFlow, argument: int64) -> bool {
-    ok, place := own_env_place((*(*f).ctx).env, argument)
-    if !ok { return false }
-    word: int64 = unwrap_or(map_get((*f).state.moved, owno_member_key(place)), 0)
+func is_freed(f: *OwnoFlow, mark: string) -> bool {
+    word: int64 = unwrap_or(map_get((*f).state.moved, mark), 0)
     return word != 0 && owno_word_how(word) == ow_free()
+}
+
+// How a store puts a value back into the taken place, by what its index is
+func put_back_text(mark: string, text: string) -> string {
+    if str_eq(owno_slot_reason(mark), "unnamed") { return f"bind the index of {text} to a name and store a new value through that name before then" }
+    if str_eq(owno_slot_reason(mark), "changed") { return f"store a new value into {text} before anything its index reads may change" }
+    return f"store a new value into {text} before then"
 }
 
 /** Ends the put back a view owes when the view takes another value: no store through
@@ -205,8 +214,8 @@ export func owno_member_reassigned(f: *OwnoFlow, mark: string, key: string, at: 
     if argument < 0 || (*f).state.is_dead { return }
     ctx: *OwnoCtx = (*f).ctx
     lo: int64 = vec_get((*(*(*ctx).env).ast).exprs, argument).lo
-    report_unreseated(f, argument, f"'{owno_name(key)}' is given another value at {owno_line((*ctx).files, lo, at)}")
-    map_remove((*f).origins, mark)
+    report_unreseated(f, mark, argument, f"'{owno_name(key)}' is given another value at {owno_line((*ctx).files, lo, at)}")
+    settle(f, argument)
 }
 
 // A view's derivation without the view's own name, for naming what it reads
@@ -234,8 +243,8 @@ export func owno_member_scope_end(f: *OwnoFlow, key: string, at: int64) -> void 
         mark: string = vec_get(keys, i)
         argument: int64 = unwrap_or(map_get((*f).origins, mark), -1)
         if argument >= 0 && !(*f).state.is_dead {
-            report_unreseated(f, argument, scope_text(ctx, argument, key, at))
-            map_remove((*f).origins, mark)
+            report_unreseated(f, mark, argument, scope_text(ctx, argument, key, at))
+            settle(f, argument)
         }
         map_remove((*f).state.moved, mark)
     }

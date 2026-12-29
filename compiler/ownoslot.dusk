@@ -1,0 +1,352 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownroot
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumidentity
+@import ownodiag
+@import ownostate
+@import ownoflowdata
+@import ownomoved
+
+/** Which element a place taken out by a computed index names, and which store puts a
+ *  value back into it. The mark of such a place carries a name for each computed index
+ *  after a tab: the index's own form, over literals, bindings, members, elements, and
+ *  arithmetic, then what it reads on lines of its own, "=" and a binding, "." and a
+ *  member, "[]" for an element or a pointee read as a value, "*" for storage another name
+ *  may lead to, a pointee or an element, since a slice shares its array's. A store puts a
+ *  value back when it writes the same place by the same names, and nothing they read may
+ *  have changed since the take. A mark whose index may have changed carries "~" and the
+ *  place taken, one whose index has no name "!" and that place, and neither is put back by
+ *  a store at a computed index. A store finds its place before its value runs, so the
+ *  marks it covers there, and those its value leaves while the index holds, carry "@" and
+ *  the store, which clears them when it writes. */
+
+func open_store() -> string { return "__mvdput" }
+
+func outer_store(target: int64) -> string { return "__mvdput$@" + int_to_string(target) }
+
+func lost_key(target: int64) -> string { return "__mvdlost$@" + int_to_string(target) }
+
+/** The state key of the mark of a member place taken out
+ *  @params f - The walk
+ *  @params id - The place's expression
+ *  @params place - The place
+ *  @returns {string} - Its key; no binding key starts with the "#" it does */
+export func owno_slot_mark(f: *OwnoFlow, id: int64, place: OwnPlace) -> string {
+    text: string = "#" + own_place_text(place)
+    names: string = names_of((*f).ctx, id)
+    if str_len(names) == 0 { return text }
+    if str_eq(names, "!") { return text + "\t!" + int_to_string(id) }
+    mut store: int64 = unwrap_or(map_get((*f).origins, open_store()), -1)
+    while store >= 0 {
+        if !map_has((*f).origins, lost_key(store)) && is_covered(f, store, text, names) { return text + "\t@" + int_to_string(store) }
+        store = unwrap_or(map_get((*f).origins, outer_store(store)), -1)
+    }
+    return text + names
+}
+
+// Whether a store writes a taken place, or one that holds it, by the same index names
+func is_covered(f: *OwnoFlow, store: int64, text: string, names: string) -> bool {
+    written: string = names_of((*f).ctx, store)
+    if str_len(written) == 0 || str_eq(written, "!") { return false }
+    ok, place := own_env_place((*(*f).ctx).env, store)
+    if !ok { return false }
+    above: string = "#" + own_place_text(place)
+    if !str_eq(text, above) && !starts_with(text, above + ".") && !starts_with(text, above + "[") { return false }
+    return str_eq(names, written) || starts_with(names, written + "\t")
+}
+
+/** Opens a store at a place whose address was just found: the marks it will put a value
+ *  back into are tied to it, whatever its value changes after
+ *  @params f - The walk
+ *  @params target - The written place
+ *  @returns {void} - Updates the state */
+export func owno_slot_open(f: *OwnoFlow, target: int64) -> void {
+    names: string = names_of((*f).ctx, target)
+    if str_len(names) == 0 || str_eq(names, "!") { return }
+    origins: *Map<string, int64> = (*f).origins
+    tie: string = "\t@" + int_to_string(target)
+    marks: *Vector<string> = marked(f)
+    for i in 0..vec_len(marks) {
+        mark: string = vec_get(marks, i)
+        // A mark a turn that never reached the store left is not this turn's
+        if ends_with(mark, tie) { rename(f, mark, aged(f, mark)) }
+        else if is_covered(f, target, text_of(mark), names_in(mark)) { rename(f, mark, text_of(mark) + tie) }
+    }
+    vec_free(marks)
+    free(marks)
+    map_put(origins, outer_store(target), unwrap_or(map_get(origins, open_store()), -1))
+    map_put(origins, open_store(), target)
+    map_remove(origins, lost_key(target))
+}
+
+/** Closes a store: the marks tied to it have a value again
+ *  @params f - The walk
+ *  @params target - The written place
+ *  @returns {bool} - Whether the place has a computed index, so it clears no other mark */
+export func owno_slot_close(f: *OwnoFlow, target: int64) -> bool {
+    origins: *Map<string, int64> = (*f).origins
+    tie: string = "\t@" + int_to_string(target)
+    marks: *Vector<string> = marked(f)
+    for i in 0..vec_len(marks) {
+        if ends_with(vec_get(marks, i), tie) { map_remove((*f).state.moved, vec_get(marks, i)) }
+    }
+    vec_free(marks)
+    free(marks)
+    if unwrap_or(map_get(origins, open_store()), -1) == target {
+        map_put(origins, open_store(), unwrap_or(map_get(origins, outer_store(target)), -1))
+    }
+    return str_len(names_of((*f).ctx, target)) > 0
+}
+
+/** Leaves the marks whose index reads a binding unnamed: it was given a new value
+ *  @params f - The walk
+ *  @params key - The binding
+ *  @returns {void} - Updates the state */
+export func owno_slot_rebound(f: *OwnoFlow, key: string) -> void {
+    if str_len(key) > 0 { changed(f, "=" + key, "") }
+}
+
+/** Leaves the marks unnamed whose index may read a place just written
+ *  @params f - The walk
+ *  @params target - The place written
+ *  @returns {void} - Updates the state */
+export func owno_slot_stored(f: *OwnoFlow, target: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, target)
+    key: string = unwrap_or(map_get((*(*ctx).env).idents, owno_root_ident(ctx, target)), "")
+    if own_expr_shape(e.kind) == xs_ident() { owno_slot_rebound(f, key); return }
+    // A value with members of its own may hold any member the index reads
+    mut part: string = "[]"
+    if own_expr_shape(e.kind) == xs_field() { part = "." + ast_name((*(*ctx).env).ast, e.b) }
+    if has_members(ctx, owno_ty(ctx, target)) { part = "" }
+    if str_len(key) == 0 || is_shared(ctx, target) { changed(f, "*", part) }
+    if str_len(key) > 0 { changed(f, "=" + key, part) }
+}
+
+/** Leaves the marks unnamed whose index may read what a call writes. A call handed only
+ *  numbers, truth values, characters, and strings reaches no storage an index reads, any
+ *  other may write a pointee or an element, and a method its receiver
+ *  @params f - The walk
+ *  @params id - The call
+ *  @returns {void} - Updates the state */
+export func owno_slot_called(f: *OwnoFlow, id: int64) -> void {
+    ctx: *OwnoCtx = (*f).ctx
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    name: string = own_callee_name(env, id)
+    base: string = own_sum_builtin_name((*ctx).node.builtin_names, name)
+    if str_eq(base, "move") || str_eq(base, "alloc") || str_eq(base, "free") || str_eq(base, "debug_free") { return }
+    mut is_plain_call: bool = str_len(name) > 0 && !starts_with(name, "fnvalue#")
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, id, i)
+        if argument >= 0 && !is_plain(ctx, owno_ty(ctx, argument)) { is_plain_call = false }
+    }
+    if !is_plain_call { owno_slot_waited(f) }
+    callee: ExprNode = vec_get((*(*env).ast).exprs, e.a)
+    if own_expr_shape(callee.kind) != xs_field() || own_arg_for_param(env, id, 0) != callee.a { return }
+    owno_slot_rebound(f, unwrap_or(map_get((*env).idents, owno_root_ident(ctx, callee.a)), ""))
+}
+
+/** Leaves the marks unnamed whose index reads a pointee or an element: another body, or
+ *  another task, may have written there
+ *  @params f - The walk
+ *  @returns {void} - Updates the state */
+export func owno_slot_waited(f: *OwnoFlow) -> void { changed(f, "*", "") }
+
+/** Why no store at a computed index puts a value back into a taken place
+ *  @params mark - The mark's state key
+ *  @returns {string} - "changed" when what its index reads may have changed, "unnamed"
+ *    when the index has no name, "" when a store there does */
+export func owno_slot_reason(mark: string) -> string {
+    if str_contains(mark, "\t~") { return "changed" }
+    if str_contains(mark, "\t!") { return "unnamed" }
+    return ""
+}
+
+// Something an index may read was written: what says which storage, a binding's own or
+// any another name may lead to, and part which member of it, "" for any
+func changed(f: *OwnoFlow, what: string, part: string) -> void {
+    origins: *Map<string, int64> = (*f).origins
+    mut store: int64 = unwrap_or(map_get(origins, open_store()), -1)
+    while store >= 0 {
+        if is_reading(names_of((*f).ctx, store), what, part) { map_put(origins, lost_key(store), 1) }
+        store = unwrap_or(map_get(origins, outer_store(store)), -1)
+    }
+    if !owno_member_any(f) { return }
+    marks: *Vector<string> = marked(f)
+    for i in 0..vec_len(marks) {
+        mark: string = vec_get(marks, i)
+        if is_reading(names_in(mark), what, part) { rename(f, mark, aged(f, mark)) }
+    }
+    vec_free(marks)
+    free(marks)
+}
+
+func is_reading(names: string, what: string, part: string) -> bool {
+    if !str_contains(names, "\n" + what + "\n") { return false }
+    return str_len(part) == 0 || str_contains(names, "\n" + part + "\n")
+}
+
+// The marked places with a computed index
+func marked(f: *OwnoFlow) -> *Vector<string> {
+    out: *Vector<string> = alloc(vec_new())
+    moved: *Map<string, int64> = (*f).state.moved
+    for i in 0..map_len(moved) {
+        key: string = map_key_at(moved, i)
+        if starts_with(key, "#") && str_contains(key, "\t") { vec_push(out, key) }
+    }
+    return out
+}
+
+func text_of(mark: string) -> string { return substring(mark, 0, str_find(mark, "\t")) }
+
+func names_in(mark: string) -> string { return substring(mark, str_find(mark, "\t"), str_len(mark)) }
+
+func aged(f: *OwnoFlow, mark: string) -> string {
+    return text_of(mark) + "\t~" + int_to_string(owno_member_place_of(f, mark))
+}
+
+func rename(f: *OwnoFlow, mark: string, to: string) -> void {
+    if str_eq(mark, to) { return }
+    moved: *Map<string, int64> = (*f).state.moved
+    word: int64 = unwrap_or(map_get(moved, mark), 0)
+    map_remove(moved, mark)
+    map_put(moved, to, word)
+    owno_member_place_set(f, to, owno_member_place_of(f, mark))
+    match map_get((*f).origins, mark) {
+        Some(owed) => { map_put((*f).origins, to, owed) }
+        None => {}
+    }
+}
+
+// The names of a place's computed indexes from its root out, each after a tab: "" for a
+// place with none, "!" when one has no name
+func names_of(ctx: *OwnoCtx, id: int64) -> string {
+    if id < 0 { return "" }
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_field() { return names_of(ctx, e.a) }
+    if s == xs_unary() && e.a == uop_deref() { return names_of(ctx, e.b) }
+    if s != xs_index() { return "" }
+    below: string = names_of(ctx, e.a)
+    if str_eq(below, "!") || vec_get((*(*(*ctx).env).ast).exprs, e.b).kind == xk_int() { return below }
+    reads: *Vector<string> = alloc(vec_new())
+    form: string = form_of(ctx, e.b, reads, true, 0)
+    mut out: string = "!"
+    if str_len(form) > 0 {
+        out = below + "\t?" + form + "\n"
+        for i in 0..vec_len(reads) { out = out + vec_get(reads, i) + "\n" }
+    }
+    vec_free(reads)
+    free(reads)
+    return out
+}
+
+// The form of an index and what it reads, "" for one a call, a step, or a branch makes.
+// is_value is set where the place itself is read, not only passed on the way to a member
+func form_of(ctx: *OwnoCtx, id: int64, reads: *Vector<string>, is_value: bool, depth: int64) -> string {
+    if id < 0 || depth > 12 { return "" }
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if e.kind == xk_int() { return owno_src(ctx, id) }
+    if s == xs_ident() {
+        key: string = unwrap_or(map_get((*env).idents, id), "")
+        if str_len(key) > 0 { note(reads, "=" + key) }
+        return key
+    }
+    if s == xs_binary() {
+        left: string = form_of(ctx, e.b, reads, true, depth + 1)
+        right: string = form_of(ctx, e.c, reads, true, depth + 1)
+        if str_len(left) == 0 || str_len(right) == 0 { return "" }
+        return "(" + left + " " + int_to_string(e.a) + " " + right + ")"
+    }
+    if s == xs_field() { return step_form(ctx, form_of(ctx, e.a, reads, false, depth + 1), e.a, "." + ast_name((*env).ast, e.b), reads) }
+    if s == xs_index() {
+        at: string = form_of(ctx, e.b, reads, true, depth + 1)
+        if str_len(at) == 0 { return "" }
+        note(reads, "[]")
+        note(reads, "*")
+        return step_form(ctx, form_of(ctx, e.a, reads, false, depth + 1), e.a, "[" + at + "]", reads)
+    }
+    if s == xs_unary() {
+        inner: string = form_of(ctx, e.b, reads, e.a != uop_deref(), depth + 1)
+        if str_len(inner) == 0 { return "" }
+        if e.a != uop_deref() { return "-" + int_to_string(e.a) + "(" + inner + ")" }
+        note(reads, "*")
+        if is_value { note(reads, "[]") }
+        return "(*" + inner + ")"
+    }
+    if s == xs_call() && is_cast(ctx, id, e) {
+        cast: string = form_of(ctx, own_arg_for_param(env, id, 0), reads, true, depth + 1)
+        if str_len(cast) == 0 { return "" }
+        return own_callee_name(env, id) + "(" + cast + ")"
+    }
+    return ""
+}
+
+// A member or an element read off a base, through the base when it is a pointer or a slice
+func step_form(ctx: *OwnoCtx, base: string, from: int64, step: string, reads: *Vector<string>) -> string {
+    if str_len(base) == 0 { return "" }
+    if starts_with(step, ".") { note(reads, step) }
+    // A slice carries its own length, read off the binding that holds it
+    is_length: bool = str_eq(step, ".len") && owno_ty(ctx, from) >= 0 && ty_get((*(*(*ctx).env).ot).ty, owno_ty(ctx, from)).kind == tyk_slice()
+    if !is_length && is_handle(ctx, from) { note(reads, "*") }
+    return base + step
+}
+
+func note(reads: *Vector<string>, read: string) -> void {
+    if !vec_contains(reads, read) { vec_push(reads, read) }
+}
+
+// Whether a place lies in storage another name may lead to: behind a pointer, or in a
+// buffer a slice may share
+func is_shared(ctx: *OwnoCtx, id: int64) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() { return false }
+    if s == xs_field() { return is_handle(ctx, e.a) || is_shared(ctx, e.a) }
+    return true
+}
+
+// Whether a value is a pointer or a slice, or one the walk has no type for
+func is_handle(ctx: *OwnoCtx, id: int64) -> bool {
+    ty: int64 = owno_ty(ctx, id)
+    if ty < 0 { return true }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, ty).kind
+    return kind == tyk_ptr() || kind == tyk_rawptr() || kind == tyk_slice()
+}
+
+func has_members(ctx: *OwnoCtx, ty: int64) -> bool {
+    if is_plain(ctx, ty) { return false }
+    if ty < 0 { return true }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, ty).kind
+    return kind != tyk_ptr() && kind != tyk_rawptr() && kind != tyk_slice() && kind != tyk_func()
+}
+
+// A number, a truth value, a character, or a string, which leads to no storage
+func is_plain(ctx: *OwnoCtx, ty: int64) -> bool {
+    if ty < 0 { return false }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, ty).kind
+    return kind == tyk_int() || kind == tyk_float() || kind == tyk_bool() || kind == tyk_char() || kind == tyk_rune() || kind == tyk_str()
+}
+
+// A conversion of one number to another width, which runs no body
+func is_cast(ctx: *OwnoCtx, id: int64, e: ExprNode) -> bool {
+    name: string = own_callee_name((*ctx).env, id)
+    if e.c != 1 || !is_plain(ctx, owno_ty(ctx, id)) { return false }
+    for width in ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64"] {
+        if str_eq(name, width) { return true }
+    }
+    return false
+}
