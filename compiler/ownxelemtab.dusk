@@ -17,6 +17,7 @@
 @import ownxrelhit
 @import ownxrelsrc
 @import ownxelem
+@import ownxelemnew
 
 /** The element table of a body, built once the element rule needs it. "all" lists the
  *  containers; "k:" and a container's name its handle kind; "o:" marks one that may hold
@@ -152,7 +153,7 @@ func note_stored(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: stri
     s: int64 = own_expr_shape(e.kind)
     is_place: bool = !str_eq(ownx_place_path(ctx, value), "?")
     // A handle read out of the container stored back into it is a second index of it
-    is_element: bool = can_double && str_len(ownx_type_handle(ctx, owno_ty(ctx, value), memo)) > 0 && !is_fresh(ctx, value, memo)
+    is_element: bool = can_double && str_len(ownx_type_handle(ctx, owno_ty(ctx, value), memo)) > 0
     if s == xs_index() || (is_place && ownx_elem_is_container(ctx, value)) {
         link_containers(ctx, elems, name, value, is_element)
         link_elements(ctx, elems, name, value, is_element)
@@ -162,12 +163,14 @@ func note_stored(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: stri
     places: *Vector<int64> = ownx_rel_outer_places(ctx, value)
     for i in 0..vec_len(places) {
         place: int64 = vec_get(places, i)
-        if ownx_elem_is_container(ctx, place) { link_containers(ctx, elems, name, place, is_element) }
-        else { note_held(ctx, elems, name, place, memo, "?", is_element) }
+        // A place read for a number, or for a call that makes a new handle, brings none
+        is_brought: bool = is_element && !ownx_elem_leads_nowhere(ctx, value, place, memo)
+        if ownx_elem_is_container(ctx, place) { link_containers(ctx, elems, name, place, is_brought) }
+        else { note_held(ctx, elems, name, place, memo, "?", is_brought) }
     }
     vec_free(places)
     free(places)
-    if has_outside_call(ctx, value) { open(elems, name) }
+    if ownx_elem_has_outside_call(ctx, value) { open(elems, name) }
 }
 
 // A handle stored into the container, the index it was stored at, and the container it
@@ -181,19 +184,6 @@ func note_held(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, name: string
     vec_free(held)
     free(held)
     link_elements(ctx, elems, name, place, is_element)
-}
-
-// A library call handed no value that may hold a handle makes a new one, so it is no
-// element of a container it reads, as atomic_new(vec_len(vs)) is not
-func is_fresh(ctx: *OwnoCtx, value: int64, memo: *Map<int64, string>) -> bool {
-    env: *OwnModeEnv = (*ctx).env
-    e: ExprNode = vec_get((*(*env).ast).exprs, value)
-    if own_expr_shape(e.kind) != xs_call() || !ownx_elem_is_library(ctx, value) { return false }
-    for i in 0..e.c + 1 {
-        argument: int64 = own_arg_for_param(env, value, i)
-        if argument >= 0 && str_len(ownx_type_handle(ctx, owno_ty(ctx, argument), memo)) > 0 { return false }
-    }
-    return true
 }
 
 // The handle places a value holds outside any buffer: a place's own, or those of each
@@ -226,29 +216,6 @@ func held_at(ctx: *OwnoCtx, key: string, path: string, ty: int64, memo: *Map<int
     free(held)
 }
 
-// Whether a value runs a call outside the library, which may hand back a handle the body
-// cannot name
-func has_outside_call(ctx: *OwnoCtx, value: int64) -> bool {
-    module: *Ast = (*(*ctx).env).ast
-    events: *Vector<OwnSumEvent> = own_sum_node_events(module, (*ctx).node)
-    mut k: int64 = ownx_rel_enter_at(ctx, value)
-    if k < 0 { return true }
-    mut depth: int64 = 0
-    while k < vec_len(events) {
-        event: OwnSumEvent = vec_get(events, k)
-        k++
-        if event.kind == ev_leave_expr() {
-            depth--
-            if event.id == value || depth <= 0 { return false }
-            continue
-        }
-        if event.kind != ev_enter_expr() { continue }
-        depth++
-        if own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() && !ownx_elem_is_library(ctx, event.id) { return true }
-    }
-    return false
-}
-
 // A call handed a container and a handle may store the handle there; one outside the
 // library may store anything, and a handle it is handed may end up anywhere
 func note_calls(ctx: *OwnoCtx, body: OwnxRelBody, elems: *Map<string, *Vector<string>>, memo: *Map<int64, string>) -> void {
@@ -265,9 +232,11 @@ func note_call(ctx: *OwnoCtx, elems: *Map<string, *Vector<string>>, call: int64,
     }
     is_library: bool = ownx_elem_is_library(ctx, call)
     is_reader: bool = ownx_elem_is_reader(ctx, call)
+    // A push the next statement takes off again leaves each handle at one index
+    is_kept: bool = !ownx_elem_is_taken_off(ctx, call)
     for j in 0..vec_len(arguments) {
         held: *Vector<string> = ownx_elem_containers_in(ctx, vec_get(arguments, j))
-        is_target: bool = ownx_elem_is_container(ctx, vec_get(arguments, j))
+        is_target: bool = is_kept && ownx_elem_is_container(ctx, vec_get(arguments, j))
         for k in 0..vec_len(held) {
             name: string = vec_get(held, k)
             if !is_library { open(elems, name) }

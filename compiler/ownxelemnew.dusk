@@ -1,0 +1,238 @@
+@paradigm procedural
+
+@import std.string
+@import std.vector
+@import std.map
+@import std.functional.maybe
+@import ast
+@import ty
+@import ownclass
+@import ownmode
+@import owncall
+@import ownsumdata
+@import ownsumwalk
+@import ownodiag
+@import ownoexit
+@import ownxhandle
+@import ownxrelplace
+@import ownxrelhit
+@import ownxrelsrc
+@import ownxelem
+
+/** Which values stored into a container are no element of it. A program holds no value
+ *  outside its functions, so a call hands back what its operands lead to or something
+ *  new. An operand that is a number, a truth value, or a text leads to no handle, unless
+ *  it is a member of a handle itself, as a directory stream's h is. A function that may
+ *  read a handle it is given hands back a new one when every return of it does, and it
+ *  is given nothing it could keep the new one in. */
+
+// The hidden key a body's summary keeps when every value it returns is a new handle
+func new_key(name: string) -> string { return "#new@" + name }
+
+/** Whether a place written inside a value leads nowhere into it: it is read only for a
+ *  number, a truth value, or a text, or handed to a function that hands back a new
+ *  handle, as vs is in atomic_new(vec_len(vs))
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @params place - The place, inside it
+ *  @params memo - Kinds already found, by type
+ *  @returns {bool} - true for such a place, false when the check cannot tell */
+export func ownx_elem_leads_nowhere(ctx: *OwnoCtx, value: int64, place: int64, memo: *Map<int64, string>) -> bool {
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
+    from: int64 = ownx_rel_enter_at(ctx, value)
+    to: int64 = ownx_rel_enter_at(ctx, place)
+    if from < 0 || to < from { return false }
+    around: *Vector<int64> = alloc(vec_new())
+    for k in from..to {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_enter_expr() { vec_push(around, event.id) }
+        if event.kind == ev_leave_expr() && vec_len(around) > 0 { vec_pop(around) }
+    }
+    mut is_cut: bool = false
+    mut is_part: bool = false
+    for i in 0..vec_len(around) {
+        id: int64 = vec_get(around, i)
+        if is_handle_part(ctx, id, memo) { is_part = true }
+        if is_plain(ctx, owno_ty(ctx, id)) || is_new_call(ctx, id) { is_cut = true }
+    }
+    vec_free(around)
+    free(around)
+    return is_cut && !is_part
+}
+
+// A number, a truth value, a character, or a text, which no handle can be read out of
+func is_plain(ctx: *OwnoCtx, ty: int64) -> bool {
+    if ty < 0 { return false }
+    kind: int64 = ty_get((*(*(*ctx).env).ot).ty, ty).kind
+    return kind == tyk_int() || kind == tyk_float() || kind == tyk_bool() || kind == tyk_char() || kind == tyk_rune() || kind == tyk_str()
+}
+
+// The kind of handle a type is itself, "" for one that only holds handles or holds none
+func handle_kind(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> string {
+    if ty < 0 { return "" }
+    held: *Vector<OwnxRelPlace> = ownx_handle_places(ctx, ty, memo)
+    mut out: string = ""
+    for i in 0..vec_len(held) {
+        place: OwnxRelPlace = vec_get(held, i)
+        if str_len(place.path) == 0 && !place.is_element { out = place.kind }
+    }
+    vec_free(held)
+    free(held)
+    return out
+}
+
+// A member read off a handle, whatever its type, names what the handle names
+func is_handle_part(ctx: *OwnoCtx, id: int64, memo: *Map<int64, string>) -> bool {
+    e: ExprNode = vec_get((*(*(*ctx).env).ast).exprs, id)
+    return own_expr_shape(e.kind) == xs_field() && str_len(handle_kind(ctx, owno_ty(ctx, e.a), memo)) > 0
+}
+
+// A call by name of a function whose summary says it returns a new handle
+func is_new_call(ctx: *OwnoCtx, id: int64) -> bool {
+    if own_expr_shape(vec_get((*(*(*ctx).env).ast).exprs, id).kind) != xs_call() { return false }
+    name: string = own_callee_name((*ctx).env, id)
+    return is_named(name) && map_has((*ctx).releases, new_key(name))
+}
+
+func is_named(name: string) -> bool {
+    return str_len(name) > 0 && !str_contains(name, "#")
+}
+
+/** Notes a body every return of which hands back a new handle, for the callers that
+ *  store what it returns: each parameter that may hold a handle is one handle by value,
+ *  which nothing can be kept in, and each value returned is a call that is handed no
+ *  handle, or that returns a new one itself
+ *  @params ctx - The body, its callees noted before it
+ *  @params node - Its summary node
+ *  @params events - Its walk events
+ *  @params memo - Kinds already found, by type
+ *  @returns {void} - Adds the key to the release summaries */
+export func ownx_elem_note_new(ctx: *OwnoCtx, node: OwnSumNode, events: *Vector<OwnSumEvent>, memo: *Map<int64, string>) -> void {
+    if node.lambda_id >= 0 || node.result < 0 || str_len(ownx_type_handle(ctx, node.result, memo)) == 0 { return }
+    for i in 0..vec_len(node.types) {
+        if !keeps_nothing(ctx, vec_get(node.types, i), memo) { return }
+    }
+    mut lambdas: int64 = 0
+    mut returns: int64 = 0
+    for k in 0..vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_enter_lambda() { lambdas++ }
+        if event.kind == ev_leave_lambda() { lambdas-- }
+        if lambdas > 0 || event.kind != ev_leave_stmt() { continue }
+        statement: StmtNode = vec_get((*(*(*ctx).env).ast).stmts, event.id)
+        if statement.kind != sk_return() { continue }
+        if !is_made(ctx, statement.a, memo, 0) { return }
+        returns++
+    }
+    if returns > 0 { map_put((*ctx).releases, new_key(node.name), alloc(vec_new())) }
+}
+
+// A parameter no handle can be stored into: one that holds none, or one handle by value,
+// but a channel, which a handle can be sent on
+func keeps_nothing(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> bool {
+    if holds_none(ctx, ty, memo) { return true }
+    kind: string = handle_kind(ctx, ty, memo)
+    return str_len(kind) > 0 && !str_eq(kind, "channel")
+}
+
+func holds_none(ctx: *OwnoCtx, ty: int64, memo: *Map<int64, string>) -> bool {
+    return ty >= 0 && str_len(ownx_type_handle(ctx, ty, memo)) == 0 && str_len(ownx_handle_in(ctx, ty)) == 0
+}
+
+// A value a call makes, or a binding given one such value and nothing else
+func is_made(ctx: *OwnoCtx, value: int64, memo: *Map<int64, string>, depth: int64) -> bool {
+    if value < 0 || depth > 4 { return false }
+    env: *OwnModeEnv = (*ctx).env
+    e: ExprNode = vec_get((*(*env).ast).exprs, value)
+    s: int64 = own_expr_shape(e.kind)
+    if s == xs_ident() {
+        body: OwnxRelBody = ownx_rel_body(ctx)
+        key: string = unwrap_or(map_get((*env).idents, value), "")
+        match map_get(body.values, key) {
+            Some(values) => { return vec_len(values) == 1 && !map_has(body.stores, key) && is_made(ctx, vec_get(values, 0), memo, depth + 1) }
+            None => { return false }
+        }
+    }
+    if s != xs_call() || !is_named(own_callee_name(env, value)) { return false }
+    if is_new_call(ctx, value) { return true }
+    for i in 0..e.c + 1 {
+        argument: int64 = own_arg_for_param(env, value, i)
+        if argument < 0 { continue }
+        if !holds_none(ctx, owno_ty(ctx, argument), memo) || reads_part(ctx, argument, memo) { return false }
+    }
+    return true
+}
+
+// Whether a value reads a member off a handle anywhere inside it
+func reads_part(ctx: *OwnoCtx, value: int64, memo: *Map<int64, string>) -> bool {
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*(*ctx).env).ast, (*ctx).node)
+    mut k: int64 = ownx_rel_enter_at(ctx, value)
+    if k < 0 { return true }
+    while k < vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        if event.kind == ev_enter_expr() && is_handle_part(ctx, event.id, memo) { return true }
+        if event.kind == ev_leave_expr() && event.id == value { return false }
+        k++
+    }
+    return true
+}
+
+/** Whether a vec_push's element is taken off again before anything reads it: the next
+ *  statement of the block is a vec_pop of the same vector
+ *  @params ctx - The body under judgment
+ *  @params call - The vec_push
+ *  @returns {bool} - true for such a push */
+export func ownx_elem_is_taken_off(ctx: *OwnoCtx, call: int64) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    if !is_vector_call(ctx, call, "vec_push") || ownx_elem_has_outside_call(ctx, call) { return false }
+    events: *Vector<OwnSumEvent> = own_sum_node_events((*env).ast, (*ctx).node)
+    mut k: int64 = ownx_rel_enter_at(ctx, call)
+    if k < 1 { return false }
+    pushed: OwnSumEvent = vec_get(events, k - 1)
+    if pushed.kind != ev_enter_stmt() || vec_get((*(*env).ast).stmts, pushed.id).kind != sk_expr() { return false }
+    while k < vec_len(events) && !(vec_get(events, k).kind == ev_leave_stmt() && vec_get(events, k).id == pushed.id) { k++ }
+    if k + 1 >= vec_len(events) || vec_get(events, k + 1).kind != ev_enter_stmt() { return false }
+    after: StmtNode = vec_get((*(*env).ast).stmts, vec_get(events, k + 1).id)
+    if after.kind != sk_expr() || !is_vector_call(ctx, after.a, "vec_pop") { return false }
+    return is_same_place(ctx, own_arg_for_param(env, call, 0), own_arg_for_param(env, after.a, 0))
+}
+
+func is_vector_call(ctx: *OwnoCtx, call: int64, name: string) -> bool {
+    env: *OwnModeEnv = (*ctx).env
+    if own_expr_shape(vec_get((*(*env).ast).exprs, call).kind) != xs_call() { return false }
+    return str_eq(owno_bare_name(own_callee_name(env, call)), name) && ownx_elem_is_library(ctx, call)
+}
+
+func is_same_place(ctx: *OwnoCtx, a: int64, b: int64) -> bool {
+    if a < 0 || b < 0 { return false }
+    path: string = ownx_place_path(ctx, a)
+    if str_eq(path, "?") || !str_eq(path, ownx_place_path(ctx, b)) { return false }
+    key: string = owno_root_key(ctx, a)
+    return str_len(key) > 0 && str_eq(key, owno_root_key(ctx, b))
+}
+
+/** Whether a value runs a call outside the library, which may hand back a handle the
+ *  body cannot name
+ *  @params ctx - The body under judgment
+ *  @params value - The value
+ *  @returns {bool} - true when it runs one */
+export func ownx_elem_has_outside_call(ctx: *OwnoCtx, value: int64) -> bool {
+    module: *Ast = (*(*ctx).env).ast
+    events: *Vector<OwnSumEvent> = own_sum_node_events(module, (*ctx).node)
+    mut k: int64 = ownx_rel_enter_at(ctx, value)
+    if k < 0 { return true }
+    mut depth: int64 = 0
+    while k < vec_len(events) {
+        event: OwnSumEvent = vec_get(events, k)
+        k++
+        if event.kind == ev_leave_expr() {
+            depth--
+            if event.id == value || depth <= 0 { return false }
+            continue
+        }
+        if event.kind != ev_enter_expr() { continue }
+        depth++
+        if own_expr_shape(vec_get((*module).exprs, event.id).kind) == xs_call() && !ownx_elem_is_library(ctx, event.id) { return true }
+    }
+    return false
+}
