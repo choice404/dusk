@@ -5,9 +5,9 @@
 @import std.string
 @import std.vector
 @import ast
-@import litclass
 @import ty
 @import tcstate
+@import tcfold
 @import tcscope
 @import tcown
 @import tcfitindex
@@ -179,127 +179,6 @@ export func check_suffix_value_fits(tc: *TypeChecker, val: int64, w: int64, unsi
         return
     }
     check_int_value_fits(tc, val, w, unsigned, lo, hi)
-}
-
-// The int64 value of an integer expression written entirely in bare literals, and
-// whether it has one. Codegen computes such an expression at int64 and narrows the
-// result to the width it meets, so the folded value is exactly the value that width
-// has to hold, and ranging it asks precisely whether the narrowing would truncate. The
-// shapes folded are the literal class's own (litclass): a literal, a minus or a
-// bitwise not, and a binary over the arithmetic, bitwise, shift, and power operators.
-//
-// A suffixed operand stops the fold. `0u64 - 1u64` computes in its own width, where
-// wrapping to the top of the range is the deliberate spelling of that value, so a fold
-// reading it at int64 would see -1 and refuse a legal wrap. A name, a call, and a cast
-// stop the fold too, since none of them carries a value this pass knows.
-//
-// The shapes with no int64 answer are left unfolded rather than computed: a zero
-// divisor, the one signed overflow of int64's low value over -1, a shift by a negative
-// amount or by 64 or more, and a negative exponent. Folding any of them would fault the
-// compiler on a program it is supposed to judge, so they stay with the runtime, which
-// faults on each of them where codegen leaves them.
-//
-// The third answer is whether the fold left int64's range. The value stays the wrapped
-// one codegen computes either way, but a caller ranging it has to know the number in
-// hand is a pattern and not what the expression names, so the flag rides along and is
-// sticky: one step past the range taints every step after it.
-func bare_const_int(tc: *TypeChecker, expr: int64) -> (bool, int64, bool) {
-    a: *Ast = (*tc).ast
-    e: ExprNode = vec_get((*a).exprs, expr)
-    if e.kind == xk_int() {
-        if e.b >= 0 { return (false, 0, false) }
-        return (true, e.a, false)
-    }
-    if e.kind == xk_unary() {
-        if !literal_class_unop(e.a) { return (false, 0, false) }
-        iok, iv, iover := bare_const_int(tc, e.b)
-        if !iok { return (false, 0, false) }
-        if e.a == uop_bitnot() { return (true, iv ^ -1, iover) }
-        return (true, 0 - iv, iover || iv == int64_low())
-    }
-    if e.kind != xk_binary() { return (false, 0, false) }
-    if !literal_class_binop(e.a) { return (false, 0, false) }
-    lok, lv, lover := bare_const_int(tc, e.b)
-    if !lok { return (false, 0, false) }
-    rok, rv, rover := bare_const_int(tc, e.c)
-    if !rok { return (false, 0, false) }
-    over: bool = lover || rover
-    if e.a == bop_add() { return (true, lv + rv, over || add_overflows(lv, rv)) }
-    if e.a == bop_sub() { return (true, lv - rv, over || sub_overflows(lv, rv)) }
-    if e.a == bop_mul() { return (true, lv * rv, over || mul_overflows(lv, rv)) }
-    if e.a == bop_div() || e.a == bop_mod() {
-        if rv == 0 { return (false, 0, false) }
-        if lv == int64_low() && rv == 0 - 1 { return (false, 0, false) }
-        if e.a == bop_div() { return (true, lv / rv, over) }
-        return (true, lv % rv, over)
-    }
-    if e.a == bop_bitand() { return (true, lv & rv, over) }
-    if e.a == bop_bitor() { return (true, lv | rv, over) }
-    if e.a == bop_bitxor() { return (true, lv ^ rv, over) }
-    return fold_shift_pow(e.a, lv, rv, over)
-}
-
-// The fold's shift and power steps, the operators whose right side is a count. A
-// left shift leaves int64 when shifting the result back does not give the operand,
-// which is when a bit the operand had, or its sign, fell off the top; an arithmetic
-// right shift never does. A power multiplies the way the runtime's does, by
-// squaring, and leaves the range when a factor that reaches the result had already
-// left it or the product does.
-func fold_shift_pow(op: int64, lv: int64, rv: int64, over: bool) -> (bool, int64, bool) {
-    if op == bop_shl() || op == bop_shr() {
-        if rv < 0 || rv >= 64 { return (false, 0, false) }
-        if op == bop_shr() { return (true, lv >> rv, over) }
-        shifted: int64 = lv << rv
-        return (true, shifted, over || (shifted >> rv) != lv)
-    }
-    if rv < 0 { return (false, 0, false) }
-    mut result: int64 = 1
-    mut base: int64 = lv
-    mut base_over: bool = false
-    mut exp: int64 = rv
-    mut pover: bool = over
-    while exp > 0 {
-        if (exp & 1) == 1 {
-            pover = pover || base_over || mul_overflows(result, base)
-            result = result * base
-        }
-        exp = exp >> 1
-        if exp > 0 {
-            base_over = base_over || mul_overflows(base, base)
-            base = base * base
-        }
-    }
-    return (true, result, pover)
-}
-
-// int64's low value, spelled as the subtraction because its magnitude is one past
-// what a written literal holds, and its high value beside it.
-func int64_low() -> int64 { return -9223372036854775807 - 1 }
-func int64_high() -> int64 { return 9223372036854775807 }
-
-// Whether the fold's three arithmetic steps leave int64's range. Each answer is decided
-// before its operation runs, off operands that still name their values, and no division
-// here is by zero or by -1 under the low value, so none of them can fault.
-func add_overflows(lv: int64, rv: int64) -> bool {
-    if rv > 0 { return lv > int64_high() - rv }
-    if rv < 0 { return lv < int64_low() - rv }
-    return false
-}
-
-func sub_overflows(lv: int64, rv: int64) -> bool {
-    if rv > 0 { return lv < int64_low() + rv }
-    if rv < 0 { return lv > int64_high() + rv }
-    return false
-}
-
-func mul_overflows(lv: int64, rv: int64) -> bool {
-    if lv == 0 || rv == 0 { return false }
-    if lv > 0 {
-        if rv > 0 { return lv > int64_high() / rv }
-        return rv < int64_low() / lv
-    }
-    if rv > 0 { return lv < int64_low() / rv }
-    return rv < int64_high() / lv
 }
 
 // The integer leaf of the fit walk: an unsuffixed literal, a negated one, or an
