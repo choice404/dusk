@@ -16,16 +16,19 @@ PREV=$(realpath "$PREV"); BIN=$(realpath "$BIN"); DAWN=$(realpath "$DAWN")
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/old/tests/runner" "$WORK/old/target/dusk-out"
 for f in $(git ls-tree --name-only "$TAG" tests/runner/); do git show "$TAG:$f" > "$WORK/old/$f"; done
+# Each runner builds with --own=off when its compiler reads the word, see
+# tools/stage-flags.sh
+# shellcheck source=tools/stage-flags.sh
+source "$ROOT/tools/stage-flags.sh"
+PREV_OWN_WORDS=$(stage_own_words "$PREV")
 # The previous runner builds against its own tag's stdlib and runtime, since the
 # tree's stdlib may use surface the previous compiler cannot read
 git archive "$TAG" lib runtime | tar x -C "$WORK/old"
-( cd "$WORK/old" && DUSK_HOME="$WORK/old" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build tests/runner/testrun.dusk' "$PREV" ) || { echo "runner-differential: FAIL: the previous runner does not build"; exit 1; }
+# shellcheck disable=SC2016,SC2086
+( cd "$WORK/old" && DUSK_HOME="$WORK/old" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build "$@" tests/runner/testrun.dusk' "$PREV" $PREV_OWN_WORDS ) || { echo "runner-differential: FAIL: the previous runner does not build"; exit 1; }
 OLDRUN="$WORK/old/target/dusk-out/testrun"
 mkdir -p "$WORK/new/tests" "$WORK/new/target/dusk-out"
 cp -r tests/runner "$WORK/new/tests/runner"
-# The new runner builds with --own=off under the hidden switch, see tools/stage-flags.sh
-# shellcheck source=tools/stage-flags.sh
-source "$ROOT/tools/stage-flags.sh"
 OWN_WORDS=$(stage_own_words "$BIN")
 # shellcheck disable=SC2016,SC2086
 ( cd "$WORK/new" && DUSK_HOME="$ROOT" timeout 600 bash -c 'ulimit -v 25165824; ulimit -t 900; exec nice -n 19 "$0" build "$@" tests/runner/testrun.dusk' "$BIN" $OWN_WORDS ) || { echo "runner-differential: FAIL: the new runner does not build"; exit 1; }

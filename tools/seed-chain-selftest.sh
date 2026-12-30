@@ -3,9 +3,11 @@
 # release artifact, no network, and no build. It makes a throwaway git repository
 # under target/seed-chain-selftest holding copies of this tree's tools/bootstrap.sh,
 # tools/ratchet.sh, tools/pyramid.sh, and tools/seed-chain-lib.sh, chain files of
-# its own, and stub binaries that answer `version` and fail everything else, then
-# drives the tools against them. Every case names the exit code and a fragment of
-# the output it must give, and a refused walk must leave the seed cache empty.
+# its own, and stub binaries, then drives the tools against them. A stub answers
+# `version` and fails everything else, but for two that stand in for a compiler and
+# take a build, so the commands a finished walk prints can be run as printed. Every
+# case names the exit code and a fragment of the output it must give, and a refused
+# walk must leave the seed cache empty.
 #
 # usage: tools/seed-chain-selftest.sh
 set -euo pipefail
@@ -26,6 +28,46 @@ make_stub() {
     local path=$1 version=$2 note=$3
     printf '#!/bin/sh\n# %s\nif [ "$1" = version ]; then echo "dusk %s"; exit 0; fi\necho "stub: $*" >&2\nexit 3\n' \
         "$note" "$version" >"$path"
+    chmod +x "$path"
+}
+
+# A stub compiler that names itself by the version given. Its build writes an
+# executable named for the source into target/dusk-out: a runner that passes only with
+# a compiler named and the package tool beside it, or a copy of itself. A stub that
+# reads the owner word refuses a build of tree code without it, as the check does, and
+# one that does not refuses the word, as an older compiler does.
+make_builder() {
+    local path=$1 version=$2 reads=$3
+    printf '#!/bin/sh\nversion=%s\nreads=%s\n' "$version" "$reads" >"$path"
+    cat >>"$path" <<'EOF'
+own=no
+for word in "$@"; do
+    if [ "$word" = "--own=off" ]; then own=yes; fi
+    source=$word
+done
+case "$1" in
+    version) echo "dusk $version"; exit 0 ;;
+    ir) [ "$own" = "$reads" ]; exit ;;
+    build) ;;
+    *) echo "stub: $*" >&2; exit 3 ;;
+esac
+if [ "$own" != "$reads" ]; then
+    echo "stub: build of $source with the owner word: $own, wanted: $reads" >&2
+    exit 1
+fi
+out=target/dusk-out/$(basename "$source" .dusk)
+mkdir -p target/dusk-out
+cp "$0" "$out.part"
+if [ "$(basename "$source")" = testrun.dusk ]; then
+    cat >"$out.part" <<'RUNNER'
+#!/bin/sh
+[ -x "$DUSK_BIN" ] || { echo "stub: no compiler at '$DUSK_BIN'" >&2; exit 1; }
+[ -x "$(dirname "$DUSK_BIN")/dawn" ] || { echo "stub: no package tool beside $DUSK_BIN" >&2; exit 1; }
+echo "stub: the suite passed"
+RUNNER
+fi
+mv -f "$out.part" "$out"
+EOF
     chmod +x "$path"
 }
 
@@ -199,6 +241,24 @@ expect ratchet_arg_sum 2 "calls itself v9.0.0, but its sha256 is $(sum_of "$STUB
     in_cache "$WORK/c_arg" bash "$REPO/tools/ratchet.sh" "$STUBS/impostor"
 expect ratchet_any_seed 1 "running it because of --any-seed" \
     in_cache "$WORK/c_arg" bash "$REPO/tools/ratchet.sh" --any-seed "$STUBS/impostor"
+
+# The commands a finished walk prints under "verify it:" run as printed, from the
+# checkout, on a machine that has built nothing else: once with a seed that reads the
+# owner word, and once with one that predates it.
+verify_case() {
+    local name=$1 reads=$2 flags=$3
+    local builder="$STUBS/$name"
+    make_builder "$builder" 9.0.0 "$reads"
+    chain "v9.0.0 | - | - | root | $commit_a | $(sum_of "$builder") | $ll_sum" \
+        "tree | v9.0.0 | $flags | this checkout | - | - | -"
+    rm -rf "$REPO/target/dusk-out"
+    expect "$name" 0 "verify it:" in_cache "$WORK/c_$name" bash "$REPO/tools/bootstrap.sh" "$builder"
+    sed -n '/^verify it:$/,/^$/s/^  //p' "$WORK/out/$name.txt" >"$WORK/$name.sh"
+    expect "${name}_runs" 0 "stub: the suite passed" \
+        env -C "$REPO" -u DUSK_BIN -u DAWN_BIN bash -e "$WORK/$name.sh"
+}
+verify_case verify_own_word yes --own=off
+verify_case verify_older_seed no -
 
 # With no cache location set at all the read stops by name rather than at the root.
 expect cache_no_home 2 "HOME: is unset, so the seed cache has no home; set DUSK_SEED_DIR" \

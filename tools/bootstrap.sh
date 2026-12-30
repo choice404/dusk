@@ -339,11 +339,17 @@ tree_flags=$(chain_flag_words "$TREE_FLAGS")
 echo "bootstrap: $prev_tag builds the compiler source${tree_flags:+ with $tree_flags}"
 caged_build "$prev" "$repo_root" "$tree_flags" || { echo "bootstrap: FAIL: the seed cannot build compiler/dusk.dusk" >&2; exit 1; }
 
+# The runner and the package tool are tree code, so the lines printed carry the same
+# owner words the build above took. The suite looks for dawn beside the compiler.
+verify_own=$(stage_own_words "$prev")
+verify_build="DUSK_HOME=$repo_root $prev build${verify_own:+ $verify_own}"
+
 echo "bootstrap: done. the compiler is at target/dusk-out/dusk"
 echo
 echo "verify it:"
 echo "  target/dusk-out/dusk version"
-echo "  DUSK_HOME=$repo_root $prev build tests/runner/testrun.dusk"
+echo "  $verify_build compiler/dawn.dusk"
+echo "  $verify_build tests/runner/testrun.dusk"
 echo "  DUSK_HOME=$repo_root DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest"
 echo
 echo "audit path (no artifact trusted at all): clone github.com/choice404/dusk-rust,"
