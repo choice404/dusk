@@ -301,8 +301,8 @@ A `{mask}` is a `ParamSet`, a bitmask over parameter indices backed by a
 A function with more than 64 parameters is beyond any real program the
 analysis is built for, so an index past that bound saturates the set to its
 top rather than silently dropping it: the mask overstates the relation
-instead of understating it, which is the direction that keeps the analysis
-sound. A saturated mask prints as `0xffffffffffffffff`, every bit set. A
+instead of understating it, which is the safe direction, since the analysis
+then never misses a flow. A saturated mask prints as `0xffffffffffffffff`, every bit set. A
 `flows` field is a list of `(i,j)` pairs, parameter `i`'s view flowing into
 parameter `j`'s place, sorted and deduplicated before printing. The four
 lambda table names, `lambda_returns`, `lambda_sinks`, `lambda_collect_sinks`,
