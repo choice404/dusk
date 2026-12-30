@@ -323,38 +323,21 @@ static int cool_heap_signal_usable(int sig) {
    signal.c's startup, reading the same rule, leaves them unreserved. */
 extern int cool_sig_pid1_shutdown(int sig);
 
-/* One end of the pipe at a descriptor above 2 and closed at exec. A program started
-   with stdin or stdout closed gets those numbers back from pipe(), and an end left
-   there would take the program's own reads and writes, so it moves up. */
-static int cool_heap_sigpipe_lift(int fd) {
-    if (fd > 2) {
-        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
-            return fd;
-        }
-        close(fd);
-        return -1;
-    }
-    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-    close(fd);
-    return moved;
-}
+/* The spawn core's pipe, process.c, close on exec from the call that makes it, so a
+   library's host that forks on another thread never hands it on, and with both ends
+   above 2: a program started with stdin or stdout closed gets those numbers back,
+   and an end left there would take the program's own reads and writes. */
+extern int cool_proc_pipe(int p[2]);
 
-/* Opens the pipe, both ends above 2 and closed at exec, the write end nonblocking. */
+/* Opens the pipe, the write end nonblocking. */
 static int cool_heap_sigpipe_open(void) {
     int ends[2];
-    if (pipe(ends) != 0) {
+    if (cool_proc_pipe(ends) != 0) {
         return 0;
     }
-    int rd = cool_heap_sigpipe_lift(ends[0]);
-    int wr = cool_heap_sigpipe_lift(ends[1]);
-    if (rd < 0 || wr < 0) {
-        if (rd >= 0) close(rd);
-        if (wr >= 0) close(wr);
-        return 0;
-    }
-    fcntl(wr, F_SETFL, fcntl(wr, F_GETFL) | O_NONBLOCK);
-    cool_heap_sigpipe[0] = rd;
-    cool_heap_sigpipe[1] = wr;
+    fcntl(ends[1], F_SETFL, fcntl(ends[1], F_GETFL) | O_NONBLOCK);
+    cool_heap_sigpipe[0] = ends[0];
+    cool_heap_sigpipe[1] = ends[1];
     return 1;
 }
 

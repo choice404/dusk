@@ -1064,8 +1064,9 @@ static int cool_proc_lift(int fd) {
     return moved;
 }
 
-/* A close on exec pipe with both ends at 3 or above. 0, or -1 with errno. */
-static int cool_proc_pipe(int p[2]) {
+/* A close on exec pipe with both ends at 3 or above. 0, or -1 with errno, both ends
+   closed. heap_report.h opens the report signal's pipe with it as well. */
+int cool_proc_pipe(int p[2]) {
 #if defined(__APPLE__)
     /* macOS has no pipe2; the gap before FD_CLOEXEC is written untested */
     if (pipe(p) != 0) {
