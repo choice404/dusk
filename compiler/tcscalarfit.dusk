@@ -1,0 +1,131 @@
+/** tcscalarfit: a char or a rune whose type the value around it hides. A number of no
+ *  width takes any integer type, and in a branch, `c ? 1 : ch`, it does so for the char
+ *  beside it too: the branch is typed as a number of no width, so a place typed int8 takes
+ *  it, and the char would keep its low bits with no cast written. The type of the branch
+ *  cannot say so, and neither can the types of the tuple, the array, or the outer branch
+ *  it stands in, so each place walks the value down to the chars and runes it yields and
+ *  holds each to the place's own type, as it would have been held alone. One the type
+ *  does show is the place's own refusal and is left to it. The same walk refuses a slice
+ *  of an array such a branch keeps at int64, which reads its elements where they lie.
+ *  Ground pass only, since the surface pass leaves a branch with no type. */
+
+@paradigm procedural
+
+@import std.vector
+@import ast
+@import ty
+@import tycompat
+@import tcstate
+@import tcown
+@import tcscope
+@import tcfit
+@import tcfitindex
+@import tclitconv
+
+/** Refuses each char or rune a value yields into a place whose type does not hold them
+ *  all, where the value's own type hides it
+ *  @params tc - The checker
+ *  @params id - The value
+ *  @params target - The type of the place it lands in */
+export func check_hidden_scalars(tc: *TypeChecker, id: int64, target: int64) -> void {
+    if (*tc).types_only { walk_scalars(tc, id, target, false, false) }
+}
+
+/** Refuses each char or rune among the elements of a collection whose elements are read
+ *  out one by one, a higher order builtin's, where a callback's parameter does not hold
+ *  them all. Each element is converted as it is read, so a slice may be built at any type
+ *  @params tc - The checker
+ *  @params id - The collection
+ *  @params target - A slice of the callback's parameter */
+export func check_read_scalars(tc: *TypeChecker, id: int64, target: int64) -> void {
+    if (*tc).types_only { walk_scalars(tc, id, target, true, true) }
+}
+
+// One value of the walk. is_hidden says a type around it took it for a number, so nothing
+// but this walk would refuse it, and is_copied that its elements are read out and
+// converted rather than viewed. Whatever holds more values than one hands each of them
+// the type of its own position, and anything else is judged by the type it has
+func walk_scalars(tc: *TypeChecker, id: int64, target: int64, is_hidden: bool, is_copied: bool) -> void {
+    own: int64 = ground_value_ty(tc, id)
+    if own < 0 { return }
+    want, have := cut_scalar((*tc).ty, target, own)
+    // The type shows the char or the rune, so the place refuses it by its type
+    if want >= 0 && !is_hidden { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    if walk_parts(tc, id, e, target, is_copied) || want < 0 { return }
+    // An integer ranges a literal by its value, and a char holds the runes up to its top
+    if is_scalar_lit(e) && (ty_get((*tc).ty, want).kind == tyk_int() || e.a <= 255) { return }
+    tc_emit(tc, "this " + ty_src((*tc).ty, have) + " lands in " + ty_src((*tc).ty, want) + scalar_cast_note((*tc).ty, want, have), e.lo, e.hi)
+}
+
+// Walks the values an expression hands on unchanged, each at its own position's type:
+// the tails of a branch, the elements and the members of a literal, what a move takes,
+// a try's operand, what an index reads out of, and what an alloc copies. False for an
+// expression that is none of these
+func walk_parts(tc: *TypeChecker, id: int64, e: ExprNode, target: int64, is_copied: bool) -> bool {
+    a: *Ast = (*tc).ast
+    n: TyNode = ty_get((*tc).ty, target)
+    if reads_through_branches(e) {
+        for i in 0..branch_count(a, e) {
+            tail: int64 = branch_tail_at(a, e, i)
+            if tail >= 0 { walk_scalars(tc, tail, target, true, is_copied) }
+        }
+        return true
+    }
+    if e.kind == xk_array() && (n.kind == tyk_array() || n.kind == tyk_slice()) {
+        for i in 0..e.b { walk_scalars(tc, vec_get((*a).kids, e.a + i), n.a, true, is_copied) }
+        return true
+    }
+    if e.kind == xk_tuple() && n.kind == tyk_tuple() && e.b == n.len {
+        for i in 0..e.b { walk_scalars(tc, vec_get((*a).kids, e.a + i), vec_get((*(*tc).ty).kids, n.off + i), true, is_copied) }
+        return true
+    }
+    if is_move_call(a, id) && !is_local(tc, "move") {
+        walk_scalars(tc, vec_get((*a).kids, e.b), target, true, is_copied)
+        return true
+    }
+    if e.kind == xk_try() { return walk_operand(tc, id, e, target) }
+    if e.kind == xk_index() { return walk_base(tc, id, e, target, is_copied) }
+    if e.kind != xk_call() || e.c != 1 || n.kind != tyk_ptr() || !calls_alloc(a, e) { return false }
+    walk_scalars(tc, vec_get((*a).kids, e.b), n.a, true, false)
+    return true
+}
+
+// A try yields the members of its operand, so each is held to the place its yield fills
+func walk_operand(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> bool {
+    info: TryInfo = try_info_of(tc, id)
+    if info.shape != try_shape_tuple() { return false }
+    operand_target: int64 = try_operand_target(tc, info, target)
+    if operand_target < 0 { return false }
+    walk_scalars(tc, e.a, operand_target, true, false)
+    return true
+}
+
+// An index reads one of the elements its base holds, or a slice of them. A read with a
+// width of its own is judged by its type, since what its base hides was held to that type
+// where the base was built. An element that is no slice is copied out whole
+func walk_base(tc: *TypeChecker, id: int64, e: ExprNode, target: int64, is_copied: bool) -> bool {
+    if !is_open_value(tc, id) { return false }
+    seq: int64 = index_base_target(tc, e, target)
+    if seq < 0 { return false }
+    is_view: bool = !is_copied && ty_get((*tc).ty, target).kind == tyk_slice()
+    refused: int64 = vec_len((*tc).errors)
+    walk_scalars(tc, e.a, seq, true, !is_view)
+    if is_view && vec_len((*tc).errors) == refused { check_open_slice(tc, id, e, target) }
+    return true
+}
+
+// A slice of an array built at int64, or at float64, because nothing narrowed it. A slice
+// reads the elements where they lie, so it cannot be read as elements of any other type
+func check_open_slice(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> void {
+    t: *TyArena = (*tc).ty
+    if vec_get((*(*tc).ast).exprs, e.b).kind != xk_range() { return }
+    want: int64 = elem_of(t, target)
+    if !is_open_value(tc, id) || !narrows_to(t, want) { return }
+    built: int64 = harden(t, elem_of(t, ground_value_ty(tc, id)))
+    if built == want { return }
+    spelled: string = ty_src(t, want)
+    is_literal: bool = vec_get((*(*tc).ast).exprs, moved_value(tc, e.a)).kind == xk_array()
+    fix: string = is_literal ? "bind the array to a name whose type writes " + spelled + " elements, and slice the name" : "copy each element into an array of " + spelled + " instead"
+    tc_emit(tc, "this slice reads an array built as " + ty_src(t, built) + "[], which cannot be read as " + spelled + "[] in place; " + fix, e.lo, e.hi)
+}

@@ -13,6 +13,7 @@
 @import tcfitindex
 @import tcfitread
 @import tcfitalloc
+@import tcscalarfit
 
 // The signed width reject. The noun names what carried the value, a written
 // `literal` or a `constant` an expression of literals folded to, so the two read
@@ -309,11 +310,11 @@ func check_alloc_operand_fits(tc: *TypeChecker, arg: int64, pointee: int64) -> v
     e: ExprNode = vec_get((*a).exprs, arg)
     pn: TyNode = ty_get((*tc).ty, pointee)
     if e.kind != xk_array() || pn.kind != tyk_array() || e.b == pn.w {
-        check_lit_fits_target(tc, arg, pointee)
+        walk_lit_fits(tc, arg, pointee)
         return
     }
     for i in 0..e.b {
-        check_lit_fits_target(tc, vec_get((*a).kids, e.a + i), pn.a)
+        walk_lit_fits(tc, vec_get((*a).kids, e.a + i), pn.a)
     }
 }
 
@@ -381,6 +382,17 @@ func arr_lit_len_msg(tc: *TypeChecker, have: int64, want: int64, target: int64) 
     return out
 }
 
+/** Holds what a value is written with to the type it lands in: each literal in it to the
+ *  target's range, and each char or rune a branch hides behind a number of no width to a
+ *  target that holds them all (tcscalarfit)
+ *  @params tc - The checker
+ *  @params expr - The value
+ *  @params target - The type of the place it lands in */
+export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) -> void {
+    walk_lit_fits(tc, expr, target)
+    check_hidden_scalars(tc, expr, target)
+}
+
 // The one target-directed literal fit walk. A literal is ranged against the type
 // the value it writes will be held as, at whatever depth it is written: an array or
 // slice literal's elements against the element type, a tuple literal's members
@@ -400,14 +412,14 @@ func arr_lit_len_msg(tc: *TypeChecker, have: int64, want: int64, target: int64) 
 // falls through and rejects nothing new. An index or a range slice of an open array
 // literal hands the target on to the literal (tcfitindex), which is built at it, and so
 // does an operation over such reads and literals (tcfitread).
-export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) -> void {
+export func walk_lit_fits(tc: *TypeChecker, expr: int64, target: int64) -> void {
     a: *Ast = (*tc).ast
     e: ExprNode = vec_get((*a).exprs, expr)
     if e.kind == xk_match() || e.kind == xk_ifexpr() {
         mut ai: int64 = 0
         while ai < branch_count(a, e) {
             bt: int64 = branch_tail_at(a, e, ai)
-            if bt >= 0 { check_lit_fits_target(tc, bt, target) }
+            if bt >= 0 { walk_lit_fits(tc, bt, target) }
             ai++
         }
         narrow_branch_value(tc, expr, target)
@@ -428,7 +440,7 @@ export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) 
     }
     // A move hands over the literal it takes, so the literal lands in the target
     if is_move_call(a, expr) && !is_local(tc, "move") {
-        check_lit_fits_target(tc, vec_get((*a).kids, e.b), target)
+        walk_lit_fits(tc, vec_get((*a).kids, e.b), target)
         return
     }
     // An operation over operands with no width computes at the target, so a read among
@@ -455,7 +467,10 @@ export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) 
         return
     }
     if nt.kind == tyk_array() || nt.kind == tyk_slice() {
-        if e.kind != xk_array() { return }
+        if e.kind != xk_array() {
+            check_unread_value(tc, expr, target)
+            return
+        }
         // A fixed array is exactly N elements wide and an array literal builds at
         // its own length, so a literal of any other count stores a differently
         // sized aggregate into the slot: `mut r: int64[64] = [0]` emitted a
@@ -471,16 +486,19 @@ export func check_lit_fits_target(tc: *TypeChecker, expr: int64, target: int64) 
             tc_emit(tc, arr_lit_len_msg(tc, e.b, nt.w, target), e.lo, e.hi)
         }
         for i in 0..e.b {
-            check_lit_fits_target(tc, vec_get((*a).kids, e.a + i), nt.a)
+            walk_lit_fits(tc, vec_get((*a).kids, e.a + i), nt.a)
         }
         return
     }
     if nt.kind == tyk_tuple() {
-        if e.kind != xk_tuple() { return }
+        if e.kind != xk_tuple() {
+            check_unread_value(tc, expr, target)
+            return
+        }
         if e.b != nt.len { return }
         for j in 0..nt.len {
             member: int64 = vec_get((*(*tc).ty).kids, nt.off + j)
-            check_lit_fits_target(tc, vec_get((*a).kids, e.a + j), member)
+            walk_lit_fits(tc, vec_get((*a).kids, e.a + j), member)
         }
     }
 }
@@ -494,12 +512,12 @@ func check_try_lit_fits(tc: *TypeChecker, id: int64, e: ExprNode, target: int64)
     info: TryInfo = try_info_of(tc, id)
     if info.shape != try_shape_tuple() { return }
     operand_target: int64 = try_operand_target(tc, info, target)
-    if operand_target >= 0 { check_lit_fits_target(tc, e.a, operand_target) }
+    if operand_target >= 0 { walk_lit_fits(tc, e.a, operand_target) }
 }
 
 // The type a try's operand is ranged against when the try yields into target, or -1
 // when the target does not take the yield member for member
-func try_operand_target(tc: *TypeChecker, info: TryInfo, target: int64) -> int64 {
+export func try_operand_target(tc: *TypeChecker, info: TryInfo, target: int64) -> int64 {
     t: *TyArena = (*tc).ty
     operand: TyNode = ty_get(t, info.operand_ty)
     yielded: int64 = operand.len - 1
@@ -530,18 +548,50 @@ export func check_int_fits(tc: *TypeChecker, expr: int64, target: int64) -> void
 // of the range and `300 + b` over an int8 b truncates, both the same silent width bug
 // the annotated forms already refuse. A shift's right operand is a bit count rather
 // than a value of the left side's type, which check_shift_amount ranges against the
-// result width, so only a shift's left is ranged here.
-export func check_operand_lit_fits(tc: *TypeChecker, op: int64, a_expr: int64, b_expr: int64, a_ty: int64, b_ty: int64) -> void {
+// result width, so only a shift's left is ranged here, while a char or a rune a branch
+// yields as the count is cut to the left side's type and is held to it. An exponent is
+// read whole at any width. A left operand with no width that is no literal, a branch that
+// yields a char beside a number, computes at the right side's type all the same, and the
+// operation's node is marked so codegen reads the same rule.
+export func check_operand_lit_fits(tc: *TypeChecker, id: int64, a_ty: int64, b_ty: int64) -> void {
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    op: int64 = e.a
+    a_expr: int64 = e.b
+    b_expr: int64 = e.c
     na: TyNode = ty_get((*tc).ty, a_ty)
     nb: TyNode = ty_get((*tc).ty, b_ty)
     if op >= bop_eq() && op <= bop_ge() {
-        check_char_lit_fits(tc, a_expr, na, nb)
-        check_char_lit_fits(tc, b_expr, nb, na)
+        check_compared_lit_fits(tc, a_expr, b_expr, a_ty, b_ty)
+        return
     }
     if na.kind != tyk_int() || nb.kind != tyk_int() { return }
-    if na.w == 0 && nb.w != 0 { check_lit_fits_target(tc, a_expr, b_ty) }
-    if op == bop_shl() || op == bop_shr() { return }
-    if nb.w == 0 && na.w != 0 { check_lit_fits_target(tc, b_expr, a_ty) }
+    if na.w == 0 && nb.w != 0 {
+        check_lit_fits_target(tc, a_expr, b_ty)
+        if !literal_class((*tc).ast, a_expr) { mark_narrowed(tc, id) }
+    }
+    if nb.w != 0 || na.w == 0 { return }
+    if op == bop_shl() || op == bop_shr() {
+        check_hidden_scalars(tc, b_expr, a_ty)
+        return
+    }
+    if op == bop_pow() {
+        walk_lit_fits(tc, b_expr, a_ty)
+        return
+    }
+    check_lit_fits_target(tc, b_expr, a_ty)
+}
+
+// Ranges a literal on either side of a comparison at the other side's type. A comparison
+// widens each side to a type that holds both, so a char or a rune a branch yields is
+// compared whole and answers to no width here, and only the literals are walked
+func check_compared_lit_fits(tc: *TypeChecker, a_expr: int64, b_expr: int64, a_ty: int64, b_ty: int64) -> void {
+    na: TyNode = ty_get((*tc).ty, a_ty)
+    nb: TyNode = ty_get((*tc).ty, b_ty)
+    check_char_lit_fits(tc, a_expr, na, nb)
+    check_char_lit_fits(tc, b_expr, nb, na)
+    if na.kind != tyk_int() || nb.kind != tyk_int() { return }
+    if na.w == 0 && nb.w != 0 { walk_lit_fits(tc, a_expr, b_ty) }
+    if nb.w == 0 && na.w != 0 { walk_lit_fits(tc, b_expr, a_ty) }
 }
 
 // Ranges a literal compared with a char or a rune at the width the other side is
@@ -550,8 +600,8 @@ export func check_operand_lit_fits(tc: *TypeChecker, op: int64, a_expr: int64, b
 // compare the literal's low 32 bits and answer true for r'a'.
 func check_char_lit_fits(tc: *TypeChecker, lit_expr: int64, lit: TyNode, other: TyNode) -> void {
     if lit.kind != tyk_int() || lit.w != 0 { return }
-    if other.kind == tyk_char() { check_lit_fits_target(tc, lit_expr, ty_uint((*tc).ty, 8)) }
-    if other.kind == tyk_rune() { check_lit_fits_target(tc, lit_expr, ty_int((*tc).ty, 32)) }
+    if other.kind == tyk_char() { walk_lit_fits(tc, lit_expr, ty_uint((*tc).ty, 8)) }
+    if other.kind == tyk_rune() { walk_lit_fits(tc, lit_expr, ty_int((*tc).ty, 32)) }
 }
 
 func index_unsigned_msg(rendered: string) -> string {

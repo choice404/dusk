@@ -24,6 +24,7 @@
 @import tcown
 @import tcfit
 @import tcscope
+@import tclitconv
 
 /** Whether a value is a match or an if, whose branch tails are the value. A try yields a
  *  member of its operand, never a literal's row, so it is neither
@@ -142,13 +143,94 @@ func holds_open_tail(tc: *TypeChecker, id: int64) -> bool {
  *  @params e - Its node
  *  @params target - The type the read value is held as */
 export func check_index_lit_fits(tc: *TypeChecker, id: int64, e: ExprNode, target: int64) -> void {
-    if !holds_open_tail(tc, e.a) { return }
+    is_ranged: bool = holds_open_tail(tc, e.a)
+    if !is_ranged && !is_open_value(tc, id) { return }
     seq: int64 = index_base_target(tc, e, target)
     if seq < 0 { return }
-    check_lit_fits_target(tc, e.a, seq)
+    if !is_ranged {
+        check_unread_elements(tc, e.a, seq)
+        return
+    }
+    walk_lit_fits(tc, e.a, seq)
     if !(*tc).types_only || !narrows_to((*tc).ty, elem_of((*tc).ty, seq)) { return }
     if !open_sequence(tc, e.a) && !typed_tails_hold(tc, e.a, seq) { return }
     narrow_index(tc, id, e, target)
+}
+
+/** Whether the ground pass left a value with no width of its own, a number, or a tuple or
+ *  an array holding one
+ *  @params tc - The checker
+ *  @params id - The value
+ *  @returns {bool} - True for such a value, and false on the surface */
+export func is_open_value(tc: *TypeChecker, id: int64) -> bool {
+    own: int64 = ground_value_ty(tc, id)
+    return own >= 0 && holds_open_width((*tc).ty, own)
+}
+
+/** Refuses a tuple or an array whose numbers have no width and no literal to range, one
+ *  read back through an alloc, `*alloc([300, 2])`, at a place that holds one of them at a
+ *  type narrower than the int64 it is computed at, or unsigned
+ *  @params tc - The checker
+ *  @params id - The value
+ *  @params target - The type of the place it lands in */
+export func check_unread_value(tc: *TypeChecker, id: int64, target: int64) -> void {
+    if !is_open_value(tc, id) { return }
+    want: int64 = unread_place((*tc).ty, target, ground_value_ty(tc, id))
+    if want < 0 { return }
+    e: ExprNode = vec_get((*(*tc).ast).exprs, id)
+    tc_emit(tc, "the numbers this value holds are computed at int64 and may not fit in " + ty_src((*tc).ty, want) + "; bind the value to a name, and cast each number read out of it", e.lo, e.hi)
+}
+
+// The type of the first place in target a number of no width in own lands in that is not
+// an int64, or -1 for none
+func unread_place(t: *TyArena, target: int64, own: int64) -> int64 {
+    place: TyNode = ty_get(t, target)
+    held: TyNode = ty_get(t, own)
+    if held.kind == tyk_int() && held.w == 0 {
+        is_narrower: bool = narrows_to(t, target) && target != ty_int(t, 64)
+        return is_narrower ? target : -1
+    }
+    is_seq: bool = held.kind == tyk_array() || held.kind == tyk_slice()
+    if is_seq && (place.kind == tyk_array() || place.kind == tyk_slice()) { return unread_place(t, place.a, held.a) }
+    if held.kind != tyk_tuple() || place.kind != tyk_tuple() || place.len != held.len { return -1 }
+    for i in 0..place.len {
+        found: int64 = unread_place(t, vec_get((*t).kids, place.off + i), vec_get((*t).kids, held.off + i))
+        if found >= 0 { return found }
+    }
+    return -1
+}
+
+// Ranges each element of an array literal whose numbers have no width while one of its
+// elements is a value no target ranges, `[*alloc(300), 2]` or a branch that yields a char.
+// The literal is built at int64 and nothing narrows it, so an element read is converted
+// as it is copied out, and each one is held to the target as if it stood there alone, down
+// the slices and the rows on the way. A slice of such a literal that lands in a slice of
+// another type is the scalar walk's to refuse
+func check_unread_elements(tc: *TypeChecker, id: int64, seq: int64) -> void {
+    a: *Ast = (*tc).ast
+    e: ExprNode = vec_get((*a).exprs, moved_value(tc, id))
+    if e.kind == xk_index() {
+        inner: int64 = index_base_target(tc, e, seq)
+        if inner >= 0 { check_unread_elements(tc, e.a, inner) }
+        return
+    }
+    if reads_through_branches(e) {
+        for i in 0..branch_count(a, e) {
+            tail: int64 = branch_tail_at(a, e, i)
+            if tail >= 0 { check_unread_elements(tc, tail, seq) }
+        }
+        return
+    }
+    if e.kind != xk_array() {
+        check_unread_value(tc, id, seq)
+        return
+    }
+    elem: int64 = elem_of((*tc).ty, seq)
+    k: int64 = ty_get((*tc).ty, elem).kind
+    for i in 0..e.b {
+        member: int64 = vec_get((*a).kids, e.a + i)
+        if k == tyk_slice() || k == tyk_array() { check_unread_elements(tc, member, elem) } else { walk_lit_fits(tc, member, elem) }
+    }
 }
 
 /** Whether every typed tail of a branch, at any depth of branches, already holds the
@@ -405,10 +487,12 @@ func record_narrowed(tc: *TypeChecker, id: int64, ty: int64) -> int64 {
     return ty
 }
 
-// Marks a literal for codegen to build at the ground type recorded for it. The node is
-// read again rather than taken from a caller's copy, so the write puts back no field the
-// walk changed in between
-func mark_narrowed(tc: *TypeChecker, id: int64) -> void {
+/** Marks a literal for codegen to build at the ground type recorded for it, or an
+ *  operation to run at its right operand's type. The node is read again rather than taken
+ *  from a caller's copy, so the write puts back no field the walk changed in between
+ *  @params tc - The checker
+ *  @params id - The array literal or the operation */
+export func mark_narrowed(tc: *TypeChecker, id: int64) -> void {
     if !(*tc).types_only { return }
     a: *Ast = (*tc).ast
     mut n: ExprNode = vec_get((*a).exprs, id)
