@@ -1,0 +1,125 @@
+@paradigm procedural
+
+@import std.command
+@import std.concurrent.atomic
+@import std.concurrent.thread
+@import std.fs
+@import std.vector
+
+// A child started while other threads open and close files still holds only 0, 1, 2,
+// and the descriptor it was told to keep. Three threads each open two files at a time
+// and clear their close on exec flags, so only the spawn's own close keeps them from
+// a child, while two threads start 150 children each, every other one keeping main's
+// descriptor, and compare what each child holds with what it should
+
+// Opens two files, leaves them open across exec for a moment, and closes them, until
+// stop is set
+func open_and_close(stop: AtomicInt, opened: AtomicInt) -> void {
+    while atomic_load(stop) == 0 {
+        a, ae := open_file("examples/cmd_fds_threads.dusk", o_rdonly(), 0)
+        b, be := open_file("examples/cmd_fds_threads.dusk", o_rdonly(), 0)
+        if ae.exists() || be.exists() {
+            println("a file did not open")
+            return
+        }
+        xa := set_close_on_exec(a, false)
+        xb := set_close_on_exec(b, false)
+        if !xa.exists() && !xb.exists() {
+            atomic_add(opened, 1)
+        }
+        ca := close_file(a)
+        ca.ignore()
+        cb := close_file(b)
+        cb.ignore()
+    }
+}
+
+// Whether sh, started with kept or with no kept descriptor for -1, holds exactly the
+// descriptors it should. sh runs ls on itself as one command, never in a pipeline,
+// whose pipe sh would hold too. A wrong listing is printed for the first few of bad
+func holds_only(kept: int64, bad: AtomicInt) -> bool {
+    c := cmd_new("sh")
+    cmd_args(c, ["-c", "ls /proc/$$/fd; :"])
+    if kept >= 0 {
+        cmd_keep_fd(c, kept)
+    }
+    out, err, st, e := cmd_output(c)
+    cmd_free(c)
+    want: string = kept >= 0 ? f"0\n1\n2\n{kept}\n" : f"0\n1\n2\n"
+    ok: bool = !e.exists() && exit_code(st) == 0 && out == want
+    if !ok && atomic_load(bad) < 3 {
+        println(f"kept {kept}, the child held: {out}")
+    }
+    free(want)
+    free(out)
+    free(err)
+    return ok
+}
+
+// main keeps its threads in vectors and joins them all before it frees what they
+// share, an order it keeps by hand
+manual func main() -> int32 {
+    fd, oe := open_file("examples/cmd_fds_threads.dusk", o_rdonly(), 0)
+    if oe.exists() {
+        println(oe.message)
+        return 1
+    }
+    kept: int64 = int64(fd)
+    xe := set_close_on_exec(fd, false)
+    xe.ignore()
+    stop := atomic_new(0)
+    opened := atomic_new(0)
+    bad := atomic_new(0)
+    openers: *Vector<thread> = alloc(vec_new())
+    for i in 0..3 {
+        t, te := spawn(lambda () -> void {
+            open_and_close(stop, opened)
+        })
+        if te.exists() {
+            println(te.message)
+            return 1
+        }
+        vec_push(openers, t)
+    }
+    // Children start only once files are being opened
+    while atomic_load(opened) < 3 {
+        sleep_ms(1)
+    }
+    spawners: *Vector<thread> = alloc(vec_new())
+    for i in 0..2 {
+        t, te := spawn(lambda () -> void {
+            for n in 0..150 {
+                if !holds_only(n % 2 == 0 ? kept : -1, bad) {
+                    atomic_add(bad, 1)
+                }
+            }
+        })
+        if te.exists() {
+            println(te.message)
+            return 1
+        }
+        vec_push(spawners, t)
+    }
+    for i in 0..vec_len(spawners) {
+        je := join(vec_get(spawners, i))
+        je.ignore()
+    }
+    during: int64 = atomic_load(opened)
+    atomic_store(stop, 1)
+    for i in 0..vec_len(openers) {
+        je := join(vec_get(openers, i))
+        je.ignore()
+    }
+    println(f"files opened while children started: {during > 300}")
+    println(f"300 children, {atomic_load(bad)} with another descriptor")
+    atomic_free(stop)
+    atomic_free(opened)
+    atomic_free(bad)
+    vec_free(openers)
+    free(openers)
+    vec_free(spawners)
+    free(spawners)
+    ce := close_file(fd)
+    ce.ignore()
+    return 0
+}
