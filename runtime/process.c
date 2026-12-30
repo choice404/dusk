@@ -57,6 +57,7 @@
 #define COOL_PROC_KQUEUE 1
 #endif
 
+#include "cloexec_pipe.h"
 #include "ctext.h"
 #include "handle_table.h"
 #include "process_child.h"
@@ -1047,53 +1048,6 @@ static void cool_prep_free(cool_prep *pr) {
     pr->keepv = NULL;
     pr->clearv = NULL;
     pr->flags = NULL;
-}
-
-/* Moves a descriptor that landed on 0, 1, or 2 to the first number above them,
-   close on exec, so a program started with a standard stream closed never has a
-   pipe or the error pipe on that number, where the child's dup2 onto it would
-   clobber it. -1 with errno when the move fails, the original closed either way. */
-static int cool_proc_lift(int fd) {
-    if (fd < 0 || fd > 2) {
-        return fd;
-    }
-    int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-    int saved = errno;
-    close(fd);
-    errno = saved;
-    return moved;
-}
-
-/* A close on exec pipe with both ends at 3 or above. 0, or -1 with errno, both ends
-   closed. heap_report.h opens the report signal's pipe with it as well. */
-int cool_proc_pipe(int p[2]) {
-#if defined(__APPLE__)
-    /* macOS has no pipe2; the gap before FD_CLOEXEC is written untested */
-    if (pipe(p) != 0) {
-        return -1;
-    }
-    fcntl(p[0], F_SETFD, FD_CLOEXEC);
-    fcntl(p[1], F_SETFD, FD_CLOEXEC);
-#else
-    if (pipe2(p, O_CLOEXEC) != 0) {
-        return -1;
-    }
-#endif
-    p[0] = cool_proc_lift(p[0]);
-    p[1] = cool_proc_lift(p[1]);
-    if (p[0] < 0 || p[1] < 0) {
-        int saved = errno;
-        if (p[0] >= 0) {
-            close(p[0]);
-        }
-        if (p[1] >= 0) {
-            close(p[1]);
-        }
-        p[0] = p[1] = -1;
-        errno = saved;
-        return -1;
-    }
-    return 0;
 }
 
 /* Whether fd is an open descriptor. */

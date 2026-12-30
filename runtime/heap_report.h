@@ -28,6 +28,7 @@
 #include <signal.h>
 #include <unistd.h>
 
+#include "cloexec_pipe.h"
 #include "thread_mask.h"
 
 static int64_t cool_report_depth = COOL_SITE_CHAIN;
@@ -323,13 +324,10 @@ static int cool_heap_signal_usable(int sig) {
    signal.c's startup, reading the same rule, leaves them unreserved. */
 extern int cool_sig_pid1_shutdown(int sig);
 
-/* The spawn core's pipe, process.c, close on exec from the call that makes it, so a
-   library's host that forks on another thread never hands it on, and with both ends
-   above 2: a program started with stdin or stdout closed gets those numbers back,
-   and an end left there would take the program's own reads and writes. */
-extern int cool_proc_pipe(int p[2]);
-
-/* Opens the pipe, the write end nonblocking. */
+/* Opens the pipe, the write end nonblocking. It is close on exec from the call that
+   makes it, so a library's host that forks on another thread never hands it on, and
+   both ends are above 2: a program started with stdin or stdout closed gets those
+   numbers back, and an end left there would take the program's own reads and writes. */
 static int cool_heap_sigpipe_open(void) {
     int ends[2];
     if (cool_proc_pipe(ends) != 0) {
