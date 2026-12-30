@@ -22,14 +22,14 @@ Installs the `dusk` and `dawn` binaries beside the standard library and C runtim
 
 ## Bootstrap
 
-Each release tag carries three artifacts: the `dusk` binary itself, `dusk.ll.xz`, the compiler's own LLVM IR compressed, and a `sha256sums` file whose IR hash is the one the release's stage ladder printed. Either artifact stands up a compiler on a machine that starts with none.
+Each release tag carries three artifacts: the `dusk` binary itself, `dusk.ll.xz`, the compiler's own LLVM IR compressed, and a `sha256sums` file whose IR hash is the one the release's stage ladder printed. Either artifact stands up a compiler on a machine that starts with none. `tools/bootstrap.sh` accepts the artifacts of a release that `tools/seed-chain` lists, checks them against the sums recorded there, and builds each later step from its tag, so for this tree the public starting point is v1.17.3, in a clone with its tags fetched.
 
 ```sh
-# from the binary artifact
+# from the v1.17.3 binary artifact
 tools/bootstrap.sh dusk
 
 # trusting only text: link the IR, then the seed rebuilds from source
-tools/bootstrap.sh dusk.ll.xz
+tools/bootstrap.sh --from v1.17.3 dusk.ll.xz
 ```
 
 The binary path trusts the binary outright. The IR path trusts only text plus `clang`: the IR links against the C runtime of its own release tag, read out of git, into a throwaway seed, and the seed rebuilds the compiler from source. Both paths land a fresh compiler at `target/dusk-out/dusk`, built from this tree's source, and leave the seed in a local seed cache under `~/.cache/dusk/seeds/` for the gate scripts.
