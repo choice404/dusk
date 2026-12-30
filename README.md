@@ -22,19 +22,19 @@ Installs the `dusk` and `dawn` binaries beside the standard library and C runtim
 
 ## Bootstrap
 
-Each release tag carries three artifacts: the `dusk` binary itself, `dusk.ll.xz`, the compiler's own LLVM IR compressed, and a `sha256sums` file whose IR hash is the one the release's stage ladder printed. Either artifact stands up a compiler on a machine that starts with none. `tools/bootstrap.sh` accepts the artifacts of a release that `tools/seed-chain` lists, checks them against the sums recorded there, and builds each later step from its tag, so for this tree the public starting point is v1.17.3, in a clone with its tags fetched.
+Each release tag carries three artifacts: the `dusk` binary itself, `dusk.ll.xz`, the compiler's own LLVM IR compressed, and a `sha256sums` file whose IR hash is the one the release's stage ladder printed. Either artifact stands up a compiler on a machine that starts with none. `tools/bootstrap.sh` accepts the artifacts of a release that `tools/seed-chain` lists, checks them against the sums recorded there, and builds each later step from its tag, so at the `v2.0.0` tag you start from the artifacts of `v2.0.0-alpha.3`, the last step in that list, in a clone with its tags fetched. The `dusk` binary attached to v2.0.0 is a finished compiler, so with it, or with the binary package, `dusk-lang-bin` on the AUR, there is nothing to bootstrap.
 
 ```sh
-# from the v1.17.3 binary artifact
+# from the v2.0.0-alpha.3 binary artifact
 tools/bootstrap.sh dusk
 
-# trusting only text: link the IR, then the seed rebuilds from source
-tools/bootstrap.sh --from v1.17.3 dusk.ll.xz
+# trusting only text: link the v2.0.0-alpha.3 IR, then the seed rebuilds from source
+tools/bootstrap.sh dusk.ll.xz
 ```
 
 The binary path trusts the binary outright. The IR path trusts only text plus `clang`: the IR links against the C runtime of its own release tag, read out of git, into a throwaway seed, and the seed rebuilds the compiler from source. Both paths land a fresh compiler at `target/dusk-out/dusk`, built from this tree's source, and leave the seed in a local seed cache under `~/.cache/dusk/seeds/` for the gate scripts.
 
-During 2.0.0 the seed of the tree moves forward in recorded steps. `tools/seed-chain` lists them from v1.17.3 on, and the bootstrap walks the list: given any step's release artifact, which it checks against the sha256 the list records, it builds every later step from its own tag, pinned to its commit, checks that each one reaches a fixpoint, and then builds this tree, all offline from the clone's tags. `tools/bootstrap.sh --from v1.17.3 dusk.ll.xz` is the full walk from the last 1.x release. See [docs/bootstrap.md](docs/bootstrap.md).
+On the way to 2.0.0 the seed of the tree moved forward in recorded steps. `tools/seed-chain` lists them from v1.17.3 on, and the bootstrap walks the list: given any step's release artifact, which it checks against the sha256 the list records, it builds every later step from its own tag, pinned to its commit, checks that each one reaches a fixpoint, and then builds this tree, all offline from the clone's tags. `tools/bootstrap.sh --from v1.17.3 dusk.ll.xz` is the full walk from the last 1.x release. See [docs/bootstrap.md](docs/bootstrap.md).
 
 The IR pins x86_64 linux, so on another platform, or to trust neither artifact, take the audit path instead: clone [dusk-rust](https://github.com/choice404/dusk-rust), `cargo build --release` the Rust compiler it froze at `v1.3.0`, build `compiler/main.dusk` there with it, hand that binary to `tools/ratchet.sh --any-seed` here, and walk the release tags up to v1.17.3. Every tag in the archive carries the full Rust tree, so any earlier release re-derives the same way, from its own tag's Rust seed rather than by chaining binaries across releases.
 
@@ -44,6 +44,7 @@ The IR pins x86_64 linux, so on another platform, or to trust neither artifact, 
 tools/bootstrap.sh <artifact>          # first compiler on a fresh machine
 target/dusk-out/dusk run examples/app.dusk
 target/dusk-out/dusk build --release examples/app.dusk   # clang at -O2
+DUSK_HOME=$PWD target/dusk-out/dusk build --own=off compiler/dawn.dusk   # the suite runs dawn too
 DUSK_HOME=$PWD target/dusk-out/dusk build --own=off tests/runner/testrun.dusk
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest
 tools/testrun-selftest.sh              # prove the runner itself

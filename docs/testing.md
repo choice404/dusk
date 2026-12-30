@@ -341,12 +341,14 @@ single run line. The special's name selects its handler.
   must be refused by line.
 - `seed_chain_selftest` runs `tools/seed-chain-selftest.sh`, which copies the
   chain tools into a throwaway git repository under `target/seed-chain-selftest`,
-  writes chain files of its own, and drives the tools against stub binaries that
-  answer `version` alone. Each of its checks names the exit code and a fragment of
+  writes chain files of its own, and drives the tools against stub binaries. A stub
+  answers `version` alone, but for two that stand in for a compiler and take a
+  build, so the commands a finished walk prints under `verify it:` are run as
+  printed. Each of its checks names the exit code and a fragment of
   the output it requires: malformed pins refused by the lint, an artifact whose sum
   is not the release's, a moved tag, a replaced or renamed cache entry, and a seed
   on the ratchet's command line that is not the release binary among them, and a
-  refused walk must leave its seed cache empty. It builds nothing and reads no
+  refused walk must leave its seed cache empty. It compiles nothing and reads no
   release artifact.
 - `link_lib_prebuilt` compiles `examples/link_lib_prebuilt_obj.c`, an object that
   calls a dusk function by name, into `target/testrun/`, and builds three libraries
@@ -574,7 +576,7 @@ runner's `--flags`, and checks a module's IR directly:
 
 ```sh
 DUSK_HOME=$PWD DUSK_BIN=target/dusk-out/dusk target/dusk-out/testrun tests/goldens.manifest --flags "--layout-check"
-DUSK_HOME=$PWD target/dusk-out/dusk ir --layout-check compiler/dusk.dusk > /dev/null
+DUSK_HOME=$PWD target/dusk-out/dusk ir --own=off --layout-check compiler/dusk.dusk > /dev/null
 DUSK_HOME=$PWD target/dusk-out/dusk ir --target=wasm32 examples/hello.dusk | clang -x ir -c --target=wasm32-wasi -o /dev/null -
 ```
 
@@ -686,7 +688,7 @@ alone is wrong once the name was reassigned, so `tools/ownlint/ownlint.dusk` hol
 the rest of the check to the reader:
 
 ```sh
-./target/dusk-out/dusk run tools/ownlint/ownlint.dusk compiler ownoview.dusk
+./target/dusk-out/dusk run --own=off tools/ownlint/ownlint.dusk compiler ownoview.dusk
 ```
 
 Over every `owno*.dusk` in the directory it refuses a read of the context's bound
