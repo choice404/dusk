@@ -51,12 +51,14 @@ static inline int cool_proc_lift(int fd) {
    open. */
 static inline int cool_proc_pipe(int p[2]) {
 #if defined(__APPLE__)
-    /* macOS has no pipe2; the gap before FD_CLOEXEC is written untested */
+    /* macOS has no pipe2; the gap before FD_CLOEXEC is written untested. An end whose
+       flag could not be set would reach every child, so the pipe is given up. */
     if (pipe(p) != 0) {
         return -1;
     }
-    fcntl(p[0], F_SETFD, FD_CLOEXEC);
-    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(p[0], F_SETFD, FD_CLOEXEC) != 0 || fcntl(p[1], F_SETFD, FD_CLOEXEC) != 0) {
+        return cool_proc_pipe_drop(p);
+    }
 #else
     if (pipe2(p, O_CLOEXEC) != 0) {
         return -1;

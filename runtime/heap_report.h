@@ -333,7 +333,12 @@ static int cool_heap_sigpipe_open(void) {
     if (cool_proc_pipe(ends) != 0) {
         return 0;
     }
-    fcntl(ends[1], F_SETFL, fcntl(ends[1], F_GETFL) | O_NONBLOCK);
+    /* A write end that could block would stall the program inside the handler */
+    int flags = fcntl(ends[1], F_GETFL);
+    if (flags < 0 || fcntl(ends[1], F_SETFL, flags | O_NONBLOCK) != 0) {
+        cool_proc_pipe_drop(ends);
+        return 0;
+    }
     cool_heap_sigpipe[0] = ends[0];
     cool_heap_sigpipe[1] = ends[1];
     return 1;
