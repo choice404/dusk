@@ -7,6 +7,8 @@ The dusk standard library lives under `lib/std` and is written in dusk. Import a
 @import std.functional.maybe
 ```
 
+A note on who frees. The entries below say who owns each value a function hands back. By default automatic release frees what a binding owns when its scope ends, so a program calls a `_free` function where it wants the release earlier, or in a `manual func` or a `@memory manual` file, where nothing is released for it. A channel, a mutex, a condvar, an atomic, and a directory stream are handles, which nothing releases automatically, so free or close them by name.
+
 Imported names are flat. After `@import std.io` you call `print_int` and `print_line` with no prefix. You can also qualify a call through its module path, so `std.io.print_line("hi")` reaches the same function. Enum constructors keep their type name, so you write `Maybe.Some(42)` and `Maybe.None`.
 
 ## std.io
@@ -3039,11 +3041,11 @@ free(c)
 free(srv)
 ```
 
-Under automatic release the serve takes the `Reader`, since the `BufReader` it reads through takes it, and the server's own body frees that `BufReader` by hand, which releases nothing a cursor behind the `Reader` holds. So a checked call of `http_serve_stream` is covered only over `fd_reader(fd)` or `stdin_reader()`, and a serve over a cursor, like the one above, is written in a `manual func` that keeps the cursor and frees it once the serve returns. A serve whose context is a pointer is refused by the owner check at the call, since the check reads the handler as a function value that may release through each argument it is handed; a scalar context is covered, and a program that serves a pointer context keeps its file on `@memory manual`.
+Under automatic release the serve takes the `Reader`, since the `BufReader` it reads through takes it, and the server's own body frees that `BufReader` by hand, which releases nothing a cursor behind the `Reader` holds. So a checked call of `http_serve_stream` is covered only over `fd_reader(fd)` or `stdin_reader()`, and a serve over a cursor, like the one above, is written in a `manual func` that keeps the cursor and frees it once the serve returns. A pointer context is covered too, since the request type reaches nothing of it, and a handler that hands the context back as its response is refused.
 
 ### Ownership and lifetime
 
-The rules are the ones the rest of the standard library follows. `free` on a parameter is refused, so every `_free` function releases the parts of a value and the block itself is yours to `free` after, and the checker tracks a pointer you bound but never a `string`. Each value this layer hands you has one owner and one way out:
+The rules are the ones the rest of the standard library follows. `free` on a parameter is refused, so every `_free` function releases the parts of a value and the block itself is yours to `free` after, and under `--own=off` the checker tracks a pointer you bound but never a `string`, where the owner check tracks both. Each value this layer hands you has one owner and one way out:
 
 | Value                                                            | Released by                                                    |
 | ---------------------------------------------------------------- | -------------------------------------------------------------- |

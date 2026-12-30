@@ -384,11 +384,10 @@ dusk run examples/own_index_swap_ok.dusk
 
 ## What still needs the line
 
-A few forms are refused because automatic release does not cover them yet, not because the program is wrong, and the refusal says so with `yet`. Keep the files that hold them on `@memory manual` for now:
+A few forms are refused because the check or automatic release does not cover them yet, not because the program is wrong. Keep the function that holds one in a `manual func`, or the file on `@memory manual`:
 
-- a body that uses `try`, `automatic release does not lower a body that uses try yet`;
-- a thread or a future consumed by `await`, `join`, or `detach`, and a thread or collected closure that captures an owner;
-- a call of `http_serve_stream` over a `Reader` other than `fd_reader(fd)` or `stdin_reader()`, `automatic release does not cover http_serve_stream of std.net.http.server yet`, since the server never releases what that `Reader` holds; a `manual func` around the call is enough here;
-- a serve of `std.net.http.server` whose context is a pointer, which the owner check refuses at the call, since it reads the handler as a function value that may release through each argument it is handed; keep that file on `@memory manual`, since the refusal moves out through a `manual func` to the checked call that reaches it.
+- a collected closure that captures an owner, `automatic release does not lower a minted capture yet`;
+- a call of `http_serve_stream` over a `Reader` other than `fd_reader(fd)` or `stdin_reader()`, `automatic release does not cover http_serve_stream of std.net.http.server yet`, since the server never releases what that `Reader` holds, and a `manual func` around the call is enough here;
+- a `MultiWriter` over a builder's writer, `map_keys` or `set_items` over string keys, `Result.bind` and a `do` over `Result`, and an exit after a future `await_timeout` or `try_poll` found done.
 
-`dusk check` reports each of these as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a failing `try` whose operand holds an owned value and a view in one member, which `build` names the same way.
+The spec lists these with their refusals under [What It Refuses and Could Accept](../spec.md#what-it-refuses-and-could-accept). `dusk check` reports each of them as `build` would, so a file that checks clean builds, but for a few forms codegen refuses as it lowers, such as a failing `try` whose operand holds an owned value and a view in one member, which `build` names the same way.
