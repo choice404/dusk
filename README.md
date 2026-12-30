@@ -1,6 +1,6 @@
 # dusk
 
-Dusk is a small systems language that compiles to native code through textual LLVM IR. Every file picks a paradigm with `@paradigm procedural`, `functional`, or `oop`, and that choice unlocks the matching builtins. Values are immutable by default, memory is explicit, and errors are values you handle. The compiler is written in dusk itself, `compiler/*.dusk`, and links each program against a small C runtime.
+Dusk is a small systems language that compiles to native code through textual LLVM IR. Every file picks a paradigm with `@paradigm procedural`, `functional`, or `oop`, and that choice unlocks the matching builtins. Values are immutable by default, memory is explicit, and errors are values you handle. Since 2.0.0 every value has one owner, the compiler checks that and releases what a binding owns when its scope ends, and memory safety is checked, with known gaps listed in [the spec](spec.md#what-it-does-not-judge). The compiler is written in dusk itself, `compiler/*.dusk`, and links each program against a small C runtime.
 
 Dawn is an accompanying package tool, also written in dusk. A dusk package is a git repository holding a `package.dawn` manifest, a version is a git tag pinned to a commit in a lock file, and there is no registry, an approach borrowed from the Go style of importing libraries and modules.
 
@@ -74,19 +74,37 @@ func main() -> int32 {
 
 Browse `examples/` for runnable programs. `examples/app.dusk` is a multi module sample.
 
+## Memory
+
+You allocate with `alloc` and the compiler releases it, at the end of the block that owns it and on every early exit. `move` hands a value on, `str_dup` copies a string, and `ref` views without owning.
+
+```text
+struct User { name: string }
+
+func main() -> int32 {
+    u: *User = alloc(User { name: f"user{7}" })
+    println((*u).name)
+    return 0
+}
+```
+
+A use after `free` or `move`, a view read after its owner is gone, and a copy of an owner are refused at build, and the refusal names the place and the fix. The check does not judge every form, a `*raw T` buffer among them, and [the spec](spec.md#what-it-does-not-judge) lists what it leaves out. When you want the frees by hand, as 1.x wrote them, `@memory manual` at the head of a file, `manual func` on one function, or `--own=off` for a whole build turns the check off there. A program the check accepts can still leak, and `dusk run --heap-sites` lists what is live at exit. Coming from 1.x, start at [docs/migrating.md](docs/migrating.md).
+
 ## Language
 
-- Primitive ints and floats, `bool`, `char`, `string`, slices `T[]`, and fixed arrays `T[N]`. A `char[N]` or `char[]` is text too: it prints as bytes, a `for` loop iterates it, and a string literal initializes a `char[N]` directly.
+- Signed and unsigned ints and floats that never mix silently, `bool`, `char`, `rune`, slices `T[]`, fixed arrays `T[N]`, and a `string` that carries its length, so `s.len` costs nothing and a NUL byte is a byte like any other. A `char[N]` or `char[]` is text too: it prints as bytes, a `for` loop iterates it, and a string literal initializes a `char[N]` directly.
 - `struct`, `enum` with payloads and exhaustive `match`, and `interface` with vtable dispatch.
 - Monomorphized generics `<T>`.
 - Lambdas and closures that capture outer variables by immutable copy.
 - Functional builtins map, filter, reduce, fold, and foreach, plus monadic `do` notation.
-- Manual memory with `alloc`, `free`, `defer`, pointers, and the raw primitives `sizeof`, `alloc_bytes`, and `ptr_add`.
+- One owner per value with automatic release, plus `alloc`, `free`, `defer`, pointers, and the raw primitives `sizeof`, `alloc_bytes`, and `ptr_add`.
+- `try` for the early return on an error, and destructuring assignment.
+- Threads, channels, mutexes, atomics, a thread pool, and `async`/`await` over an event loop.
 - Short circuit `&&`/`||`, a string `==`/`!=` compared by content and `+` to concatenate, explicit width casts like `int32(v)`, and `break`/`continue` in a loop.
 - A `for` that counts a half open range, `for i in 0..n`, steps it by a literal with `for i in n..0 by -1`, or iterates an array, a slice, a string, a `*Vector`, or a `*Map`.
 - Immutability by default with `mut`, errors as values, and per file paradigm gating.
 
-The standard library under `lib/std` is written in dusk. It ships `io`, `string`, `memory.arena`, `functional.maybe`, `functional.either`, and a generic amortized dynamic array `vector`.
+The standard library under `lib/std` is written in dusk. It ships strings, vectors, maps, and sets, `io` and the filesystem, `bytes` for binary data, arenas and other allocators, `Maybe`, `Either`, and `Result`, JSON, flags, formatting, and logging, TCP, UDP, and HTTP/1.1 with bodies held as `Bytes`, and the process side, `process`, `command`, `signal`, `fault`, `term`, and `linux`. [docs/stdlib.md](docs/stdlib.md) is the reference.
 
 ## Packages with dawn
 
@@ -121,6 +139,8 @@ See [dawn.md](dawn.md) for the manifest grammar, the lock, the resolution rules,
 
 See [CHANGELOG.md](CHANGELOG.md) for the release by release history.
 
+2.0.0. The owner check and automatic release are on by default, strings and errors carry their length, handles know when their object was freed, and the standard library gains bytes, process, command, signal, fault, terminal, and Linux modules. It is a breaking release, and [docs/migrating.md](docs/migrating.md) walks a 1.x program across. Memory safety is checked, with known gaps listed in the spec, and the compiler and the standard library take the check on in 2.1.
+
 1.3.1. The repository is pure dusk. The Rust implementation that seeded the bootstrap is archived at [dusk-rust](https://github.com/choice404/dusk-rust), frozen at the 1.2.0 surface, and everything here, the compiler, dawn, and the test runner, builds with the compiler itself. Fresh machines bootstrap from release artifacts through `tools/bootstrap.sh`, the golden suite runs through `testrun`, and the `v1.0.0` seed pin with the whole tag history stays reachable in both repositories.
 
 1.0.0. The compiler runs the whole pipeline. It lexes, parses, resolves names, type checks, monomorphizes, and emits code, backed by a golden and unit test suite. The standard library and the multi module sample both build and run. The language surface froze for the bootstrap at 0.5.4, and the freeze held through the whole 0.6.x to 0.9.x rewrite: a program that compiled against that surface keeps compiling today with no source change. 1.0.0 declares the bootstrap done and opens the surface back up; a release past it is free to add to the language again.
@@ -146,6 +166,9 @@ Release 0.4.1 adds the reactor, the second phase of the async line. `std.async.i
 Release 0.4.2 is the largest of the 0.4.x line, two tracks landing together. The complete operator set arrives: bitwise `& | ^ ~ << >>`, the full compound assignment family `+= -= *= /= %= &= |= ^= <<= >>=`, postfix `++` and `--`, a right associative exponent `**`, the pipe `|>`, and an inclusive range `..=`, over a documented thirteen level precedence ladder. Alongside it, `async func`, `await`, and `async_run` land the keyword layer the async line has been building toward. An async func compiles to a state machine over a heap allocated task frame; `await` suspends inside one in exactly four statement positions, `x := await f`, `x, e := await f`, a void discarding `await f`, and `return await f`; and `async_run(f(args))` is the only bridge a synchronous `main` uses to crank the loop, one enqueue and one scheduler turn per await, run to completion with no cancellation, and a named fatal for every way it can go wrong, a double await, two tasks on one future, or an idle loop with work still pending. Underneath both tracks, the escape check that keeps a frame local slice or closure from being returned is completed to see through every carrier, tuples, structs, enums, fixed arrays, and generic fields, at any nesting depth, and interface values boxed inside a struct field, an enum payload, or an array element now dispatch correctly.
 
 ```text
+@import std.async.future
+@import std.async.loop
+
 async func fetch(n: int64) -> int64 {
     return n * 2
 }
@@ -160,7 +183,7 @@ func main() -> int32 {
 }
 ```
 
-Release 0.4.3 rounds out the async line with networking, an awaitable channel, and the generic monad. `std.async.net` puts TCP over the reactor's readiness futures: `tcp_listen`, `tcp_accept`, `tcp_connect`, `tcp_read`, and `tcp_write` are async functions that await a socket the same way a task awaits any future, so a server accept loop and a client both compose under `async_run` with no polling. `chan_recv_async` makes a blocking channel receive awaitable on the loop, a detached helper completing the future off thread so the loop never stalls. `do` notation now composes over any generic monad, `Maybe`, `Either`, or a user `monad` block, monomorphizing a fresh `bind` and `unit` pair per `do` site, and `std.functional.io` ships an `IO<T>` that rides it. The same change hardened an old soundness seam: a width mismatch inside a generic `do` continuation, once silently truncated, is now caught by a second type check over the fully concrete program.
+Release 0.4.3 rounds out the async line with networking, an awaitable channel, and the generic monad. `std.async.net` puts TCP over the reactor's readiness futures: `tcp_listen`, `tcp_accept`, `tcp_connect`, `tcp_read`, and `tcp_write` are async functions that await a socket the same way a task awaits any future, so a server accept loop and a client both compose under `async_run` with no polling. `chan_recv_async` makes a blocking channel receive awaitable on the loop, a detached helper completing the future off thread so the loop never stalls. `do` notation now composes over any generic monad, `Maybe`, `Either`, or a user `monad` block, monomorphizing a fresh `bind` and `unit` pair per `do` site, and `std.functional.io` ships an `IO<T>` that rides it. The same change closed an old seam in the checker: a width mismatch inside a generic `do` continuation, once silently truncated, is now caught by a second type check over the fully concrete program.
 
 Release 0.4.4 is the second platform and the hardening pass. The reactor's poller splits behind a six function seam, `create`, `destroy`, `arm`, `disarm`, `wait`, and `wake`, over a normalized readiness mask, so a second backend sits beside the first. `reactor_epoll.c` is the Linux path, the existing epoll and eventfd code lifted verbatim so every reactor golden and the seam under ThreadSanitizer stay unchanged, and `reactor_kqueue.c` is a kqueue backend for the BSDs and macOS, written and statically reviewed against the same seam but not yet run on a BSD or macOS host, with a bring-up runbook in [docs/kqueue.md](docs/kqueue.md) for the person who runs it. The syscall surface hardens: `SIGPIPE` is ignored process wide so a write to a closed peer returns a `broken pipe` error instead of killing the process, every blocking call retries on `EINTR`, and file descriptor exhaustion surfaces as a handled `too many open files` error that leaks nothing and leaves the reactor usable. Four async stress goldens, 2000 timers, 1000 tasks, 100 connections, and 10000 pool sends, pin the runtime under load, the pool saturation and accept storm among them ThreadSanitizer clean.
 
@@ -170,7 +193,7 @@ Release 0.5.1 activates the `collector<T>` syntax the spec reserved from 0.1.0: 
 
 Release 0.5.2 adds Unicode strings. A new `rune` primitive holds a single 4 byte Unicode scalar value, distinct from the 1 byte `char`, with a `r'...'` literal and the same widen and truncate rule against `int` that `char` already follows, though a `rune` and a `char` never mix with each other directly. `\u{...}` names a scalar by its hex codepoint inside a string or rune literal, and a string literal that is not valid UTF-8 is now a compile time rejection rather than a silent replacement. `std.unicode`, written entirely in dusk, decodes and encodes UTF-8 over the string's existing NUL terminated byte view with `decode_rune`, `encode_rune`, `rune_len`, `rune_count`, `utf8_valid`, and `sb_push_rune`, every one total and never reading past what a malformed sequence resyncs from. Alongside the surface work, a codegen fix funnels every sync mode stack slot into the function's entry block instead of allocating fresh at each loop iteration, so a decode loop over an unbounded input no longer overflows the stack.
 
-Release 0.5.3 is the stdlib. `std.functional.io`'s `IO<T>` is rebuilt as a true lazy monad over a collected thunk: `bind` and `unit` now build a suspended chain instead of running anything, so a `do IO { ... }` block performs no effect until `run` forces it on the calling thread, no event loop or thread pool required, replacing the eager form's pool offload. `std.functional.result` ships `Result<T, E>`, an `Ok` or `Err` enum with a `do Result { ... }` block fixed to string errors and a `result_from` bridge off the `(value, error)` pair a fallible call returns, and `Maybe` and `Either` each round out with `map`, `and_then`, and `or_else` style helpers. `std.logging` adds level gated logging to stderr, `Debug` through `Error`, ranked and gated behind one process wide atomic threshold. Underneath the stdlib work, two soundness gaps close: an ambiguous generic enum constructor, `Opt.None` at a struct field, a call argument, an assignment, or an array element, now instantiates from its surrounding expected type or names the ones it still can't instead of defaulting silently and dying inside `clang`, and an error handed to a parameter declared `error` now discharges the caller's must handle obligation while binding that same obligation onto the callee's own parameter, closing a launder where the hand-off ended with no one accountable.
+Release 0.5.3 is the stdlib. `std.functional.io`'s `IO<T>` is rebuilt as a true lazy monad over a collected thunk: `bind` and `unit` now build a suspended chain instead of running anything, so a `do IO { ... }` block performs no effect until `run` forces it on the calling thread, no event loop or thread pool required, replacing the eager form's pool offload. `std.functional.result` ships `Result<T, E>`, an `Ok` or `Err` enum with a `do Result { ... }` block fixed to string errors and a `result_from` bridge off the `(value, error)` pair a fallible call returns, and `Maybe` and `Either` each round out with `map`, `and_then`, and `or_else` style helpers. `std.logging` adds level gated logging to stderr, `Debug` through `Error`, ranked and gated behind one process wide atomic threshold. Underneath the stdlib work, two checker gaps close: an ambiguous generic enum constructor, `Opt.None` at a struct field, a call argument, an assignment, or an array element, now instantiates from its surrounding expected type or names the ones it still can't instead of defaulting silently and dying inside `clang`, and an error handed to a parameter declared `error` now discharges the caller's must handle obligation while binding that same obligation onto the callee's own parameter, closing a launder where the hand-off ended with no one accountable.
 
 Release 0.5.4 is polish and the freeze, finishing up 0.5 with an audit of the spec against the compiler and no new language. Diagnostics now render three lines, the header, the source line, and a caret run measured in Unicode columns; `e.message` reads through the same null guarded path `toString` uses instead of a silent zero; and the last slice covariance case that could panic the compiler, a concrete element erased before the sema check could see it, is downgraded to a named build error so a missed sink can never miscompile. An audit hardening batch tightens ten checks the spec claimed but the compiler had left open, among them a constructor payload literal ranged against its field width, a rejected string index assignment, a rejected whole fallible tuple bind, the `@paradigm oop` gate on `interface` and `impl`, the `bind` and `unit` requirement on a `monad` block, a rejected method call on an enum value, and a compile time reject for an async body that pumps the loop's blocking `await`, `await_timeout`, or `try_poll` by hand. The unsigned integer names and the `u` suffixes are reserved out of the surface until after 1.0.0. The spec declares the bootstrap freeze, and the changelog carries a permanent ledger folding every 0.5.0 through 0.5.3 deferral into one accounted list.
 
