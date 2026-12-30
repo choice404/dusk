@@ -18,6 +18,7 @@ dusk run --own=off app.dusk
 - [The five common fixes](#the-five-common-fixes)
 - [Strings std.flags hands back](#strings-stdflags-hands-back)
 - [A pointer read back out of a *void](#a-pointer-read-back-out-of-a-void)
+- [Swaps, shifts, and an index that steps](#swaps-shifts-and-an-index-that-steps)
 - [What still needs the line](#what-still-needs-the-line)
 
 ## One line
@@ -321,6 +322,65 @@ func show(v: *void) -> void {
 ```
 
 That covers what `arena_alloc` hands back, `p: *raw int64 = void_to_raw(arena_alloc(a, 8))`, and the user data a C callback carries. Handing a managed pointer to a `*void` parameter still needs nothing written. Where the function on the far side should own or free the record, pass the `*Rec` itself and leave the `*void` out of it.
+
+## Swaps, shifts, and an index that steps
+
+An element taken out of an array leaves its slot empty until a store fills it, and the check cannot tell whether `a[i]` and `a[j]` are one slot, nor that a slot this turn of a loop empties is filled by the next. So three everyday forms that run right are refused, the swap, the insertion shift, and the store that steps its own index:
+
+```dusk
+t := move(a[i])
+a[i] = move(a[j])      // refused, a[j] may name the slot a[i] left empty
+a[j] = move(t)
+
+while i > 0 {
+    a[i] = move(a[i - 1])      // refused, a[i - 1] is empty until the next turn
+    i--
+}
+
+free(xs[i])
+xs[i++] = v            // refused, the index steps before the store
+```
+
+Leave a value in the slot as you empty it, `""` for a string, and `zero()` for a pointer or a struct. Nothing is copied, and neither value costs an allocation:
+
+```dusk
+func swap(a: *string[4], i: int64, j: int64) -> void {
+    if i == j { return }
+    held := move((*a)[i])
+    (*a)[i] = ""
+    other := move((*a)[j])
+    (*a)[j] = move(held)
+    (*a)[i] = move(other)
+}
+```
+
+The early return matters, since with `i` and `j` equal the last store would put the placeholder's `""` over the value. A reverse is this swap in a loop, and a shift or an insertion sort leaves the placeholder at `i - 1`:
+
+```dusk
+held := move(a[i - 1])
+a[i - 1] = ""
+a[i] = move(held)
+```
+
+Give the step a statement of its own, `free(xs[i]); xs[i] = v; i++`. Where automatic release is on you can drop the `free`, since a store into the slot releases what it held, and then `xs[i++] = v` passes as it is.
+
+A vector hands out views, so a swap through `vec_get` and `vec_set` stores copies, `held := str_dup(vec_get(v, i))` and the same for the other. Sort one with `vec_sort`, and reverse one into another with `vec_push(out, vec_take(v, vec_len(v) - 1))`, neither of which copies an element. The library has no swap of its own.
+
+To keep the three lines as they are, write them in a `manual func`, which the check does not judge inside, and keep the moves:
+
+```dusk
+manual func swap(a: *string[4], i: int64, j: int64) -> void {
+    held := move((*a)[i])
+    (*a)[i] = move((*a)[j])
+    (*a)[j] = move(held)
+}
+```
+
+`examples/own_index_swap_ok.dusk` runs every one of these:
+
+```sh
+dusk run examples/own_index_swap_ok.dusk
+```
 
 ## What still needs the line
 
