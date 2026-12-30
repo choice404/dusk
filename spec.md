@@ -3441,7 +3441,7 @@ A `let_stmt` that uses `=` states a type on every name. A leading `mut` covers t
 
 A pattern is one variant name with plain names for its payload, or `_`. There are no literal patterns, no qualified variant names, and no nested patterns. A comma separates two arms, and an arm whose text ends in `}` may omit it. An arm body is an expression, a block, or a `return`, so an assignment, a `break`, or a `continue` goes inside a block. A `return` with no value ends at a newline, a `;`, or a `}`, and as the whole body of an arm at the arm's comma, `A => return, B => 0`. Inside a block a comma ends no statement.
 
-A `for` with two names binds a map's key and value. The step after `by` is a literal, nonzero, and belongs to a range head, as [Counted Loop](#counted-loop) describes.
+A `for` with two names binds a map's key and value. The step after `by` is a literal, nonzero, and belongs to a range head, as [Counted Loop](#the-counted-loop) describes.
 
 A `head` is the condition, subject, or iterand before a `{`. A name followed by `{` there opens the block, so a struct literal in a head sits inside parentheses, brackets, or a call's arguments.
 
