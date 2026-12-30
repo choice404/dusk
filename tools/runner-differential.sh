@@ -32,11 +32,11 @@ OWN_WORDS=$(stage_own_words "$BIN")
 NEWRUN="$WORK/new/target/dusk-out/testrun"
 # Fields the previous runner's lint does not know, so a record holding one cannot be
 # compared: the 1.17.3 runner reads test, mode, file, args, stdin, out, ok, err_has,
-# err_absent, err_eq, argv, code, and special, and 2.0.0 adds flags, env, and timeout. Each such
+# err_absent, err_eq, argv, code, and special, and 2.0.0 adds flags, env, timeout, and limit_kb. Each such
 # record is dropped from one shared copy of the manifest that both runners read, and
 # named here, so the two still judge the same records and the new runner alone keeps
 # the dropped ones in the suite proper
-UNREAD_FIELDS="flags env timeout"
+UNREAD_FIELDS="flags env timeout limit_kb"
 MANIFEST="$WORK/goldens.manifest"
 awk -v fields="$UNREAD_FIELDS" -v dropped="$WORK/dropped" '
 BEGIN { n = split(fields, f, " "); for (i = 1; i <= n; i++) unread[f[i]] = 1 }

@@ -5,8 +5,9 @@
 # fifteen failed. A green run here means the runner accepts a correct expectation
 # and rejects a wrong one across every mode, the flags, env, and code fields, and
 # the stderr checks of check_ok and tool, that it refuses a manifest holding a
-# raw NUL byte with exit 2, and that a record's timeout raises its cap and nothing
-# but a whole number of seconds is one.
+# raw NUL byte with exit 2, that a record's timeout raises its cap and nothing
+# but a whole number of seconds is one, and the same of a record's limit_kb and its
+# address space.
 #
 # Run from anywhere; the script places itself at the repository root, which the
 # runner requires since manifest paths are relative to it.
@@ -126,6 +127,57 @@ if [ "$LINTCODE" -eq 1 ] \
     echo "selftest: a timeout that names no cap is refused before anything runs"
 else
     echo "selftest: FAIL: a bad timeout field was not refused, exit $LINTCODE" >&2
+    printf '%s\n' "$LINTOUT" >&2
+    FAILS=0
+fi
+
+# A record's limit_kb field raises the address space cap of its own command. The program
+# prints the cap it runs under, so each record names the one it must see: the run's own,
+# the larger one a record asks for, and the run's again where a record asks for less.
+# The second run has no --limit-kb and a soft cage around it, which a record may pass.
+cat >"$SLOWD/cage.dusk" <<'DUSK'
+@paradigm procedural
+
+foreign "C" {
+    func getrlimit(resource: int32, rlim: *raw int64) -> int32
+}
+
+func main() -> int32 {
+    lim: *raw int64 = alloc_bytes(16)
+    if getrlimit(9, lim) != 0 { return 1 }
+    println(lim[0] / 1024)
+    free(lim)
+    return 0
+}
+DUSK
+printf 'test run_cage\nmode run\nfile %s/cage.dusk\nout 8000000\\n\n---\ntest own_cage\nmode run\nfile %s/cage.dusk\nlimit_kb 9000000\nout 9000000\\n\n---\ntest low_cage\nmode run\nfile %s/cage.dusk\nlimit_kb 4000000\nout 8000000\\n\n' "$SLOWD" "$SLOWD" "$SLOWD" >"$SLOWD/cage.manifest"
+printf 'test shell_cage\nmode run\nfile %s/cage.dusk\nout 8000000\\n\n---\ntest past_shell_cage\nmode run\nfile %s/cage.dusk\nlimit_kb 9000000\nout 9000000\\n\n' "$SLOWD" "$SLOWD" >"$SLOWD/shell.manifest"
+set +e
+CAGEOUT=$(DUSK_HOME="$ROOT" DUSK_BIN="$DUSK" target/dusk-out/testrun "$SLOWD/cage.manifest" --limit-kb 8000000 2>&1)
+SHELLOUT=$(ulimit -S -v 8000000; DUSK_HOME="$ROOT" DUSK_BIN="$DUSK" target/dusk-out/testrun "$SLOWD/shell.manifest" 2>&1)
+set -e
+if printf '%s\n' "$CAGEOUT" | grep -q '^testrun: 3 tests, 3 passed, 0 failed$' \
+    && printf '%s\n' "$SHELLOUT" | grep -q '^testrun: 2 tests, 2 passed, 0 failed$'; then
+    echo "selftest: a record's limit_kb raises its own cage and lowers none"
+else
+    echo "selftest: FAIL: a record's limit_kb did not raise its own cage alone" >&2
+    printf '%s\n%s\n' "$CAGEOUT" "$SHELLOUT" >&2
+    FAILS=0
+fi
+
+# A limit_kb that is no whole number of kilobytes, or that sits on a special, is a lint
+# error, as a timeout of either kind is.
+printf 'test zero_cage\nmode run\nfile examples/hello.dusk\nlimit_kb 0\n---\ntest word_cage\nmode run\nfile examples/hello.dusk\nlimit_kb 16g\n---\ntest special_cage\nmode special\nspecial seed_chain_selftest\nlimit_kb 9000000\n' >"$SLOWD/cagelint.manifest"
+set +e
+LINTOUT=$(DUSK_HOME="$ROOT" DUSK_BIN="$DUSK" target/dusk-out/testrun "$SLOWD/cagelint.manifest" 2>&1)
+LINTCODE=$?
+set -e
+if [ "$LINTCODE" -eq 1 ] \
+    && [ "$(printf '%s\n' "$LINTOUT" | grep -c 'limit_kb must be a whole number of kilobytes, 1 or more')" -eq 2 ] \
+    && printf '%s\n' "$LINTOUT" | grep -q "mode 'special' takes no 'limit_kb'"; then
+    echo "selftest: a limit_kb that names no cage is refused before anything runs"
+else
+    echo "selftest: FAIL: a bad limit_kb field was not refused, exit $LINTCODE" >&2
     printf '%s\n' "$LINTOUT" >&2
     FAILS=0
 fi

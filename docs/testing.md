@@ -48,7 +48,8 @@ testrun <manifest> [--filter substr] [--timeout secs] [--bin path] [--limit-kb n
 - `--bin path` names the compiler under test, taking precedence over `DUSK_BIN`.
 - `--limit-kb n` caps the child's virtual memory with `ulimit -v` in kilobytes, a
   guard against a runaway compile. It is off by default; set it deliberately,
-  since a real compile and link can want a lot of memory.
+  since a real compile and link can want a lot of memory. A record's own `limit_kb`
+  field, where it is larger, takes its place.
 - `--flags words` places build flags before every `run`, `run_raw`, and
   `build_fail` record's own `flags`, one argument split on spaces, so a whole
   manifest runs under a gate tool, `--flags "--layout-check"` among them. Check, tool, and special records take nothing from it.
@@ -123,6 +124,7 @@ that does not begin with a `test` field are each named with the line they sit on
 | `flags` | flags placed between the subcommand and the file, split on spaces; `run`, `run_raw`, `build_fail`, `check_fail`, and `check_ok` only |
 | `env` | one `KEY=VALUE` environment variable set for the command; repeatable; `run`, `run_raw`, `build_fail`, and `tool` only |
 | `timeout` | the seconds the record's command may run, where it needs more than `--timeout` gives; every mode but `special` |
+| `limit_kb` | the kilobytes of address space the record's command may hold, where it needs more than the suite's cage gives; every mode but `special` |
 
 The `test` field is required and must be the first field of a record. Depending on
 the mode, `file`, `argv`, or `special` is also required. A `flags` field on `tool`
@@ -204,15 +206,23 @@ compiler or tens of thousands of forked trials, and whose sixty seconds run out 
 busy machine with nothing wrong. A `special` runs its own commands under its own
 caps, so the field is a lint error there.
 
+A `limit_kb` field raises the address space cap for one record, a whole number of
+kilobytes from 1 up, under the same rules: the larger of it and `--limit-kb` applies,
+and it is a lint error on a `special`. It is there for a record that checks the whole
+compiler. A suite caged by the shell around the runner needs that cage to be a soft
+one, `ulimit -S -v 12582912` with `ulimit -H -v 16777216` after it, since no process
+passes a hard limit; under a hard cage of 12 GiB the shell says it cannot raise the
+limit and the record runs in the cage it has.
+
 ## Manifests
 
 `tests/goldens.manifest` is the golden suite, and it holds only records the
 previous release's runner can read, since `tools/runner-differential.sh` runs
 that runner over it: no `flags` field and no special newer than the release. A
-record holding an `env` or a `timeout` field stays in the suite, and the differential leaves it
+record holding an `env`, a `timeout`, or a `limit_kb` field stays in the suite, and the differential leaves it
 out of the copy of the manifest both runners read, naming each one it drops.
 `tests/gauge.manifest` holds the records that need the runner's 2.0.0 additions,
-the `flags`, `env`, and `timeout` fields, `code` on `run_raw`, `err_has` and `err_absent` on
+the `flags`, `env`, `timeout`, and `limit_kb` fields, `code` on `run_raw`, `err_has` and `err_absent` on
 `check_ok` and `tool`, which the 1.17.3 runner reads and never compares, and the specials newer than 1.17.3, `release_out`, `lib_host_out`, `lib_host_out_owned`, `tree_ir_off_has_no_release`,
 `symbols_internal`, `heap_sites_brackets`, the `runtime_sources_*` and
 `seed_chain_*` families, `link_lib_prebuilt`, `directive_paths_at_cwd`,
@@ -705,7 +715,10 @@ across every mode.
 
 It then runs a program that sleeps past a two second cap, once as a plain record,
 which must time out, and once with a `timeout` of its own, which must pass, and holds
-the lint to refusing a `timeout` of 0, a word, and one on a `special`.
+the lint to refusing a `timeout` of 0, a word, and one on a `special`. A program that
+prints the address space cap it runs under does the same for `limit_kb`: the run's
+cap, a larger one of the record's own, a smaller one that lowers nothing, and one past
+a soft cage of the shell's.
 
 ```sh
 tools/testrun-selftest.sh
